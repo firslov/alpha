@@ -37,7 +37,13 @@ export interface SessionResourceRequest {
     values: Record<string, unknown>;
     signal?: AbortSignal;
 }
+export type SessionResourceResult = {created: true} | {updated: true} | {deleted: true} | {records: unknown[]};
 export interface PluginResource {
+    /** Opt-in session projection only; never expose the panel view. */
+    sessionRecords?: {
+        list(targetId: string, values: Record<string, unknown>): unknown[];
+        prepare(targetId: string, action: 'update' | 'delete', values: Record<string, unknown>): ResourcePlan;
+    };
     /** One create-only message action for the plugin's own native conversation tools. */
     sessionCreate?: string;
     remote?: { conversationId(): string | null; actions: string[]; placement?: ProjectProgressPlacement };
@@ -111,9 +117,9 @@ export class PluginInteractions {
                 return dispose;
             } });
     }
-    /** A conversation may create an ordinary message grant for itself, never browse a resource or manage existing records. */
+    /** Bind the destination at the host. Existing records require a separate scoped adapter. */
     async invokeSession(pluginId: string, targetId: string, request: SessionResourceRequest,
-        approve: import('../host-operations.js').Approve, validate: () => void): Promise<{created: true}> {
+        approve: import('../host-operations.js').Approve, validate: () => void): Promise<SessionResourceResult> {
         if (!request || Object.keys(request).some(k => !['resource', 'action', 'values', 'signal'].includes(k)) ||
             !identifier(request.resource) || !identifier(request.action)) throw Error('Invalid session resource request');
         const { resource, action } = request, key = pluginId + '/' + resource;
@@ -124,16 +130,37 @@ export class PluginInteractions {
             signal.throwIfAborted();
             validate();
             this.requireActive(pluginId);
-            if (this.entries.get(key) !== entry || entry.resource.sessionCreate !== action || entry.resource.projectScoped || entry.resource.remote)
+            if (this.entries.get(key) !== entry || (entry.resource.sessionCreate !== action &&
+                !(entry.resource.sessionRecords && ['list', 'update', 'delete'].includes(action))) || entry.resource.projectScoped || entry.resource.remote)
                 throw Error('Plugin resource changed');
         };
         guard();
         const values = clone(request.values);
+        const records = action === entry.resource.sessionCreate ? undefined : entry.resource.sessionRecords;
         if (!values || typeof values !== 'object' || Array.isArray(values) ||
-            ['id','revision','targetId'].some(k => Object.hasOwn(request.values, k) || Object.hasOwn(values, k)))
+            (records ? ['targetId'] : ['id','revision','targetId']).some(k => Object.hasOwn(request.values, k) || Object.hasOwn(values, k)))
             throw Error('Only new records for this conversation are allowed');
         const context = Object.freeze({ locale: 'zh' as const });
-        const plan = await entry.resource.prepare(action, { ...values, targetId }, context);
+        if (records && action === 'list') return this.run(pluginId, () => {
+            guard();
+            return {records: clone(records.list(targetId, values))};
+        });
+        const plan = records && (action === 'update' || action === 'delete')
+            ? records.prepare(targetId, action, values)
+            : await entry.resource.prepare(action, { ...values, targetId }, context);
+        if (records && action === 'delete') {
+            guard();
+            if (!plan.preview || plan.authorization || typeof plan.execute !== 'function') throw Error('Invalid deletion plan');
+            const preview = clone(plan.preview);
+            if (await approve({manualOnly: true, scope: 'once', title: preview.title,
+                items: [{title: targetId, fields: preview.fields}]}, signal) !== true) throw Error('Deletion denied or cancelled');
+            return this.run(pluginId, async () => {
+                guard();
+                plan.validate?.();
+                await plan.execute(undefined, context);
+                return {deleted: true as const};
+            });
+        }
         guard();
         if (!plan?.authorization || typeof plan.execute !== 'function' || plan.sharingAuthorization || plan.entryAuthorization ||
             plan.entryBackground || plan.backgroundAuthorization || plan.backgroundModelChange || plan.workflowPolicy)
@@ -150,7 +177,7 @@ export class PluginInteractions {
             const grantId = this.messages.approve(pluginId, authorization);
             try {
                 await plan.execute(grantId, context); // A resource view can contain other conversations' records.
-                return { created: true as const };
+                return records ? {updated: true as const} : {created: true as const};
             } catch (error) {
                 this.messages.revoke(pluginId, grantId);
                 throw error;

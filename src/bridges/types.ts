@@ -86,7 +86,7 @@ export interface BridgeOpts {
   pluginConversation?: (pluginId: string, entryKeys: readonly string[]) => boolean;
   /** The hub binds the target conversation; only the runtime supplies the caller's plugin ID. */
   invokePluginResource?: (pluginId: string, request: import('../extensions/interactions.js').SessionResourceRequest,
-    approve: import('../host-operations.js').Approve) => Promise<{ created: true }>;
+    approve: import('../host-operations.js').Approve) => Promise<import('../extensions/interactions.js').SessionResourceResult>;
   bindBrowserPages?: (plugin: string, approve: (preview: import("../host-operations.js").ApprovalPreview, signal?: AbortSignal) => Promise<boolean | "automatic">) => {
     available(): boolean;
     run(request: unknown, signal?: AbortSignal): Promise<unknown>;

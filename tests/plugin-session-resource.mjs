@@ -111,6 +111,43 @@ test('two live native conversations use the global plugin switch, not file conse
   assert.equal((await stale.pending).isError, true);
   b.bridge.readOnlyContext = false;
   assert.deepEqual((await rows()).map(row => row.title).sort(), ['alpha', 'approved', 'bravo']);
+  let sequence = 0;
+  const manage = (owner, action, args = {}) => {
+    const name = `scheduled_task_${action}`;
+    const tool = owner.bridge.extCtx.agent.getTools().find(t => t.name === name);
+    assert(tool, name);
+    return owner.bridge.core.handlers.call('tool:execute', {
+      id: `manage-${++sequence}`, name, tool, args, signal: new AbortController().signal,
+    });
+  };
+  const jobs = async owner => JSON.parse((await manage(owner, 'list')).content).records;
+  const [job] = await jobs(b);
+  assert.deepEqual((await jobs(b)).map(j => j.title), ['bravo']);
+  const ref = {id: job.id, revision: job.revision};
+  assert.equal((await manage(a, 'update', {...ref, title: 'foreign'})).isError, true);
+  assert.equal((await manage(a, 'delete', ref)).isError, true);
+  b.setAnswer('denied');
+  assert.equal((await manage(b, 'update', {...ref, title: 'reject'})).isError, true);
+  await setAutomatic(true);
+  const changed = await manage(b, 'update', {...ref, cadence: 'weekdays', time: '18:00'});
+  assert.equal(changed.exitCode, 0, changed.content);
+  const [updated] = await jobs(b);
+  assert.equal(updated.message, 'only bravo');
+  assert.equal(updated.time, '18:00');
+  assert.equal(updated.intervalMinutes, undefined);
+  assert.notEqual(updated.revision, ref.revision);
+  assert.equal((await manage(b, 'delete', ref)).isError, true);
+  const fresh = {id: job.id, revision: updated.revision};
+  assert.equal((await manage(b, 'delete', fresh)).isError, true);
+  assert.equal(prompts.at(-1).manualOnly, true);
+  assert.equal((await jobs(b)).length, 1);
+  b.setAnswer('approved');
+  const removed = await manage(b, 'delete', fresh);
+  assert.equal(removed.exitCode, 0, removed.content);
+  assert.deepEqual(await jobs(b), []);
+  assert.equal((await jobs(a)).length, 2);
+  await setAutomatic(false);
+  b.setAnswer('hold');
   const disabled = await hold('disable');
   await api('/api/plugins', { id: plugin.id, enabled: false }, 'PUT');
   assert.equal((await disabled.pending).isError, true);

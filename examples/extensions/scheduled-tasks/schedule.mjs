@@ -28,7 +28,7 @@ export function localInstant(value, zone) {
 }
 export function dateText(at, zone) { const p = localParts(at, zone), pad = n => String(n).padStart(2, '0'); return `${p.year}-${pad(p.month)}-${pad(p.day)}`; }
 export function timeText(at, zone) { const p = localParts(at, zone), pad = n => String(n).padStart(2, '0'); return `${dateText(at, zone)} ${pad(p.hour)}:${pad(p.minute)}`; }
-export function normalize(input, now = Date.now()) {
+export function normalize(input, now = Date.now(), previous) {
     const zone = String(input.timezone || '').trim();
     localParts(now, zone);
     const text = (v, max, label) => { if (typeof v !== 'string' || !v.trim() || v.length > max || v.includes('\0'))
@@ -48,7 +48,7 @@ export function normalize(input, now = Date.now()) {
         s.intervalMinutes = Number(input.intervalMinutes);
         if (!Number.isInteger(s.intervalMinutes) || s.intervalMinutes < 5 || s.intervalMinutes > 10080)
             throw Error('间隔应为 5–10080 分钟');
-        s.anchor = now + s.intervalMinutes * 60000;
+        s.anchor = previous?.intervalMinutes === s.intervalMinutes ? previous.anchor : now + s.intervalMinutes * 60000;
     }
     else {
         s.time = String(input.time ?? '');

@@ -23,10 +23,23 @@ import { normalize, nextTime, localInstant, timeText } from '../schedule.mjs';
 const input = { title: 'Review', targetId: 'a', message: 'Review {{scheduled_date}}', timezone: 'Asia/Shanghai', cadence: 'daily', time: '09:00', missed: 'skip', graceMinutes: 30 };
 const at = v => Date.parse(v);
 const invoke = 'ashub:resource:invoke';
+
+test('session edits recheck duplicate deliveries after confirmation and preserve original grant', t => {
+    const { s } = fixture(t);
+    s.prepare('save', input).execute('first');
+    const job = s.state.jobs[0];
+    const patch = { id: job.id, revision: job.revision, time: '10:00' };
+    const edit = s.sessionPlan('a', 'update', patch);
+    s.prepare('save', { ...input, time: patch.time }).execute('second');
+    assert.throws(() => edit.execute('replacement'), /已有相同/);
+    assert.throws(() => s.sessionPlan('a', 'update', patch), /已有相同/);
+    assert.equal(s.state.jobs[0].grantId, 'first');
+    assert.equal(s.state.jobs[0].config.time, input.time);
+});
 const daily = { title: 'Review', message: 'Check rows', cadence: 'daily', time: '09:00', timezone: 'Asia/Shanghai' };
 function session(call, list = () => [invoke]) {
     let tool;
-    activateSession({ agent: { registerTool: t => { assert(!tool); tool = t; } }, list, call });
+    activateSession({ agent: { registerTool: t => { if (t.name === 'scheduled_task_create') { assert(!tool); tool = t; } } }, list, call });
     return tool;
 }
 

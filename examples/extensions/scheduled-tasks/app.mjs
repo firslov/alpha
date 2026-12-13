@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { mergeTask } from './index.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { normalize, nextTime, timeText, dateText, scheduleLabel } from './schedule.mjs';
@@ -167,7 +168,38 @@ export class Scheduler {
                     field('graceMinutes', '允许延迟（分钟，含等待对话空闲）', 'number', c.graceMinutes, { advanced: true }), field('until', '授权截止（可选）', 'datetime-local', c.until ? timeText(c.until, c.timezone).replace(' ', 'T') : '', { advanced: true }),
                 ] } };
     }
-    prepare(actionId, input) {
+    sessionList(targetId, values) {
+        if (Object.keys(values).some(k => k !== 'id') || ('id' in values && !values.id)) throw Error('无效的查询参数');
+        return this.state.jobs.filter(j => j.config.targetId === targetId && (!values.id || j.id === values.id)).map(j => {
+            const { targetId: _, anchor, message, ...fields } = j.config;
+            for (const key of ['onceAt','until']) if (fields[key]) fields[key] = timeText(fields[key], fields.timezone);
+            return { id: j.id, revision: j.revision, enabled: j.enabled, ...fields,
+                next: j.enabled && j.nextAt ? timeText(j.nextAt, fields.timezone) : null,
+                message: values.id ? message : message.slice(0, 100) };
+        });
+    }
+    sessionPlan(targetId, action, {id, revision, ...patch}) {
+        const job = this.state.jobs.find(j => j.id === id && j.config.targetId === targetId);
+        if (!job || !revision || job.revision !== revision) throw Error('任务不存在或已变更，请重新查询当前对话');
+        const original = [{label: '原任务', value: job.config.title}, {label: '原时间规则', value: scheduleLabel(job.config)},
+            {label: '原内容', value: job.config.message}, {label: '任务 ID', value: id}];
+        if (action === 'delete' && !Object.keys(patch).length) {
+            const plan = this.prepare('delete', {id, revision});
+            plan.preview.fields = [...original, ...plan.preview.fields.slice(1)];
+            return plan;
+        }
+        if (action !== 'update') throw Error('无效的操作参数');
+        const [current] = this.sessionList(targetId, {id});
+        const changes = mergeTask(current, patch);
+        const plan = this.prepare('save', { ...changes, id, revision, targetId }, true);
+        plan.preview.fields.unshift(...original);
+        if (!job.enabled) {
+            plan.autoApproveMessage = false;
+            plan.preview.fields.push({label: '状态', value: '保存后将重新启用此任务'});
+        }
+        return plan;
+    }
+    prepare(actionId, input, fromSession = false) {
         if (this.fault)
             throw Error('调度已停止，请先解决存储或服务错误');
         const simple = view => ({ execute: () => view });
@@ -187,13 +219,13 @@ export class Scheduler {
         if (actionId === 'save') {
             if (!job && this.state.jobs.length >= 100)
                 throw Error('最多保存 100 个任务');
-            const now = this.now(), config = normalize(input, now), nextAt = nextTime(config, now);
+            const now = this.now(), config = normalize(input, now, fromSession ? job?.config : undefined), nextAt = nextTime(config, now);
             // Recheck after confirmation: two simultaneous creates may have
             // passed preparation. Interval anchors are assigned at preparation.
             const checkCreate = () => {
                 if (this.stopped || this.fault || !this.target(config.targetId))
                     throw Error('调度已停止或目标对话不可用');
-                if (!job && this.state.jobs.some(other => other.enabled &&
+                if (this.state.jobs.some(other => other !== job && other.enabled &&
                     Object.keys(config).every(key => key === 'anchor' || other.config[key] === config[key] ||
                         (key === 'timezone' && canonicalZone(other.config.timezone) === canonicalZone(config.timezone))) &&
                     other.config.until === config.until))
@@ -258,7 +290,14 @@ export { default } from './index.mjs';
 export function activateApplication(ctx) {
     const scheduler = new Scheduler(ctx.services);
     ctx.onDispose(() => scheduler.stop());
-    const dispose = ctx.services.interactions.register('tasks', { sessionCreate: 'save', view: () => scheduler.view(), prepare: (action, values) => scheduler.prepare(action, values) });
+    const dispose = ctx.services.interactions.register('tasks', {
+        sessionCreate: 'save',
+        sessionRecords: {
+            list: (target, values) => scheduler.sessionList(target, values),
+            prepare: (target, action, values) => scheduler.sessionPlan(target, action, values),
+        },
+        view: () => scheduler.view(), prepare: (action, values) => scheduler.prepare(action, values),
+    });
     ctx.onDispose(dispose);
     scheduler.start();
     return { stop: () => scheduler.stop() };
