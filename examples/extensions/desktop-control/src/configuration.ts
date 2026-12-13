@@ -1,4 +1,4 @@
-import { installedApplications } from './applications.js';
+import { installedApplications, pickApplication } from './applications.js';
 import { bindDesktopApplication, syncDesktopService } from './leases.js';
 import { desktopStateFile, readDesktopState, revokeDesktopGrant, validateSettings, writeDesktopSettings } from './settings.js';
 
@@ -7,23 +7,26 @@ const language = (context?: Context) => (zh: string, en: string) => context?.loc
 
 export function desktopSettingsResource(file: string, signal: AbortSignal, discover = installedApplications) {
   let catalog: ReturnType<typeof discover> | undefined;
-  const applications = () => catalog ??= discover(signal).catch(error => { catalog = undefined; throw error; });
+  let picked: string[] = [];
+  const applications = () => catalog ??= discover(signal, undefined, picked).catch(error => { catalog = undefined; throw error; });
   const view = async (context?: Context) => {
     const t = language(context);
     const available = await applications();
     signal.throwIfAborted();
     const { config, revision, grants } = readDesktopState(file);
     const names = new Map(available.map(app => [app.value, app]));
-    const choices = [...available, ...config.allowedApps.filter(id => !names.has(id)).map(value => ({ value, label: value,
+    const choices = [...available.map(({icon, ...item}) => ({ ...item, icon: undefined as string | undefined })), ...config.allowedApps.filter(id => !names.has(id)).map(value => ({ value, label: value,
       detail: t('不在本机应用列表中', 'Not in the local app list') }))];
     const section = t('长期批准', 'Persistent approvals');
-    return {
+    const result = {
       title: t('桌面控制设置', 'Desktop Control settings'),
       note: !config.enabled && config.allowedApps.length
         ? t('旧设置中的应用尚未生效。检查名单并确认保存后，才会恢复允许范围；不会恢复旧批准。', 'The previous app list is inactive. Review and save it to restore its scope; no previous approval is restored.')
         : t('添加应用只限定可控制的范围，不授予操作批准。', 'Adding an app sets the allowed scope, not task approval.'),
       actions: [
         ...(grants.length ? [{ id: 'revoke', label: t('撤销全部长期批准', 'Revoke all persistent approvals'), values: { revision } }] : []),
+        { id: 'pick-app', label: t('选择本机 .app…', 'Choose local .app…'), values: {} },
+        { id: 'refresh-apps', label: t('刷新应用列表', 'Refresh apps'), values: {} },
         { id: 'reload', label: t('重新读取 · 放弃草稿', 'Reload · discard draft'), values: {} },
       ],
       rows: grants.map(bundle => ({ section, title: names.get(bundle)?.label || bundle,
@@ -37,6 +40,16 @@ export function desktopSettingsResource(file: string, signal: AbortSignal, disco
           value: config.captureBackend ?? 'legacy', options: [{ value: 'legacy', label: 'CoreGraphics' }, { value: 'screencapturekit', label: 'ScreenCaptureKit' }] },
       ] },
     };
+    // Account for the entire serialized view before allocating optional icons.
+    let room = 250000 - JSON.stringify(result).length;
+    const byId = new Map(choices.map(item => [item.value, item]));
+    for (const id of new Set([...config.allowedApps, 'com.apple.Safari', ...names.keys()])) {
+      const icon = names.get(id)?.icon, item = byId.get(id);
+      if (!icon || !item || !('icon' in item)) continue;
+      const cost = JSON.stringify({icon}).length - 1;
+      if (cost <= room) { item.icon = icon; room -= cost; }
+    }
+    return result;
   };
   const change = async (write: () => void, context?: Context) => {
     signal.throwIfAborted();
@@ -46,6 +59,20 @@ export function desktopSettingsResource(file: string, signal: AbortSignal, disco
   };
   return { view, async prepare(action: string, values: Record<string, unknown>, context?: Context) {
     const t = language(context);
+    if ((action === 'refresh-apps' || action === 'pick-app') && !Object.keys(values).length) {
+      return { execute: async (_?: string, current = context) => {
+        if (action === 'pick-app') {
+          const bundle = await pickApplication(signal);
+          if (!bundle) return view(current);
+          const [app] = await installedApplications(signal, [], [bundle]);
+          if (!app) throw Error(t('无法识别此应用', 'Cannot identify application'));
+          picked = [bundle, ...picked.filter(p => p !== bundle)].slice(0, 64);
+          const list = await applications();
+          catalog = Promise.resolve([app, ...list.filter(a => a.value !== app.value)].slice(0, 384));
+        } else catalog = undefined;
+        return view(current);
+      } };
+    }
     if (action === 'reload' && !Object.keys(values).length) return { execute: (_?: string, current = context) => { catalog = undefined; return view(current); } };
     const { config: previous, revision, grants } = readDesktopState(file);
     if (values.revision !== revision) throw Object.assign(Error(t('配置已更改，请重新读取后再提交。', 'Configuration changed; reload it before submitting.')), { status: 409 });

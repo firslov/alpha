@@ -5,7 +5,36 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { isBundleId } from './settings.js';
 
-export type ApplicationChoice = { value: string; label: string; detail?: string };
+export type ApplicationChoice = { value: string; label: string; detail?: string; icon?: string };
+
+// Use Launch Services only for icons. Never launch a bundle or send its path to the UI.
+const iconScript = `ObjC.import('AppKit');
+function run(ids) {
+  const ws = $.NSWorkspace.sharedWorkspace;
+  return JSON.stringify(ids.map(id => {
+    try {
+      const url = ws.URLForApplicationWithBundleIdentifier(id);
+      if (!url || !url.path) return '';
+      const icon = ws.iconForFile(url.path), image = $.NSImage.alloc.initWithSize($.NSMakeSize(10,10));
+      image.lockFocus;
+      try { icon.drawInRect($.NSMakeRect(0,0,10,10)); } finally { image.unlockFocus; }
+      const png = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation).representationUsingTypeProperties(4,$({}));
+      return ObjC.unwrap(png.base64EncodedStringWithOptions(0));
+    } catch (_) { return ''; }
+  }));
+}`;
+
+async function attachIcons(apps: ApplicationChoice[], signal: AbortSignal) {
+  if (!apps.length) return;
+  try {
+    const {stdout} = await exec('/usr/bin/osascript', ['-l','JavaScript','-e',iconScript,'--', ...apps.map(a => a.value)],
+      { signal, timeout: 3000, maxBuffer: 2 * 1024 * 1024 });
+    const icons = JSON.parse(stdout);
+    apps.forEach((app, i) => {
+      if (typeof icons[i] === 'string' && icons[i].startsWith('iVBOR') && icons[i].length <= 6144) app.icon = icons[i];
+    });
+  } catch { /* Text labels remain usable without AppKit. */ }
+}
 const exec = promisify(execFile);
 const maxBundles = 320, maxPlist = 256 * 1024;
 const clean = (value: unknown) => typeof value === 'string'
@@ -26,10 +55,28 @@ async function readMetadata(plist: string, signal: AbortSignal) {
 
 /** Read only bundle metadata from conventional macOS application locations.
  * No driver, process launch of a candidate, Accessibility or recording permission. */
-export async function installedApplications(signal: AbortSignal, roots = [path.join(os.homedir(), 'Applications'), '/Applications', '/System/Applications']): Promise<ApplicationChoice[]> {
+export async function pickApplication(signal: AbortSignal) {
+  const script = `try
+    set picked to choose file of type {"com.apple.application-bundle"} with prompt "alpha · 选择应用 / Select application"
+    return POSIX path of picked
+  on error number -128
+    return ""
+  end try`;
+  const { stdout } = await exec('/usr/bin/osascript', ['-e', script], { signal, timeout: 60000, maxBuffer: 8192 });
+  const selected = stdout.replace(/\n$/, '');
+  if (!selected) return;
+  const bundle = await realpath(selected);
+  if (!path.isAbsolute(bundle) || !/\.app$/i.test(bundle)) throw Error('Invalid application');
+  return bundle;
+}
+
+const defaultRoots = [path.join(os.homedir(), 'Applications'), '/Applications', '/System/Applications', '/System/Cryptexes/App/System/Applications', '/System/Library/CoreServices/Applications'];
+
+export async function installedApplications(signal: AbortSignal, roots = defaultRoots, picked: string[] = []): Promise<ApplicationChoice[]> {
   if (process.platform !== 'darwin') return [];
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const visited = new Set<string>(), maxDirectories = 36;
+  const trusted = await Promise.all(roots.slice(0, maxDirectories).map(root => realpath(root).catch(() => '')));
   async function scan(directory: string) {
     const bundles: string[] = [], folders: string[] = [];
     if (deadline.aborted || visited.size >= maxDirectories) return { bundles, folders };
@@ -38,7 +85,7 @@ export async function installedApplications(signal: AbortSignal, roots = [path.j
       if (visited.has(identity)) return { bundles, folders };
       visited.add(identity);
       const listing = await readdir(directory, { withFileTypes: true });
-      for (const entry of listing.filter(entry => entry.isDirectory() && !entry.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const entry of listing.filter(entry => (entry.isDirectory() || (entry.isSymbolicLink() && /\.app$/i.test(entry.name))) && !entry.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name))) {
         const results = entry.name.toLowerCase().endsWith('.app') ? bundles : folders;
         if (results.length < (results === bundles ? maxBundles : maxDirectories)) results.push(path.join(directory, entry.name));
       }
@@ -63,14 +110,17 @@ export async function installedApplications(signal: AbortSignal, roots = [path.j
       }
     }
   }
-  const candidates = groups.flatMap(group => [...group.bundles, ...group.nested]).filter(candidate => selected.has(candidate));
+  const candidates = [...picked.slice(0, 64), ...groups.flatMap(group => [...group.bundles, ...group.nested]).filter(candidate => selected.has(candidate))];
   const entries: Array<ApplicationChoice | undefined> = [];
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, async () => {
     while (!deadline.aborted && next < candidates.length) {
-      const index = next++, bundle = candidates[index]!;
-      const plist = path.join(bundle, 'Contents', 'Info.plist');
+      const index = next++, candidate = candidates[index]!;
       try {
+        const bundle = await realpath(candidate);
+        if (!/\.app$/i.test(bundle) || !(await lstat(bundle)).isDirectory()) continue;
+        if (!picked.includes(bundle) && !trusted.some(root => root && bundle.startsWith(root + path.sep))) continue;
+        const plist = path.join(bundle, 'Contents', 'Info.plist');
         // Do not follow candidate metadata redirected out of the bundle.
         const info = await lstat(plist);
         if (!info.isFile() || info.size > maxPlist || await realpath(plist) !== path.join(await realpath(bundle), 'Contents', 'Info.plist')) continue;
@@ -85,5 +135,7 @@ export async function installedApplications(signal: AbortSignal, roots = [path.j
   signal.throwIfAborted();
   const unique = new Map<string, ApplicationChoice>();
   for (const app of entries) if (app && !unique.has(app.value)) unique.set(app.value, app);
+  if (roots === defaultRoots || picked.length) await attachIcons([...unique.values()], deadline);
+  signal.throwIfAborted();
   return [...unique.values()].sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));
 }

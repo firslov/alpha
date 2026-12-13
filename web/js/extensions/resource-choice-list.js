@@ -41,10 +41,25 @@ export function renderChoiceList(field, draft, local, focusKeys, key) {
   picker.append(toggle, search, results, notice);
   group.append(control, list, empty, picker);
   const app = new Map(field.options.map(o => [o.value, o]));
-  const selected = new Set(String(draft?.value ?? field.value ?? '').split('\n').filter(v => app.has(v)));
+  const values = String(draft?.value ?? field.value ?? '').split('\n').filter(Boolean);
+  // A partial rescan must not silently remove a selection. Missing IDs are
+  // removable only; the host still rejects new IDs absent from its catalog.
+  if (draft && field.id === 'allowedApps') {
+    for (const value of values) if (!app.has(value)) app.set(value, {
+      value, label: value, detail: local('未找到，请刷新或移除', 'Not found; refresh or remove'),
+    });
+  }
+  const selected = new Set(values.filter(v => app.has(v)));
   const max = field.maxSelected ?? 100;
   const caption = option => {
     const label = node('span', 'resource-choice-caption');
+    if (field.id === 'allowedApps') {
+      const png = typeof option.icon === 'string' && option.icon.length <= 6144 && /^iVBOR[\w+/]+=*$/.test(option.icon);
+      const icon = node(png ? 'img' : 'span', 'resource-app-icon');
+      if (png) { icon.src = 'data:image/png;base64,' + option.icon; icon.alt = ''; }
+      else icon.textContent = Array.from(option.label)[0] || '·';
+      icon.setAttribute('aria-hidden', 'true'); label.append(icon);
+    }
     label.append(node('span', 'resource-choice-name', option.label));
     if (option.detail) label.append(node('span', 'resource-choice-detail', option.detail));
     return label;

@@ -486,6 +486,9 @@ kbd {
 .resource-choice-row, .resource-choice-add { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; min-width:0; }
 .resource-choice-list > li + li, .resource-choice-results > li + li { border-top:1px solid var(--border-light); }
 .resource-choice-caption { display:grid; gap:1px; min-width:0; text-align:start; }
+.resource-choice-caption:has(.resource-app-icon) { grid-template-columns: 24px minmax(0,1fr); column-gap:8px; }
+.resource-app-icon { grid-row:1 / span 2; align-self:center; width:24px; height:24px; }
+span.resource-app-icon { display:grid; place-items:center; background:var(--accent-soft); color:var(--accent); border-radius:7px; font-weight:600; }
 .resource-choice-name { color:var(--text); font-size:var(--fs-sm); overflow-wrap:anywhere; }
 .resource-choice-detail { color:var(--text-dim); font:var(--fs-xs)/1.5 var(--font-mono); overflow-wrap:anywhere; }
 .resource-choice-row > button { flex:none; font-size:var(--fs-xs); }

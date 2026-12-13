@@ -7,9 +7,11 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.3 源码](https://github.com/firslov/alpha/tree/v0.0.3)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.4 源码](https://github.com/firslov/alpha/tree/v0.0.4)
 
-**0.0.3 更新**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
+**0.0.4 更新**：macOS 桌面控制插件可识别系统目录中的 Safari。刷新应用列表时保留草稿，也可手动选择 `.app`。选好应用后请预览并保存；加入名单不等于批准控制请求。
+
+**Codex 余量**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
 
 [English](README.md) · 简体中文
 

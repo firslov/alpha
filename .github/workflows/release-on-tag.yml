@@ -40,7 +40,11 @@ jobs:
           source_sha=$(git rev-parse HEAD)
           # Ordinary tags only build. Require an explicit release annotation on main for publication.
           publish=false
-          if [[ $(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME") == 'Publish to COS' && $(git ls-remote origin refs/heads/main | cut -f1) == "$source_sha" ]]; then
+          # checkout may point the local tag at the peeled commit. Inspect the
+          # original annotated object and verify its target before publishing.
+          git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/release/source"
+          test "$(git rev-parse 'refs/release/source^{commit}')" = "$source_sha"
+          if [[ $(git cat-file -t refs/release/source) == tag && $(git for-each-ref --format='%(contents:subject)' refs/release/source) == 'Publish to COS' && $(git ls-remote origin refs/heads/main | cut -f1) == "$source_sha" ]]; then
             publish=true
           fi
           echo "tag ${GITHUB_REF_NAME} -> dispatching release.yml for version ${version} at ${source_sha}"

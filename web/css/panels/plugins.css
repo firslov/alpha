@@ -132,9 +132,18 @@
 #plugins-overlay .plugin-entry-toggle { color:var(--text-mid); }
 #plugins-overlay .plugin-entry-toggle::before { content:''; display:inline-block; width:8px; height:8px; border:1px solid currentColor; border-radius:50%; margin-right:6px; }
 #plugins-overlay .plugin-entry-toggle[aria-checked="true"]::before { background:var(--accent); }
-#plugins-overlay .permission-declared { display:block; margin-top:5px; }
+#plugins-overlay .permission-declared {
+  display:block; min-width:0; margin-top:5px;
+  font:400 var(--fs-xs)/1.6 var(--font-sans); color:var(--text-dim);
+}
+#plugins-overlay .permission-declared > span {
+  display:block; padding:4px 0 2px 14px; overflow-wrap:anywhere;
+  font-size:inherit; line-height:1.65;
+}
 
 #plugins-overlay .plugin-card-controls .plugin-toggle { min-width:60px; gap:5px; background:transparent; border-color:transparent; }
 #plugins-overlay .plugin-card-controls .plugin-toggle:hover:not(:disabled) { background:var(--bg2); }
 #plugins-overlay .plugin-card-controls .plugin-switch-track { flex:none; }
-#plugins-overlay .permission-declared summary { cursor:pointer; color:var(--text-dim); }
+#plugins-overlay .permission-declared > summary { cursor:pointer; font:inherit; font-weight:500; color:var(--text-mid); padding-block:3px; }
+#plugins-overlay .permission-declared > summary::marker { font-size:.8em; color:var(--text-dim); }
+#plugins-overlay .permission-declared > summary:hover { color:var(--accent); }

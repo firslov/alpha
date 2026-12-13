@@ -332,7 +332,11 @@ export function mountResource(container, feature, resourceId, options = {}) {
             busy = false;
             previewDeleteCount = data.confirmation ? selectionSize : 0;
             if (selectionSize && !data.confirmation) selected = null;
-            display(data, locale, undefined, origin);
+            const keep = body.action === 'refresh-apps' || body.action === 'pick-app';
+            const draft = keep ? readDraft?.() : undefined;
+            const apps = draft?.fields.get('allowedApps');
+            if (apps && body.action === 'pick-app') apps.picker = { open: true, query: '' };
+            display(data, locale, draft, origin);
             if (!disposed && selectionSize && body.confirm && !data.confirmation)
                 feedback.textContent = local(`已删除 ${selectionSize} 项记录`, `Deleted ${selectionSize} record${selectionSize === 1 ? '' : 's'}.`);
             if (!disposed && !data.confirmation && data.view?.openConversation && options.onComplete)

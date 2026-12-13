@@ -2069,7 +2069,7 @@ function paintQuota(view) {
   const panel = view.panel;
   if (!panel?.isConnected) return;
   panel.replaceChildren();
-  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : '暂时无法获取额度，请确认电脑已登录 Codex 并开启余额查询。','picker-note'));
+  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : '请在电脑上确认 Codex 已登录，并在「插件」中开启「余额查询」，再点下方刷新。','picker-note'));
   for (const w of rows) {
     const section = el('section'), line = el('div',quotaPeriod(w.seconds,false));
     line.append(el('strong',`${w.remaining}%`));
