@@ -4,7 +4,7 @@
 
 - `#projects`：项目成员与协调对话的分工。
 - `#workflow`：任务依赖、验收和多轮评审。Atlas 截图是流程示例，不代表发行版本。
-- `#mobile`：设备互联前提、共享范围和传输说明。https://alpha.aihao.world/ 仅用于远控，不是官网地址。
+- `#mobile`：设备互联前提、共享范围和传输说明。官网 https://alpha.aihao.world/ ，远控 https://alpha.aihao.world/mobile/ 。
 
 ## 本地预览
 

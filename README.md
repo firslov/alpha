@@ -28,7 +28,7 @@ Extensions can add scheduled tasks, voice input, browser automation and personal
 
 ### Mobile access
 
-Open **Mobile Access** on the desktop, register or sign in, name the computer and authorize only the directories you need. Save your recovery code before closing the app. On your phone, open <https://alpha.aihao.world/>, sign in with the same account and select the computer and conversation. The desktop still runs the tasks and holds the files. Keep it awake, online and running alpha.
+Open **Mobile Access** on the desktop, register or sign in, name the computer and authorize only the directories you need. Save your recovery code before closing the app. On your phone, open <https://alpha.aihao.world/mobile/>, sign in with the same account and select the computer and conversation. The desktop still runs the tasks and holds the files. Keep it awake, online and running alpha.
 
 ## Development checks
 
