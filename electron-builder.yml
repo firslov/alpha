@@ -81,10 +81,7 @@ linux:
   category: Development
   icon: electron/icon.png
 
-publish:
-  # COS ALPHA_COS_BUCKET (ap-guangzhou): latest*.yml and packages share /updates/.
-  provider: generic
-  url: https://alpha.aihao.world/updates/
+publish: null
 
 directories:
   output: release

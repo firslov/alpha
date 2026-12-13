@@ -56,7 +56,7 @@ function run(argv, npmCli, spawn = spawnSync) {
     if (Object.hasOwn(npmStages, stage)) return npmStages[stage].map(npm);
     const args = stage.split(' ');
     if (args[0] === 'node' && args[1] === '--test' && args.slice(2).every(p => /^(?:tests|examples)\/[\w./*-]+\.(?:cjs|mjs|js)$/u.test(p))) {
-      const id = args[2] === 'tests/release-workflows.cjs' ? 'replay' : args[2] === 'examples/extensions/personal-assistant/tests/*.mjs' ? 'assistant' : args[2];
+      const id = args[2] === 'tests/replay-writer.cjs' ? 'replay' : args[2] === 'examples/extensions/personal-assistant/tests/*.mjs' ? 'assistant' : args[2];
       if (id) return [{ id, args: args.slice(1) }];
     }
     throw new Error(`Unknown core stage: ${stage}`);

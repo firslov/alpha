@@ -75,4 +75,4 @@ Replay persistence uses one coalescing writer per session. Unchanged-prefix grow
 
 See [host API](plugin-host-api.md) and [archive installation](plugin-installation.md) for contracts and examples. `npm run test:architecture` and `npm run test:architecture:ui` verify the new boundaries alongside the existing regression suites.
 
-Release jobs require the shared core, kernel and platform checks against one source commit; builds use the resulting immutable version commit. The remote site has a separate candidate/released-desktop compatibility check. See [release validation](release-validation.md).
+Desktop builds disable update checks by default. For distribution, set `publish.provider` to `generic` and set `publish.url` and `extraMetadata.updateFeed` to the same trusted HTTPS URL in an external builder configuration.

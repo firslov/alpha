@@ -34,7 +34,7 @@ test('core starts with one fresh build, then preserves the test stage order', ()
     ['run', 'test:scheduled-tasks:built'],
     ['run', 'test:project-continuation:built'],
     ['run', 'test:network:built'],
-    ['--test', 'tests/release-workflows.cjs'],
+    ['--test', 'tests/replay-writer.cjs'],
     ['--test', 'examples/extensions/personal-assistant/tests/*.mjs'],
     ['run', 'test:multi-machine:built'],
     ['run', 'test:desktop-control'],
@@ -49,7 +49,7 @@ test('core starts with one fresh build, then preserves the test stage order', ()
 
 test('a failed build or test stops the gate immediately', () => {
   const full = fixture().calls;
-  for (const name of ['build', 'test:main', 'test:network:built', 'tests/release-workflows.cjs']) {
+  for (const name of ['build', 'test:main', 'test:network:built', 'tests/replay-writer.cjs']) {
     const result = fixture(([, target]) => target === name);
     assert.equal(result.status, 23);
     assert.deepEqual(result.calls, full.slice(0, full.findIndex(([, target]) => target === name) + 1));

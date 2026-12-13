@@ -42,7 +42,7 @@ test('ad-hoc update finishes without asking Squirrel to verify or install the ZI
   const source = fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
   const setup = source.slice(source.indexOf('function setupAutoUpdater()'), source.indexOf('function setupIPC()'));
   const context = { autoUpdater:updater, isAdhocSigned:true, console:{log(){},error(){}}, mainWindow:{isDestroyed:()=>false,setProgressBar(){},webContents:{send:(...args)=>sent.push(args)}},cachedUpdateFile:null,updaterReady:true };
-  context.UPDATE_BASE_URL = 'https://alpha.aihao.world/updates/';
+  context.UPDATE_BASE_URL = 'https://updates.example.test/';
   const feeds = [];
   updater.setFeedURL = feed => feeds.push({ ...feed });
   vm.runInNewContext(setup+'; setupAutoUpdater();',context);

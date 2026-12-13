@@ -1,7 +1,7 @@
 name: Build verified artifacts
 
 on:
-  # Artifact-only entry point. All publication is owned by release.yml.
+  # Build artifacts only.
   workflow_dispatch:
 
 permissions:

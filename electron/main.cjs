@@ -139,7 +139,8 @@ const isAdhocSigned = detectAdhocSignature();
 const fs = require("fs");
 
 // latest*.yml and the versioned alpha packages share this directory.
-const UPDATE_BASE_URL = "https://alpha.aihao.world/updates/";
+// Release builds may inject a trusted feed via electron-builder extraMetadata.
+const UPDATE_BASE_URL = require('../package.json').updateFeed || null;
 
 let mainWindow = null;
 let _shuttingDown = false;
@@ -419,7 +420,7 @@ function setupIPC() {
 
   ipcMain.handle("check-for-update", async () => {
     try {
-      if (isDev) return { updateAvailable: false };
+      if (isDev || !UPDATE_BASE_URL) return { updateAvailable: false };
       const result = await autoUpdater.checkForUpdates();
       return { updateAvailable: !!result?.updateInfo, version: result?.updateInfo?.version };
     } catch (err) {
@@ -429,6 +430,7 @@ function setupIPC() {
 
   ipcMain.handle("start-update-download", async () => {
     try {
+      if (!UPDATE_BASE_URL) return { ok: false, error: "No update feed configured" };
       await autoUpdater.downloadUpdate();
       return { ok: true };
     } catch (err) {
@@ -504,7 +506,7 @@ function setupIPC() {
       console.error("[updater] reveal update file failed:", err.message);
     }
     try {
-      await shell.openExternal(UPDATE_BASE_URL);
+      if (UPDATE_BASE_URL) await shell.openExternal(UPDATE_BASE_URL);
       return { ok: true, target: "releases" };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -861,7 +863,7 @@ if (!gotTheLock) {
       }
     });
 
-    if (!isDev) {
+    if (!isDev && UPDATE_BASE_URL) {
       setupAutoUpdater();
       autoUpdater.checkForUpdates().catch((err) => {
         console.error("[updater] initial check failed:", err.message);

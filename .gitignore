@@ -6,3 +6,27 @@ mirror
 .DS_Store
 web/download.html
 web/nginx.conf
+
+# Local site, distribution and signing infrastructure
+/website
+/remote/deploy/nginx-alpha.conf
+/scripts/capture-browser-showcase.cjs
+/scripts/capture-release.cjs
+/scripts/capture-showcase.cjs
+/scripts/showcase-browser-page.html
+/scripts/showcase-server.cjs
+/scripts/cos-release.py
+/scripts/gen-release-json.sh
+/docs/release-validation.md
+/tests/test_cos_release.py
+/tests/install-macos.cjs
+/tests/release-workflows.cjs
+/install.sh
+/.github/workflows/publish-cos.yml
+/.github/workflows/sync-cos.yml
+/.github/workflows/release.yml
+/.github/workflows/release-on-tag.yml
+/electron-builder.local.yml
+/.env
+/.env.local
+/.env.release

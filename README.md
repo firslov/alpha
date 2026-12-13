@@ -4,7 +4,16 @@ English · [简体中文](README_CN.md)
 
 alpha is a local workspace for AI agents. Run `agent-sh` sessions or connect a compatible ACP backend, then use the Electron desktop app or a local browser to follow the work. alpha grew out of asHub, whose repository is now private. Independent versioning starts at v0.0.1.
 
-[Desktop downloads](https://alpha.aihao.world/#download) · [Source](https://github.com/firslov/alpha). If no packages are listed, run from source. The desktop app ID is `world.aihao.alpha`; local data lives in `~/.alpha`. Electron uses the generic update feed at <https://alpha.aihao.world/updates/>.
+Desktop data lives in `~/.alpha`.
+
+## Installing on macOS
+
+Drag alpha.app into Applications. If Apple cannot verify it, try **System Settings → Privacy & Security → Open Anyway** first. Only after verifying the source and integrity of the download, you can remove quarantine for this app in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/alpha.app
+open /Applications/alpha.app
+```
 
 ## Run from source
 

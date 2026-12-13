@@ -109,6 +109,7 @@ test('Updater keeps the Alpha feed on errors, during download and after the old 
     webContents: { send(channel, message) { if (channel === 'update-error') errors.push(message); } },
   };
   vm.runInNewContext(`${base}\n${setupCode}\nsetupAutoUpdater();`, {
+    require: id => { assert.equal(id, '../package.json'); return { updateFeed: 'https://updates.example.test/' }; },
     autoUpdater, mainWindow, isAdhocSigned: false, Date: { now: () => time }, console: { error() {} },
   });
   assert.equal(autoUpdater.autoDownload, false);
@@ -119,7 +120,7 @@ test('Updater keeps the Alpha feed on errors, during download and after the old 
   autoUpdater.emit('error', Error('timeout'));
   assert.deepEqual(progress, [0.5]);
   assert.deepEqual(errors, ['offline', 'interrupted', 'timeout']);
-  assert.deepEqual(feeds, [{ provider: 'generic', url: 'https://alpha.aihao.world/updates/' }]);
+  assert.deepEqual(feeds, [{ provider: 'generic', url: 'https://updates.example.test/' }]);
   assert.equal(autoUpdater.requestHeaders, undefined);
   assert.equal(checks, 0);
 });
