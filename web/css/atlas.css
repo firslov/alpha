@@ -1,26 +1,19 @@
-/* Atlas: cool chrome around a quiet reading canvas. Preserve native drag geometry. */
-:root[data-theme="light"] {
+/* Ivory and Graphite inherit their palettes from styles.css. */
+:root[data-theme="blue"] {
+  color-scheme: light;
   --bg: #fafbfe; --bg2: #eef1f7; --bg3: #e4e9f3; --bg4: #d7dfed; --bg-elevated: #fff;
   --text: #172338; --text-mid: #465670; --text-dim: #596981;
   --accent: #3457cb; --accent-rgb: 52,87,203; --accent-hover: #2845af;
-  --accent-light: #4763ca; --accent-dim: #304ca8;
-}
-:root[data-theme="dark"] {
-  --bg: #141923; --bg2: #0f131b; --bg3: #202939; --bg4: #2a364b; --bg-elevated: #1d2533;
-  --text: #edf2fd; --text-mid: #becae0; --text-dim: #97a7c2;
-  --accent: #a2bbff; --accent-rgb: 162,187,255; --accent-hover: #b8ccff;
-  --accent-light: #b2c7ff; --accent-dim: #92adf4;
-}
-/* Shared typography and neutral surfaces. Keep risk states and code fonts distinct. */
-:root[data-theme] {
-  --brand-inlay: var(--accent);
-  --text-muted: var(--text-dim); --text-faint: var(--text-dim);
-  --border-light: color-mix(in srgb, var(--text) 8%, transparent);
-  --border: color-mix(in srgb, var(--text) 12%, transparent);
-  --border-mid: color-mix(in srgb, var(--text) 19%, transparent);
-  --surface-selected: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
+  --accent-light: #4763ca; --accent-dim: #304ca8; --on-accent: #fff;
+  --text-muted: var(--text-dim); --text-faint: var(--text-dim); --brand-inlay: var(--accent);
+  --border-light: rgb(23 35 56 / 8%); --border: rgb(23 35 56 / 12%); --border-mid: rgb(23 35 56 / 19%);
   --shadow-panel-lg: 0 2px 6px rgb(10 22 50 / 5%), 0 16px 48px rgb(10 22 50 / 14%);
 }
+:root[data-theme] {
+  --surface-selected: color-mix(in srgb, var(--accent) 13%, var(--bg-elevated));
+}
+:root[data-theme="dark"] { --surface-selected: color-mix(in srgb, var(--accent) 11%, var(--bg-elevated)); }
+::selection { background: rgba(var(--accent-rgb), .23); color: var(--text); }
 .title-bar .session-tab, .browser-pane header, .project-dialog, .permission-card, .toast {
   font-family: var(--font-sans); font-size: var(--fs-sm); line-height: 1.5;
 }
@@ -30,13 +23,43 @@
 .title-bar .session-tab.active, .permission-head, .project-dialog-head, .browser-pane button[aria-pressed='true'] { font-weight: 550; }
 .project-dialog, .permission-card, .toast { border-radius: 12px; }
 .project-dialog { background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg); }
-.project-dialog::backdrop { background: rgb(8 16 34 / 36%); }
+.project-dialog::backdrop { background: rgb(31 29 24 / 36%); }
 .project-dialog :is(button,input,select):focus-visible, .permission-card button:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .browser-pane button[aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); }
 .usage-strip, .permission-countdown { font-variant-numeric: tabular-nums; }
 .usage-strip { font-size: var(--fs-xs); }
+.usage-strip .codex-quota, .quota-details {
+  --meter: var(--accent);
+  color: var(--text); font: 500 var(--fs-sm)/1.5 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.usage-strip .codex-quota {
+  display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap;
+  font-size: var(--fs-xs); color: var(--text-mid); padding: 3px 7px;
+  border: none; border-radius: 7px; background: transparent; cursor: pointer;
+}
+.codex-quota::before { content: ''; width: 8px; height: 8px; border: 1.5px solid var(--meter); border-radius: 50%; }
+.usage-strip .codex-quota:hover, .usage-strip .codex-quota:has(+ :popover-open), .quota-details button:hover { background: var(--accent-soft); color: var(--accent); }
+.usage-strip .codex-quota:focus-visible, .quota-details button:focus-visible { outline: 2px solid var(--accent); }
+.quota-details {
+  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
+  width: min(276px, 100vw - 20px); max-height: calc(100dvh - 20px); overflow: auto;
+  white-space: normal; padding: 15px 16px 10px; border: 1px solid var(--border);
+  border-radius: 14px; background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg);
+}
+.quota-details header { font-weight: 650; }
+.quota-details section, .quota-details > div > div { margin-top: 14px; }
+.quota-details section > div:first-child, .quota-details > div > div, .quota-details footer { display: flex; align-items: center; justify-content: space-between; }
+.quota-details strong { color: var(--meter); font-weight: 600; }
+.quota-details small, .quota-details p { color: var(--text-muted); font-size: var(--fs-xs); }
+.quota-track { height: 4px; margin: 6px 0 4px; border-radius: 4px; background: var(--border-light); }
+.quota-track i { display: block; height: 100%; border-radius: inherit; background: var(--meter); }
+.usage-strip .codex-quota[data-level=low], .quota-details [data-level=low] { --meter: var(--red); }
+.usage-strip .codex-quota[data-level=watch], .quota-details [data-level=watch] { --meter: var(--yellow, var(--accent)); }
+.quota-details footer { margin-top: 13px; padding-top: 8px; border-top: 1px solid var(--border-light); }
+.quota-details footer button { border: 0; background: transparent; color: var(--accent); font: inherit; cursor: pointer; border-radius: 6px; padding: 4px 7px; }
 .no-session-empty {
   background: radial-gradient(ellipse at 50% 36%, var(--accent-soft), transparent 62%);
 }
@@ -48,9 +71,9 @@
 .welcome-hero .welcome-title { font-weight: 650; letter-spacing: -.025em; text-wrap: balance; }
 .welcome-setup:not([hidden]) {
   background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 18px;
-  box-shadow: 0 8px 28px rgb(10 25 60 / 7%);
+  box-shadow: var(--shadow-panel-lg);
 }
-.title-bar .session-tab.active { color: var(--accent); box-shadow: inset 0 -2px var(--accent), 0 1px 4px rgb(0 0 0 / 6%); }
+.title-bar .session-tab.active { color: var(--accent); background: var(--bg-elevated); box-shadow: var(--shadow-control); }
 .title-bar .session-tab:not(.active):hover, .rail-tool-menu button:hover { background: var(--accent-soft); color: var(--accent); }
 .rail-tool-menu button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .welcome-setup .config-input:user-invalid { border-color: var(--red); }

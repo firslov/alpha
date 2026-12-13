@@ -37,7 +37,7 @@
 .live-wrap .agent-reply :is(th,td) { padding: .55em .85em; vertical-align: top; }
 
 .live-wrap .agent-box:not(.pending) {
-  background: color-mix(in srgb, var(--surface-message) 92%, var(--accent));
+  background: var(--ui-message-bg-color, color-mix(in srgb, var(--surface-message) 92%, var(--accent)));
   border-color: var(--border-light);
   box-shadow: none;
 }

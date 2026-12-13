@@ -22,12 +22,12 @@ function fixture(saved,systemDark=false,blocked=false){
    assert(u.storage.get('ash-theme')===expected&&u.native.at(-1)===expected,'preference/native not synchronized');
   });
  }
- await check('THEME toggle cycles only light/dark and updates accessibility and language',()=>{
+ await check('THEME toggle cycles light/dark/blue and updates accessibility and language',()=>{
   const u=fixture('light');u.e.load('web/js/prefs.js');const btn=u.doc.getElementById('theme-toggle');
-  for(const theme of ['dark','light','dark','light']){
+  for(const theme of ['dark','blue','light','dark','blue','light']){
    btn.dispatchEvent({type:'click'});
    assert(u.doc.documentElement['data-theme']===theme,'extra theme in cycle');
-   assert(btn['aria-label']===btn.title&&btn.title.includes(theme==='dark'?'light':'dark'),'next action label mismatch');
+   assert(btn['aria-label']===btn.title&&btn.title.includes(({light:'dark',dark:'blue',blue:'light'})[theme]),'next action label mismatch');
   }
   u.modules['./i18n.js'].t=key=>'translated:'+key;u.doc.dispatchEvent({type:'langchange'});
   assert(btn.title.startsWith('translated:'),'language change left stale label');

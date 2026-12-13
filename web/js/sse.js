@@ -1,6 +1,7 @@
 import "./conversation-presentation.js";
 import { conversationEntries } from "./extensions/entry-state.js";
 import { getSession, pinnedIds } from "./store.js";
+import { syncQuota, invalidateQuota } from './extensions/codex-quota.js';
 import { BALANCE_PROVIDERS, createProviderBalanceUI } from './extensions/provider-balance.js';
 import { directoryLabels } from './directory-labels.js';
 import { presentApproval, formatApprovalTime, showApprovalResult } from './approval-labels.js';
@@ -155,7 +156,7 @@ export const hidePageLoader = () => {
 
 // Optional provider balance UI uses the shared host feature lifecycle.
 const { syncAllBalanceChips, refreshProviderBalance } = createProviderBalanceUI({
-  sessions, refreshModelChip: session => refreshModelChip(session),
+  sessions, invalidateQuota, refreshModelChip: session => refreshModelChip(session),
 });
 
 // On session switch, sync chips and usage-strip toggle.
@@ -1529,7 +1530,9 @@ export const seedSessionInfo = (session, info) => {
 const refreshModelChip = (session) => {
   if (!session?.modelEl) return;
   const wrap = session.modelEl.closest(".chat-wrap");
-  if (wrap?.dataset.uiUsageModelShow !== "true") { session.modelEl.hidden = true; return; }
+  session.modelEl.hidden = wrap?.dataset.uiUsageModelShow !== 'true';
+  syncQuota(session);
+  if (session.modelEl.hidden) return;
   if (session.kind && session.kind !== "agent") {
     const label = getSession(session.id)?.backendLabel || (session.kind === 'antigravity' ? t('new.antigravity') : session.kind);
     session.modelEl.textContent = label;

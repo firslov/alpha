@@ -6,7 +6,7 @@ import { features, featureEnabled, featuresReady } from './feature-state.js';
 
 export const BALANCE_PROVIDERS = new Set(["deepseek", "openrouter"]);
 
-export function createProviderBalanceUI({ sessions, refreshModelChip }) {
+export function createProviderBalanceUI({ sessions, refreshModelChip, invalidateQuota = () => {} }) {
   const _balanceCache = new Map();  // provider -> { data, ts }
   const pendingBalances = new Map();
   let _balanceGeneration = 0;
@@ -90,6 +90,7 @@ export function createProviderBalanceUI({ sessions, refreshModelChip }) {
   // Config saves already notify model-catalog consumers. Balances use the
   // same provider credentials, including requests still in flight at save time.
   const invalidate = () => {
+    invalidateQuota();
     _balanceGeneration++;
     pendingBalances.clear();
     _balanceCache.clear();

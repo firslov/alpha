@@ -505,7 +505,7 @@ export class DevicePublisher {
         const archivedHistory = !!(this.opts.access && typeof access?.archivedSessions === 'function' && typeof access?.archivedHistory === 'function');
         const conversationHistory = !!(this.opts.access && typeof access?.conversationHistory === 'function');
         if (op === 'capabilities')
-            return { composerInputs: true, projects: true, tasks: true, artifacts: true, imageResources: true, thinking: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory, conversationHistory };
+            return { composerInputs: true, projects: true, tasks: true, artifacts: true, imageResources: true, thinking: true, codexQuota: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory, conversationHistory };
         if (op === 'conversation-history') {
             if (!conversationHistory) throw error('该设备不支持聊天历史分页', 404);
             if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !['session','mode','cursor'].includes(k)))
@@ -684,6 +684,25 @@ export class DevicePublisher {
             if (typeof args.id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(args.id))
                 throw error('排队消息 ID 无效');
             return this.local(`/${session.instanceId}/queue/withdraw`, { id: args.id, requestId: args.requestId });
+        }
+        if (op === 'codex-quota') {
+            const id = session.instanceId;
+            const check = async () => {
+                if (!this.opts.access && (await this.local(`/${id}/thinking`)).provider !== 'codex')
+                    throw error('当前对话不是 Codex', 403);
+                await this.session(id); this.current(epoch);
+            };
+            await check();
+            const refresh = args.refresh === true;
+            const data = await this.local(this.opts.access ? `/${id}/codex-quota${refresh ? '?refresh=1' : ''}`
+                : '/api/balance?provider=codex' + (refresh ? '&refresh=1' : ''));
+            await check();
+            if (!data?.is_available) return { is_available: false };
+            const windows = (Array.isArray(data.windows) ? data.windows : []).slice(0,2)
+                .filter(w => Number.isSafeInteger(w?.seconds) && w.seconds > 0 && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100)
+                .map(({seconds, remaining, resetAt}) => ({seconds, remaining, resetAt: Number.isSafeInteger(resetAt) ? resetAt : null}));
+            const credits = typeof data.credits === 'string' && /^(unlimited|\d{1,16}(\.\d{1,12})?)$/.test(data.credits) ? data.credits : null;
+            return { is_available: !!windows.length || credits !== null, windows, credits, updatedAt: Number.isSafeInteger(data.updatedAt) ? data.updatedAt : null };
         }
         if (op === 'thinking')
             return this.local(`/${session.instanceId}/thinking`);

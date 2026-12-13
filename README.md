@@ -1,8 +1,15 @@
-# alpha
+# <img src="web/assets/brand/icon.svg" width="36" alt=""> alpha
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.2 source](https://github.com/firslov/alpha/tree/v0.0.2)
+Desktop and mobile start in Ivory or Graphite based on your system appearance. Use the theme button to cycle through both and Atlas Blue. Each device remembers your choice.
 
-**New in 0.0.2:** The Atlas interface brings consistent navigation and more readable tool activity. With Scheduled Tasks enabled, ask in the original conversation to list, reschedule or delete a reminder. For example: “Move my weekday review to 10:00.”
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="web/assets/brand/graphite.jpg">
+  <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
+</picture>
+
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.3 source](https://github.com/firslov/alpha/tree/v0.0.3)
+
+**New in 0.0.3:** Enable Provider balance and click the Codex quota beside the model to see remaining usage, reset times and credits when available. On mobile, connect to an updated desktop and tap the quota above the composer. This release also improves project grouping, long mobile titles and sticky task lists.
 
 English · [简体中文](README_CN.md)
 

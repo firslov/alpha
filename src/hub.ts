@@ -13,6 +13,7 @@ import { SessionLifecycle } from "./services/session-lifecycle.js";
 import type { RestoredSession } from "./services/session-lifecycle-types.js";
 import { readBodyWithSignal } from "./transport/body-reader.js";
 import { createProviderBalanceService } from "./services/provider-balance.js";
+import { codexLogin } from './services/codex-quota.js';
 import { createSkillsMarketplaceService } from "./services/skills-marketplace.js";
 import { handleFeatureRequest, type FeatureServices } from "./transport/feature-http.js";
 import { ApplicationExtensionRegistry, type ApplicationExtensionContext } from "./extensions/application.js";
@@ -1991,7 +1992,7 @@ const featureServicesBySessions = new WeakMap<Map<string, Session>, FeatureServi
 let compatibilityFeatures: FeatureServices | undefined;
 function createFeatureServices(events?: HostEvents, signal?: AbortSignal): FeatureServices {
   return {
-    balance: createProviderBalanceService({ resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider) }),
+    balance: createProviderBalanceService({ codexLogin, resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider) }),
     skills: createSkillsMarketplaceService({ settingsPath, getSettings: () => getSettings(), readBody: req => readBodyWithSignal(req, readBody, signal), invalidateGlobalSkillsCache,
       onChanged: () => events?.publish('extensions', 'skills-marketplace') }),
   };

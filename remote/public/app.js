@@ -198,14 +198,23 @@ function rememberSession(id) {
   }
   saveNavigation();
 }
+const themeNames = { light: '象牙白', dark: '石墨灰', blue: 'Atlas 靛蓝' };
+const themes = Object.keys(themeNames);
+const nextTheme = () => themes[(themes.indexOf(document.documentElement.dataset.theme) + 1) % themes.length];
 function setTheme() {
   const saved = storage.get('ashub-mobile-theme');
-  const theme = ['light', 'dark'].includes(saved) ? saved : (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
+  const theme = themes.includes(saved) ? saved : (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
   document.documentElement.dataset.theme = theme;
   document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#141923' : '#fafbfe');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+  for (const id of ['theme', 'auth-theme', 'selection-theme']) {
+    const button = $(id);
+    if (!button) continue;
+    button.title = `切换至${themeNames[nextTheme()]}`;
+    button.setAttribute('aria-label', button.title);
+  }
 }
-function toggleTheme() { storage.set('ashub-mobile-theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); setTheme(); }
+function toggleTheme() { storage.set('ashub-mobile-theme', nextTheme()); setTheme(); }
 setTheme(); $('theme').onclick = $('auth-theme').onclick = toggleTheme;
 if ($('selection-theme')) $('selection-theme').onclick = toggleTheme;
 let noticeSource, stopAttempt;
@@ -855,6 +864,7 @@ async function refreshSessions(active = () => true) {
     // already clears it when changing computers. Only success can remove it.
     if (result) {
       capabilities = result; capabilitiesDevice = d;
+      syncQuota();
       archiveHistory?.sync();
       if (!capabilities.projects) groups = [];
       if (!capabilities.pluginResources) resetPluginEntries();
@@ -1385,6 +1395,7 @@ function resetMessages({ preserveHistory = false } = {}) {
   clearTimeout(renderTimer); renderTimer = null; reply = null; liveSegment = false; details = null; todo = null;
   permissions.clear(); permissionRecords.clear(); phases.clear(); toolSteps.clear(); agentSteps.clear(); diagnosticOwners.clear(); subagentLaunchOwners.clear(); turnOutcome = ''; modelInfo = {}; modelRevision++; usage = null; streamPaused = false;
   globalThis.AsHubConversationPresentation.resetCompactions($('messages'));
+  clearQuota();
   $('usage').textContent = ''; $('messages').replaceChildren(); setActivity(false);
 }
 function phaseLabel(phase) {
@@ -2033,6 +2044,79 @@ function renderTodo(payload) {
   todo.replaceChildren(summary, list);
   if (!todo.dataset.userToggled) todo.open = !items.every(t => t.status === 'done');
 }
+// Quota belongs to the selected host/session. Never persist it in the PWA.
+let quotaView = null;
+function clearQuota() {
+  clearTimeout(quotaView?.timer);
+  if (quotaView?.panel?.isConnected && $('modal').open) $('modal').close();
+  quotaView = null;
+  $('codex-quota').hidden = true;
+  $('codex-quota').textContent = '';
+}
+function quotaPeriod(seconds, short) {
+  const [n, unit, name] = [[86400,'d','天'],[3600,'h','小时'],[60,'m','分钟'],[1,'s','秒']].find(([n]) => seconds % n === 0);
+  return `${seconds/n}${short ? unit : ' ' + name}`;
+}
+function paintQuota(view) {
+  const chip = $('codex-quota'), data = view.data;
+  const rows = data?.windows || [];
+  const credits = data?.credits === 'unlimited' ? '不限' : data?.credits;
+  chip.hidden = false;
+  chip.textContent = rows.map(w => `${quotaPeriod(w.seconds,true)} ${w.remaining}%`).join(' · ') ||
+    (credits != null ? `${credits} Credits` : view.busy ? '额度 …' : '额度 —');
+  chip.setAttribute('aria-label', `Codex 剩余额度 ${chip.textContent}，查看详情`);
+  chip.classList.toggle('low', rows.some(w => w.remaining <= 10));
+  const panel = view.panel;
+  if (!panel?.isConnected) return;
+  panel.replaceChildren();
+  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : '暂时无法获取额度，请确认电脑已登录 Codex 并开启余额查询。','picker-note'));
+  for (const w of rows) {
+    const section = el('section'), line = el('div',quotaPeriod(w.seconds,false));
+    line.append(el('strong',`${w.remaining}%`));
+    const bar = el('div',undefined,'quota-meter'), fill = el('i');
+    fill.style.width = `${w.remaining}%`; bar.append(fill); section.append(line,bar);
+    if (w.remaining <= 10) section.className = 'low';
+    if (w.resetAt) section.append(el('small',new Date(w.resetAt).toLocaleString('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置'));
+    panel.append(section);
+  }
+  if (credits != null) {
+    const row = el('div','额外 Credits'); row.append(el('b',credits)); panel.append(row);
+  }
+  const footer = el('footer');
+  const refresh = button(view.busy ? '刷新中…' : '刷新额度',()=>readQuota(view,true),'text-button');
+  refresh.disabled = view.busy;
+  footer.append(el('small',data?.updatedAt ? new Date(data.updatedAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})+' 更新' : ''),refresh);
+  panel.append(footer);
+}
+async function readQuota(view, refresh = false) {
+  const current = () => view === quotaView && view.g === generation && view.sid === session && view.did === device && modelInfo.provider === 'codex';
+  if (!current() || view.busy) return;
+  clearTimeout(view.timer); view.busy = true; view.data = null; paintQuota(view);
+  try {
+    const data = await rpc('codex-quota',{session:view.sid,refresh},view.did);
+    if (current() && data?.is_available && Array.isArray(data.windows)) view.data = data;
+  } catch { /* Offline and older hosts must not interrupt the conversation. */ }
+  if (!current()) return;
+  view.busy = false; paintQuota(view);
+  const next = Math.min(Date.now()+300000, (view.data?.updatedAt || Date.now())+300000,
+    ...(view.data?.windows || []).map(w => w.resetAt || Infinity));
+  view.timer = setTimeout(()=>{ if (!document.hidden) readQuota(view); }, Math.max(15000,next-Date.now()+200));
+}
+function syncQuota() {
+  if (!capabilities.codexQuota || !session || !device || modelInfo.provider !== 'codex') return clearQuota();
+  if (quotaView?.g === generation && quotaView.sid === session && quotaView.did === device) return;
+  clearQuota();
+  quotaView = {g:generation,sid:session,did:device};
+  void readQuota(quotaView);
+}
+$('codex-quota').onclick = () => {
+  if (!quotaView) return;
+  quotaView.panel = el('div',undefined,'quota-panel');
+  modal('Codex 剩余额度',[quotaView.panel],$('codex-quota'));
+  paintQuota(quotaView);
+};
+document.addEventListener('visibilitychange',()=>{ if (!document.hidden && quotaView) void readQuota(quotaView); });
+
 function renderUsage(p) {
   usage = p;
   const metrics = usageMetrics(p, modelInfo.contextWindow);
@@ -2496,6 +2580,7 @@ function updateModelInfo(p) {
   const reasoningChanged = p.model || p.provider || typeof p.thinkingLevel === 'string' || typeof p.thinkingSupported === 'boolean' || Array.isArray(p.thinkingLevels);
   if (reasoningChanged) modelRevision++;
   modelInfo = { ...modelInfo, ...p };
+  syncQuota();
   $('model').textContent = modelInfo.model || '模型';
   const depth = modelInfo.thinkingSupported && modelInfo.thinkingLevel ? '思考 · ' + thinkingLabel(modelInfo.thinkingLevel) : '';
   $('model').title = [modelInfo.provider, modelInfo.model, depth].filter(Boolean).join(' · ');

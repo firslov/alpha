@@ -981,6 +981,23 @@ for (const handler of ['model','new-chat','account']) {
   });
 }
 
+test('Codex quota follows the active session and suppresses late replies', async () => {
+  const r = thinkingFixture();
+  r.run('capabilities.codexQuota=true');
+  let finish;
+  r.action(()=>new Promise(resolve=>{finish=resolve;}));
+  r.send('agent:info',{model:'gpt-5',provider:'codex'});
+  assert.equal(r.calls.at(-1).op,'codex-quota');
+  r.send('agent:info',{model:'other',provider:'deepseek'});
+  finish({is_available:true,windows:[{seconds:604800,remaining:76}]});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(r.$('codex-quota').hidden);
+  r.action(async()=>({is_available:true,windows:[{seconds:604800,remaining:0}],credits:'0'}));
+  r.send('agent:info',{model:'gpt-5',provider:'codex'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.$('codex-quota').textContent,'7d 0%');
+  r.run('clearQuota()');
+});
 function thinkingFixture() {
   const r = setup();
   r.run("user='alice';device='desktop';session='aaaaaa';streamReady=true;devices=[{id:'desktop',online:true}];capabilities={thinking:true}");

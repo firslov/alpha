@@ -221,7 +221,7 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
           const b = await read(req);
           // Reading the body can outlive logout, expiry, or device revocation.
           login(req); owns(l.user, id);
-          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
+          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'codex-quota', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
           if (!allowed.includes(b.op)) throw fail(403, '该操作不支持远程调用');
           rate(`device:${id}:${b.op}`, b.op === 'submit' || b.op === 'create' ? 30 : 300, 60000);
           const result = await rpc(id, b.op, b.args || {});

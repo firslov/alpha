@@ -1,8 +1,15 @@
-# alpha
+# <img src="web/assets/brand/icon.svg" width="36" alt=""> alpha
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.2 源码](https://github.com/firslov/alpha/tree/v0.0.2)
+桌面端与远控端首次打开时跟随系统，在象牙白和石墨灰之间选择。点击主题按钮可循环切换至靛蓝，选择会保存在当前设备。
 
-**0.0.2 更新**：Atlas 界面统一了会话、项目和工具菜单的排版。展开「处理记录」即可查看工具执行详情。启用定时任务插件后，可以在原对话里查询、修改或删除任务，例如「把工作日的复盘提醒改到上午 10 点」。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="web/assets/brand/graphite.jpg">
+  <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
+</picture>
+
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.3 源码](https://github.com/firslov/alpha/tree/v0.0.3)
+
+**0.0.3 更新**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
 
 [English](README.md) · 简体中文
 

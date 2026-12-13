@@ -26,7 +26,7 @@
     (() => {
       try {
         const theme = localStorage.getItem("ash-theme");
-        document.documentElement.dataset.theme = theme === "academic" ? "light" : ["light", "dark"].includes(theme)
+        document.documentElement.dataset.theme = theme === "academic" ? "light" : ["light", "dark", "blue"].includes(theme)
           ? theme : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
         if (localStorage.getItem("ash.toolbar.labels") === "1") document.documentElement.dataset.toolLabels = "";
       } catch { document.documentElement.dataset.theme = "light"; }

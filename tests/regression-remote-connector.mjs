@@ -229,6 +229,26 @@ test('artifact chunks reject updates, traversal, unshared owners and escaped sym
   await assert.rejects(connector.execute('artifact', { ...args, offset: 0 }), e => e.status === 400);
 });
 
+test('remote quota only returns selected Codex fields and rechecks sharing', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'alpha-remote-quota-'));
+  const connector=new RemoteConnector({gateway:'http://127.0.0.1/mobile/',dataDir:dir});
+  connector.config={deviceId:'test',deviceToken:'test',username:'test',roots:[fs.realpathSync(dir)]};
+  t.after(()=>{connector.close();fs.rmSync(dir,{recursive:true,force:true});});
+  let shared=true, revoke=false, provider='deepseek';
+  connector.local=async route=>{
+    if(route==='/sessions')return shared?[{instanceId:'abcdef',kind:'agent',cwd:dir}]:[];
+    if(route==='/abcdef/thinking')return {provider};
+    assert.equal(route,'/api/balance?provider=codex&refresh=1');
+    if(revoke) shared=false;
+    return {is_available:true,private:'omit',windows:[{remaining:76,seconds:604800,private:'omit'}]};
+  };
+  const read=()=>connector.execute('codex-quota',{session:'abcdef',refresh:true});
+  await assert.rejects(read,e=>e.status===403);
+  provider='codex';
+  assert.deepEqual((await read()).windows,[{remaining:76,seconds:604800,resetAt:null}]);
+  revoke=true;
+  await assert.rejects(read,e=>e.status===403);
+});
 test('remote thinking reads stay available while running but writes require idle shared sessions and identity', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-remote-thinking-'));
   const connector=new RemoteConnector({gateway:'http://127.0.0.1/mobile/',dataDir:dir});

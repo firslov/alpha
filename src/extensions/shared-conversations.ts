@@ -219,6 +219,17 @@ export class SharedConversations {
             const match = /^\/([a-f0-9]{4,32})(\/.*)$/.exec(p);
             if (!match) throw fail('Unsupported conversation route');
             await session(match[1]);
+            if (match[2] === '/codex-quota' && method === 'GET') {
+                const check = async () => {
+                    const info = await json(`/${match[1]}/thinking`) as { provider?: string };
+                    await session(match[1]); current();
+                    if (info.provider !== 'codex') throw fail('当前对话不是 Codex');
+                };
+                await check();
+                const value = await json('/api/balance?provider=codex' + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
+                await check();
+                return value;
+            }
             if ((match[2] === '/composer-inputs' && method === 'GET') || (/^\/composer-inputs\/[a-f0-9]{32}\/[a-f0-9-]{36}$/.test(match[2]!) && ['GET','POST','DELETE'].includes(method))) return json(route, body, method);
             const allowed: Record<string, string[]> = { '/': ['DELETE'], '/submit': ['POST'], '/cancel': ['POST'], '/queue': ['GET'], '/queue/update': ['POST'], '/queue/withdraw': ['POST'], '/thinking': ['GET','POST'], '/model': ['PUT'] };
             if (method === 'GET' && /^\/image-resources\/[a-f0-9]{64}$/.test(match[2]!)) return json(route);

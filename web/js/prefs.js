@@ -28,13 +28,13 @@ const sidebarToggle = document.getElementById("sidebar-toggle");
 const langToggle = document.getElementById("lang-toggle");
 
 const updateThemeLabel = () => {
-  const dark = document.documentElement.getAttribute("data-theme") === "dark";
-  const label = t(dark ? "theme.switch.light" : "theme.switch.dark");
+  const next = nextTheme();
+  const label = t(`theme.switch.${next}`);
   if (themeToggle) {
     themeToggle.title = label;
     themeToggle.setAttribute("aria-label", label);
   }
-  if (themeIcon) themeIcon.innerHTML = dark ? SUN_PATHS : MOON_PATHS;
+  if (themeIcon) themeIcon.innerHTML = next === 'light' ? SUN_PATHS : next === 'blue' ? '<circle cx="12" cy="12" r="8" fill="#5678ed" stroke="none"/>' : MOON_PATHS;
 };
 
 const setTheme = (theme, persist = true) => {
@@ -47,13 +47,10 @@ const setTheme = (theme, persist = true) => {
   }
 };
 
-const THEMES = ["light", "dark"];
+const THEMES = ["light", "dark", "blue"];
 
-const toggleTheme = () => {
-  const current = document.documentElement.getAttribute("data-theme") || "light";
-  const i = THEMES.indexOf(current);
-  setTheme(THEMES[(i + 1) % THEMES.length]);
-};
+const nextTheme = () => THEMES[(THEMES.indexOf(document.documentElement.getAttribute('data-theme') || 'light') + 1) % THEMES.length];
+const toggleTheme = () => setTheme(nextTheme());
 
 try {
   const saved = localStorage.getItem(LS_THEME);

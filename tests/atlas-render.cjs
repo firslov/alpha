@@ -31,6 +31,9 @@ app.whenReady().then(async()=>{
       assert.equal(info.css,3); assert.equal(info.overflow,0); assert.ok(info.welcome);
     }
     win.setContentSize(1100,760);
+    assert.deepEqual(await run(`(()=>{const root=document.documentElement;root.dataset.theme='light';return ['dark','blue','light','dark','blue'].map(()=>{document.querySelector('#theme-toggle').click();return localStorage.getItem('ash-theme')})})()`),['dark','blue','light','dark','blue']);
+    await new Promise((resolve,reject)=>{wc.once('did-finish-load',resolve);wc.reload()});
+    assert.deepEqual(await run(`[document.documentElement.dataset.theme,getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()]`),['blue','#3457cb']);
     await run(`document.querySelector('#config-toggle').click()`);
     await new Promise(r=>setTimeout(r,450));
     assert.ok(await run(`document.querySelector('#config-overlay').getBoundingClientRect().width>0`));
@@ -87,6 +90,39 @@ app.whenReady().then(async()=>{
         row:css('td').verticalAlign==='top', code:css('pre code').fontVariantLigatures==='none',
         overflow:el('article').scrollWidth<=el('article').clientWidth};})()`);
       console.log(theme,checks); assert.ok(Object.values(checks).every(Boolean));
+    }
+    for (const [width,theme] of [[390,'light'],[1080,'dark']]) {
+      win.setContentSize(width,600);
+      await run(`(async()=>{
+        document.documentElement.dataset.theme='${theme}';
+        const wrap=document.createElement('div'); wrap.id='plan-test'; wrap.className='live-wrap chat-wrap';
+        wrap.dataset.uiConversationCenter='true'; wrap.style.cssText='position:fixed;inset:0;z-index:99999;background:var(--bg);visibility:visible!important;opacity:1!important;display:flex!important;pointer-events:auto!important;width:100vw;height:100vh';
+        wrap.innerHTML='<div class="chat-body session-stream" style="height:100%"><div style="height:300px"></div></div>';
+        document.body.replaceChildren(wrap);
+        const streamEl=wrap.firstChild,session={streamEl,state:{},scroll:{stickToBottom:false}},todo=await import('/js/stream/todo-block.js');
+        const block=todo.createTodoBlock(session);
+        todo.updateTodoBlock(session,[{title:'核对页面布局',status:'done'},{title:'优化任务列表与对话间距',status:'in_progress'},{title:'验证深浅主题',status:'pending'}]);
+        // High contrast all the way to the gutters; verify it is visible below the rail only.
+        const marker=document.createElement('div');
+        marker.style.cssText='height:1800px;background:magenta;box-shadow:0 0 0 100vw magenta;clip-path:inset(0 -100vw)';
+        streamEl.append(marker);streamEl.scrollTop=650;
+        wrap.finish=()=>todo.settleTodoBlock(session);
+      })()`);
+      for (const expanded of [true,false]) {
+        await new Promise(r=>setTimeout(r,400));
+        const size=await run(`(()=>{const b=document.querySelector('#plan-test .todo-block'),r=b.getBoundingClientRect();return [r.y,r.height,b.parentNode.scrollWidth-b.parentNode.clientWidth,b.querySelector('button').getAttribute('aria-expanded')]})()`);
+        const below=(await wc.capturePage({x:width/2,y:Math.ceil(size[1])+20,width:5,height:5})).toBitmap();
+        // Allow for monitor color profiles when detecting saturated magenta.
+        const markerAt=(p,i)=>p[i]>190 && p[i+1]<95 && p[i+2]>190;
+        assert.ok(markerAt(below,0),'marker must be visible below the rail');
+        assert.deepEqual([size[0],size[2],size[3]],[0,0,String(expanded)]);
+        const shot=await wc.capturePage({x:0,y:0,width,height:Math.floor(size[1])});
+        const pixels=shot.toBitmap();
+        for(let i=0;i<pixels.length;i+=4) if(markerAt(pixels,i)) assert.fail('conversation visible behind plan');
+        if(process.env.ATLAS_PREVIEW) fs.writeFileSync(path.join(process.env.ATLAS_PREVIEW,`plan-${theme}-${expanded}.png`),shot.toPNG());
+        if(expanded) await run(`document.querySelector('#plan-test .todo-head').click()`);
+      }
+      assert.ok(await run(`(()=>{const wrap=document.querySelector('#plan-test');wrap.finish();const top=wrap.querySelector('.todo-block').getBoundingClientRect().top;wrap.remove();return top<0})()`));
     }
     assert.deepEqual(errors,[]);
   } catch (error) { console.error(error); process.exitCode=1; throw error; }

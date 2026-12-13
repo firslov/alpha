@@ -793,7 +793,8 @@
 .win-title-bar-drag .brand-wordmark { width: 64px; height: 32px; }
 .os-win32 .title-brand { display: none; }
 /* The native traffic lights end at ~72px; leave a quiet 32px gap. */
-[data-native-titlebar="mac"] .title-bar { padding-left: 104px; }
+/* Allow for the scaled wordmark's 3.12px overhang. */
+[data-native-titlebar="mac"] .title-bar { padding-left: 108px; }
 @media (max-width: 700px) {
   .title-brand { margin-right: 0; }
   .title-brand .brand-wordmark { width: 64px; height: 32px; }

@@ -377,7 +377,7 @@ test('model picker remains actionable before the first model is known and respec
   }};
   const catalog = new Map();
   const refresh = vm.runInNewContext('('+chip.initializer.getText(source)+')', {
-    t:key=>key, getSession:id=>catalog.get(id), toggleModelDropdown:s=>{opened=s;}
+    syncQuota:s=>assert.equal(s,session), t:key=>key, getSession:id=>catalog.get(id), toggleModelDropdown:s=>{opened=s;}
   });
   refresh(session);
   assert.equal(session.modelEl.hidden,false);

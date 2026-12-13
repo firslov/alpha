@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { normalizeQuota } from './codex-quota.js';
+import { createHash } from 'node:crypto';
+
 export interface ProviderBalanceDependencies {
+  codexLogin?: () => { access: string; accountId: string } | null;
   resolveApiKey(provider: string): { key?: string | null };
   resolveProvider(provider: string): { baseURL?: string } | null | undefined;
   fetch?: typeof globalThis.fetch;
@@ -95,7 +99,37 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     }
   }
 
-  async function query(provider: string): Promise<ProviderBalance> {
+  let quota: { key: string; until: number; data: ProviderBalance } | undefined;
+  let reading: { key: string; task: Promise<ProviderBalance> } | undefined;
+  async function readQuota(signal: AbortSignal, force: boolean): Promise<ProviderBalance> {
+    const login = dependencies.codexLogin?.();
+    if (!login) { quota = undefined; return { is_available: false, error: 'login' }; }
+    const key = createHash('sha256').update(JSON.stringify([generation, login.accountId, login.access])).digest('hex');
+    if (reading?.key === key) return reading.task;
+    if (!force && quota?.key === key && quota.until > now()) return quota.data;
+    // A failed explicit refresh (especially 401) must not resurrect a previous snapshot.
+    quota = undefined;
+    const task = (async () => {
+      try {
+        const response = await cancellable(() => fetch('https://chatgpt.com/backend-api/wham/usage', {
+          signal, redirect: 'error', headers: { Authorization: `Bearer ${login.access}`, 'ChatGPT-Account-Id': login.accountId, Accept: 'application/json' },
+        }), signal);
+        if (!response.ok) return { is_available: false, error: response.status === 401 ? 'login' : 'unavailable' };
+        const data = normalizeQuota(await cancellable(() => response.json(), signal), now());
+        const current = dependencies.codexLogin?.();
+        if (current?.access !== login.access || current.accountId !== login.accountId) return { is_available: false };
+        if (data.is_available && !signal.aborted) {
+          const until = Math.min(data.updatedAt + 300_000, ...data.windows.map(w => w.resetAt ?? Infinity));
+          quota = { key, until, data };
+        }
+        return data;
+      } catch { return { is_available: false, error: 'unavailable' }; }
+    })();
+    reading = { key, task };
+    try { return await task; } finally { if (reading?.task === task) reading = undefined; }
+  }
+
+  async function query(provider: string, force = false): Promise<ProviderBalance> {
     if (closed) throw new Error("Provider balance service is closed");
     if (!provider) throw new Error("missing provider");
     ++pending;
@@ -103,7 +137,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     try {
       while (true) {
         const currentGeneration = generation;
-        const body = await fetchBalance(provider, signal);
+        const body = provider === 'codex' ? await readQuota(signal, force) : await fetchBalance(provider, signal);
         // Cached results also cross an async boundary before reaching callers.
         if (signal.aborted) return unavailable(signal.reason);
         if (currentGeneration !== generation) continue;
@@ -127,11 +161,11 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     let body: ProviderBalance;
     while (true) {
       const currentGeneration = generation;
-      body = await query(provider);
+      body = await query(provider, new URLSearchParams(req.url?.split('?')[1]).get('refresh') === '1');
       if (closed) { body = unavailable(lifecycle.signal.reason); break; }
       if (currentGeneration === generation) break;
     }
-    res.writeHead(200, { "Content-Type": "application/json" });
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(body));
   }
 

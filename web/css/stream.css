@@ -861,7 +861,7 @@
   background: var(--bg);
 }
 .live-wrap .chat-surface::before { display: none; }
-.live-wrap .chat-body { padding: 28px clamp(20px, 3vw, 48px) 16px; }
+.live-wrap .chat-body { --stream-inset: 28px; padding: var(--stream-inset) clamp(20px, 3vw, 48px) 16px; }
 .live-wrap .agent-reply { font-size: var(--fs-lg); line-height: 1.85; }
 .live-wrap .agent-box { padding: 14px 18px; border: 1px solid var(--border-light); border-radius: 12px; }
 .live-wrap .agent-box:hover { transform: none; box-shadow: none; }
@@ -869,7 +869,7 @@
 .live-wrap .agent-query { font-size: var(--fs-lg); line-height: 1.75; }
 .live-wrap .agent-reply pre { border-radius: 10px; }
 @media (max-width: 700px) {
-  .live-wrap .chat-body { padding: 20px 16px 12px; }
+  .live-wrap .chat-body { --stream-inset: 20px; padding: var(--stream-inset) 16px 12px; }
   .live-wrap .agent-box { padding: 12px 14px; }
 }
 
@@ -1069,20 +1069,72 @@
 .live-wrap .subagent-body .tool-row { margin-left: 0; padding-left: 4px; border: 0; }
 .live-wrap .subagent-swarm > .subagent-body { margin-left: 0; padding-left: 12px; border: 0; }
 
-/* Plans use spacing and a fine progress line. Keep the sticky surface opaque. */
-.live-wrap .todo-block {
+/* The sticky rail paints to the scrollport edges even with a centered text column.
+   Use ink overflow, not negative margins: no extra horizontal scroll range. */
+.live-wrap .todo-block, .live-wrap .todo-block.stuck {
+  isolation: isolate;
+  overflow: visible;
   border: 0;
   border-radius: 0;
-  background: var(--bg);
+  background: transparent;
   box-shadow: none;
+  padding-block: 10px;
+  transition: none;
 }
-.live-wrap .todo-block.stuck { border: 0; border-radius: 0; box-shadow: 0 1px 0 var(--border); }
-.live-wrap .todo-head { background: transparent; padding: 10px 0; font-size: var(--fs-sm); }
-.live-wrap .todo-head:hover { color: var(--text); background: transparent; }
-.live-wrap :is(.todo-icon, .todo-progress) { background: transparent; border-radius: 0; }
-.live-wrap .todo-progress { padding: 0; color: var(--text-mid); }
-.live-wrap .todo-row { padding: 6px 0; }
-.live-wrap .todo-row.is-active { background: transparent; box-shadow: none; }
+.live-wrap .todo-block:not(.settled) { top: calc(0px - var(--stream-inset, 0px)); }
+.live-wrap .todo-block:not(.settled)::before {
+  content: '';
+  position: absolute;
+  inset: -1px 0 0;
+  z-index: -2;
+  pointer-events: none;
+  background: var(--bg);
+  box-shadow: 0 0 0 100vw var(--bg);
+  clip-path: inset(0 -100vw);
+}
+.live-wrap .todo-block.settled { position: relative; z-index: auto; }
+.live-wrap .todo-block::after {
+  content: '';
+  position: absolute;
+  inset: 10px 0;
+  z-index: -1;
+  pointer-events: none;
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+.live-wrap .todo-head {
+  min-height: 42px; padding: 9px 14px; gap: 9px;
+  color: var(--text); font-size: var(--fs-sm); font-weight: 600;
+  background: transparent; border-radius: 12px;
+}
+.live-wrap .todo-head:hover { color: var(--accent); background: transparent; }
+.live-wrap .todo-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.live-wrap .todo-head::after {
+  content: ''; width: 6px; height: 6px; flex: none; margin: -3px 2px 0 1px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+.live-wrap .todo-block.collapsed .todo-head::after { transform: rotate(-45deg); margin-top: 0; }
+.live-wrap .todo-icon { background: transparent; color: var(--accent); }
+.live-wrap .todo-progress {
+  padding: 2px 8px; border-radius: 12px; color: var(--accent);
+  background: var(--accent-soft); font: 550 var(--fs-xs)/1.45 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.live-wrap .todo-bar { margin-inline: 15px; border-radius: 3px; background: var(--border-light); }
+.live-wrap .todo-block.collapsed .todo-bar { margin-bottom: 7px; }
+.live-wrap .todo-block:not(.settled,.collapsed) .todo-body { max-height: 34vh; overflow-y: auto; }
+.live-wrap .todo-list { padding: 7px; }
+.live-wrap .todo-row { padding: 6px 9px; gap: 10px; font-size: var(--fs-sm); border-radius: 7px; }
+.live-wrap .todo-text { min-width: 0; overflow-wrap: anywhere; }
+.live-wrap .todo-row.is-active { background: var(--accent-soft); box-shadow: none; }
+.live-wrap .todo-row.is-active .todo-text { color: var(--accent-dim); font-weight: 600; }
+.live-wrap .todo-row.is-done .todo-text { text-decoration: none; color: var(--text-muted); opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .live-wrap .todo-row.is-active .todo-status { animation: none; border-color: var(--accent); background: var(--accent-soft); }
+  .live-wrap :is(.todo-bar-fill,.todo-body) { transition: none; }
+}
 
 /* Shell is another execution surface; running/queued labels remain. */
 .live-wrap .shell-block {

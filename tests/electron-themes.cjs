@@ -89,10 +89,10 @@ app.whenReady().then(async () => {
   await debug.sendCommand('DOM.enable');await debug.sendCommand('CSS.enable');
   const {root:dom}=await debug.sendCommand('DOM.getDocument');
   const {nodeId:fieldNode}=await debug.sendCommand('DOM.querySelector',{nodeId:dom.nodeId,selector:'#files-panel .p-input'});
-  for(const theme of ['light','dark']) {
+  for(const theme of ['light','dark','blue']) {
     await run(`document.documentElement.dataset.theme='${theme}';document.documentElement.dataset.nativeTitlebar='mac'`);
     const result = await run(`(${inspectPalette})()`);
-    assert.equal(result.scheme,theme); assert(result.send && result.visible,'send icon must stay visible');
+    assert.equal(result.scheme,theme==='blue'?'light':theme); assert(result.send && result.visible,'send icon must stay visible');
     for(const r of result.reports) assert(r.ratio>=4.5,`${theme}: ${r.token} on ${r.surface} contrast ${r.ratio.toFixed(2)} < 4.5`);
     for(const width of [1440,900,390]) {
       win.setContentSize(width,960);
@@ -130,12 +130,12 @@ app.whenReady().then(async () => {
           html.classList.toggle('os-win32','${platform}'==='win32');
           document.querySelector('#win-title-bar').hidden='${platform}'!=='win32';
           const word=document.querySelector('${platform}'==='win32'?'.win-title-bar-drag .brand-wordmark':'.title-brand .brand-wordmark');
-          const rect=word.getBoundingClientRect(), text=word.querySelector('text').getBBox(), view=word.viewBox.baseVal;
+          const rect=word.getBoundingClientRect(), text=word.getBBox(), view=word.viewBox.baseVal;
           const tabs=document.querySelector('#session-tabs').getBoundingClientRect();
           return {text:{x:text.x,y:text.y,width:text.width,height:text.height},left:rect.left,right:rect.right,visible:word.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}),textFits:text.x>=0&&text.x+text.width<=view.width&&text.y>=view.y&&text.y+text.height<=view.y+view.height,tabsLeft:tabs.left,duplicate:getComputedStyle(document.querySelector('.title-brand')).display!=='none',overflow:html.scrollWidth>innerWidth};
         })()`);
         assert(brand.visible && brand.textFits && !brand.overflow, `${theme}/${platform}/${width}: clipped lettering or overflow ${JSON.stringify(brand)}`);
-        if(platform==='mac') assert(brand.left>=104 && brand.tabsLeft>brand.right+20, 'Mac controls and navigation need breathing room');
+        if(platform==='mac') assert(brand.left>=104 && brand.tabsLeft>brand.right+20, `Mac controls and navigation need breathing room: ${JSON.stringify(brand)}`);
         if(platform==='browser') assert(brand.left<30, 'browser must not reserve native Mac controls');
         if(platform==='win32') assert(!brand.duplicate, 'Windows must show only one wordmark');
       }

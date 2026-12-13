@@ -11,6 +11,36 @@ function balance(e = env(), overrides = {}) {
   const { createProviderBalanceService } = e.load('src/services/provider-balance.ts');
   return createProviderBalanceService({ resolveApiKey: () => ({ key: 'test-key' }), resolveProvider: () => undefined, ...overrides });
 }
+test('Codex quota: single-flight, zero, invalid windows, identity, reset and manual refresh', async () => {
+  let calls = 0, now = 1000, id = 'A';
+  const service = balance(env(), { now: () => now, codexLogin: () => id && ({accountId:id,access:'fixture'}), fetch: async () => {
+    calls++;
+    return response({private:'omitted',rate_limit:{primary_window:{used_percent:100,limit_window_seconds:300,reset_at:20},secondary_window:{used_percent:null}},credits:{balance:0}});
+  }});
+  const read = force => service.query('codex',force);
+  const [a,b] = await Promise.all([read(),read()]);
+  assert.equal(calls,1); assert.deepEqual(a,b);
+  assert.deepEqual(plain(a),{is_available:true,windows:[{seconds:300,remaining:0,resetAt:20000}],credits:'0',updatedAt:1000});
+  await read(); assert.equal(calls,1); await read(true); assert.equal(calls,2);
+  id='B'; await read(); assert.equal(calls,3);
+  now=20000; assert.equal((await read()).windows.length,0); assert.equal(calls,4);
+  id=null; assert.equal((await read()).is_available,false); await service.close();
+});
+test('Codex failed refresh evicts the snapshot and coalesces ordinary reads', async () => {
+  const gate = deferred(); let calls = 0;
+  const service = balance(env(), { codexLogin: () => ({accountId:'A',access:'fixture'}), fetch: async () => {
+    calls++;
+    if (calls === 1) return response({credits:{balance:'99'}});
+    await gate.promise; return response({},401);
+  }});
+  assert.equal((await service.query('codex')).credits,'99');
+  const refresh = service.query('codex',true), concurrent = service.query('codex');
+  gate.resolve();
+  for (const r of await Promise.all([refresh,concurrent])) assert.equal(r.error,'login');
+  assert.equal(calls,2);
+  assert.equal((await service.query('codex')).error,'login');
+  assert.equal(calls,3); await service.close();
+});
 function market(e = env(), overrides = {}) {
   const { createSkillsMarketplaceService } = e.load('src/services/skills-marketplace.ts');
   return createSkillsMarketplaceService({

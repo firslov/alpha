@@ -33,6 +33,27 @@
   border-radius: 8px;
 }
 .sidebar .project-heading .project-toggle { padding-inline-start: 6px; gap: 8px; }
+/* A disclosure is a section heading, not another conversation. */
+.sidebar #projects .project-other-toggle {
+  margin-block: 6px 0;
+  padding-inline-start: 3px;
+  min-height: 28px;
+  font-size: var(--fs-xs);
+  color: var(--text-mid);
+}
+.sidebar #projects .project-other-toggle:is(:hover, .contains-current) { color: var(--accent-dim); }
+.sidebar #projects .project-other-label { color: inherit; font-weight: 600; }
+.sidebar #projects .project-other-caret { color: inherit; }
+.sidebar #projects .project-other-count {
+  margin-inline-start: 1px;
+  min-width: 16px; padding-inline: 4px; line-height: 16px;
+  border-radius: 9px; text-align: center; color: inherit;
+  background: var(--border-light); font-size: .92em; font-weight: 500;
+}
+.sidebar #projects .project-other-list { padding-inline-start: 16px; }
+@media (pointer: coarse) {
+  .sidebar #projects .project-other-toggle { min-height: 36px; }
+}
 .sidebar .project-name { font-weight: 550; }
 .sidebar .project-details .project-chat { padding-inline-start: 5px; gap: 6px; }
 .sidebar .project-details .project-directory { padding: 3px 8px 5px; gap: 6px; }
@@ -107,7 +128,7 @@
 }
 .sidebar .session-list > li.current,
 .sidebar .project-chat.current {
-  background-color: var(--accent-soft);
+  background-color: rgba(var(--accent-rgb), .135);
   border-radius: var(--radius-sm);
 }
 .sidebar .session-list > li.current .session-title,
