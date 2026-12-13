@@ -329,8 +329,15 @@ app.whenReady().then(async () => {
   await wait(`document.querySelector('[data-project-id="scale-10"] .project-summary:not([hidden])')!==null`);
   assert(await js(`document.activeElement===focusedBefore && Math.abs(focusedBefore.getBoundingClientRect().top-topBefore)<=2`));
   await js(`document.querySelector('.app').style.setProperty('--sidebar-w','200px');document.activeElement.closest('.project-chat-row').querySelector('.project-more').focus()`);
-  const titleWidth=await js(`document.querySelector('[data-project-group="scale-29"] .project-other-list .project-chat:not(.current) .project-chat-name').getBoundingClientRect().width`);
-  assert(titleWidth>100,`long title has only ${titleWidth}px at 200px sidebar width`);
+  // The grid transition can still be at its initial width immediately after focus.
+  await wait(`document.querySelector('.sidebar').getBoundingClientRect().width === 200 &&
+    !document.querySelector('.app').getAnimations().some(a => a.transitionProperty === 'grid-template-columns' && a.playState === 'running')`);
+  const layout=await js(`(() => {
+    const title=document.querySelector('[data-project-group="scale-29"] .project-other-list .project-chat:not(.current) .project-chat-name');
+    return {sidebar:document.querySelector('.sidebar').getBoundingClientRect().width,
+      row:title.closest('.project-chat-row').clientWidth, title:title.getBoundingClientRect().width};
+  })()`);
+  assert(layout.sidebar===200 && layout.title>100,`Unexpected narrow sidebar layout: ${JSON.stringify(layout)}`);
   await js(`document.activeElement.click()`);
   assert(await js(`!!document.activeElement.closest('.project-menu:popover-open')`));
   await findKey('Escape');
