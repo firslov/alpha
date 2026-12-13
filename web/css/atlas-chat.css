@@ -1,0 +1,146 @@
+.live-wrap .agent-reply p {
+  line-height: 1.8;
+  text-wrap: pretty;
+}
+.live-wrap .agent-reply p + p { margin-top: .8em; }
+.live-wrap .agent-reply :is(h1,h2,h3,h4) {
+  line-height: 1.4;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  font-weight: 650;
+  letter-spacing: normal;
+}
+.live-wrap .agent-reply h1 { font-size: 1.45em; }
+.live-wrap .agent-reply h2 { font-size: 1.25em; }
+.live-wrap .agent-reply :is(p,li,td) { text-autospace: normal; line-break: strict; }
+.live-wrap .agent-reply li + li { margin-block-start: .32em; }
+.live-wrap .agent-reply li::marker { color: var(--accent-dim); font-weight: 600; }
+.live-wrap .agent-reply a { text-underline-offset: .2em; text-decoration-thickness: 1px; }
+.live-wrap .agent-reply strong { font-weight: 650; }
+
+.live-wrap .agent-reply :not(pre) > code {
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: .1em .32em;
+  box-decoration-break: clone;
+}
+.live-wrap .agent-reply pre code { line-height: 1.6; font-variant-ligatures: none; }
+.live-wrap .agent-reply blockquote {
+  font-style: normal;
+  border-inline-start: 3px solid var(--accent-border);
+  padding: .65em 1em;
+  border-radius: 0 8px 8px 0;
+}
+.live-wrap .agent-reply table { font-variant-numeric: tabular-nums; }
+.live-wrap .agent-reply th { background: var(--accent-soft); font-weight: 650; }
+.live-wrap .agent-reply tbody tr:nth-child(even) { background: var(--accent-glow); }
+.live-wrap .agent-reply :is(th,td) { padding: .55em .85em; vertical-align: top; }
+
+.live-wrap .agent-box:not(.pending) {
+  background: color-mix(in srgb, var(--surface-message) 92%, var(--accent));
+  border-color: var(--border-light);
+  box-shadow: none;
+}
+.live-wrap .agent-box:not(.pending) .msg-time { color: var(--text-muted); }
+
+.live-input:not([data-ui-input-gradient="true"]):focus-within {
+  border-color: color-mix(in srgb, var(--accent) 75%, var(--border-mid));
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.live-input .send-btn:enabled:not(.busy):hover {
+  background: var(--accent-hover);
+  color: var(--bg);
+}
+.live-input .send-btn.busy:enabled:hover {
+  background: color-mix(in srgb, var(--error-bg) 86%, var(--red));
+}
+.live-input .send-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.live-input .send-btn.busy:focus-visible { outline-color: var(--red); }
+.live-input .send-btn:enabled:active { box-shadow: inset 0 0 0 2px currentColor; }
+
+.live-wrap .agent-box.pending {
+  border-color: var(--accent-border);
+  border-style: dashed;
+}
+.live-wrap .agent-box.pending:is(:hover, :focus-within) {
+  border-color: var(--accent);
+}
+.live-wrap .activity-error {
+  color: var(--red);
+  background-color: var(--error-bg);
+  border-radius: 4px;
+}
+
+.live-wrap .agent-reply :is(p, a, h2, h3, :not(pre) > code) {
+  overflow-wrap: anywhere;
+}
+.live-wrap .agent-reply a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  text-decoration: underline;
+}
+@media (pointer: coarse) {
+  /* Keep the fixed 36px composer column intact. */
+  .live-input .send-btn { min-height: 44px; }
+  .live-wrap .agent-reply .code-copy-btn { opacity: 1; }
+}
+@media (forced-colors: active) {
+  .live-input:focus-within { outline: 2px solid Highlight; }
+  .live-wrap .activity-error { border: 1px solid CanvasText; }
+}
+
+/* One process timeline; activity.css owns disclosure and output geometry. */
+.live-wrap .execution-activity :is(.execution-activity-head, .execution-activity-more,
+  .thinking-block-head, .tool-group-head, .reasoning-phase-head, .tool-body-btn) {
+  border-radius: 8px;
+}
+.live-wrap .execution-activity :is(.execution-activity-label, .thinking-label,
+  .tool-group-head, .reasoning-phase-head, .tool-name) {
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+}
+.live-wrap .execution-activity :is(.execution-activity-count, .execution-activity-time,
+  .execution-activity-changes, .thinking-preview, .tool-group-names, .tool-detail, .tool-mark) {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.live-wrap .execution-activity .execution-activity-head { padding-inline: 8px; }
+.live-wrap .execution-activity .execution-activity-body { margin-inline-start: 10px; border-color: var(--border); }
+.live-wrap .execution-activity[data-state="running"] .execution-activity-body { border-color: var(--accent-border); }
+.live-wrap .execution-activity[data-state="waiting"] .execution-activity-label { color: var(--warning); }
+.live-wrap .execution-activity :is(.execution-activity-head, .execution-activity-more,
+  .tool-body-btn, .thinking-block-head, .tool-group-head, .reasoning-phase-head):hover {
+  background-color: var(--accent-soft);
+}
+.live-wrap .execution-activity :is(.tool-body-btn, .thinking-block-head,
+  .tool-group-head, .reasoning-phase-head):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.live-wrap .execution-activity .thinking-block-inner {
+  font-size: var(--fs-sm);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.live-wrap .execution-activity .thinking-block-inner blockquote { border-color: var(--accent-border); }
+.live-wrap .execution-activity .thinking-block-inner li::marker { color: var(--text-mid); }
+.live-wrap .execution-activity .tool-row:is(.partial, .err, .cancelled) .tool-mark { font-weight: 550; }
+.live-wrap .execution-activity .tool-row.cancelled .tool-mark { color: var(--text-muted); }
+.live-wrap .execution-activity .activity-error { font-size: var(--fs-xs); border-radius: 8px; padding-inline: 5px; }
+.live-wrap .execution-activity :is(.thinking-block-inner pre, .tool-body, .tool-body-live) {
+  border-radius: 8px;
+  background-color: var(--activity-surface, var(--surface-code));
+}
+.live-wrap .execution-activity .tool-body-text {
+  font-size: var(--fs-xs);
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
+}
+.live-wrap .execution-activity .tool-body-btn { font-size: var(--fs-xs); font-weight: 550; }

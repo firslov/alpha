@@ -97,6 +97,9 @@
   <script defer src="/js/markdown-compat.js"></script>
   <script defer src="/js/image-resources.js"></script>
   <link rel="stylesheet" href="/css/image-resources.css" />
+  <link rel="stylesheet" href="/css/atlas.css" />
+  <link rel="stylesheet" href="/css/atlas-nav.css" />
+  <link rel="stylesheet" href="/css/atlas-chat.css" />
   <script defer src="/vendor/dompurify.min.js"></script>
   <script defer src="/vendor/highlight.min.js"></script>
   <script defer src="/vendor/highlight-scheme.min.js"></script>
@@ -115,7 +118,14 @@
         </div>
       </div>
       <span class="title-brand" role="img" aria-label="alpha"><svg class="brand-wordmark" width="78" height="39" viewBox="0 0 112 56" aria-hidden="true">
-  <g id="alpha-type" fill="none" stroke="var(--text, #30322f)" stroke-width="4.8">
+  <defs>
+    <linearGradient id="alpha-title-ink" gradientUnits="userSpaceOnUse" x1="2" y1="12" x2="104" y2="36">
+      <stop stop-color="var(--text)"/>
+      <stop offset=".54" stop-color="color-mix(in srgb, var(--text) 67%, var(--accent))"/>
+      <stop offset="1" stop-color="var(--accent)"/>
+    </linearGradient>
+  </defs>
+  <g id="alpha-type" fill="none" stroke="url(#alpha-title-ink) var(--text)" stroke-width="4.8">
     <path d="M20 27a8.3 8.3 0 1 1-16.6 0 8.3 8.3 0 1 1 16.6 0V37"/>
     <path d="M28 12V37"/>
     <path d="M36 44V27a8.3 8.3 0 1 1 16.6 0 8.3 8.3 0 1 1-16.6 0"/>

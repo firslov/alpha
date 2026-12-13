@@ -107,6 +107,12 @@ try {
   }
 } catch {}
 
+// Crossing into overlay mode must not cover the active conversation.
+window.matchMedia?.('(max-width: 700px)')?.addEventListener?.('change', ({ matches }) => {
+  if (matches) return setSidebarCollapsed(true, false);
+  try { setSidebarCollapsed(localStorage.getItem(LS_SIDEBAR) === '1', false); } catch {}
+});
+
 // A right-side panel takes the foreground on small screens without changing
 // the user's saved desktop sidebar preference.
 document.addEventListener("ash:panel-opening", () => {

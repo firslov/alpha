@@ -1,0 +1,206 @@
+/* Shared sidebar rhythm: 12px outer gutter, 16px tree step, 32px actions. */
+.sidebar {
+  --nav-edge: 12px;
+  --nav-step: 16px;
+  --nav-row: 36px;
+  --nav-size: var(--fs-sm);
+  font-family: var(--font-sans);
+}
+@media (pointer: coarse) { .sidebar { --nav-row: 44px; } }
+.sidebar .conversation-entries { margin: 10px var(--nav-edge) 4px; gap: 4px; }
+.sidebar .conversation-entry { border-radius: 10px; }
+.sidebar .conversation-entry button { font-size: var(--nav-size); font-weight: 550; }
+.sidebar .sidebar-head { padding: 4px var(--nav-edge); gap: 4px; }
+.sidebar .projects-head > span, .sidebar #ordinary-toggle { padding-inline-start: 6px; gap: 6px; }
+.sidebar :is(#project-create,#sidebar-create,#sidebar-search-toggle) { border-radius: 8px; }
+.sidebar :is(#project-create,#sidebar-create):not(:hover):not(:disabled) { color: var(--accent-dim); background: var(--accent-soft); }
+.sidebar #projects { padding-inline: var(--nav-edge); }
+.sidebar #ordinary-group #sessions {
+  margin-inline: 0;
+  padding: 0 var(--nav-edge) 4px calc(var(--nav-edge) + var(--nav-step));
+  border-inline-start: 0;
+}
+.sidebar #sessions .session-group-head { padding: 4px 8px; }
+.sidebar .project-details { margin-inline-start: var(--nav-step); padding-inline-start: 0; border-inline-start: 0; }
+.sidebar #projects :is(.project-toggle,.project-chat,.project-other-toggle) {
+  min-height: var(--nav-row);
+  font: 450 var(--nav-size)/1.5 var(--font-sans);
+  border-radius: 8px;
+}
+.sidebar .project-heading .project-toggle { padding-inline-start: 6px; gap: 8px; }
+.sidebar .project-name { font-weight: 550; }
+.sidebar .project-details .project-chat { padding-inline-start: 5px; gap: 6px; }
+.sidebar .project-details .project-directory { padding: 3px 8px 5px; gap: 6px; }
+.sidebar #ordinary-group #sessions li:not(.current) .session-title,
+.sidebar .project-details .project-chat:not(.current) .project-chat-name { font-weight: 450; }
+.sidebar #ordinary-group #sessions .session-title,
+.sidebar #sessions .session-title-edit { font-size: var(--nav-size); line-height: 1.5; }
+.sidebar #sessions li > a { padding-block: 6px; padding-inline-start: 24px; }
+.sidebar #sessions li, .sidebar .project-chat-row { margin-block: 2px; border-radius: 8px; }
+.sidebar :is(.session-group-head,.project-other-label,.project-directory,.session-meta) {
+  font: 450 var(--fs-xs)/1.5 var(--font-sans);
+  color: var(--text-dim);
+}
+/* Selection uses the row tint and title weight; dots only indicate status. */
+.sidebar .session-list > li.current,
+.sidebar .project-details .project-chat.current { box-shadow: none; }
+.sidebar :is(.project-chat,.project-toggle,.project-other-toggle):focus-visible { outline-offset: -2px; }
+.sidebar #ordinary-label,
+.sidebar .projects-head > span {
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-mid);
+  font-weight: 550;
+  letter-spacing: normal;
+}
+.sidebar .session-list > li .session-title {
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  color: var(--text-mid);
+}
+.sidebar .session-list > li .session-meta {
+  margin-top: 2px;
+  gap: 8px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.sidebar .session-meta .session-time:not(.needs-attention) { color: var(--text-dim); }
+.sidebar .session-meta .session-time {
+  flex: none;
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sidebar .session-list > li.current > a {
+  box-shadow: none;
+  border-radius: inherit;
+}
+.sidebar .session-title-edit {
+  font-size: var(--fs-md);
+  caret-color: var(--accent);
+  border-radius: 6px;
+}
+.sidebar #ordinary-count,
+.sidebar .project-count {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar #sidebar-create:not(:hover):not(:disabled) {
+  color: var(--accent-dim);
+  background-color: var(--accent-soft);
+}
+.sidebar .project-details, #ordinary-group #sessions { border-inline-start-color: transparent; }
+.sidebar .projects-head { background-image: none; margin-block-start: 6px; }
+#sessions .session-group-head::after { background: none; }
+.title-brand .brand-wordmark { transform: translateY(1px) scale(1.08); }
+.win-title-bar-drag .brand-wordmark { transform: scale(1.06); }
+.sidebar .project-toggle[aria-current="true"] .project-caret {
+  color: var(--accent-dim);
+}
+.sidebar .session-list > li.current,
+.sidebar .project-chat.current {
+  background-color: var(--accent-soft);
+  border-radius: var(--radius-sm);
+}
+.sidebar .session-list > li.current .session-title,
+.sidebar .project-chat.current .project-chat-name {
+  color: color-mix(in srgb, var(--accent-dim) 72%, var(--text));
+  font-weight: 600;
+}
+
+.sidebar #sidebar-search-toggle[aria-expanded="true"] {
+  background-color: var(--accent-soft);
+  color: var(--accent-dim);
+}
+.sidebar .sidebar-search-option[aria-selected="true"] {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.sidebar .sidebar-search-option[aria-selected="true"] .sidebar-search-title {
+  color: var(--accent-dim);
+}
+@media (hover: hover) {
+  .sidebar .project-toggle:hover .project-caret,
+  .sidebar .project-chat:not(.current):hover .project-chat-name,
+  .sidebar .session-list > li:not(.current) a:hover .session-title {
+    color: var(--accent-dim);
+  }
+}
+.sidebar .project-chat-dot.running {
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .14);
+}
+.sidebar .project-summary.running {
+  color: var(--accent-dim);
+}
+
+/* Search keeps keyboard focus on the input, not the active option. */
+.sidebar #sidebar-find-input:focus-visible {
+  outline: 2px solid var(--accent-dim);
+  outline-offset: -2px;
+}
+.sidebar .sidebar-search-option { scroll-margin-block: 6px; }
+@media (pointer: coarse) {
+  .sidebar .sidebar-search-option { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .sidebar .sidebar-search-option[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .sidebar .session-list > li.current .session-title,
+  .sidebar .project-chat.current .project-chat-name,
+  .sidebar .project-toggle[aria-current="true"] .project-name {
+    text-decoration: underline;
+    text-underline-offset: .15em;
+  }
+}
+
+/* Right rail and its detached overflow menu. Leave label visibility and pinning to workspace.css. */
+#toolbar > .toolbar-btn,
+.rail-tool-menu,
+.rail-tool-menu button,
+.p-drawer :is(.p-icon-btn, .p-btn, .p-btn-primary, .p-btn-danger, .p-input, .p-select, .p-row, .p-card, .p-seg, .p-seg-item) {
+  border-radius: 8px;
+}
+[data-tool-labels] #toolbar > .toolbar-btn[title]:not(.rail-labels-toggle, .rail-more)::after,
+.rail-tool-menu > div > button:first-child,
+.p-drawer :is(.p-title, .p-row-main, .p-seg-item, .p-btn, .p-btn-primary, .p-btn-danger),
+#files-panel .files-row.dir .p-row-main,
+#archive-panel :is(.archive-title, #archive-preview-title),
+#skills-overlay .sk-name,
+#prompt-overlay .prompt-name,
+#subagent-panel .sa-name,
+#plugins-overlay :is(.plugin-name, .plugin-panel-name, .plugin-group-title, .feature-group-title),
+#config-overlay :is(.config-label, .config-toggle-label),
+#plugins-overlay .plugin-config-label,
+#plugins-overlay .plugin-config-disclosure > summary,
+#config-overlay .desktop-background > summary {
+  font-size: var(--fs-sm);
+  font-weight: 550;
+}
+.p-drawer :is(.p-meta, .p-row-meta, .p-empty, .p-section),
+#archive-panel .archive-meta,
+#skills-overlay :is(.sk-desc, .sk-meta),
+#prompt-overlay .prompt-preview,
+#subagent-panel :is(.sa-desc, .sa-meta, .sa-model-label),
+#plugins-overlay :is(.plugins-note, .plugin-description, .plugin-config-section-title),
+#config-overlay .config-hint {
+  font-size: var(--fs-xs);
+}
+#toolbar > .toolbar-btn:is(.active, [aria-expanded="true"]),
+.rail-tool-menu button.active,
+.p-drawer .p-seg-item.active {
+  background-color: var(--accent-soft);
+  color: var(--accent-dim);
+}
+#plugins-overlay :is(.plugin-config-disclosure, .builtin-components)[open] > summary,
+#config-overlay .desktop-background[open] > summary {
+  color: var(--accent-dim);
+}
+.rail-tool-menu button:focus-visible,
+.p-drawer .p-seg-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

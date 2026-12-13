@@ -1,0 +1,69 @@
+/* Atlas: cool chrome around a quiet reading canvas. Preserve native drag geometry. */
+:root[data-theme="light"] {
+  --bg: #fafbfe; --bg2: #eef1f7; --bg3: #e4e9f3; --bg4: #d7dfed; --bg-elevated: #fff;
+  --text: #172338; --text-mid: #465670; --text-dim: #596981;
+  --accent: #3457cb; --accent-rgb: 52,87,203; --accent-hover: #2845af;
+  --accent-light: #4763ca; --accent-dim: #304ca8;
+}
+:root[data-theme="dark"] {
+  --bg: #141923; --bg2: #0f131b; --bg3: #202939; --bg4: #2a364b; --bg-elevated: #1d2533;
+  --text: #edf2fd; --text-mid: #becae0; --text-dim: #97a7c2;
+  --accent: #a2bbff; --accent-rgb: 162,187,255; --accent-hover: #b8ccff;
+  --accent-light: #b2c7ff; --accent-dim: #92adf4;
+}
+/* Shared typography and neutral surfaces. Keep risk states and code fonts distinct. */
+:root[data-theme] {
+  --brand-inlay: var(--accent);
+  --text-muted: var(--text-dim); --text-faint: var(--text-dim);
+  --border-light: color-mix(in srgb, var(--text) 8%, transparent);
+  --border: color-mix(in srgb, var(--text) 12%, transparent);
+  --border-mid: color-mix(in srgb, var(--text) 19%, transparent);
+  --surface-selected: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
+  --shadow-panel-lg: 0 2px 6px rgb(10 22 50 / 5%), 0 16px 48px rgb(10 22 50 / 14%);
+}
+.title-bar .session-tab, .browser-pane header, .project-dialog, .permission-card, .toast {
+  font-family: var(--font-sans); font-size: var(--fs-sm); line-height: 1.5;
+}
+.title-bar .session-tab, .browser-pane button, .project-dialog :is(button,input,select), .permission-card button {
+  border-radius: 8px;
+}
+.title-bar .session-tab.active, .permission-head, .project-dialog-head, .browser-pane button[aria-pressed='true'] { font-weight: 550; }
+.project-dialog, .permission-card, .toast { border-radius: 12px; }
+.project-dialog { background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg); }
+.project-dialog::backdrop { background: rgb(8 16 34 / 36%); }
+.project-dialog :is(button,input,select):focus-visible, .permission-card button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.browser-pane button[aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); }
+.usage-strip, .permission-countdown { font-variant-numeric: tabular-nums; }
+.usage-strip { font-size: var(--fs-xs); }
+.no-session-empty {
+  background: radial-gradient(ellipse at 50% 36%, var(--accent-soft), transparent 62%);
+}
+.welcome-hero .stream-empty-logo {
+  padding: 12px; border-radius: 24px; background: var(--bg-elevated);
+  box-shadow: 0 0 0 1px var(--accent-border), 0 12px 36px var(--accent-soft);
+}
+.welcome-hero .stream-empty-logo svg { inline-size: 48px; block-size: 48px; }
+.welcome-hero .welcome-title { font-weight: 650; letter-spacing: -.025em; text-wrap: balance; }
+.welcome-setup:not([hidden]) {
+  background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 18px;
+  box-shadow: 0 8px 28px rgb(10 25 60 / 7%);
+}
+.title-bar .session-tab.active { color: var(--accent); box-shadow: inset 0 -2px var(--accent), 0 1px 4px rgb(0 0 0 / 6%); }
+.title-bar .session-tab:not(.active):hover, .rail-tool-menu button:hover { background: var(--accent-soft); color: var(--accent); }
+.rail-tool-menu button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+.welcome-setup .config-input:user-invalid { border-color: var(--red); }
+.title-bar button:focus-visible, .welcome-content button:focus-visible, .rail-tool-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+@media (max-height: 620px) {
+  .no-session-empty .welcome-content { gap: 12px; }
+  .welcome-hero .stream-empty-logo { display: none; }
+  .welcome-hero .welcome-title { font-size: 20px; }
+  .welcome-setup:not([hidden]) { padding: 14px; gap: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .title-bar .session-tab, .welcome-content button, .app .sidebar { transition: none; }
+}
+#no-session-cta:hover { background: var(--accent-hover); box-shadow: 0 5px 16px var(--accent-border); }
+#no-session-cta:active { box-shadow: inset 0 2px 5px rgb(0 0 0 / 18%); }
+#no-session-cta { background: var(--accent); color: var(--bg); border-radius: 12px; padding-inline: 24px; font-weight: 600; }

@@ -1,0 +1,95 @@
+// Run with electron tests/atlas-render.cjs after build. No user profile or provider required.
+const {app,BrowserWindow}=require('electron');
+const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict');
+const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'alpha-atlas-'));
+process.env.HOME=process.env.AGENT_SH_HOME=home;
+app.setPath('userData',home);
+for(const key of Object.keys(process.env)) if (/API_KEY|AUTH_TOKEN|ACCESS_TOKEN|ASHUB_TOKEN/.test(key)) delete process.env[key];
+app.on('window-all-closed',()=>{});
+if(process.env.ATLAS_PREVIEW) fs.mkdirSync(process.env.ATLAS_PREVIEW,{recursive:true});
+app.whenReady().then(async()=>{
+  const {startHub}=await import('../dist/hub.js');
+  const hub=startHub({host:'127.0.0.1',port:0,webRoot:path.resolve(__dirname,'../web')});
+  if(!hub.server.listening) await require('node:events').once(hub.server,'listening');
+  const win=new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false}});
+  const wc=win.webContents, run=s=>wc.executeJavaScript(s);
+  const errors=[];
+  wc.on('console-message',d=>{if(d.level==='error')errors.push(d.message.slice(0,120))});
+  try {
+    await win.loadURL(`http://127.0.0.1:${hub.server.address().port}`);
+    await run('document.fonts.ready.then(()=>true)');
+    await new Promise(r=>setTimeout(r,700));
+    for(const [theme,w,h] of [['light',1280,800],['dark',960,660],['light',680,510]]){
+      win.setContentSize(w,h);
+      await run(`document.documentElement.dataset.theme='${theme}'`);
+      await new Promise(r=>setTimeout(r,350));
+      const info=await run(`({width:innerWidth,overflow:document.documentElement.scrollWidth-innerWidth,css:[...document.styleSheets].filter(s=>s.href?.includes('/atlas')&&s.cssRules.length).length, welcome:document.querySelector('.welcome-title').innerText})`);
+      console.log(info);
+      if(w<=700) assert.equal(await run(`document.querySelector('.app').classList.contains('sidebar-collapsed')`),true);
+      assert.equal(await run(`document.querySelector('.welcome-save').getBoundingClientRect().bottom <= innerHeight`),true);
+      if(process.env.ATLAS_PREVIEW) fs.writeFileSync(path.join(process.env.ATLAS_PREVIEW,`atlas-${w}.png`),(await wc.capturePage()).resize({width:Math.min(w,900)}).toPNG());
+      assert.equal(info.css,3); assert.equal(info.overflow,0); assert.ok(info.welcome);
+    }
+    win.setContentSize(1100,760);
+    await run(`document.querySelector('#config-toggle').click()`);
+    await new Promise(r=>setTimeout(r,450));
+    assert.ok(await run(`document.querySelector('#config-overlay').getBoundingClientRect().width>0`));
+    await run(`document.querySelector('#config-close').click()`);
+    const disclosure=await run(`(async()=>{
+      const activity=await import('/js/stream/activity.js');
+      const target=document.createElement('div'), node=document.createElement('div'), session={};
+      target.className='live-wrap'; document.body.append(target);
+      node.className='thinking-block collapsed'; node.textContent='检查排版';
+      activity.resetActivity(session);
+      const box=activity.prepareActivityNode(session,node,target); target.append(box);
+      const head=box.querySelector('.execution-activity-head');
+      const states=[head.getAttribute('aria-expanded')];
+      for(let i=0;i<2;i++){head.click();states.push(head.getAttribute('aria-expanded'));}
+      activity.disposeActivity(session); target.remove();return states;
+    })()`);
+    assert.deepEqual(disclosure,['false','true','false']);
+    // Populate the actual sidebar shell with isolated Chinese sample rows.
+    win.setContentSize(1100,760);
+    await new Promise(r=>setTimeout(r,350));
+    await run(`(()=>{
+      const q=s=>document.querySelector(s);
+      q('#ordinary-label').textContent='会话'; q('.projects-head > span').textContent='项目';
+      q('#ordinary-count').textContent='1';
+      const entries=q('.conversation-entries');
+      if(entries){entries.hidden=false; entries.innerHTML='<div class="conversation-entry"><button class="conversation-entry-open">✧　个人助手</button><button>⋯</button></div>'}
+      q('#sessions').hidden=false;
+      q('#sessions').innerHTML='<li class="session-group-head">今天<span class="bucket-count">1</span></li><li><a><span class="session-title">A Simple Greeting</span><span class="session-meta"><span class="session-cwd">alpha</span><span class="session-time">46m</span></span></a></li>';
+      const chat=(name,state='')=>'<div class="project-chat-row"><a href="#" class="project-chat '+state+'"><span class="project-chat-dot"></span><span class="project-chat-name">'+name+'</span></a><button class="project-more">⋯</button></div>';
+      q('#projects').innerHTML='<div class="project-group"><div class="project-heading"><button class="project-toggle" aria-expanded="true"><span class="project-caret">⌄</span><span class="project-name">alpha 项目维护</span><span class="project-count">3</span></button><button class="project-more">⋯</button></div><div class="project-details"><div class="project-directory">alpha · main</div>'+chat('调度对话','current')+'<button class="project-other-toggle"><span class="project-other-head"><span class="project-other-label">其他对话</span><span class="project-other-count">2</span></span></button>'+chat('消息与输入体验')+chat('工作台导航设计')+'</div></div>';
+    })()`);
+    for(const theme of ['light','dark']) {
+      await run(`document.documentElement.dataset.theme='${theme}'`);
+      await new Promise(r=>setTimeout(r,250));
+      const metrics=await run(`['#ordinary-label','.projects-head > span','#sessions .session-title','.project-chat-name'].map(s=>{const e=document.querySelector(s), c=getComputedStyle(e);const r=document.createRange();r.selectNodeContents(e);return [c.fontSize,c.fontWeight,Math.round(r.getBoundingClientRect().left)]})`);
+      const shadows=await run(`(()=>{const link=document.querySelector('#sessions li > a'),row=link.parentElement;row.classList.add('current');const values=[row,link,document.querySelector('.project-chat.current')].map(el=>getComputedStyle(el).boxShadow);row.classList.remove('current');return values;})()`);
+      assert.deepEqual(shadows,['none','none','none']);
+      console.log(theme,metrics);
+      assert.deepEqual(metrics[0],metrics[1]); assert.equal(metrics[2][0],metrics[3][0]); assert.ok(Math.abs(metrics[2][2]-metrics[3][2])<=1);
+      if(process.env.ATLAS_PREVIEW) fs.writeFileSync(path.join(process.env.ATLAS_PREVIEW,`sidebar-${theme}.png`),(await wc.capturePage({x:0,y:0,width:260,height:530})).resize({width:325}).toPNG());
+    }
+    // Exercise typography without touching real conversations or calling a model.
+    await run(`document.body.innerHTML = '<div style="display:flex;height:100vh;background:var(--bg)"><div class="sidebar" style="position:static;width:250px;flex:none"><ul class="session-list"></ul></div><div class="live-wrap" style="min-width:0;padding:24px;flex:1"><article class="agent-reply"><h1>项目进度与交付</h1><p>本周整理了 alpha 的 UI 细节，重点检查 <code>session-title</code> 与时间排版。</p><h2>验收结果</h2><ul><li>中英文混排，标点与数字 1280px</li><li>检查长标题和时间戳</li></ul><blockquote>所有内容均为测试样例。</blockquote><table><thead><tr><th>检查项</th><th>尺寸</th></tr></thead><tbody><tr><td>主窗口</td><td>1280</td></tr><tr><td>窄窗口</td><td>680</td></tr></tbody></table><pre><code>const theme = "atlas";</code></pre></article></div></div>';
+      document.querySelector('.session-list').innerHTML=['工作台设计与验收','分析长标题下的 Markdown 表格和代码换行情况','API 接口文档'].map((t,i)=>'<li class="'+(i?'':'current')+'"><a href="#"><span class="session-title">'+t+'</span><span class="session-meta"><span class="session-cwd">~/Desktop/alpha</span><span class="session-time">10:2'+i+'</span></span></a></li>').join(''); true`);
+    for (const [width, theme] of [[960,'dark'],[760,'light']]) {
+      win.setContentSize(width,600);
+      await run(`document.documentElement.dataset.theme='${theme}'`);
+      await new Promise(r=>setTimeout(r,200));
+      if(process.env.ATLAS_PREVIEW) fs.writeFileSync(path.join(process.env.ATLAS_PREVIEW,`type-${theme}.png`),(await wc.capturePage()).toPNG());
+      const checks=await run(`(()=>{const el=s=>document.querySelector(s), css=s=>getComputedStyle(el(s));return {
+        clipped:el('li:nth-child(2) .session-title').scrollWidth>el('li:nth-child(2) .session-title').clientWidth,
+        time:el('.session-time').getBoundingClientRect().right<=el('.sidebar').getBoundingClientRect().right,
+        hierarchy:parseFloat(css('h1').fontSize)>parseFloat(css('h2').fontSize),
+        row:css('td').verticalAlign==='top', code:css('pre code').fontVariantLigatures==='none',
+        overflow:el('article').scrollWidth<=el('article').clientWidth};})()`);
+      console.log(theme,checks); assert.ok(Object.values(checks).every(Boolean));
+    }
+    assert.deepEqual(errors,[]);
+  } catch (error) { console.error(error); process.exitCode=1; throw error; }
+  finally { win.destroy(); await hub.shutdown(); }
+}).then(()=>app.exit(0),e=>{console.error(e);app.exit(1)});
+app.on('quit',()=>fs.rmSync(home,{recursive:true,force:true}));
