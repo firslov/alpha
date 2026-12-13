@@ -63,7 +63,7 @@ app.whenReady().then(async () => {
   write('electron/trayTemplate@2x.png', await render('electron/tray.svg', 36));
   if (fs.existsSync(path.join(root, 'remote/public/icon.svg'))) {
     for (const size of [192, 512]) write(`remote/public/icon-${size}.png`, await render('remote/public/icon.svg', size));
-    write('remote/public/apple-touch-icon.png', await render('remote/public/icon.svg', 180, '#272824'));
+    write('remote/public/apple-touch-icon.png', await render('remote/public/icon.svg', 180, '#152457'));
   }
   console.log('Generated application, tray and available PWA icons from SVG masters');
 }).then(() => finish(0), error => { console.error(error); finish(1); });
