@@ -1,0 +1,499 @@
+@font-face {
+  font-family: 'Symbols Nerd Font Mono';
+  src: url('/vendor/fonts/SymbolsNerdFontMono-Regular.ttf') format('truetype');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --ui-chrome-height: var(--ui-title-bar-height, 52px);
+  /* Ivory — warm stone, ink and patinated gold.
+     Gold is structural emphasis; semantic colors remain distinct. */
+  color-scheme: light;
+  --bg: #f4f2ec;
+  --bg2: #e9e6df;
+  --bg3: #e1ddd3;
+  --bg4: #d2cdc1;
+  --bg-elevated: #faf9f5;
+  --accent: #755c37;
+  --accent-rgb: 117, 92, 55;
+  --accent-dim: #6e5632;
+  --accent-light: #866c43;
+  --accent-hover: #6e5632;
+  --accent-glow: rgba(var(--accent-rgb), 0.065);
+  --accent-soft: rgba(var(--accent-rgb), 0.085);
+  --accent-border: rgba(var(--accent-rgb), 0.30);
+  --cyan: #466369;
+  --cyan-rgb: 70, 99, 105;
+  --cyan-dim: #415d63;
+  --cyan-light: #526f75;
+  --cyan-glow: rgba(var(--cyan-rgb), 0.08);
+  --cyan-soft: rgba(var(--cyan-rgb), 0.14);
+  --green: #526447;
+  --green-rgb: 82, 100, 71;
+  --green-dim: #495b3e;
+  --green-light: #5b6c50;
+  --red: #8e4e46;
+  --red-rgb: 142, 78, 70;
+  --red-dim: #884a43;
+  --red-light: #9c574e;
+  --purple: #705a72;
+  --purple-rgb: 112, 90, 114;
+  --amber: #775c2d;
+  --aqua: #456755;
+
+  /* Semantic status tokens — single source for success/warning/error/info.
+     Base tokens alias the per-theme palette, so theme overrides apply. */
+  --success:        var(--green);
+  --warning: #775c2d;
+  --warning-rgb: 119, 92, 45;
+  --error:          var(--red);
+  --info:           var(--cyan);
+  --on-accent: #faf8f2;
+  --on-error: #faf8f2;
+
+  --success-bg:     color-mix(in srgb, var(--success) 8%, transparent);
+  --success-border: color-mix(in srgb, var(--success) 30%, transparent);
+  --warning-bg:     color-mix(in srgb, var(--warning) 10%, transparent);
+  --warning-border: color-mix(in srgb, var(--warning) 32%, transparent);
+  --error-bg:       color-mix(in srgb, var(--error) 8%, transparent);
+  --error-border:   color-mix(in srgb, var(--error) 30%, transparent);
+  --info-bg:        color-mix(in srgb, var(--info) 6%, transparent);
+  --info-border:    color-mix(in srgb, var(--info) 40%, transparent);
+
+  /* Tool kind → color mapping (shared by icon, name and left border) */
+  --tool-read:      var(--cyan);
+  --tool-search:    var(--purple);
+  --tool-write:     var(--amber);
+  --tool-execute:   var(--text-mid);
+
+  /* Shadow system — layered for depth */
+  --shadow-panel-sm:  0 2px 8px rgba(0, 0, 0, 0.06);
+  --shadow-panel-md:  0 4px 18px rgba(0, 0, 0, 0.08);
+  --shadow-panel-lg:  0 2px 6px rgba(40, 37, 30, 0.04), 0 16px 48px rgba(40, 37, 30, 0.10);
+  --shadow-elevated:  0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 8px rgba(0, 0, 0, 0.06);
+
+  /* Text hierarchy, from primary content to quiet metadata. */
+  --text: #343630;
+  --text-dim: #52564d;
+  --text-mid: #5d6257;
+  --text-faint: #5f6358;
+  --text-muted: #5f6358;
+  --fg: #343630;
+
+  /* Borders and surfaces */
+  --border: rgba(52, 54, 48, 0.12);
+  --border-light: rgba(52, 54, 48, 0.075);
+  --border-mid: rgba(52, 54, 48, 0.18);
+  --border-accent: rgba(var(--accent-rgb), 0.25);
+  /* Raised-edge highlight — a subtle "lit" line on the leading edge of an
+     elevated surface.  Combined with the drop shadow it gives panels a
+     machined/raised read instead of a flat 1px border. */
+  --edge-highlight: rgba(255, 255, 255, 0.70);
+
+  /* Sophisticated shadows */
+  --shadow-sm:   0 1px 2px rgba(40, 37, 30, 0.035);
+  --shadow-md:   0 4px 14px rgba(0, 0, 0, 0.06);
+  --shadow-lg:   0 2px 8px rgba(40, 37, 30, 0.035), 0 12px 36px rgba(40, 37, 30, 0.07);
+  --shadow-glow: none;
+  /* Small controls meet the surface; the composer sits one level above it. */
+  --shadow-control: 0 1px 2px rgba(40, 37, 30, 0.05), 0 2px 5px rgba(40, 37, 30, 0.035);
+  --shadow-composer: 0 2px 4px rgba(40, 37, 30, 0.035), 0 10px 30px rgba(40, 37, 30, 0.065);
+
+  /* Radius system */
+  --radius-xs:  4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --radius-pill: 999px;
+
+  /* Layout geometry — single source of truth for the app shell.
+     Keeps the right-side toolbar and every side panel/overlay on one
+     shared grid so all windows stay visually consistent.
+     (--sidebar-w is dynamic, managed by prefs.js on .app.) */
+  --toolbar-w: 52px;
+  --panel-w:   380px;
+  /* Effective drawer width — shrinks on narrow windows so the shifted
+     conversation column always keeps a usable minimum (~380px accounts
+     for the collapsed-min sidebar + readable content). The conversation
+     shift (live.css) reads this same variable, so shift and drawer
+     can never drift apart. */
+  --drawer-w:  clamp(240px, calc(100vw - var(--toolbar-w) - 380px), var(--panel-w));
+
+  /* Unified shell material — one surface for the sidebar, side panels,
+     overlays and toolbar so the whole app reads as a single consistent
+     surface.  Distinguished from the content by color contrast (no hard
+     border), with the drop shadow + edge highlight carrying the depth. */
+  --surface-panel: var(--bg2);
+  --surface-head:  var(--bg3);
+  --surface-message: color-mix(in srgb, var(--bg2) 62%, var(--bg));
+  --surface-code: color-mix(in srgb, var(--bg2) 55%, var(--bg));
+  --surface-selected: color-mix(in srgb, var(--bg-elevated) 94%, var(--accent) 6%);
+  --surface-field: color-mix(in srgb, var(--bg2) 40%, var(--bg));
+  --icon-btn-size: 2rem;
+
+  /* Scrollbar — thumb at 1.6:1 vs bg2: visible at a glance without
+     reading as a border. */
+  --scrollbar-thumb: #aaa99d;
+  --scrollbar-track: transparent;
+
+  /* Logo / brand */
+  --brand-inlay: #c1a574;
+  --logo-bg: var(--bg-elevated);
+  --logo-border:  rgba(var(--accent-rgb), 0.14);
+
+  /* Transitions */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-back: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-panel: cubic-bezier(0.22, 0.61, 0.36, 1);
+
+  /* Duration tokens — single source of truth for all transitions */
+  --dur-fast:   0.15s;
+  --dur-quick:  0.2s;
+  --dur-normal: 0.25s;
+  --dur-medium: 0.3s;
+  --dur-layout: 0.35s;
+  --dur-slow:   0.4s;
+  --dur-panel:  0.45s;
+
+  /* Font-size scale — shared type ramp for component styles (live.css).
+     Map hardcoded font-sizes to these instead of adding new literals. */
+  --fs-xs: 0.72rem;  /* badges, timestamps, micro labels */
+  --fs-sm: 0.8rem;  /* secondary/meta text, sidebar items */
+  --fs-md: 0.875rem;  /* default UI body text */
+  --fs-lg: 0.9375rem;   /* emphasized UI text, panel titles */
+  --fs-xl: 1rem;     /* section headings, primary reading size */
+  --fs-2xl: 1.25rem; /* page-level headings, empty-state titles */
+  --fs-3xl: 2rem;    /* hero/display text */
+
+  /* Letter-spacing scale — one tracking system for the whole UI.
+     Mono uppercase labels track wide; badges track medium; buttons and
+     field labels track tight.  Don't add new literals. */
+  --tracking-label:    0.08em;  /* uppercase mono section/panel titles */
+  --tracking-label-sm: 0.05em;  /* small uppercase badges, micro labels */
+  --tracking-btn:      0.02em;  /* uppercase button & field-label text */
+
+  /* Canonical font stacks — use these vars instead of repeating literals.
+     Sans: UI text; Mono: code and technical metadata. */
+  --font-sans: 'Geist', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Geist Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', monospace;
+  --font-serif: 'Source Serif 4', 'Noto Serif SC', Georgia, serif;
+
+  /* Spacing scale — shared rhythm for padding/margin/gap in component
+     styles (live.css). Prefer these over ad-hoc rem literals. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+
+  /* Brand gradients — single accent hue only */
+  --accent-gradient: linear-gradient(135deg, var(--accent), var(--accent-dim));
+  --brand-gradient:  linear-gradient(135deg, var(--accent) 0%, var(--accent-dim) 100%);
+}
+
+/* Graphite — charcoal and ivory, with the same restrained gold inlay. */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #272824;
+  --bg2: #21221f;
+  --bg3: #343630;
+  --bg4: #44473e;
+  --bg-elevated: #30322d;
+  --surface-message: color-mix(in srgb, var(--bg-elevated) 78%, var(--bg));
+  --surface-code: var(--bg2);
+  --accent: #c1a574;
+  --accent-rgb: 193, 165, 116;
+  --accent-dim: #c1a574;
+  --accent-light: #d1b889;
+  --accent-hover: #d1b889;
+  --accent-glow: rgba(var(--accent-rgb), 0.07);
+  --accent-soft: rgba(var(--accent-rgb), 0.10);
+  --accent-border: rgba(var(--accent-rgb), 0.32);
+  --cyan: #94b0b2;
+  --cyan-rgb: 148, 176, 178;
+  --cyan-dim: #94b0b2;
+  --cyan-light: #a1babe;
+  --green: #a6b593;
+  --green-rgb: 166, 181, 147;
+  --green-dim: #a6b593;
+  --green-light: #b6c5a3;
+  --red: #d99f95;
+  --red-rgb: 217, 159, 149;
+  --red-dim: #d99f95;
+  --red-light: #e2afa6;
+  --purple: #bcaac5;
+  --purple-rgb: 188, 170, 197;
+  --amber: #c7b585;
+  --aqua: #91ae97;
+  --warning: #c7b585;
+  --warning-rgb: 199, 181, 133;
+  --on-accent: #272824;
+  --on-error: #272824;
+  --text: #ebe7dc;
+  --text-dim: #cfcec2;
+  --text-mid: #b3b5a8;
+  --text-faint: #a2a598;
+  --text-muted: #a2a598;
+  --fg: #ebe7dc;
+  --border: rgba(235, 231, 220, 0.12);
+  --border-light: rgba(235, 231, 220, 0.075);
+  --border-mid: rgba(235, 231, 220, 0.18);
+  --edge-highlight: rgba(255, 255, 255, 0.065);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.22);
+  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.30);
+  --shadow-panel-sm: var(--shadow-sm);
+  --shadow-panel-md: var(--shadow-md);
+  --shadow-panel-lg: var(--shadow-lg);
+  --shadow-elevated: 0 1px 0 var(--edge-highlight), var(--shadow-md);
+  --shadow-glow: none;
+  --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22), 0 3px 8px rgba(0, 0, 0, 0.12);
+  --shadow-composer: 0 2px 4px rgba(0, 0, 0, 0.16), 0 12px 32px rgba(0, 0, 0, 0.22);
+  --scrollbar-thumb: #686d5f;
+  --logo-bg: var(--bg-elevated);
+}
+
+/* ── Custom scrollbar ────────────────────────────────────────────── */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+  transition: background var(--dur-normal) var(--ease-out-expo);
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
+*::-webkit-scrollbar-corner { background: transparent; }
+
+html { scroll-behavior: smooth; }
+
+/* ── Selection ───────────────────────────────────────────────────── */
+::selection {
+  background: rgba(var(--accent-rgb), 0.2);
+  color: var(--text);
+}
+::-moz-selection {
+  background: rgba(var(--accent-rgb), 0.2);
+  color: var(--text);
+}
+
+/* ── Base styles ─────────────────────────────────────────────────── */
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-weight: 400;
+  font-size: 16px;
+  line-height: 1.6;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-kerning: normal;
+  font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+}
+
+/* ── Navigation (app toolbar) ────────────────────────────────────── */
+/* The toolbar is a <nav class="toolbar">; .toolbar in live.css overrides
+   all layout properties (class beats element). Only these two declarations
+   actually take effect — kept so the toolbar keeps its theme-switch
+   transition. */
+nav {
+  border-bottom: 1px solid transparent;
+  transition: all 0.4s var(--ease-in-out);
+}
+
+/* ── Session view container ──────────────────────────────────────── */
+/* The session view structure:
+   .chat-wrap > .chat-surface > .chat-body (see index.html). */
+.chat-wrap {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0 3rem 3rem;
+  opacity: 0;
+  animation: fadeUp 1s var(--ease-out-expo) 1s forwards;
+}
+
+.chat-surface {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  line-height: 1.55;
+  overflow: hidden;
+  color: var(--text);
+  box-shadow: var(--shadow-lg), var(--shadow-glow);
+  position: relative;
+}
+
+.chat-surface::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, var(--accent-border) 50%, transparent 100%);
+  opacity: 0.5;
+}
+
+.chat-title {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.chat-title[data-ui-model-uppercase="false"] {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.chat-title[data-ui-model-show="false"] {
+  display: none;
+}
+
+.chat-body {
+  padding: 1.25rem 1.5rem;
+}
+
+/* ── Agent message box ───────────────────────────────────────────── */
+.agent-box {
+  margin-top: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0 0.85rem 0.65rem;
+  position: relative;
+  background: rgba(var(--accent-rgb), 0.04);
+  overflow: hidden;
+}
+
+.agent-box::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2px;
+  height: 100%;
+  background: linear-gradient(180deg, var(--accent) 0%, var(--accent-dim) 100%);
+  opacity: 0.6;
+}
+
+.agent-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: -0.5rem;
+  font-size: 0.82rem;
+  line-height: 1;
+}
+.agent-box-head .abh-l {
+  color: var(--accent);
+  padding: 0 0.5rem;
+  background: var(--bg2);
+  font-weight: 500;
+}
+.agent-box-head .abh-r {
+  color: var(--text-dim);
+  padding: 0 0.5rem;
+  background: var(--bg2);
+}
+.agent-box-head .abh-r b {
+  color: var(--text);
+  font-weight: 500;
+}
+.agent-box .q-text {
+  color: var(--text);
+  padding-top: 0.35rem;
+  white-space: pre-wrap;
+}
+
+.agent-reply {
+  border-top: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--border-light);
+  margin-top: 0.85rem;
+  padding: 0.85rem 0 0.85rem 2ch;
+  color: var(--text);
+  position: relative;
+}
+
+.agent-reply code {
+  color: var(--accent);
+  font-family: inherit;
+  background: var(--bg3);
+  padding: 0.05rem 0.4rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  font-size: 0.92em;
+}
+
+.agent-reply hr {
+  margin: 0.9rem 0;
+}
+
+.math-tex .katex-display {
+  margin: 0.6em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.2em 0;
+}
+.math-tex .katex { font-size: 1.15em; }
+.math-error {
+  color: var(--error, #d04a4a);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+/* ── Keyframes ───────────────────────────────────────────────────── */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(24px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Reduced motion ────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ── Responsive ──────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+  .chat-wrap {
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+}
+
+/* ── Windows frameless: reserve space for window controls ─────── */
+
+[data-platform="win32"] nav {
+  -webkit-app-region: drag;
+}
+/* Sidebar is positioned below the title bar by CSS grid (grid-row: 2);
+   no extra padding-top needed — it creates a visible gap on Windows. */
+[data-platform="win32"] #session-tabs {
+  top: 0.5rem;
+}
+[data-platform="win32"] nav button,
+[data-platform="win32"] nav a,
+[data-platform="win32"] #session-tabs button {
+  -webkit-app-region: no-drag;
+}
+
+[data-platform="win32"] { --ui-chrome-height: calc(var(--ui-title-bar-height, 52px) + 32px); }

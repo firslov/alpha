@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "traces": [
+    {"id": "small", "calls": []},
+    {"id": "stop", "calls": [{"name": "workflow_debug", "result": "ok"}]},
+    {"id": "once", "calls": [{"name": "todolist", "update": false, "result": "ok"}]},
+    {"id": "independent", "calls": [{"name": "conversation_send_batch", "result": "ok"}]},
+    {"id": "team-loop", "calls": [
+      {"name": "todolist", "update": true, "result": "ok"},
+      {"name": "project_work_plan", "iteration": true, "result": "ok"},
+      {"name": "project_work_dispatch", "result": "ok"},
+      {"name": "project_work_review", "result": "ok"}
+    ]},
+    {"id": "local-debug", "calls": [
+      {"name": "todolist", "update": true, "result": "ok"},
+      {"name": "workflow_debug", "result": "error"}
+    ]},
+    {"id": "calculation", "calls": [
+      {"name": "todolist", "update": true, "result": "ok"},
+      {"name": "workflow_python", "result": "denied"}
+    ]},
+    {"id": "single", "calls": []}
+  ]
+}

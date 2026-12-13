@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="slate" x2=".7" y2="1"><stop stop-color="#41433e"/><stop offset="1" stop-color="#181a19"/></linearGradient>
+    <linearGradient id="silk" x2=".35" y2="1"><stop stop-color="#fff9eb"/><stop offset="1" stop-color="#e7dabe"/></linearGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="29" fill="url(#slate)" stroke="#55564e" stroke-width=".6"/>
+  <g transform="translate(19.2 21) scale(.7)">
+    <path fill="url(#silk)" d="M12 108 55 18Q58 12 64 12T73 18L116 108H94L64 42 34 108Z"/>
+    <path fill="#d9ab65" d="M43 108 64 63 73 83 61 108Z"/>
+  </g>
+</svg>

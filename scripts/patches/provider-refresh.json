@@ -1,0 +1,49 @@
+{
+  "files": [
+    {
+      "path": "src/agent/index.ts",
+      "hunks": [
+        {
+          "before": "if (!p?.apiKey) return undefined;",
+          "after": "if (!p?.apiKey || !usableProvider(p)) return undefined;"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/index.js",
+      "hunks": [
+        {
+          "before": "if (!p?.apiKey)\n            return undefined;",
+          "after": "if (!p?.apiKey || !usableProvider(p)) return undefined;"
+        }
+      ]
+    },
+    {
+      "path": "src/cli/auth/keys.ts",
+      "hunks": [
+        {
+          "before": "export function reloadKeysFile(): void {\n  cached = null;",
+          "after": "export function reloadKeysFile(snapshot?: KeysFile): void {\n  cached = snapshot ?? null;"
+        }
+      ]
+    },
+    {
+      "path": "dist/cli/auth/keys.js",
+      "hunks": [
+        {
+          "before": "export function reloadKeysFile() {\n    cached = null;",
+          "after": "export function reloadKeysFile(snapshot) {\n    cached = snapshot ?? null;"
+        }
+      ]
+    },
+    {
+      "path": "dist/cli/auth/keys.d.ts",
+      "hunks": [
+        {
+          "before": "export declare function reloadKeysFile(): void;",
+          "after": "export declare function reloadKeysFile(snapshot?: KeysFile): void;"
+        }
+      ]
+    }
+  ]
+}

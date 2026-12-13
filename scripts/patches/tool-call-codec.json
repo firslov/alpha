@@ -1,0 +1,197 @@
+{
+  "files": [
+    {
+      "path": "src/agent/llm-client.ts",
+      "hunks": [
+        {
+          "before": "export interface LlmClientConfig {",
+          "previous": "export interface ToolCallCodec {\n  decode(chunk: unknown, pending: ReadonlyArray<{ id: string }>, baseURL?: string): { index: number; metadata?: unknown } | undefined;\n  encode(call: unknown, baseURL?: string): Record<string, unknown> | undefined;\n}\n\nexport interface LlmClientConfig {\n  provider?: string;",
+          "after": "export interface ToolCallCodec {\n  /** Undefined uses the default decoder; null skips an unassignable fragment. */\n  decode(chunk: unknown, pending: ReadonlyArray<{ id: string }>, baseURL?: string): { index: number; metadata?: unknown } | null | undefined;\n  encode(call: unknown, baseURL?: string): Record<string, unknown> | undefined;\n}\n\nexport interface LlmClientConfig {\n  provider?: string;"
+        },
+        {
+          "before": "  private client?: OpenAI;",
+          "after": "  private client?: OpenAI;\n  toolCallCodecs = new Map<string, ToolCallCodec>();"
+        },
+        {
+          "before": "    return new LlmClient({ ...this.config, model: this.model, ...overrides });",
+          "after": "    const child = new LlmClient({ ...this.config, model: this.model, ...overrides });\n    child.toolCallCodecs = new Map(this.toolCallCodecs);\n    return child;"
+        },
+        {
+          "before": "  stream(opts: StreamOpts) {",
+          "after": "  toolCallDecoder() {\n    const codec = this.toolCallCodecs.get(this.config.provider ?? \"\"), baseURL = this.config.baseURL;\n    return codec ? (call: unknown, pending: ReadonlyArray<{ id: string }>) => codec.decode(call, pending, baseURL) : undefined;\n  }\n\n  requestMessages(messages: ChatCompletionMessageParam[]) {\n    const codec = this.toolCallCodecs.get(this.config.provider ?? \"\"), baseURL = this.config.baseURL;\n    return messages.map(message => {\n      const clean = stripMeta(message);\n      if (clean.role !== \"assistant\" || !clean.tool_calls?.length) return clean;\n      return { ...clean, tool_calls: clean.tool_calls.map(call => {\n        // Persisted extensions never travel by default, including unknown legacy fields.\n        const { id, type } = call;\n        const wire = type === \"function\" ? { id, type, function: call.function } : { id, type, custom: call.custom };\n        return { ...wire, ...codec?.encode(call, baseURL) };\n      }) };\n    });\n  }\n\n  stream(opts: StreamOpts) {"
+        },
+        {
+          "before": "messages: messages.map(stripMeta),\n      tools: tools?.length ? tools : undefined,",
+          "after": "messages: this.requestMessages(messages),\n      tools: tools?.length ? tools : undefined,"
+        },
+        {
+          "before": "messages: messages.map(stripMeta),\n      max_tokens: max_tokens ?? 1024,",
+          "after": "messages: this.requestMessages(messages),\n      max_tokens: max_tokens ?? 1024,"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/index.ts",
+      "hunks": [
+        {
+          "before": "llmClient.reconfigure({ apiKey: effectiveApiKey, baseURL: effectiveBaseURL, model: effectiveModel,",
+          "after": "llmClient.reconfigure({ apiKey: effectiveApiKey, baseURL: effectiveBaseURL, model: effectiveModel, provider: initialModel.provider,"
+        },
+        {
+          "before": "llmClient.reconfigure({ apiKey: p.apiKey, baseURL: p.baseURL, model: switchModel,",
+          "after": "llmClient.reconfigure({ apiKey: p.apiKey, baseURL: p.baseURL, model: switchModel, provider: p.id,"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/agent-loop.ts",
+      "hunks": [
+        {
+          "before": "this.llmClient.reconfigure({ apiKey: this.activeEndpoint.apiKey, baseURL: this.activeEndpoint.baseURL, model: found.id,",
+          "after": "this.llmClient.reconfigure({ apiKey: this.activeEndpoint.apiKey, baseURL: this.activeEndpoint.baseURL, model: found.id, provider: found.provider,"
+        },
+        {
+          "before": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id,",
+          "after": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id, provider: prev.provider,"
+        },
+        {
+          "before": "const stream = await raceAbort(() => this.llmClient.stream({",
+          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n    const stream = await raceAbort(() => this.llmClient.stream({"
+        },
+        {
+          "before": "const idx = tc.index;",
+          "previous": "const decoded = decodeToolCall?.(tc, pendingToolCalls);\n          const idx = decoded?.index ?? tc.index;\n          if (!Number.isSafeInteger(idx) || idx < 0) continue;",
+          "after": "const decoded = decodeToolCall?.(tc, pendingToolCalls);\n          if (decoded === null) continue;\n          const idx = decoded?.index ?? tc.index;\n          if (!Number.isSafeInteger(idx) || idx < 0) continue;"
+        },
+        {
+          "before": "if (tc.function?.arguments) {",
+          "after": "if (decoded?.metadata !== undefined) pendingToolCalls[idx].providerMetadata = decoded.metadata;\n          if (tc.function?.arguments) {"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/tool-protocol.ts",
+      "hunks": [
+        {
+          "before": "  argumentsJson: string;",
+          "after": "  argumentsJson: string;\n  providerMetadata?: unknown;"
+        },
+        {
+          "before": "    return tc;\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "    return tc;\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },\n          ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        },
+        {
+          "before": "    }\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "    }\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },\n          ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        },
+        {
+          "before": "    return tc; // no dispatching needed — load_tool is a real registered tool\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "    return tc; // no dispatching needed — load_tool is a real registered tool\n  }\n\n  recordAssistant(\n    conv: LiveView,\n    text: string,\n    toolCalls: PendingToolCall[],\n    extras?: Record<string, unknown>,\n  ): void {\n    const calls = toolCalls.length\n      ? toolCalls.map((tc) => ({\n          id: tc.id,\n          function: { name: tc.name, arguments: tc.argumentsJson },\n          ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/live-view.ts",
+      "hunks": [
+        {
+          "before": "toolCalls?: { id: string; function:",
+          "after": "toolCalls?: { id: string; providerMetadata?: unknown; function:"
+        },
+        {
+          "before": "function: tc.function,",
+          "after": "function: tc.function,\n        ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/llm-client.js",
+      "hunks": [
+        {
+          "before": "    client;",
+          "after": "    client;\n    toolCallCodecs = new Map();"
+        },
+        {
+          "before": "        return new LlmClient({ ...this.config, model: this.model, ...overrides });",
+          "after": "        const child = new LlmClient({ ...this.config, model: this.model, ...overrides });\n        child.toolCallCodecs = new Map(this.toolCallCodecs);\n        return child;"
+        },
+        {
+          "before": "    stream(opts) {",
+          "after": "    toolCallDecoder() {\n        const codec = this.toolCallCodecs.get(this.config.provider ?? \"\"), baseURL = this.config.baseURL;\n        return codec ? (call, pending) => codec.decode(call, pending, baseURL) : undefined;\n    }\n\n    requestMessages(messages) {\n        const codec = this.toolCallCodecs.get(this.config.provider ?? \"\"), baseURL = this.config.baseURL;\n        return messages.map(message => {\n            const clean = stripMeta(message);\n            if (clean.role !== \"assistant\" || !clean.tool_calls?.length) return clean;\n            return { ...clean, tool_calls: clean.tool_calls.map(call => {\n                // Persisted extensions never travel by default, including unknown legacy fields.\n                const { id, type } = call;\n                const wire = type === \"function\" ? { id, type, function: call.function } : { id, type, custom: call.custom };\n                return { ...wire, ...codec?.encode(call, baseURL) };\n            }) };\n        });\n    }\n\n    stream(opts) {"
+        },
+        {
+          "before": "messages: messages.map(stripMeta),\n            tools: tools?.length ? tools : undefined,",
+          "after": "messages: this.requestMessages(messages),\n            tools: tools?.length ? tools : undefined,"
+        },
+        {
+          "before": "messages: messages.map(stripMeta),\n            max_tokens: max_tokens ?? 1024,",
+          "after": "messages: this.requestMessages(messages),\n            max_tokens: max_tokens ?? 1024,"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/index.js",
+      "hunks": [
+        {
+          "before": "llmClient.reconfigure({ apiKey: effectiveApiKey, baseURL: effectiveBaseURL, model: effectiveModel,",
+          "after": "llmClient.reconfigure({ apiKey: effectiveApiKey, baseURL: effectiveBaseURL, model: effectiveModel, provider: initialModel.provider,"
+        },
+        {
+          "before": "llmClient.reconfigure({ apiKey: p.apiKey, baseURL: p.baseURL, model: switchModel,",
+          "after": "llmClient.reconfigure({ apiKey: p.apiKey, baseURL: p.baseURL, model: switchModel, provider: p.id,"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/agent-loop.js",
+      "hunks": [
+        {
+          "before": "this.llmClient.reconfigure({ apiKey: this.activeEndpoint.apiKey, baseURL: this.activeEndpoint.baseURL, model: found.id,",
+          "after": "this.llmClient.reconfigure({ apiKey: this.activeEndpoint.apiKey, baseURL: this.activeEndpoint.baseURL, model: found.id, provider: found.provider,"
+        },
+        {
+          "before": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id,",
+          "after": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id, provider: prev.provider,"
+        },
+        {
+          "before": "const stream = await raceAbort(() => this.llmClient.stream({",
+          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n        const stream = await raceAbort(() => this.llmClient.stream({"
+        },
+        {
+          "before": "const idx = tc.index;",
+          "previous": "const decoded = decodeToolCall?.(tc, pendingToolCalls);\n                        const idx = decoded?.index ?? tc.index;\n                        if (!Number.isSafeInteger(idx) || idx < 0) continue;",
+          "after": "const decoded = decodeToolCall?.(tc, pendingToolCalls);\n                        if (decoded === null) continue;\n                        const idx = decoded?.index ?? tc.index;\n                        if (!Number.isSafeInteger(idx) || idx < 0) continue;"
+        },
+        {
+          "before": "if (tc.function?.arguments) {",
+          "after": "if (decoded?.metadata !== undefined) pendingToolCalls[idx].providerMetadata = decoded.metadata;\n                        if (tc.function?.arguments) {"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/tool-protocol.js",
+      "hunks": [
+        {
+          "before": "        return tc;\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "        return tc;\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },\n                ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        },
+        {
+          "before": "        }\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "        }\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },\n                ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        },
+        {
+          "before": "        return tc; // no dispatching needed — load_tool is a real registered tool\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },",
+          "after": "        return tc; // no dispatching needed — load_tool is a real registered tool\n    }\n    recordAssistant(conv, text, toolCalls, extras) {\n        const calls = toolCalls.length\n            ? toolCalls.map((tc) => ({\n                id: tc.id,\n                function: { name: tc.name, arguments: tc.argumentsJson },\n                ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/live-view.js",
+      "hunks": [
+        {
+          "before": "function: tc.function,",
+          "after": "function: tc.function,\n                ...(tc.providerMetadata !== undefined ? { providerMetadata: tc.providerMetadata } : {}),"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,830 @@
+/* ────────────────────────────────────────────────────────────────────
+   chrome.css — application shell & empty-state beautification layer
+
+   Scope: .title-bar (topic / cwd / live status / version / spinner),
+   .toolbar rail (panel + action buttons, separator, active indicator),
+   #session-tabs strip, .page-loader, #no-session-empty + templates,
+   .stream-empty + hint chips, .quick-create-overlay, the onboarding
+   form rendered by js/no-session.js (scoped to #no-session-empty), and
+   the Windows frameless title bar.
+
+   Loaded after live.css — equal-specificity rules here win by order.
+   Tokens only (styles.css); rest state carries depth via borders,
+   shadows appear on hover/active only; single accent; transform/opacity
+   animations with --dur-fast/--dur-quick + --ease-out-expo.
+   ──────────────────────────────────────────────────────────────────── */
+
+/* ══ Title bar — quiet chrome ═══════════════════════════════════════ */
+
+.title-bar {
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  background: var(--surface-panel);
+  border-bottom: 1px solid var(--border-light);
+}
+
+/* Retire the decorative accent edge bar — the hairline border is enough */
+.title-bar::before { display: none; }
+
+.session-topic {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.session-topic:empty::before {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+
+/* cwd pill: meta/data voice — mono, faint, hairline border, no fill */
+.session-cwd-meta {
+  color: var(--text-faint);
+  background: transparent;
+  border: 1px solid var(--border-light);
+  box-shadow: none;
+  padding: 0.18rem 0.55rem;
+  letter-spacing: 0.02em;
+}
+
+.session-cwd-meta:not(:empty)::before { opacity: 0.6; }
+
+/* Model label (#instance): data voice, mono micro label.
+   text-transform / display stay with styles.css so the
+   data-ui-model-uppercase / data-ui-model-show switches keep working. */
+.chat-title {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  letter-spacing: var(--tracking-label-sm);
+}
+
+/* Connection dot: semantic color, glow收敛 to a fine ring */
+.live-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: 0;
+  box-shadow: 0 0 0 1px rgba(var(--green-rgb), 0.30),
+              0 0 0 3px rgba(var(--green-rgb), 0.08);
+}
+
+.live-dot.stale {
+  background: var(--text-faint);
+  box-shadow: none;
+}
+
+/* (Re)connecting: amber with a quiet breathing pulse — the JS hook
+   (.reconnecting toggle) lives in sse.js next to the .stale toggle. */
+.live-dot.reconnecting {
+  background: var(--amber);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--amber) 40%, transparent);
+  animation: chrome-conn-pulse 1.6s var(--ease-in-out) infinite;
+}
+
+/* Failed: warm warning tone with a separate Retry action. */
+.live-dot.failed {
+  background: var(--warning);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warning) 40%, transparent);
+  animation: none;
+}
+
+@keyframes chrome-conn-pulse {
+  0%, 100% { opacity: 0.4; }
+  50%      { opacity: 1; }
+}
+
+/* Keep failures announced without adding a second visible item beside Retry. */
+.live-dot.reconnecting + .live-status { color: var(--amber); }
+.live-dot.failed + .live-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.live-status {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-faint);
+  letter-spacing: 0.04em;
+}
+
+/* Version pill: hairline chip, transparent at rest */
+.version-label {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 0.6rem;
+  background: transparent;
+  border: 1px solid var(--border-light);
+  color: var(--text-faint);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+
+#version-label {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+#version-label[data-ui-version-show="false"],
+#version-label:not(:has(.version-label:not([hidden]))),
+#version-label .version-label[hidden],
+.connection-retry[hidden] { display: none; }
+
+.connection-retry {
+  flex-shrink: 0;
+  padding: 0 0.25rem;
+  min-height: 24px;
+  border: 0;
+  background: transparent;
+  color: var(--warning);
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.connection-retry:focus-visible,
+#version-update:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.version-label.has-update {
+  color: var(--accent-dim);
+  background: var(--accent-glow);
+  border-color: var(--accent-border);
+}
+
+.version-label.has-update:hover {
+  background: var(--accent-soft);
+  color: var(--accent-dim);
+}
+
+.version-label.checking {
+  color: var(--text-faint);
+  background: transparent;
+}
+
+/* Spinner: thinner, calmer, no glow */
+.spinner {
+  width: 0.7rem;
+  height: 0.7rem;
+  margin-left: 0;
+  border-color: var(--border-mid);
+  border-top-color: var(--accent);
+  box-shadow: none;
+  opacity: 1;
+}
+
+/* Sidebar collapse button lives in the title bar — match the quiet
+   icon-button language instead of the legacy accent-glow hover. */
+.title-bar .sidebar-btn:hover {
+  color: var(--text);
+  background: var(--bg3);
+  border-color: transparent;
+}
+
+/* ══ Right toolbar — quiet rail ═════════════════════════════════════ */
+
+.toolbar {
+  gap: 4px;
+  padding: var(--space-2) 0;
+  justify-content: flex-start;
+  border-left: 1px solid var(--border-light);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.toolbar::-webkit-scrollbar { display: none; }
+
+/* Center the group vertically without justify-content, so an overflowing
+   rail stays scrollable from its top edge instead of clipping it. */
+.toolbar > :first-child { margin-top: auto; }
+.toolbar > :last-child { margin-bottom: auto; }
+
+/* Retire the decorative accent gradient edge — the hairline border
+   (matching the drawers' separators) is the whole story. */
+.toolbar::before { display: none; }
+
+.toolbar-btn {
+  color: var(--text-mid);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-expo),
+              transform var(--dur-fast) var(--ease-out-expo);
+}
+
+/* 30px hit area with 16px glyphs — the p-icon-btn density */
+.toolbar-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Hover: neutral bg3 + full text color — no glow, no lift, no shadow */
+.toolbar-btn:hover {
+  color: var(--text);
+  background: var(--bg3);
+  border-color: transparent;
+  transform: none;
+  box-shadow: none;
+}
+
+.toolbar-btn:active {
+  transform: scale(0.97);
+  box-shadow: none;
+}
+
+/* Panel-open state (panel-manager.js toggles .active): a 2px accent tick
+   on the rail's edge + accent-dim glyph — no fill, editor-rail style. */
+.toolbar-btn.active {
+  color: var(--accent-dim);
+  background: transparent;
+  border-color: transparent;
+}
+
+.toolbar-btn.active::before {
+  content: '';
+  position: absolute;
+  left: -6px; /* button is 30px centered in the 42px rail → rail edge */
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.toolbar-btn.active:hover {
+  color: var(--accent);
+  background: var(--accent-glow);
+}
+
+/* Keep the global accent outline, drop the 4px halo on the small buttons */
+.toolbar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+
+/* Separator between the panel group and the action group (export/lang/
+   theme): slimmer, one shade quieter, with real breathing room. */
+.toolbar-sep {
+  width: 14px;
+  background: var(--border);
+  margin: var(--space-2) 0;
+}
+
+/* ══ Session tabs — segmented capsules (p-seg language) ═════════════ */
+
+.title-bar .session-tabs {
+  gap: 2px;
+  padding: 2px;
+  margin: 0 var(--space-2);
+  background: color-mix(in srgb, var(--bg3) 65%, transparent);
+  border-radius: var(--radius-pill);
+}
+
+/* Dark: bg3-over-bg2 lands within ~5% lightness of the active capsule's
+   bg-elevated, so the pill disappears into its slot. Recess the slot
+   toward --bg instead — same segmented-control recipe as .p-seg, just
+   one step deeper so the elevated capsule reads. */
+[data-theme="dark"] .title-bar .session-tabs {
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+
+.session-tab {
+  margin: 0;
+  padding: 0.24rem 0.85rem;
+  min-width: 72px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+
+.session-tab:hover {
+  background: color-mix(in srgb, var(--bg-elevated) 55%, transparent);
+  color: var(--text);
+}
+
+.session-tab.active {
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-color: transparent;
+  box-shadow: var(--shadow-sm);
+}
+
+.session-tab.dragging { opacity: 0.45; }
+
+.session-tab.session-tab-ghost {
+  background: var(--accent-glow);
+  border: 1px dashed var(--accent-border);
+  color: var(--accent-dim);
+  opacity: 1;
+}
+
+.session-tab-close {
+  color: var(--text-mid);
+  font-size: var(--fs-md);
+}
+
+.session-tab:hover .session-tab-close { opacity: 0.55; }
+
+.session-tab-close:hover {
+  opacity: 1 !important; /* live.css sets opacity with !important */
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  color: var(--text);
+}
+
+/* Inline rename (double-click): keep the capsule quiet, accent caret */
+.session-tab-rename { caret-color: var(--accent); }
+
+/* Drop-target indicators: 2px accent tick centered in the 2px inter-tab gap */
+.session-tab.drop-before::after,
+.session-tab.drop-after::after {
+  top: 20%;
+  height: 60%;
+  width: 2px;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+.session-tab.drop-before::after { left: -2px; }
+.session-tab.drop-after::after { right: -2px; }
+
+.tab-drag-preview {
+  background: var(--bg-elevated);
+  border-color: var(--border-mid);
+  box-shadow: var(--shadow-lg);
+}
+
+/* Overflow: contain horizontal scroll so it never bubbles to the page */
+.title-bar .session-tabs {
+  overscroll-behavior-x: contain;
+  scroll-padding-inline: var(--space-2);
+}
+.title-bar .session-tabs.has-overflow {
+  scroll-padding-inline: var(--tab-fade-left) var(--tab-fade-right);
+  mask-image: linear-gradient(to right, transparent, #000 var(--tab-fade-left),
+    #000 calc(100% - var(--tab-fade-right)), transparent);
+}
+
+/* ══ Page loader — minimal, smooth ══════════════════════════════════ */
+
+.page-loader-inner { gap: var(--space-4); }
+
+.page-loader-logo {
+  animation: chrome-loader-pulse 2.4s var(--ease-out-expo) infinite;
+}
+
+@keyframes chrome-loader-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(1); }
+  50%      { opacity: 1;    transform: scale(1.05); }
+}
+
+.page-loader-text {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.page-loader-bar {
+  width: 132px;
+  height: 2px;
+  background: var(--bg3);
+  border-radius: var(--radius-pill);
+}
+
+.page-loader-bar-fill {
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+/* ══ Empty states — the storefront ══════════════════════════════════ */
+
+.no-session-empty {
+  font-family: var(--font-sans);
+  padding: var(--space-5) var(--space-4);
+  background:
+    radial-gradient(ellipse 70% 45% at 50% 16%, var(--accent-glow) 0%, transparent 60%),
+    radial-gradient(ellipse at 50% 100%, var(--bg2) 0%, transparent 55%);
+}
+
+.stream-empty {
+  font-family: var(--font-sans);
+  background:
+    radial-gradient(ellipse 70% 45% at 50% 16%, var(--accent-glow) 0%, transparent 60%),
+    radial-gradient(ellipse at 50% 100%, var(--bg2) 0%, transparent 55%);
+}
+
+.stream-empty-mini .stream-empty-logo { opacity: 0.5; }
+
+/* Primary CTA: hairline pill at rest, lift + accent border on hover */
+.stream-empty-prompt {
+  margin-top: 2rem;
+  padding: 0.6rem 1.5rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-mid);
+  border-radius: var(--radius-pill);
+  color: var(--text-mid);
+  box-shadow: none;
+  transition: transform var(--dur-quick) var(--ease-out-expo),
+              border-color var(--dur-quick) var(--ease-out-expo),
+              background var(--dur-quick) var(--ease-out-expo),
+              color var(--dur-quick) var(--ease-out-expo),
+              box-shadow var(--dur-quick) var(--ease-out-expo);
+}
+
+/* Drop the decorative gradient sweep — single accent, border-led */
+.stream-empty-prompt::before { display: none; }
+
+.stream-empty-prompt:hover {
+  border-color: var(--accent-border);
+  color: var(--text);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.stream-empty-prompt:active {
+  transform: translateY(0);
+  transition-duration: var(--dur-fast);
+}
+
+.stream-empty-prompt .c-arrow { font-size: var(--fs-lg); }
+
+/* Hint chips inside a session's empty stream */
+.stream-empty-hints {
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.hint-label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  letter-spacing: var(--tracking-label-sm);
+  text-transform: uppercase;
+}
+
+.hint-chip {
+  padding: 0.35rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-expo),
+              background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+
+.hint-chip:hover {
+  border-color: var(--accent-border);
+  color: var(--accent-dim);
+  background: var(--accent-glow);
+  transform: translateY(-1px);
+}
+
+.hint-chip:active {
+  transform: translateY(0);
+  transition-duration: var(--dur-fast);
+}
+
+/* First-run setup is a separate card, not part of the welcome headline. */
+#no-session-empty {
+  justify-content: flex-start;
+  padding: clamp(16px, 3.4vh, 36px) 24px;
+}
+#no-session-empty:not([hidden]) + .live-input { display: none; }
+.welcome-content {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  flex: none;
+  inline-size: min(100%, 36rem);
+  /* Center when there is room; leave both ends reachable when it scrolls. */
+  margin-block: auto;
+}
+.welcome-hero { display: grid; justify-items: center; gap: 8px; max-inline-size: 100%; }
+.welcome-hero .stream-empty-logo { opacity: 1; margin-block-end: 4px; }
+.welcome-hero .stream-empty-logo svg { display: block; inline-size: 68px; block-size: 68px; }
+.welcome-hero .welcome-description { margin: 0; }
+.welcome-setup:not([hidden]) {
+  display: grid;
+  gap: 12px;
+  inline-size: min(100%, 24rem);
+  margin-block-start: 6px;
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  text-align: start;
+}
+.welcome-setup-heading h2 { margin: 0 0 4px; color: var(--text); font-size: var(--fs-lg); font-weight: 650; }
+.welcome-setup-heading p { margin: 0; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.45; }
+.welcome-setup-field { display: grid; gap: 5px; min-inline-size: 0; }
+.welcome-setup-field label { color: var(--text-mid); font-size: var(--fs-sm); font-weight: 550; }
+.welcome-select-wrap { position: relative; }
+.welcome-select-wrap svg { position: absolute; inset-inline-end: 12px; top: 50%; transform: translateY(-50%); color: var(--text-dim); pointer-events: none; }
+.welcome-setup :is(.config-select, .config-input) {
+  inline-size: 100%;
+  min-block-size: 38px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: var(--fs-md);
+}
+.welcome-setup :is(.config-select, .config-input):hover { border-color: var(--border-mid); }
+.welcome-setup :is(.config-select, .config-input):focus { border-color: var(--accent-border); box-shadow: 0 0 0 3px var(--accent-glow); }
+.welcome-setup .welcome-save { inline-size: 100%; min-block-size: 40px; margin-block-start: 2px; }
+#no-session-empty #no-session-cta { margin: 0; min-block-size: 36px; }
+#no-session-empty .welcome-content { gap: clamp(18px, 3.5vh, 28px); }
+#no-session-empty .welcome-hero { gap: 10px; text-align: center; }
+#no-session-empty .brand-mark { width: 64px; height: 64px; margin: 0 0 6px; }
+#no-session-empty .welcome-title { margin: 0; font: 600 clamp(23px, 3vw, 30px)/1.35 var(--font-sans); letter-spacing: -.02em; text-wrap: balance; }
+#no-session-empty .welcome-description { margin: 0; font-size: 14px; line-height: 1.65; text-wrap: balance; }
+#no-session-empty #no-session-cta { display: inline-flex; justify-content: center; align-items: center; min-inline-size: 112px; min-block-size: 40px; border-radius: 12px; }
+#no-session-empty #no-session-cta[hidden] { display: none; }
+@media (max-height: 640px) {
+  .welcome-content { gap: 12px; }
+  .welcome-hero { gap: 6px; }
+  .welcome-hero .stream-empty-logo svg { inline-size: 56px; block-size: 56px; }
+  .welcome-setup:not([hidden]) { margin-block-start: 4px; padding: 14px 18px; gap: 10px; }
+}
+
+/* ══ Quick-create overlay ═══════════════════════════════════════════ */
+
+.quick-create-overlay {
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.quick-create-modal {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel-lg);
+  padding: var(--space-5) var(--space-4) var(--space-4);
+  gap: var(--space-3);
+}
+
+.quick-create-close {
+  color: var(--text-faint);
+  border-radius: var(--radius-sm);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+
+.quick-create-close:hover {
+  background: var(--bg3);
+  color: var(--text);
+}
+
+.quick-create-icon {
+  width: 44px;
+  height: 44px;
+  background: var(--accent-glow);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+}
+
+.quick-create-msg {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.quick-create-cwd-row {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  transition: border-color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+
+.quick-create-cwd-row:hover { border-color: var(--border-mid); }
+
+.quick-create-cwd-row:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.quick-create-pick {
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+
+.quick-create-pick:hover {
+  background: var(--bg3);
+  color: var(--accent-dim);
+}
+
+.quick-create-go {
+  border-radius: var(--radius-md);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              transform var(--dur-fast) var(--ease-out-expo);
+}
+
+.quick-create-go:hover { background: var(--accent-hover); }
+
+.quick-create-go:active { transform: scale(0.98); }
+
+/* ══ Windows frameless title bar ════════════════════════════════════ */
+
+.os-win32 .win-title-bar {
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border-light);
+}
+
+
+.win-title-bar-drag {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  letter-spacing: 0.02em;
+}
+
+.win-title-bar-controls button {
+  color: var(--text-dim);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+
+.win-title-bar-controls button:hover {
+  background: var(--bg3);
+  color: var(--text);
+}
+
+.win-title-bar-controls button.close:hover {
+  /* OS semantic: Windows window-close hover is #c42b1c by convention
+     (WinUI/Win32), independent of the theme accent — intentional literal. */
+  background: #c42b1c;
+  color: #fff;
+}
+
+/* Workspace chrome: quiet surfaces, readable navigation, a clear starting point. */
+.app { height: 100dvh; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
+.title-bar { background: var(--bg); }
+/* Editorial wordmark: italic lead-in, architectural serif capitals. */
+.title-brand {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding-right: 0;
+  margin-right: 6px;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 1.125rem;
+  font-weight: 550;
+  line-height: 1;
+  letter-spacing: -0.045em;
+  white-space: nowrap;
+  user-select: none;
+}
+
+
+.main::before { display: none; }
+.title-bar .session-tabs,
+[data-theme="dark"] .title-bar .session-tabs { background: transparent; border-radius: 0; gap: 4px; }
+.session-tab { padding: 0.35rem 0.8rem; min-height: 34px; border-radius: var(--radius-sm); }
+.session-tab.active { background: var(--bg2); border-color: var(--border-light); box-shadow: none; }
+.toolbar { background: var(--bg); gap: 5px; }
+.toolbar-btn { width: 36px; height: 36px; border-radius: var(--radius-md); flex-shrink: 0; }
+.toolbar-btn svg { width: 18px; height: 18px; }
+.toolbar-btn.active { background: var(--accent-glow); color: var(--accent); }
+.toolbar-btn.active::before { left: -8px; }
+.toolbar > :first-child { margin-top: 10px; }
+.toolbar > .toolbar-sep { margin-top: auto; }
+.toolbar > :last-child { margin-bottom: 8px; }
+.sidebar-backdrop { display: none; }
+
+[data-theme] .stream-empty, [data-theme] .no-session-empty {
+  background: transparent;
+  gap: 0;
+  padding: 32px 24px;
+  overflow-y: auto;
+  opacity: 1;
+  animation: none;
+}
+.stream-empty { position: relative; min-height: 100%; }
+.stream-empty-mini { margin: 0 0 22px; gap: 0; }
+.stream-empty-mini .stream-empty-logo { opacity: 1; }
+.stream-empty-mini .stream-empty-logo svg { display: block; width: 88px; height: 88px; }
+.stream-empty-logo, .page-loader-logo { color: var(--text-dim); --brand-metal: var(--brand-inlay); }
+[data-theme="dark"] .stream-empty-logo,
+[data-theme="dark"] .page-loader-logo { --brand-metal: var(--brand-inlay); }
+.stream-empty-line, .stream-empty-logo::before, .stream-empty-logo::after { display: none; }
+.welcome-title {
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: clamp(1.5rem, 2.4vw, 2.25rem);
+  font-weight: 450;
+  letter-spacing: -0.035em;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+.welcome-description { max-width: 30rem; margin-top: 12px; color: var(--text-mid); font-size: var(--fs-md); line-height: 1.8; text-wrap: balance; }
+.stream-empty-prompt { margin-top: 26px; padding: 9px 18px; color: var(--text-dim); font-size: var(--fs-md); }
+.stream-empty-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 24px; max-width: 38rem; }
+.stream-empty-hints .hint-label { flex: 0 0 100%; margin-bottom: 2px; color: var(--text-faint); font-family: var(--font-sans); letter-spacing: 0; text-transform: none; }
+.hint-chip { min-height: 40px; padding: 10px 16px; margin: 0; border: 1px solid var(--border); border-radius: var(--radius-md); background: transparent; font-family: var(--font-sans); font-size: var(--fs-sm); color: var(--text-dim); }
+.hint-chip:hover { background: var(--bg2); border-color: var(--accent-border); color: var(--text); transform: none; }
+.quick-create-modal { border-radius: var(--radius-lg); padding: 24px; }
+.quick-create-modal input { min-height: 38px; }
+
+/* Use the workspace after sidebar and toolbar sizing, in the same layout pass.
+   Dock only if the 380px panel, 360px conversation and two .75rem gutters fit. */
+.app > .main { container: drawer-workspace / inline-size; }
+@container drawer-workspace (width < calc(740px + 1.5rem)) {
+  .app > .main .live-wrap { --drawer-reserve: 0px; --drawer-gutter: 0px; }
+}
+.app.config-open > .main .live-wrap {
+  padding-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
+}
+@media (min-width: 701px) and (max-width: 1100px) {
+  .app:not(.sidebar-collapsed) { --sidebar-w: 240px; }
+}
+@media (max-width: 900px) {
+  .app { --drawer-reserve: 0px; --drawer-gutter: 0px; }
+  .p-drawer { width: min(380px, calc(100vw - var(--toolbar-w) - 20px)); }
+}
+@media (max-width: 700px) {
+  .app, .app:not(.sidebar-collapsed) { grid-template-columns: 0 minmax(0, 1fr); }
+  .sidebar-toggle { display: inline-flex; }
+  .title-bar { padding: 0 10px; gap: 6px; }
+  .sidebar {
+    position: fixed; top: var(--ui-chrome-height); bottom: 0; left: 0;
+    width: min(280px, calc(100vw - var(--toolbar-w) - 32px)); z-index: 25;
+    box-shadow: var(--shadow-panel-lg);
+  }
+  .app:not(.sidebar-collapsed) .sidebar-backdrop {
+    display: block; position: fixed; inset: var(--ui-chrome-height) 0 0;
+    z-index: 24; border: 0; background: rgb(0 0 0 / 32%);
+  }
+  .sidebar-resize { display: none; }
+  .version-label { max-width: 70px; }
+  .stream-empty, .no-session-empty { padding: 24px 16px; }
+  .welcome-title { font-size: 1.6rem; }
+  .welcome-description { font-size: var(--fs-md); }
+  .stream-empty-hints { gap: 8px; margin-top: 20px; }
+  .hint-chip { padding: 9px 12px; }
+}
+@media (max-height: 560px) {
+  .stream-empty, .no-session-empty { justify-content: flex-start; }
+  .stream-empty-mini { margin-bottom: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+/* Shared brand lettering: title bar stays typographic, with no extra icon. */
+.brand-wordmark { display: block; width: 78px; height: 39px; flex-shrink: 0; overflow: visible; }
+.win-title-bar-drag .brand-wordmark { width: 64px; height: 32px; }
+.os-win32 .title-brand { display: none; }
+/* The native traffic lights end at ~72px; leave a quiet 32px gap. */
+[data-native-titlebar="mac"] .title-bar { padding-left: 104px; }
+@media (max-width: 700px) {
+  .title-brand { margin-right: 0; }
+  .title-brand .brand-wordmark { width: 64px; height: 32px; }
+}
+
+/* Quiet, consistently sized tab actions: edit · connection · close. */
+.title-bar .session-tab {
+  flex: 0 0 auto;
+  min-inline-size: 0;
+  gap: .3rem;
+  padding-inline: .7rem .4rem;
+}
+.title-bar .session-tab-label { flex: 0 1 auto; line-height: 1.4; }
+.title-bar .session-tab-rename { inline-size: 10ch; }
+.title-bar .session-tab-close, .session-tab-action {
+  position: static; transform: none; flex: 0 0 20px; width: 20px; height: 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border-radius: 5px; color: var(--text-faint);
+  opacity: 1; -webkit-app-region: no-drag;
+}
+.session-tab-action:hover, .session-tab-action:focus-visible { opacity: 1; color: var(--text); background: var(--bg3); }
+.session-tab-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.session-tab-proxy[data-enabled="true"] { color: var(--accent); opacity: .85; }
+.session-tab-action svg { pointer-events: none; }
+
+@media (max-width: 480px) {
+  /* Keep the active conversation identifiable when both recovery controls
+     need room. The wordmark remains on the welcome screen and at rest. */
+  .title-bar:has(#session-tabs .session-tab.active):has(#connection-retry:not([hidden])):has(#version-update:not([hidden])) {
+    & .title-brand { display: none; }
+    & .session-tabs { margin-inline: 2px; }
+    & .session-tab { gap: 2px; padding-inline: 6px 4px; }
+  }
+}

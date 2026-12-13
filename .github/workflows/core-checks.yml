@@ -1,0 +1,96 @@
+name: Core checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      version:
+        type: string
+        default: ''
+      macos_kernel:
+        description: 'Also run the macOS kernel gate in the desktop job'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Apply release version for validation
+        if: inputs.version != ''
+        env:
+          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+        run: node scripts/release-version.cjs
+      - run: npm ci
+      - run: npm run check:core
+      - run: npm run test:debug-workflow
+
+  desktop-ui:
+    runs-on: macos-latest
+    # The combined gate gets the sum of the original job execution budgets.
+    timeout-minutes: ${{ inputs.macos_kernel && 40 || 20 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Apply release version for validation
+        if: inputs.version != ''
+        env:
+          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+        run: node scripts/release-version.cjs
+      - run: npm ci
+      # Keep this list in sync with kernel-compat.yml (checked by the release
+      # workflow tests). Run both suites on this host without re-queueing macOS.
+      - name: Run macOS kernel compatibility checks
+        if: inputs.macos_kernel
+        shell: bash
+        run: |
+          npm run typecheck:web
+          npm run test:kernel
+          npm run test:steering
+          npm run test:compaction
+          node --test tests/kernel-patch.cjs tests/codex-browser.mjs tests/regression-dependencies.cjs
+      - run: npm run build
+      - run: npm run test:architecture:ui
+      - run: npm run test:google:ui
+      - run: npm run test:projects:ui
+      - run: npm run test:archive:ui
+      - run: npm run test:steering:ui
+      - run: npm run test:scheduled-tasks:ui
+      - run: npm run test:personal-assistant:ui
+      - run: npm run test:updater:ui
+      - run: npm run test:browser:ui
+      - run: npm run test:images:ui
+      - run: npm run test:multi-machine:ui
+      # Keep the desktop suites on .nvmrc. The restricted Node CLI used by
+      # the macOS workflow tests needs the stable --test-isolation flag.
+      - name: Set up Node 24 for restricted workflow tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Run macOS workflow tests
+        env:
+          # The test sandbox deliberately refuses the default macOS temp root.
+          TMPDIR: /private/var/tmp
+        run: npm run test:debug-workflow

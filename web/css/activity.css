@@ -1,0 +1,184 @@
+/* Default conversation view: one calm disclosure per consecutive work phase.
+   Replies, task plans, approvals and explicit shell commands stay outside.
+   Process disclosures are text rows, never another card around their children. */
+.execution-activity { margin: 10px 0 12px; min-width: 0; color: var(--text-mid); }
+.execution-activity-head {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 9px;
+  width: fit-content; max-width: 100%; min-height: 36px;
+  padding: 5px 7px 5px 0;
+  border: 0; border-radius: 6px;
+  background: transparent; color: var(--text-mid); cursor: pointer;
+  font: 400 var(--fs-sm)/1.5 var(--font-sans); text-align: left;
+}
+.execution-activity-head:hover :is(.execution-activity-label, .execution-activity-arrow) { color: var(--text); }
+.execution-activity :is(.execution-activity-head, .execution-activity-more):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.execution-activity-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .45; }
+.execution-activity[data-state="running"] .execution-activity-dot {
+  color: var(--accent); animation: activity-breathe 1.8s ease-in-out infinite;
+}
+.execution-activity[data-state="waiting"] .execution-activity-dot { background: var(--warning); opacity: 1; }
+.execution-activity-label { color: var(--text-dim); font-weight: 500; }
+.execution-activity > .auto-progress {
+  margin: -2px 0 5px 15px; color: var(--text-mid);
+  font: 400 var(--fs-xs)/1.6 var(--font-sans);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.execution-activity-arrow {
+  flex: 0 0 6px; height: 6px; margin: 0 4px 0 1px;
+  border-right: 1px solid; border-bottom: 1px solid;
+  color: var(--text-faint); transform: rotate(-45deg);
+}
+.execution-activity-head[aria-expanded="true"] .execution-activity-arrow { transform: translateY(-1px) rotate(45deg); }
+.execution-activity-changes { color: var(--text-mid); font-size: var(--fs-xs); }
+.execution-activity-label, .execution-activity-changes { min-width: 0; overflow-wrap: anywhere; }
+.execution-activity[data-attention="true"] :is(.execution-activity-dot, .execution-activity-label) { color: var(--warning); opacity: 1; }
+.execution-activity-body { margin-top: 3px; padding: 0 0 1px 14px; border-left: 1px solid var(--border-mid); }
+.execution-activity-body[hidden], .execution-activity-more[hidden], .activity-call[hidden] { display: none !important; }
+.execution-activity-content { min-width: 0; }
+.execution-activity-more {
+  border: 0; background: transparent; color: var(--text-mid); cursor: pointer;
+  font: 500 var(--fs-xs)/1.45 var(--font-sans); text-align: left;
+  min-height: 30px; padding: 3px 6px; margin: 2px 0 1px -6px; border-radius: 5px;
+}
+.execution-activity-more:hover { color: var(--text); background: var(--surface-field); }
+/* One guide line for the whole disclosure; indentation carries inner levels. */
+[data-theme] .live-wrap .execution-activity-body :is(.thinking-block, .tool-group, .reasoning-phase) {
+  border: 0; padding-left: 0;
+}
+.live-wrap .execution-activity-content > :is(.thinking-block, .tool-group, .subagent-block, .reasoning-phase) { margin: 4px 0; }
+.live-wrap .execution-activity-content > .activity-inline-tools { margin: 0; }
+.live-wrap .execution-activity-content .activity-inline-tools > .tool-group-body { padding: 0; }
+.execution-activity-body .activity-call:not([hidden]) ~ .activity-call:not([hidden]) { border-top: 1px solid var(--border-light); }
+.live-wrap .activity-call .diff-block { min-width: 0; max-width: 100%; }
+.live-wrap .activity-call .diff-head { flex-wrap: wrap; }
+.live-wrap .activity-call .diff-path { min-width: 0; overflow-wrap: anywhere; }
+.live-wrap .activity-call .diff-stat { flex: none; margin-left: 0; white-space: nowrap; }
+.live-wrap .activity-call .diff-actions:focus-within { opacity: 1; }
+.live-wrap .execution-activity-body .reasoning-phase-body { padding-left: 12px; }
+.thinking-status-label { margin-left: 5px; font: 400 var(--fs-sm)/1.6 var(--font-sans); color: var(--text-mid); }
+@keyframes activity-breathe {
+  0%, 100% { opacity: .35; transform: scale(.85); }
+  50% { opacity: .9; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .execution-activity[data-state="running"] .execution-activity-dot { animation: none; opacity: .8; }
+}
+@media (max-width: 700px) {
+  .execution-activity-head { gap: 5px 8px; }
+  .execution-activity-body { padding-left: 10px; }
+  .execution-activity-more { min-height: 36px; }
+}
+
+/* One timeline: readable prose, scan-friendly calls, inset technical output. */
+.execution-activity-count { color: var(--text-mid); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.execution-activity-count[hidden] { display: none; }
+.live-wrap .execution-activity-body {
+  max-width: 760px;
+  container: activity-log / inline-size;
+}
+.live-wrap .execution-activity-body :is(.thinking-block-head, .tool-group-head, .reasoning-phase-head) {
+  font-weight: 500; padding: 4px 0; gap: 6px 9px;
+}
+.live-wrap .execution-activity-body .thinking-block-head { flex-wrap: nowrap; }
+.live-wrap .execution-activity-body .thinking-block-head::after { order: 1; margin-inline: 0 4px; }
+.live-wrap .execution-activity-body .thinking-label { font-size: var(--fs-xs); color: inherit; flex: none; }
+.live-wrap .execution-activity-body .thinking-preview {
+  order: 2; flex: 1 1 0; contain: inline-size; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; color: var(--text-mid);
+}
+.live-wrap .thinking-block:not(.collapsed) .thinking-preview { display: none; }
+.live-wrap .thinking-block-inner { padding: 3px 2px 10px 0; color: var(--text-dim); line-height: 1.7; }
+.live-wrap .thinking-block-inner.thinking-formatted { white-space: normal; }
+.live-wrap .thinking-block-inner > * { margin: 0; }
+.live-wrap .thinking-block-inner > * + * { margin-top: 7px; }
+.live-wrap .thinking-block-inner strong { color: var(--text); font-weight: 600; }
+.live-wrap .thinking-block-inner :is(ul, ol) { padding-inline-start: 1.4em; }
+.live-wrap .thinking-block-inner li + li { margin-top: 2px; }
+.live-wrap .thinking-block-inner li p { margin: 0; }
+.live-wrap .thinking-block-inner :not(pre) > code {
+  background: var(--activity-surface); border-radius: 3px; padding: .08em .28em;
+  font: .92em var(--font-mono);
+}
+.live-wrap .thinking-block-inner pre {
+  padding: 6px 8px; border-radius: var(--radius-xs); background: var(--activity-surface);
+  white-space: pre-wrap; overflow-wrap: anywhere; font: .92em/1.6 var(--font-mono);
+}
+.live-wrap .thinking-block-inner blockquote {
+  border-inline-start: 2px solid var(--border-mid); padding-inline-start: 9px; color: var(--text-mid);
+}
+.live-wrap .thinking-block-inner blockquote p { margin: 0; }
+.live-wrap .thinking-block-inner blockquote p + p { margin-top: 5px; }
+.live-wrap .thinking-block-inner hr { border: 0; border-top: 1px solid var(--border); }
+.live-wrap .thinking-block-inner table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+.live-wrap .thinking-block-inner :is(th, td) {
+  padding: 3px 7px; text-align: start; vertical-align: top; overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border);
+}
+.live-wrap .thinking-block-inner th { font-weight: 600; }
+
+.live-wrap .execution-activity-body .tool-row { gap: 3px 9px; padding: 5px 0; }
+.live-wrap .execution-activity-body .tool-name {
+  display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-xs); font-weight: 500;
+}
+.live-wrap .execution-activity-body .tool-icon { flex: none; }
+.live-wrap .execution-activity-body .tool-detail { color: var(--text-mid); font-size: var(--fs-xs); flex-basis: 120px; }
+.live-wrap .execution-activity-body .tool-row.ok .tool-mark { color: var(--text-mid); }
+.live-wrap .execution-activity-body .tool-row.partial .tool-mark { color: var(--warning); }
+
+/* Reserve the result column before the response arrives. Command and source
+   rows retain their flexible layout. Breakpoints follow the log width. */
+@container activity-log (min-width: 0px) {
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) {
+    display: grid;
+    grid-template-columns: clamp(7rem, 29%, 11rem) minmax(0, 1fr) 18%;
+    align-items: baseline;
+    column-gap: 12px;
+  }
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) > .tool-name {
+    min-width: 0;
+    font-family: var(--font-sans);
+  }
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) > .tool-mark {
+    min-width: 0;
+    margin-inline-start: 0;
+    justify-self: end;
+    text-align: end;
+  }
+}
+
+@container activity-log (max-width: 30rem) {
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) {
+    grid-template-columns: minmax(0, 1fr) 40%;
+    grid-template-rows: minmax(24px, auto) auto;
+    align-items: start;
+    row-gap: 2px;
+  }
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) > .tool-detail {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .live-wrap .execution-activity-body .activity-call > .tool-row:has(> .tool-detail:not(.tool-cmd)) > .tool-mark {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+.live-wrap .execution-activity-body :is(.tool-body, .tool-body-live) {
+  margin: 2px 0 6px; padding: 7px 9px; font-size: var(--fs-xs); line-height: 1.6;
+}
+.live-wrap .execution-activity-body .tool-body-live.final:has(> .tool-body-text) { max-height: none; overflow: visible; }
+.live-wrap .execution-activity-body .tool-body-live.final > .tool-body-text { max-height: 24em; overflow: auto; }
+/* A single long raw line can wrap into dozens of visible lines. */
+.live-wrap .execution-activity-body .tool-body:not(.expanded) > .tool-body-text { max-height: 9.6em; }
+.live-wrap .execution-activity-body .tool-body-actions { margin-top: 3px; gap: 3px 8px; }
+.live-wrap .execution-activity-body .tool-body-btn { font-family: var(--font-sans); }
+.live-wrap .execution-activity-body .tool-body-btn:not(.copy-btn) { margin: 0 auto 0 0; }
+.live-wrap .execution-activity-body .tool-body-btn.copy-btn { margin-inline-start: auto; }
+
+@media (max-width: 700px) {
+  .live-wrap .execution-activity-body .tool-detail { flex-basis: 90px; }
+  .live-wrap .execution-activity-body :is(.tool-body-btn, .thinking-block-head) { min-height: 34px; }
+}
+
+.execution-activity-time { color: var(--text-faint); font-size: var(--fs-xs); font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 2px; }
+.execution-activity-time[hidden] { display: none; }

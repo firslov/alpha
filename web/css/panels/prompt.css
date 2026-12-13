@@ -1,0 +1,144 @@
+/* prompt.css — Quick Prompts + Shortcuts drawer (#prompt-overlay).
+   Shared primitives (.p-drawer/.p-head/.p-seg/.p-row/kbd…) live in ../panels.css. */
+
+/* [hidden] descendants (tab bodies, editor, empty state) must actually hide —
+   class display values would otherwise beat the UA [hidden] rule. */
+#prompt-overlay [hidden] { display: none !important; }
+
+
+/* ── Segmented tab bar under the head ─────────────────────────────── */
+.prompt-seg-wrap {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-light);
+  flex-shrink: 0;
+}
+.prompt-seg { display: flex; width: 100%; }
+.prompt-seg .p-seg-item { flex: 1; }
+
+/* ── Prompts tab: scrollable list + pinned editor ─────────────────── */
+.prompt-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#prompt-list {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2);
+}
+#prompt-list .p-row { cursor: default; }
+
+.prompt-name { flex-shrink: 0; max-width: 40%; }
+
+.prompt-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.prompt-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out-expo);
+}
+#prompt-list .p-row:hover .prompt-actions,
+#prompt-list .p-row:focus-within .prompt-actions { opacity: 1; }
+
+/* ── Inline editor ────────────────────────────────────────────────── */
+.prompt-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border-light);
+  flex-shrink: 0;
+}
+.prompt-editor .p-input { width: 100%; box-sizing: border-box; }
+
+/* textarea aligned with .p-input (panels.css styles inputs only) */
+.prompt-textarea {
+  padding: var(--space-2);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-mid);
+  border-radius: var(--radius-sm);
+  resize: vertical;
+  min-height: 56px;
+  box-sizing: border-box;
+  transition: border-color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+.prompt-textarea:focus {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+.prompt-editor .p-input::placeholder,
+.prompt-textarea::placeholder { color: var(--text-faint); }
+
+.prompt-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* ── Shortcuts tab ────────────────────────────────────────────────── */
+.sc-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.sc-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 28px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+}
+.sc-row:hover { background: var(--bg3); }
+
+.sc-row > span:last-child {
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
+}
+
+.sc-range {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+
+/* Platform visibility (legacy .shortcuts-row rules died with the old markup) */
+.os-mac #prompt-overlay .sc-row.os-other { display: none; }
+.os-other #prompt-overlay .sc-row.os-mac { display: none; }
+
+/* ── Main-area linkage (replaces .app:has(.prompt-overlay.open)) ──── */
+.app:has(#prompt-overlay:not([hidden])) .live-wrap .chat-surface {
+  margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
+}
+
+.prompt-seg-wrap { padding: 14px 20px 0; border-bottom: 0; }
+#prompt-list { padding: 0; gap: 2px; }
+#prompt-list .p-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; padding: 14px 12px; border: 0; border-bottom: 1px solid var(--border-light); border-radius: 0; }
+#prompt-list .p-row:last-child { border-bottom-color: transparent; }
+.prompt-name { max-width: none; font-weight: 500; }
+.prompt-preview { grid-column: 1; grid-row: 2; line-height: 1.55; }
+.prompt-actions { grid-column: 2; grid-row: 1 / 3; opacity: .65; }
+.prompt-editor { padding: 18px 20px; gap: 12px; background: var(--bg2); max-height: 65%; overflow-y: auto; }
+.prompt-textarea { padding: 12px; border-color: var(--border); border-radius: 8px; min-height: 96px; line-height: 1.7; flex-shrink: 0; }
+.prompt-editor .p-input, .prompt-editor-actions { flex-shrink: 0; }
+.sc-group { padding: 4px 0; }
+.sc-row { min-height: 38px; height: auto; padding: 6px 12px; flex-wrap: wrap; }
+.sc-row > span:last-child { margin-left: auto; text-align: right; }
+.sc-row kbd { min-width: 24px; text-align: center; border-bottom-width: 1px; background: var(--bg2); }

@@ -1,0 +1,34 @@
+{
+  "name": "ashub-personal-assistant",
+  "version": "0.5.12",
+  "type": "module",
+  "private": true,
+  "description": "A persistent assistant conversation with automatic, source-backed long-term memory",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "ashub-plugin.json",
+    "app.mjs",
+    "session.mjs",
+    "store.mjs",
+    "shared.mjs",
+    "context.mjs",
+    "README.md",
+    "learning.mjs",
+    "memory-context.mjs",
+    "retrieval.mjs",
+    "history-retrieval.mjs",
+    "forgotten-history.mjs",
+    "precision.mjs",
+    "events.mjs",
+    "theme-overviews.mjs",
+    "theme-decision-model.mjs",
+    "project-mentions.mjs"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.mjs",
+    "test:ui": "node tests/status-ui.cjs"
+  }
+}

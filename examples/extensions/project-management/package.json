@@ -1,0 +1,21 @@
+{
+  "name": "ashub-project-management",
+  "version": "0.12.2",
+  "description": "项目管理：按用户授权创建成员、修改配置、移出项目、归档和删除",
+  "type": "module",
+  "main": "index.mjs",
+  "files": [
+    "index.mjs",
+    "work.mjs",
+    "iteration.mjs",
+    "results.mjs",
+    "README.md",
+    "ashub-plugin.json",
+    "tests",
+    "continuation.mjs"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/*.mjs"
+  }
+}

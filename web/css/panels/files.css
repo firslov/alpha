@@ -1,0 +1,138 @@
+/* files.css — Files panel (directory browser drawer).
+   Shared primitives (.p-drawer, .p-head, .p-row, .p-body, .p-empty) live in
+   ../panels.css; this file holds only the tree-row specifics.
+   The shell markup carries no legacy classes, so the old .files-panel rules
+   in live.css no longer match — the layout-relevant ones are re-expressed
+   below against #files-panel. */
+
+/* Windows custom title bar: drawers sit below it */
+.os-win32 #files-panel { top: calc(var(--ui-chrome-height) + 10px); }
+
+
+/* ── Tree rows (built on .p-row) ─────────────────────────────────── */
+/* Depth indent: base padding + 16px per level; files (no chevron) get an
+   extra 18px so their icon/name align with directory rows. */
+#files-panel .files-row {
+  padding-left: calc(var(--space-2) + var(--depth, 0) * 16px);
+  user-select: none;
+}
+#files-panel .files-row.file {
+  padding-left: calc(var(--space-2) + var(--depth, 0) * 16px + 18px);
+}
+#files-panel .files-row:active { background: var(--bg4); }
+#files-panel .files-row.loading { opacity: 0.6; pointer-events: none; }
+
+#files-panel .files-row .p-row-main { flex: 1; min-width: 0; }
+#files-panel .files-row.dir .p-row-main { font-weight: 500; }
+
+/* 14px outline icons, same stroke set for files and folders */
+.files-row-icon {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+  transition: color var(--dur-fast) var(--ease-out-expo);
+}
+.files-row-icon.dir { color: var(--text-mid); }
+.files-row:hover .files-row-icon { color: var(--text-mid); }
+.files-row:hover .files-row-icon.dir { color: var(--text-dim); }
+.files-row.expanded .files-row-icon.dir { color: var(--accent-dim); }
+
+/* Expand/collapse chevron — rotation animates via transform only */
+.files-row-chevron {
+  flex-shrink: 0;
+  width: 10px;
+  height: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+  transition: transform var(--dur-quick) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo);
+}
+.files-row.dir:hover .files-row-chevron { color: var(--text-dim); }
+.files-row-chevron.expanded { transform: rotate(90deg); }
+.files-row-chevron.loading { animation: files-spin 0.8s linear infinite; }
+@keyframes files-spin { to { transform: rotate(360deg); } }
+
+/* Reserve the preview column even on directory rows, so insert stays aligned. */
+#files-panel .files-row-actions {
+  --file-preview-slot: 5.25em;
+  display: grid;
+  grid-template-columns: max-content var(--file-preview-slot);
+  justify-content: end;
+  flex: none;
+  gap: 4px;
+  margin-inline-start: auto;
+  font-size: var(--fs-xs);
+}
+#files-panel:lang(zh) .files-row-actions { --file-preview-slot: 3.25em; }
+#files-panel .files-preview-button { grid-column: 2; }
+#files-panel .files-row-actions button {
+  min-height: 32px;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-mid);
+  font: 500 var(--fs-xs)/1.3 var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+#files-panel .files-row-actions button:hover { background: var(--bg4); color: var(--text); }
+#files-panel .files-row-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.app:has(#query:is(:disabled, [readonly])) :is(.files-insert-button, .files-row.dir .files-row-actions) {
+  display: none;
+}
+
+/* Expanded dir children: 1px indent guide at the parent's chevron axis
+   (--guide-x set inline by files-panel.js; off-screen by default) */
+.files-children {
+  overflow: hidden;
+  background-image: linear-gradient(var(--border-light), var(--border-light));
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+  background-position: var(--guide-x, -10px) 0;
+}
+
+/* Secondary line inside the .p-empty block (injected by files-panel.js) */
+#files-panel .files-empty-sub {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--text-mid);
+}
+
+#files-panel .files-row { min-height: 40px; border-radius: 8px; gap: 9px; }
+.files-row-icon { width: 16px; height: 16px; }
+
+/* A docked drawer can be narrow even on a wide desktop. Keep the tree
+   indent on the first line so it never eats into the action targets. */
+#files-panel { container: files / inline-size; }
+@container files (max-width: 410px) {
+  #files-panel .files-row {
+    --indent: min(calc(var(--depth, 0) * 10px), 60px);
+    padding-left: var(--space-2);
+  }
+  #files-panel .files-row-chevron { margin-left: var(--indent); }
+  #files-panel .files-children {
+    /* Match the compressed step to the 16px guide offsets from files-panel.js. */
+    background-position: min(calc(3px + (var(--guide-x) - 13px) * .625), 73px) 0;
+  }
+  #files-panel .files-row.dir .files-row-actions { grid-template-columns: max-content; }
+  #files-panel .files-row.file {
+    padding-left: var(--space-2);
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding-block: 6px 3px;
+  }
+  #files-panel .file .files-row-icon { margin-left: calc(var(--indent) + 19px); }
+  #files-panel .file .files-row-actions { flex-basis: 100%; }
+  #files-panel .files-row-actions button { min-height: 36px; }
+}
+@container files (max-width: 290px) {
+  #files-panel .files-row.dir { flex-wrap: wrap; row-gap: 0; padding-block: 6px 3px; }
+  #files-panel .dir .files-row-actions { flex-basis: 100%; }
+}

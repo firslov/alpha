@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>alpha — AI 项目协作工作台</title>
+  <meta name="description" content="在 alpha 中组织独立的 AI 对话，分派项目任务，按工作流验收交付。通过设备互联，在手机上继续电脑里的对话。">
+  <meta name="theme-color" content="#faf9f6">
+  <link rel="icon" href="assets/brand-20261102.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/alpha-workspace.css">
+</head>
+<body id="top">
+  <a class="skip" href="#projects">跳到正文</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="assets/brand-20261102.svg" width="34" height="34" alt="">alpha</a>
+    <nav aria-label="主导航">
+      <a href="#projects">项目协作</a>
+      <a href="#workflow">工作流</a>
+      <a href="#mobile">设备互联</a>
+    </nav>
+    <a class="remote" href="https://alpha.aihao.world/">打开远控 <span aria-hidden="true">↗</span></a>
+  </header>
+  <main class="wrap">
+    <section id="projects" class="split">
+      <div>
+        <p class="label">01 / 项目协作</p>
+        <h1>让多个 AI 对话<br>协作完成一个项目</h1>
+        <p>在 alpha 桌面工作台，把负责调研、实现和评审的对话加入同一个项目。各成员保留独立上下文，由协调对话分派任务、收回交付物。</p>
+        <a class="button" href="#workflow">了解工作流 <span aria-hidden="true">↓</span></a>
+      </div>
+      <figure>
+        <a href="assets/showcase-projects-v0.22.3-zh.jpg"><img src="assets/showcase-projects-v0.22.3-zh.jpg" width="1440" height="1000" fetchpriority="high" alt="查看 Atlas 项目原图：左侧是协调对话与成员，右侧是发布计划和分工表"></a>
+        <figcaption>Atlas 示例项目 · 选择图片查看原图</figcaption>
+      </figure>
+    </section>
+    <section id="workflow" class="split">
+      <div>
+        <p class="label">02 / 工作流</p>
+        <h2>从任务分派到逐步验收</h2>
+        <dl>
+          <dt>明确分工</dt><dd>为每一步指定负责人、交付物和验收条件，标明哪些步骤需要等待上游结果。</dd>
+          <dt>核对交付</dt><dd>成员完成任务后，协调者对照条件检查结果。通过后再交给下一步，不符合要求则退回修改。</dd>
+          <dt>回看每一轮</dt><dd>需要多轮评审时，分别查看当前轮次、已结算轮数和连续达标次数。结束后仍可查阅记录。</dd>
+        </dl>
+      </div>
+      <figure>
+        <a href="assets/showcase-workflow-v0.22.3-zh.jpg"><img src="assets/showcase-workflow-v0.22.3-zh.jpg" width="580" height="392" loading="lazy" alt="查看工作流原图：第 2 轮进行中，已结算 1 轮，连续达标 1 次"></a>
+        <figcaption>当前计划示例 · <a href="assets/showcase-workflow-history-v0.22.3-zh.jpg">查看已结束的计划 ↗</a></figcaption>
+      </figure>
+    </section>
+    <section id="mobile" class="split">
+      <div>
+        <p class="label">03 / 设备互联</p>
+        <h2>离开桌面，继续对话</h2>
+        <p>任务在电脑上运行。用手机查看进度、补充要求，接着同一段对话往下做。</p>
+        <a class="button" href="https://alpha.aihao.world/">打开远控 <span aria-hidden="true">↗</span></a>
+      </div>
+      <div>
+        <ol>
+          <li>在桌面端启用「设备互联」扩展，连接兼容网关，授权需要共享的工作目录。</li>
+          <li>保持电脑唤醒、联网并运行 alpha。在手机上登录远控，选择在线电脑。</li>
+        </ol>
+        <details id="mobile-faq">
+          <summary>哪些对话可以访问？</summary>
+          <p>仅限所选电脑上仍存在且已授权的目录。设备和网关支持时，可只读查看其中的归档历史。恢复或永久删除需在桌面端操作。</p>
+        </details>
+        <details>
+          <summary>远控如何传输对话？</summary>
+          <p>远控通过 HTTPS/WSS 中转。中转服务可读取转发内容，并非端到端加密。请仅共享必要的目录。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>© 2026 alpha · © 2024–2026 firslov · MIT License</span>
+    <a href="#top">回到顶部 ↑</a>
+  </footer>
+</body>
+</html>

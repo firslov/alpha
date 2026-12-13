@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 2,
+  "id": "ashub-scheduled-tasks",
+  "name": "定时任务",
+  "entries": {
+    "application": "application.mjs",
+    "session": "app.mjs"
+  },
+  "requires": {
+    "hostApi": "^1.0.0",
+    "capabilities": [
+      "session-extensions",
+      "application-lifecycle",
+      "plugin-resources",
+      "authorized-messages"
+    ]
+  },
+  "ui": {
+    "version": 1,
+    "panels": [
+      {
+        "id": "tasks",
+        "title": "定时任务",
+        "components": [
+          {
+            "type": "resource",
+            "id": "tasks"
+          }
+        ],
+        "icon": "clock"
+      }
+    ]
+  },
+  "permissions": [
+    "仅按用户授权的规则向指定对话提交任务消息；从对话创建的任务只能发到当前对话",
+    "开启「自动批准操作」后，新建、编辑、恢复和立即执行无需逐次确认；关闭后恢复逐次确认，已有计划继续运行",
+    "工具权限保持不变；电脑必须唤醒且 alpha 后台在线"
+  ],
+  "configNamespaces": []
+}

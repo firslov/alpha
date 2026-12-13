@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 2,
+  "id": "ashub-voice-input",
+  "name": "语音输入",
+  "minNode": "22.13.0",
+  "entries": {"application": "app.mjs"},
+  "requires": {"hostApi": "^1.0.0", "capabilities": ["application-lifecycle", "plugin-resources", "composer-inputs", "plugin-secrets"]},
+  "permissions": ["仅在点击录音后使用麦克风，最长 60 秒", "免费转写经 alpha 转发给腾讯混元；自定义转写将录音发送到所填接口，可能产生费用", "转写结果仅写入草稿，由用户确认发送", "自定义 API 密钥使用本机系统加密存储"],
+  "ui": {"version": 1, "panels": [{"id": "voice", "title": "语音输入", "icon": "microphone", "components": [{"type": "resource", "id": "settings"}]}]}
+}
