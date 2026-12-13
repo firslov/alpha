@@ -1,5 +1,9 @@
 # alpha
 
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.2 source](https://github.com/firslov/alpha/tree/v0.0.2)
+
+**New in 0.0.2:** The Atlas interface brings consistent navigation and more readable tool activity. With Scheduled Tasks enabled, ask in the original conversation to list, reschedule or delete a reminder. For example: “Move my weekday review to 10:00.”
+
 English · [简体中文](README_CN.md)
 
 alpha is a local workspace for AI agents. Run `agent-sh` sessions or connect a compatible ACP backend, then use the Electron desktop app or a local browser to follow the work. alpha grew out of asHub, whose repository is now private. Independent versioning starts at v0.0.1.

@@ -1,10 +1,10 @@
-/* Ivory / Graphite share the desktop palette; surfaces retain mobile geometry. */
+/* Atlas light / dark share the desktop palette; surfaces retain mobile geometry. */
 :root{
   color-scheme:light;
   background-color:var(--bg);
-  --bg:#f4f2ec;--panel:#e9e6df;--surface:#faf9f5;
-  --text:#343630;--muted:#5d6257;--line:rgba(52,54,48,.12);
-  --accent:#755c37;--accent-hover:#6e5632;--on-accent:#faf8f2;
+  --bg:#fafbfe;--panel:#eef1f7;--surface:#fff;
+  --text:#172338;--muted:#596981;--line:rgba(23,35,56,.12);
+  --accent:#3457cb;--accent-hover:#2845af;--on-accent:#fff;
   --soft:color-mix(in srgb,var(--accent) 8.5%,var(--panel));
   --message:color-mix(in srgb,var(--panel) 62%,var(--bg));
   --code:color-mix(in srgb,var(--panel) 55%,var(--bg));
@@ -19,9 +19,9 @@
 *{box-sizing:border-box}
 html[data-theme=dark]{
   color-scheme:dark;
-  --bg:#272824;--panel:#21221f;--surface:#30322d;
-  --text:#ebe7dc;--muted:#b3b5a8;--line:rgba(235,231,220,.12);
-  --accent:#c1a574;--accent-hover:#d1b889;--on-accent:#272824;
+  --bg:#141923;--panel:#0f131b;--surface:#1d2533;
+  --text:#edf2fd;--muted:#97a7c2;--line:rgba(237,242,253,.12);
+  --accent:#a2bbff;--accent-hover:#b8ccff;--on-accent:#141923;
   --soft:color-mix(in srgb,var(--accent) 10%,var(--panel));
   --message:color-mix(in srgb,var(--surface) 78%,var(--bg));
   --code:var(--panel);
@@ -842,7 +842,7 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
   position: absolute; width: 1px; height: 1px; padding: 0; border: 0; clip-path: inset(50%);
 }
 .attach:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
-/* Navigation · shared Ivory / Graphite tokens */
+/* Navigation · shared Atlas light / dark tokens */
 #sidebar {
   --nav-tint: color-mix(in srgb, var(--surface) 52%, transparent);
   --nav-edge: color-mix(in srgb, var(--accent) 22%, var(--line));

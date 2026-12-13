@@ -1,5 +1,9 @@
 # alpha
 
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.2 源码](https://github.com/firslov/alpha/tree/v0.0.2)
+
+**0.0.2 更新**：Atlas 界面统一了会话、项目和工具菜单的排版。展开「处理记录」即可查看工具执行详情。启用定时任务插件后，可以在原对话里查询、修改或删除任务，例如「把工作日的复盘提醒改到上午 10 点」。
+
 [English](README.md) · 简体中文
 
 alpha 是在本机运行的 AI 智能体工作台。你可以启动 `agent-sh` 会话或连接兼容 ACP 的后端，在 Electron 桌面端或本地浏览器中查看执行过程。alpha 源自 asHub，原项目仓库已转为私有。alpha 从 v0.0.1 开始独立发布。
