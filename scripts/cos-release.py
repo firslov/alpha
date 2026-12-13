@@ -167,7 +167,8 @@ def load_batch(directory, binding):
 
 
 class CosObjects:
-    def __init__(self, client, service_error, bucket):
+    def __init__(self, client, service_error, bucket, writer=None):
+        self.writer = writer if writer is not None else client
         self.bucket = bucket
         self.client, self.service_error = client, service_error
 
@@ -184,7 +185,7 @@ class CosObjects:
         content_type = 'application/json' if key.endswith('.json') else (
             'text/yaml; charset=utf-8' if key.endswith('.yml') else 'application/octet-stream')
         try:
-            self.client.put_object(Bucket=self.bucket, Key=PREFIX + key, Body=body, ContentLength=str(length),
+            self.writer.put_object(Bucket=self.bucket, Key=PREFIX + key, Body=body, ContentLength=str(length),
                                    ContentMD5=checksum, ContentType=content_type,
                                    CacheControl='public, max-age=31536000, immutable' if immutable else 'no-cache',
                                    ForbidOverwrite='true' if immutable else 'false')
@@ -304,7 +305,9 @@ def live_cos():
     # Reject unknown replies too, rather than treating a missing field as off.
     if state not in ({'VersioningConfiguration': None}, {'Status': 'Suspended'}):
         raise RuntimeError('COS bucket versioning is enabled or could not be verified as disabled/suspended')
-    return CosObjects(client, CosServiceError, bucket)
+    writer = CosS3Client(CosConfig(Region='accelerate', SecretId=secret_id, SecretKey=secret_key,
+                                   Scheme='https', Timeout=60))
+    return CosObjects(client, CosServiceError, bucket, writer)
 
 
 def main(args):

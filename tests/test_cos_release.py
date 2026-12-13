@@ -274,6 +274,8 @@ class AdapterTest(unittest.TestCase):
                 with io.BytesIO(b'{}') as body:
                     store.put('releases/v1.2.3/downloads.json', body, 2, 'fixture-md5', True)
                 request = send.call_args.kwargs
+                self.assertIn('.cos.ap-guangzhou.myqcloud.com/', send.call_args_list[0].kwargs['url'])
+                self.assertTrue(request['url'].startswith('https://' + env['ALPHA_COS_BUCKET'] + '.cos.accelerate.myqcloud.com/'))
                 self.assertEqual(request['method'], 'PUT')
                 self.assertEqual(request['headers']['x-cos-forbid-overwrite'], 'true')
                 self.assertEqual(request['headers']['Content-MD5'], 'fixture-md5')
