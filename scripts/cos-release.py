@@ -13,8 +13,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-BUCKET = 'legacy-release-0000000000'
-ORIGIN = f'https://{BUCKET}.cos.ap-beijing.myqcloud.com'
+PREFIX = 'updates/'
+ORIGIN = 'https://alpha.aihao.world/updates'
 VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
 MANIFESTS = {'win': 'latest.yml', 'mac': 'latest-mac.yml', 'linux': 'latest-linux.yml'}
 CATALOG = 'downloads.json'
@@ -37,10 +37,10 @@ def identity(version, commit, run_id):
 
 def installers(version):
     return {
-        'win': [(f'asHub-Setup-{version}.exe', 'x64', 'exe')],
-        'mac': [(f'asHub-{version}-{arch}.{ext}', arch, ext)
+        'win': [(f'alpha-Setup-{version}.exe', 'x64', 'exe')],
+        'mac': [(f'alpha-{version}-{arch}.{ext}', arch, ext)
                 for arch in ('arm64', 'x64') for ext in ('dmg', 'zip')],
-        'linux': [(f'asHub-{version}.AppImage', 'x64', 'AppImage')],
+        'linux': [(f'alpha-{version}.AppImage', 'x64', 'AppImage')],
     }
 
 
@@ -167,12 +167,13 @@ def load_batch(directory, binding):
 
 
 class CosObjects:
-    def __init__(self, client, service_error):
+    def __init__(self, client, service_error, bucket):
+        self.bucket = bucket
         self.client, self.service_error = client, service_error
 
     def open(self, key):
         try:
-            output = self.client.get_object(Bucket=BUCKET, Key=key)
+            output = self.client.get_object(Bucket=self.bucket, Key=PREFIX + key)
         except self.service_error as error:
             if str(error.get_status_code()) == '404' and error.get_error_code() == 'NoSuchKey':
                 return None
@@ -183,7 +184,7 @@ class CosObjects:
         content_type = 'application/json' if key.endswith('.json') else (
             'text/yaml; charset=utf-8' if key.endswith('.yml') else 'application/octet-stream')
         try:
-            self.client.put_object(Bucket=BUCKET, Key=key, Body=body, ContentLength=str(length),
+            self.client.put_object(Bucket=self.bucket, Key=PREFIX + key, Body=body, ContentLength=str(length),
                                    ContentMD5=checksum, ContentType=content_type,
                                    CacheControl='public, max-age=31536000, immutable' if immutable else 'no-cache',
                                    ForbidOverwrite='true' if immutable else 'false')
@@ -284,15 +285,18 @@ def publish(cos, version, payloads, manifests):
 
 def live_cos():
     # Read credentials only in the publishing step, never in the build or test.
-    secret_id, secret_key = os.getenv('COS_SECRET_ID'), os.getenv('COS_SECRET_KEY')
+    secret_id, secret_key = os.getenv('ALPHA_COS_SECRET_ID'), os.getenv('ALPHA_COS_SECRET_KEY')
     if not secret_id or not secret_key:
         raise ValueError('Both COS publication credentials are required')
+    bucket = os.getenv('ALPHA_COS_BUCKET', '')
+    if not re.fullmatch(r'alpha-release-[0-9]{10}', bucket):
+        raise ValueError('Invalid ALPHA_COS_BUCKET')
     from qcloud_cos import CosConfig, CosS3Client
     from qcloud_cos.cos_exception import CosServiceError
-    client = CosS3Client(CosConfig(Region='ap-beijing', SecretId=secret_id, SecretKey=secret_key,
-                                   Endpoint='cos.accelerate.myqcloud.com', Timeout=60))
+    client = CosS3Client(CosConfig(Region='ap-guangzhou', SecretId=secret_id, SecretKey=secret_key,
+                                   Timeout=60))
     try:
-        state = client.get_bucket_versioning(Bucket=BUCKET)
+        state = client.get_bucket_versioning(Bucket=bucket)
     except CosServiceError as error:
         raise RuntimeError(f'Cannot verify COS bucket versioning: HTTP {error.get_status_code()}') from None
     # The pinned SDK maps an empty VersioningConfiguration to this exact
@@ -300,7 +304,7 @@ def live_cos():
     # Reject unknown replies too, rather than treating a missing field as off.
     if state not in ({'VersioningConfiguration': None}, {'Status': 'Suspended'}):
         raise RuntimeError('COS bucket versioning is enabled or could not be verified as disabled/suspended')
-    return CosObjects(client, CosServiceError)
+    return CosObjects(client, CosServiceError, bucket)
 
 
 def main(args):

@@ -22,7 +22,7 @@ function applyVersion(root, version) {
 }
 module.exports = { validateVersion, applyVersion };
 if (require.main === module) {
-  const version = validateVersion(process.env.ASHUB_RELEASE_VERSION);
+  const version = validateVersion(process.env.ALPHA_RELEASE_VERSION);
   if (!process.argv.includes('--check')) applyVersion(process.cwd(), version);
   console.log(`Release version: ${version}`);
 }

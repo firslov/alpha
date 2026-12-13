@@ -4,7 +4,7 @@ const fail = (message, status = 400) => Object.assign(new Error(message), { stat
 const sid = v => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(v);
 /** Protocol/account policy belongs to this plugin, not the application host. */
 export class RemoteAccount {
-    constructor({ backends, signal, gateway = 'https://ashub.aihao.world/mobile/', fetch, interval = 30000 }) {
+    constructor({ backends, signal, gateway = 'https://alpha.aihao.world/mobile/', fetch, interval = 30000 }) {
         this.backends = backends;
         this.signal = signal;
         this.gateway = new URL(gateway);

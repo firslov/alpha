@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (e.g. 0.22.4)'
+        description: 'Version number (e.g. 0.0.1)'
         required: true
         type: string
+        default: '0.0.1'
       source_sha:
         description: 'Optional exact source commit (used by tag releases)'
         required: false
@@ -14,10 +15,10 @@ on:
       publish_to_cos:
         description: 'Publish to COS now (clear to retain the verified builds only)'
         type: boolean
-        default: true
+        default: false
 
 concurrency:
-  group: ashub-release
+  group: alpha-release
   cancel-in-progress: false
 
 permissions:
@@ -47,7 +48,7 @@ jobs:
           node-version-file: .nvmrc
       - name: Validate version
         env:
-          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
         run: node scripts/release-version.cjs --check
       - id: source
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -79,7 +80,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     outputs:
-      commit: ${{ steps.commit.outputs.sha }}
+      commit: ${{ steps.commit.outputs.sha || needs.prepare.outputs.source }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,9 +90,10 @@ jobs:
           node-version-file: .nvmrc
       - name: Prepare the validated version metadata
         env:
-          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
         run: node scripts/release-version.cjs
       - name: Commit version metadata and tag the validated source
+        if: inputs.publish_to_cos
         id: commit
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -152,6 +154,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
+      - if: ${{ !inputs.publish_to_cos }}
+        env:
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
+        run: node scripts/release-version.cjs
       - run: npm ci
       - run: npm run build
       - if: matrix.target == 'win'
@@ -197,5 +203,5 @@ jobs:
       run_id: ${{ github.run_id }}
       source_commit: ${{ needs.tag.outputs.commit }}
     secrets:
-      COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
-      COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+      ALPHA_COS_SECRET_ID: ${{ secrets.ALPHA_COS_SECRET_ID }}
+      ALPHA_COS_SECRET_KEY: ${{ secrets.ALPHA_COS_SECRET_KEY }}

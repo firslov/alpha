@@ -10,7 +10,7 @@ const ts = require('typescript');
 const requiredNode = '>=22.12.0 <26';
 
 function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-cli-runtime-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-cli-runtime-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const write = (name, contents) => fs.writeFileSync(path.join(dir, name), contents);
   const source = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
@@ -23,6 +23,7 @@ function fixture(t) {
   write('version.cjs', 'Object.defineProperty(process.versions, "node", { value: process.env.FIXTURE_NODE_VERSION });');
   // The only possible startup effects are these local probes, not the real
   // bootstraps, listeners, providers, or network settings.
+  write('alpha-home.js', 'console.error("alpha-home");');
   write('windows-bootstrap.js', 'console.error("windows-bootstrap");');
   write('network-bootstrap.js', 'console.error("network-bootstrap");');
   write('hub.js', 'console.error("hub-loaded"); export const startHub = () => { console.log("hub started"); return {}; };');
@@ -49,13 +50,13 @@ function assertUnsupported(result, version) {
   assert(result.stderr.includes(version), result.stderr);
   assert(result.stderr.includes(requiredNode), result.stderr);
   assert.match(result.stderr, /Node\.js 22 or 24/);
-  assert.doesNotMatch(result.stderr, /bootstrap|hub-loaded/);
+  assert.doesNotMatch(result.stderr, /alpha-home|bootstrap|hub-loaded/);
 }
 
 function assertHelp(result) {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
-  assert.match(result.stdout, /Usage:\s*ashub/);
+  assert.match(result.stdout, /Usage:\s*alpha \[options\]/);
 }
 
 test('the package and its lockfile declare the guarded CLI range', () => {
@@ -79,7 +80,7 @@ test('help works without starting a hub or loading network configuration', t => 
 test('supported startup keeps Windows and network bootstraps ahead of the hub', t => {
   const result = fixture(t)({ version: '22.12.0', args: [] });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stderr.trim().split(/\r?\n/), ['windows-bootstrap', 'network-bootstrap', 'hub-loaded']);
+  assert.deepEqual(result.stderr.trim().split(/\r?\n/), ['alpha-home', 'windows-bootstrap', 'network-bootstrap', 'hub-loaded']);
   assert.equal(result.stdout.trim(), 'hub started');
 });
 

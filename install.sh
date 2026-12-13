@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 #
 # alpha macOS installer:
-#   curl -fsSL https://raw.githubusercontent.com/firslov/ashub/main/install.sh | bash
-
 set -euo pipefail
 
-REPO="firslov/ashub"
-COS="https://legacy-release-0000000000.cos.ap-beijing.myqcloud.com"
+COS="https://alpha.aihao.world/updates"
 APP="alpha.app"
-LEGACY_APP="asHub.app"
-TRANSITION_APP="Alpah.app"
-BUNDLE_ID="com.ashub.app"
+BUNDLE_ID="world.aihao.alpha"
 DEST="/Applications"
 
 red()   { printf '\033[31m%s\033[0m\n' "$1"; }
@@ -29,13 +24,13 @@ esac
 command -v curl >/dev/null || fail "curl is required."
 command -v unzip >/dev/null || fail "unzip is required."
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/ashub-download.XXXXXXXX") || fail "could not create a temporary download directory."
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/alpha-download.XXXXXXXX") || fail "could not create a temporary download directory."
 app_path="$DEST/$APP"
 previous_path="$app_path"
 stage=""
 backup=""
 installed=0
-install_lock="$DEST/.asHub-install.lock"
+install_lock="$DEST/.alpha-install.lock"
 lock_held=0
 
 path_exists() { [ -e "$1" ] || [ -L "$1" ]; }
@@ -75,8 +70,6 @@ trap 'exit 143' TERM
 bold "Looking up the latest alpha release..."
 expected_hash=""
 # The public catalog advances only after every platform has been published.
-# Fall back to GitHub only before the first COS-only publication, not on a
-# partial transfer or a catalog that cannot be read or lacks this platform.
 status=$(curl -sSL --max-time 30 --max-filesize 65536 -o "$tmp/catalog.json" \
   --proto '=https' --proto-redir '=https' -w '%{http_code}' "$COS/downloads.json") \
   || fail "could not fetch the published alpha catalog. Check your connection and try again."
@@ -89,7 +82,7 @@ case "$status" in
     [[ ${#version} -le 48 && $version =~ ^${component}\.${component}\.${component}$ ]] || fail "invalid alpha catalog version."
     count=$(catalog_value assets array) || fail "invalid alpha catalog asset list."
     [[ $count =~ ^[0-9]{1,2}$ && $count -le 24 ]] || fail "invalid alpha catalog asset list."
-    name="asHub-$version-$ARCH.zip"
+    name="alpha-$version-$ARCH.zip"
     for ((i=0; i<count; i++)); do
       key="assets.$i"
       [[ $(catalog_value "$key.os" string) = mac && $(catalog_value "$key.arch" string) = "$ARCH" && $(catalog_value "$key.ext" string) = zip ]] || continue
@@ -101,41 +94,25 @@ case "$status" in
     [ -n "$expected_hash" ] || fail "no ${ARCH} .zip asset found in the published alpha catalog."
     url="$COS/$name"
     ;;
-  404)
-    # Ignore partial output even when the transfer contains a matching URL.
-    release=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$REPO/releases/latest") \
-      || fail "could not fetch the latest alpha release. Check your connection and try again."
-    if matches=$(grep -o "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"[^\"]*-${ARCH}\.zip\"" <<< "$release"); then
-      first=${matches%%$'\n'*}
-      url=${first#*:}
-      url=${url#*\"}
-      url=${url%\"}
-    else
-      [ "$?" -eq 1 ] || fail "could not read asset URLs from the latest alpha release."
-      fail "no ${ARCH} .zip asset found in the latest release."
-    fi
-    ;;
   *) fail "could not fetch the published alpha catalog (HTTP $status)." ;;
 esac
 
 bold "Downloading $(basename "$url")..."
-curl -fSL --progress-bar "$url" -o "$tmp/ashub.zip" --proto '=https' --proto-redir '=https'
+curl -fSL --progress-bar "$url" -o "$tmp/alpha.zip" --proto '=https' --proto-redir '=https'
 if [ -n "$expected_hash" ]; then
-  actual=$(shasum -a 256 "$tmp/ashub.zip") || fail "could not verify the downloaded archive."
+  actual=$(shasum -a 256 "$tmp/alpha.zip") || fail "could not verify the downloaded archive."
   [ "${actual%% *}" = "$expected_hash" ] || fail "downloaded archive SHA-256 mismatch."
 fi
 
 bold "Unpacking..."
-unzip -q "$tmp/ashub.zip" -d "$tmp"
+unzip -q "$tmp/alpha.zip" -d "$tmp"
 bundle="$tmp/$APP"
-if ! path_exists "$bundle"; then bundle="$tmp/$TRANSITION_APP"; fi
-if ! path_exists "$bundle"; then bundle="$tmp/$LEGACY_APP"; fi
 [ -d "$bundle" ] && [ ! -L "$bundle" ] || fail "archive did not contain a supported application bundle."
 
 bold "Installing to $app_path..."
 # ditto preserves the bundle signature. Stage next to the destination so
 # publishing the complete bundle uses a same-volume rename, not a copy.
-stage=$(mktemp -d "$DEST/.asHub-install.XXXXXXXX") || fail "could not create an install staging directory in $DEST."
+stage=$(mktemp -d "$DEST/.alpha-install.XXXXXXXX") || fail "could not create an install staging directory in $DEST."
 backup="$stage/previous-$APP"
 if ! ditto "$bundle" "$stage/$APP" || [ ! -d "$stage/$APP" ]; then
   fail "could not copy $APP into the staging directory."
@@ -157,16 +134,6 @@ trap 'exit 143' TERM
 [ "$lock_signal" -eq 0 ] || exit "$lock_signal"
 [ "$lock_held" -eq 1 ] || fail "could not lock $app_path. If another installation is running, wait and retry. If it was forcibly stopped, inspect $DEST for retained backups before clearing $install_lock."
 
-# Prefer the current name. Migrate at most one older installation under
-# the same lock and keep its original path for rollback.
-if ! path_exists "$app_path"; then
-  for candidate in "$DEST/$TRANSITION_APP" "$DEST/$LEGACY_APP"; do
-    path_exists "$candidate" || continue
-    # Keep an unmatched path for the refusal below if neither name is ours.
-    previous_path="$candidate"
-    if is_our_app "$candidate"; then break; fi
-  done
-fi
 if path_exists "$previous_path"; then
   is_our_app "$previous_path" || fail "cannot confirm $previous_path belongs to $BUNDLE_ID; refusing to replace it."
   mv "$previous_path" "$backup" || fail "could not move the previous install aside."

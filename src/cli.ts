@@ -1,9 +1,9 @@
 /**
  * alpha CLI entrypoint.
  *
- *   ashub                                 # default: in-process ash
- *   ashub --port 8080
- *   ashub --backend acp --cmd "claude-code-acp"
+ *   alpha                                 # default: in-process ash
+ *   alpha --port 8080
+ *   alpha --backend acp --cmd "claude-code-acp"
  */
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,7 @@ interface Args {
 function parseArgs(): Args {
   const args = process.argv.slice(2);
   const out: Args = {
-    port: 7878,
+    port: 7879,
     host: "127.0.0.1",
     webRoot: path.join(REPO_ROOT, "web"),
     backend: "ash",
@@ -63,11 +63,11 @@ function printHelp(): void {
   console.log(`alpha — supervise headless agent sessions over HTTP
 
 Usage:
-  ashub [options]
+  alpha [options]
 
 Options:
   --backend ash|acp     Bridge implementation (default ash)
-  --port N              HTTP port (default 7878)
+  --port N              HTTP port (default 7879)
   --host HOST           Bind host (default 127.0.0.1)
   --web PATH            Static web root (default ./web)
   --model NAME          Model override (ash backend)
@@ -123,6 +123,7 @@ function makeFactory(args: Args): BridgeFactory {
 const args = parseArgs();
 
 // Keep the bootstraps ahead of the Hub and its providers on supported runtimes.
+await import("./alpha-home.js");
 await import("./windows-bootstrap.js");
 await import("./network-bootstrap.js");
 const { startHub } = await import("./hub.js");

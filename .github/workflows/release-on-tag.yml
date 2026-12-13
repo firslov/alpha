@@ -36,8 +36,10 @@ jobs:
             exit 1
           fi
           source_sha=$(git rev-parse HEAD)
+          # Build on tag; publish verified artifacts separately via sync-cos.
+          publish=false
           echo "tag ${GITHUB_REF_NAME} -> dispatching release.yml for version ${version} at ${source_sha}"
-          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f "version=${version}" -f "source_sha=${source_sha}"; then
+          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f "version=${version}" -f "source_sha=${source_sha}" -f "publish_to_cos=${publish}"; then
             echo "::error::could not dispatch release.yml. Run it manually: Actions -> Release -> Run workflow, version=${version}"
             exit 1
           fi

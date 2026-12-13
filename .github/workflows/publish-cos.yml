@@ -13,9 +13,9 @@ on:
         description: 'Exact tagged build commit (provided by the initial Release run)'
         type: string
     secrets:
-      COS_SECRET_ID:
+      ALPHA_COS_SECRET_ID:
         required: true
-      COS_SECRET_KEY:
+      ALPHA_COS_SECRET_KEY:
         required: true
 
 jobs:
@@ -73,8 +73,9 @@ jobs:
           python -B -m unittest discover -s tests -p test_cos_release.py
       - name: Publish the verified batch to COS
         env:
-          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
-          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          ALPHA_COS_BUCKET: ${{ vars.ALPHA_COS_BUCKET }}
+          ALPHA_COS_SECRET_ID: ${{ secrets.ALPHA_COS_SECRET_ID }}
+          ALPHA_COS_SECRET_KEY: ${{ secrets.ALPHA_COS_SECRET_KEY }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_COMMIT: ${{ steps.binding.outputs.commit }}
           RELEASE_RUN_ID: ${{ inputs.run_id }}

@@ -8,7 +8,7 @@ const impact = '新增目录中的对话将对手机和其他电脑可见；移�
 
 function publicMobileEntry(gateway) {
     try {
-        const url = new URL(gateway || 'https://ashub.aihao.world/mobile/');
+        const url = new URL(gateway || 'https://alpha.aihao.world/mobile/');
         if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) return url.href;
     } catch {}
     return '';

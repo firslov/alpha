@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# Generate releases.json manifest for the alpha download page (legacy asset names).
+# Generate releases.json manifest for the alpha download page.
 #
 # Usage:
 #   ./scripts/gen-release-json.sh [DIR] [--base-url URL]
 #
 # DIR: directory containing built binaries (default: ./release)
-# --base-url URL: base URL for downloads (default: "")
+# --base-url URL: base URL for downloads (default: https://alpha.aihao.world/updates/)
 #
 # Output: writes releases.json to DIR (or stdout if DIR is -)
 #
 # Filename patterns recognised:
-#   asHub-{version}-arm64.dmg        → mac, arm64, dmg
-#   asHub-{version}-x64.dmg          → mac, x64,   dmg
-#   asHub-{version}-arm64.zip        → mac, arm64, zip
-#   asHub-Setup-{version}.exe        → win, x64,   exe
-#   asHub-{version}-x64.exe          → win, x64,   exe
-#   asHub-{version}-x64.AppImage     → linux, x64, AppImage
-#   asHub-{version}-amd64.deb        → linux, x64, deb
-#   asHub-{version}-x86_64.rpm       → linux, x64, rpm
+#   alpha-{version}-arm64.dmg        → mac, arm64, dmg
+#   alpha-{version}-x64.dmg          → mac, x64,   dmg
+#   alpha-{version}-arm64.zip        → mac, arm64, zip
+#   alpha-Setup-{version}.exe        → win, x64,   exe
+#   alpha-{version}-x64.exe          → win, x64,   exe
+#   alpha-{version}.AppImage     → linux, x64, AppImage
+#   alpha-{version}-amd64.deb        → linux, x64, deb
+#   alpha-{version}-x86_64.rpm       → linux, x64, rpm
 
 set -euo pipefail
 
 DIR="${1:-release}"
-BASE_URL=""
+BASE_URL="https://alpha.aihao.world/updates/"
 OUTPUT_FILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -51,7 +51,7 @@ parse_file() {
   local ext="${name##*.}"
 
   # Windows NSIS installer
-  if [[ "$name" =~ asHub-Setup- ]]; then
+  if [[ "$name" =~ alpha-Setup- ]]; then
     echo "win x64 exe"
     return
   fi
@@ -106,8 +106,8 @@ parse_file() {
 # ── Extract version from filename ──
 extract_version() {
   local name="$1"
-  # Match patterns like: asHub-0.12.3-arm64.dmg, asHub-Setup-0.12.3.exe
-  if [[ "$name" =~ asHub-(Setup-)?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+  # Match patterns like: alpha-0.12.3-arm64.dmg, alpha-Setup-0.12.3.exe
+  if [[ "$name" =~ alpha-(Setup-)?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
     echo "${BASH_REMATCH[2]}"
   else
     echo ""
@@ -122,6 +122,7 @@ FIRST=true
 # Find binaries (common extensions, exclude blockmaps and yml)
 while IFS= read -r -d '' filepath; do
   name=$(basename "$filepath")
+  [[ "$name" == alpha-* ]] || continue
   # Skip metadata files
   [[ "$name" == *.blockmap ]] && continue
   [[ "$name" == *.yml ]] && continue

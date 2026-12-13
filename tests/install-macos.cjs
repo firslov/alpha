@@ -5,24 +5,23 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const COS = 'https://legacy-release-0000000000.cos.ap-beijing.myqcloud.com';
+const COS = 'https://alpha.aihao.world/updates';
 const ZIP = 'synthetic zip';
 const entry = arch => {
-  const name = `asHub-2.0.0-${arch}.zip`;
+  const name = `alpha-2.0.0-${arch}.zip`;
   return { name, os: 'mac', arch, ext: 'zip', url: `${COS}/${name}`, size: ZIP.length,
     sha256: createHash('sha256').update(ZIP).digest('hex') };
 };
 const publication = { version: '2.0.0', assets: [entry('arm64'), entry('x64')] };
 
-function install(t, { previous = false, legacy = false, archive = 'alpha.app', failure = '', arch = 'arm64', lookup = '', catalog, http = '404', corrupt = false,
-  previousId = 'com.ashub.app', archiveId = 'com.ashub.app', legacyName = 'asHub.app', transitionId } = {}) {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub installer-'));
+function install(t, { previous = false, legacy = false, archive = 'alpha.app', failure = '', arch = 'arm64', catalog, http = '200', corrupt = false,
+  previousId = 'world.aihao.alpha', archiveId = 'world.aihao.alpha' } = {}) {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha installer-'));
   t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
   const applications = path.join(sandbox, 'Applications');
   const downloads = path.join(sandbox, 'downloads');
   const bin = path.join(sandbox, 'bin');
   const app = path.join(applications, 'alpha.app');
-  const oldApp = path.join(applications, legacyName);
   function existing(bundle, marker, id = previousId) {
     fs.mkdirSync(path.join(bundle, 'Contents'), { recursive: true });
     fs.writeFileSync(path.join(bundle, 'old-marker'), marker);
@@ -34,8 +33,10 @@ function install(t, { previous = false, legacy = false, archive = 'alpha.app', f
   for (const dir of [applications, downloads, bin]) fs.mkdirSync(dir);
   for (const f of [events, transfers]) fs.writeFileSync(f, '');
   fs.writeFileSync(catalogFile, JSON.stringify(catalog ?? publication));
-  if (transitionId !== undefined) existing(path.join(applications, 'Alpah.app'), 'transition', transitionId);
-  if (legacy) existing(oldApp, 'legacy');
+  if (legacy) {
+    existing(path.join(applications, 'asHub.app'), 'legacy', 'com.ashub.app');
+    existing(path.join(applications, 'Alpah.app'), 'transition', 'world.aihao.alpha');
+  }
   if (previous) existing(app, 'original');
 
   // The executed script differs only in its fixed destination and xattr path.
@@ -78,27 +79,16 @@ printf '%s\\n' "$*" >> "$TEST_TRANSFERS"
 case "$*" in
   *${COS}/downloads.json)
     until [ "$1" = -o ]; do shift; done
+    if [ "$HTTP" = timeout ]; then exit 28; fi
     if [ "$HTTP" = transfer ]; then /bin/cp "$CATALOG" "$2"; printf 200; exit 18; fi
     /bin/cp "$CATALOG" "$2"
     printf '%s' "$HTTP"
     exit 0 ;;
 esac
-if [ "$1" = -fsSL ]; then
-  case "$LOOKUP" in
-    partial)
-      printf '%s\n' '{"assets":[{"browser_download_url":"https://fixture.invalid/asHub-1.2.3-arm64.zip",'
-      echo 'curl: (18) transfer closed with outstanding read data remaining' >&2
-      exit 18 ;;
-    timeout) echo 'curl: (28) operation timed out' >&2; exit 28 ;;
-    empty) printf '%s\n' '{"assets":[]}'; exit 0 ;;
-  esac
-  printf '%s\n' '{"assets":[{"browser_download_url":"https://fixture.invalid/asHub-1.2.3-arm64.zip"},{"browser_download_url":"https://fixture.invalid/asHub-1.2.3-x64.zip"}]}'
-  exit 0
-fi
 case "$CPU" in arm64) arch=arm64 ;; x86_64) arch=x64 ;; esac
-[ "$3" = "https://fixture.invalid/asHub-1.2.3-$arch.zip" ] || [ "$3" = "${COS}/asHub-2.0.0-$arch.zip" ]
+[ "$3" = "${COS}/alpha-2.0.0-$arch.zip" ]
 [ "$4" = -o ]
-case "$5" in "$TMPDIR"/ashub-download.*/ashub.zip) ;; *) exit 42 ;; esac
+case "$5" in "$TMPDIR"/alpha-download.*/alpha.zip) ;; *) exit 42 ;; esac
 if [ "$CORRUPT" = yes ]; then printf 'bad bytes' > "$5"; else printf '${ZIP}' > "$5"; fi`);
   mock('unzip', `
 [ -s "$2" ] && [ "$3" = -d ]
@@ -140,7 +130,7 @@ printf 'xattr\n' >> "$TEST_EVENTS"`);
   const result = spawnSync('/bin/bash', ['--noprofile', '--norc', script], {
     cwd: sandbox, timeout: 5000, encoding: 'utf8',
     env: { PATH: bin, TMPDIR: downloads, TEST_DEST: applications, TEST_EVENTS: events, TEST_SCRIPT: script,
-      VERSION_LABEL: 'new version', ARCHIVE_APP: archive, ARCHIVE_ID: archiveId, FAILURE: failure, CPU: arch, LOOKUP: lookup, HTTP: http,
+      VERSION_LABEL: 'new version', ARCHIVE_APP: archive, ARCHIVE_ID: archiveId, FAILURE: failure, CPU: arch, HTTP: http,
       TEST_TRANSFERS: transfers, CATALOG: catalogFile, CORRUPT: corrupt ? 'yes' : 'no' },
   });
   assert.ifError(result.error);
@@ -154,32 +144,34 @@ function assertClean({ applications, downloads }) {
 }
 
 const needsBash = { skip: process.platform === 'win32' };
-test('an unrelated or unidentified app at either destination is never replaced', needsBash, t => {
-  for (const legacy of [false, true]) for (const previousId of ['org.example.other', '']) {
-    const result = install(t, { previous: !legacy, legacy, previousId });
-    const name = legacy ? 'asHub.app' : 'alpha.app';
-    assert.notEqual(result.status, 0, `replaced ${name} (${previousId || 'no plist'})`);
-    assert.deepEqual(fs.readdirSync(result.applications), [name]);
-    assert.equal(fs.readFileSync(path.join(result.applications, name, 'old-marker'), 'utf8'), legacy ? 'legacy' : 'original');
+test('an unrelated or unidentified alpha.app is never replaced', needsBash, t => {
+  for (const previousId of ['com.ashub.app', 'org.example.other', '']) {
+    const result = install(t, { previous: true, previousId });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /refusing to replace it/);
+    assertClean(result);
+    assert.equal(fs.readFileSync(path.join(result.app, 'old-marker'), 'utf8'), 'original');
     assert(!result.events.some(e => e.startsWith('mv:') || e === 'xattr'));
   }
 });
 
-for (const failure of ['', 'activate', 'terminate']) test(`unrelated Alpah.app does not block asHub migration: ${failure || 'success'}`, needsBash, t => {
-  const transitionId = 'org.example.other';
-  const result = install(t, { legacy: true, transitionId, failure });
-  const other = path.join(result.applications, 'Alpah.app');
-  const legacy = path.join(result.applications, 'asHub.app');
-  assert.equal(result.status, failure === 'terminate' ? 143 : failure ? 1 : 0, result.stderr);
-  assert(result.events.some(event => event.startsWith(`mv:${legacy} -> `)), result.stderr);
-  assert(!result.events.some(event => event.includes(other)));
-  assert.equal(fs.readFileSync(path.join(other, 'old-marker'), 'utf8'), 'transition');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(other, 'Contents/Info.plist'))).CFBundleIdentifier, transitionId);
-  assert.deepEqual(fs.readdirSync(result.applications).sort(), ['Alpah.app', failure ? 'asHub.app' : 'alpha.app']);
-  assert.deepEqual(fs.readdirSync(result.downloads), []);
-  assert.equal(result.events.includes('xattr'), !failure);
-  if (failure) assert.equal(fs.readFileSync(path.join(legacy, 'old-marker'), 'utf8'), 'legacy');
-  else assert.equal(fs.readFileSync(path.join(result.app, 'new-marker'), 'utf8'), 'new version');
+for (const failure of ['', 'activate', 'terminate']) test(`alpha leaves asHub.app and Alpah.app alone: ${failure || 'success'}`, needsBash, t => {
+  for (const previous of [false, true]) {
+    const result = install(t, { previous, legacy: true, failure });
+    assert.equal(result.status, failure === 'terminate' ? 143 : failure ? 1 : 0, result.stderr);
+    const names = ['Alpah.app', 'asHub.app'];
+    for (const [name, marker] of [['Alpah.app', 'transition'], ['asHub.app', 'legacy']]) {
+      const other = path.join(result.applications, name);
+      assert(!result.events.some(event => event.includes(other)));
+      assert.equal(fs.readFileSync(path.join(other, 'old-marker'), 'utf8'), marker);
+    }
+    if (previous || !failure) names.push('alpha.app');
+    assert.deepEqual(fs.readdirSync(result.applications).sort(), names.sort());
+    assert.deepEqual(fs.readdirSync(result.downloads), []);
+    assert.equal(result.events.includes('xattr'), !failure);
+    if (!failure) assert.equal(fs.readFileSync(path.join(result.app, 'new-marker'), 'utf8'), 'new version');
+    else if (previous) assert.equal(fs.readFileSync(path.join(result.app, 'old-marker'), 'utf8'), 'original');
+  }
 });
 
 test('a wrong bundle in a matching archive cannot displace an existing app', needsBash, t => {
@@ -190,45 +182,21 @@ test('a wrong bundle in a matching archive cannot displace an existing app', nee
   assertClean(result);
 });
 
-test('transitional Alpah bundles migrate and roll back under the original name', needsBash, t => {
-  const legacyName = 'Alpah.app';
-  const upgraded = install(t, { legacy: true, legacyName, archive: legacyName });
-  assert.equal(upgraded.status, 0, upgraded.stderr);
-  assertClean(upgraded);
-  const failed = install(t, { legacy: true, legacyName, failure: 'activate' });
-  assert.notEqual(failed.status, 0);
-  assert.deepEqual(fs.readdirSync(failed.applications), [legacyName]);
-  assert.equal(fs.readFileSync(path.join(failed.applications, legacyName, 'old-marker'), 'utf8'), 'legacy');
-});
-
-test('an existing asHub installation upgrades in place from either ZIP layout', needsBash, t => {
-  for (const archive of ['asHub.app', 'alpha.app']) {
-    const result = install(t, { legacy: true, archive, http: '200' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /alpha installed to .*alpha\.app/);
-    assert.equal(fs.readFileSync(path.join(result.app, 'new-marker'), 'utf8'), 'new version');
+test('legacy ZIP layouts cannot replace alpha.app even with the correct bundle ID', needsBash, t => {
+  for (const archive of ['asHub.app', 'Alpah.app']) {
+    const result = install(t, { previous: true, archive });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /archive did not contain a supported application bundle/);
+    assert.equal(fs.readFileSync(path.join(result.app, 'old-marker'), 'utf8'), 'original');
     assertClean(result);
   }
 });
 
-test('failed migration restores the old name and does not touch a separate legacy copy', needsBash, t => {
-  for (const failure of ['activate', 'terminate']) {
-    const result = install(t, { legacy: true, failure });
-    assert.notEqual(result.status, 0);
-    assert.deepEqual(fs.readdirSync(result.applications), ['asHub.app']);
-    assert.equal(fs.readFileSync(path.join(result.applications, 'asHub.app', 'old-marker'), 'utf8'), 'legacy');
-    assert(!result.events.includes('xattr'));
-  }
-  const result = install(t, { previous: true, legacy: true });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.readFileSync(path.join(result.applications, 'asHub.app', 'old-marker'), 'utf8'), 'legacy');
-  assert.deepEqual(fs.readdirSync(result.app).sort(), ['Contents', 'new-marker']);
-});
-
-test('the published COS catalog wins over an older GitHub release for either Mac architecture', needsBash, t => {
+test('the alpha catalog selects the published ZIP for either Mac architecture', needsBash, t => {
   for (const arch of ['arm64', 'x86_64']) {
     const result = install(t, { arch, http: '200' });
     assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /alpha installed to .*alpha\.app/);
     assert.equal(result.transfers.length, 2);
     assert(result.transfers[0].endsWith(`${COS}/downloads.json`));
     assert(result.transfers[1].includes(entry(arch === 'arm64' ? 'arm64' : 'x64').url));
@@ -236,19 +204,23 @@ test('the published COS catalog wins over an older GitHub release for either Mac
   }
 });
 
-test('a real 404 before COS cutover can still use the old release source', needsBash, t => {
-  const result = install(t, { http: '404' });
-  assert.equal(result.status, 0, result.stderr);
-  assert(result.transfers[0].endsWith(`${COS}/downloads.json`));
-  assert.match(result.transfers[1], /api\.github\.com\/repos\/.+\/releases\/latest/);
-  assertClean(result);
+test('catalog HTTP errors stop installation without a fallback release source', needsBash, t => {
+  for (const http of ['404', '503']) {
+    const result = install(t, { previous: true, http });
+    assert.notEqual(result.status, 0);
+    assert(result.stderr.includes(`HTTP ${http}`));
+    assert.equal(result.transfers.length, 1);
+    assert(result.transfers[0].endsWith(`${COS}/downloads.json`));
+    assert.equal(fs.readFileSync(path.join(result.app, 'old-marker'), 'utf8'), 'original');
+    assertClean(result);
+  }
 });
 
-test('an unavailable, incomplete or ambiguous COS catalog does not downgrade to GitHub', needsBash, t => {
-  for (const options of [{ http: '503' }, { http: 'transfer' },
+test('an incomplete or ambiguous alpha catalog does not trigger a download', needsBash, t => {
+  for (const options of [
     { http: '200', catalog: { ...publication, assets: [entry('x64')] } },
     { http: '200', catalog: { ...publication, assets: [entry('arm64'), entry('arm64')] } },
-    { http: '200', catalog: { ...publication, assets: [{ ...entry('arm64'), url: 'https://fixture.invalid/asHub-2.0.0-arm64.zip' }] } }]) {
+    { http: '200', catalog: { ...publication, assets: [{ ...entry('arm64'), url: 'https://fixture.invalid/alpha-2.0.0-arm64.zip' }] } }]) {
     const result = install(t, { previous: true, ...options });
     assert.notEqual(result.status, 0);
     assert.equal(result.transfers.length, 1);
@@ -267,10 +239,11 @@ test('a COS ZIP whose bytes do not match the catalog is never unpacked or instal
 });
 
 test('failed release lookup never upgrades from partial output', needsBash, t => {
-  for (const lookup of ['partial', 'timeout']) {
-    const result = install(t, { previous: true, lookup });
-    assert.notEqual(result.status, 0, `lookup ${lookup} must not install anything`);
-    assert.match(result.stderr, /could not fetch the latest alpha release/);
+  for (const http of ['transfer', 'timeout']) {
+    const result = install(t, { previous: true, http });
+    assert.notEqual(result.status, 0, `lookup ${http} must not install anything`);
+    assert.equal(result.transfers.length, 1);
+    assert.match(result.stderr, /could not fetch the published alpha catalog/);
     assert.doesNotMatch(result.stderr, /no arm64 \.zip asset/);
     assert.doesNotMatch(result.stdout, /Downloading/);
     assert.equal(fs.readFileSync(path.join(result.app, 'old-marker'), 'utf8'), 'original');
@@ -279,7 +252,7 @@ test('failed release lookup never upgrades from partial output', needsBash, t =>
 });
 
 test('a successful lookup without the architecture asset reports the missing asset', needsBash, t => {
-  const result = install(t, { previous: true, lookup: 'empty' });
+  const result = install(t, { previous: true, catalog: { ...publication, assets: [] } });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /no arm64 \.zip asset found/);
   assert.doesNotMatch(result.stdout, /Downloading/);

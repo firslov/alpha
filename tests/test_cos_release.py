@@ -82,7 +82,7 @@ class PublicationTest(unittest.TestCase):
         release.publish(cos, VERSION, self.payloads, self.manifests)
 
     def test_promotion_preserves_legacy_paths_and_rollback_bytes(self):
-        cos = FakeCos({**OLD, f'asHub-{OLDER}.AppImage': b'previous installer'})
+        cos = FakeCos({**OLD, f'alpha-{OLDER}.AppImage': b'previous installer'})
         self.publish(cos)
         self.assertEqual(cos.writes()[0], self.claim)
         for name in self.payloads:
@@ -90,7 +90,7 @@ class PublicationTest(unittest.TestCase):
             self.assertEqual(cos.events[write + 1], ('get', name))
             self.assertLess(write, cos.events.index(('put', 'latest.yml')))
         self.assertEqual(cos.writes()[-4:], [*release.MANIFESTS.values(), release.CATALOG])
-        self.assertEqual(cos.files[f'asHub-{OLDER}.AppImage'], b'previous installer')
+        self.assertEqual(cos.files[f'alpha-{OLDER}.AppImage'], b'previous installer')
         for name, data in OLD.items():
             self.assertEqual(cos.files[f'releases/v{OLDER}/{name}'], data)
         for name, data in self.manifests.items():
@@ -104,7 +104,8 @@ class PublicationTest(unittest.TestCase):
             *{('mac', arch, ext) for arch in ('arm64', 'x64') for ext in ('dmg', 'zip')},
         })
         for item in catalog['assets']:
-            self.assertEqual(item['url'], release.ORIGIN + '/' + item['name'])
+            self.assertEqual(item['url'], 'https://alpha.aihao.world/updates/' + item['name'])
+            self.assertTrue(item['name'].startswith('alpha-'))
             self.assertEqual(item['sha256'], hashlib.sha256(cos.files[item['name']]).hexdigest())
         self.assertNotIn(BINDING['commit'].encode(), cos.files[self.claim])
         before = cos.writes()
@@ -237,9 +238,10 @@ class AdapterTest(unittest.TestCase):
                 return self.code
 
         client = Mock()
-        store = release.CosObjects(client, ServiceError)
+        store = release.CosObjects(client, ServiceError, 'test-bucket')
         client.get_object.side_effect = ServiceError(404, 'NoSuchKey')
         self.assertIsNone(store.open('missing'))
+        client.get_object.assert_called_once_with(Bucket='test-bucket', Key='updates/missing')
         for status, code in ((404, 'NoSuchBucket'), (403, 'AccessDenied'), (500, 'InternalError')):
             client.get_object.side_effect = ServiceError(status, code)
             with self.assertRaisesRegex(RuntimeError, str(status)):
@@ -258,7 +260,7 @@ class AdapterTest(unittest.TestCase):
                     b'<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>']
         rejected = [b'<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>',
                     b'<Unexpected/>']
-        env = {'COS_SECRET_ID': 'synthetic-id', 'COS_SECRET_KEY': 'synthetic-key'}
+        env = {'ALPHA_COS_BUCKET': 'alpha-release-' + '0' * 10, 'ALPHA_COS_SECRET_ID': 'synthetic-id', 'ALPHA_COS_SECRET_KEY': 'synthetic-key'}
         for xml in accepted + rejected:
             with self.subTest(xml=xml), patch.dict('os.environ', env, clear=True), patch.object(CosS3Client, 'send_request') as send:
                 send.return_value = SimpleNamespace(content=xml, headers={})
@@ -275,7 +277,7 @@ class AdapterTest(unittest.TestCase):
                 self.assertEqual(request['method'], 'PUT')
                 self.assertEqual(request['headers']['x-cos-forbid-overwrite'], 'true')
                 self.assertEqual(request['headers']['Content-MD5'], 'fixture-md5')
-                self.assertTrue(request['url'].endswith('/releases/v1.2.3/downloads.json'))
+                self.assertTrue(request['url'].endswith('/updates/releases/v1.2.3/downloads.json'))
 
     def test_publish_does_not_touch_cloud_on_invalid_batch_or_missing_credentials(self):
         env = dict(zip(('RELEASE_VERSION', 'RELEASE_COMMIT', 'RELEASE_RUN_ID'), BINDING.values()))

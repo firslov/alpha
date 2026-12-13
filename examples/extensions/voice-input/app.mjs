@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 const DEFAULT_ENDPOINT = 'https://api.openai.com/v1/audio/transcriptions';
-const MANAGED_ENDPOINT = 'https://ashub.aihao.world/mobile/voice/transcribe';
+const MANAGED_ENDPOINT = 'https://alpha.aihao.world/mobile/voice/transcribe';
 const HUNYUAN_ENDPOINT = 'https://tokenhub.tencentmaas.com/v1/wand/asrproxy/sync_transcribe';
 const HUNYUAN_MODEL = 'hy-asr-3.0-preview';
 const translator = context => (zh, en) => context?.locale === 'en' ? en : zh;

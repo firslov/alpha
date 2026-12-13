@@ -2,7 +2,9 @@
 
 English · [简体中文](README_CN.md)
 
-alpha is a local workspace for AI agents. Run `agent-sh` sessions or connect a compatible ACP backend, then use the Electron desktop app or a local browser to follow the work. This independent project currently has no published installers or public repository link. Start from the source tree below.
+alpha is a local workspace for AI agents. Run `agent-sh` sessions or connect a compatible ACP backend, then use the Electron desktop app or a local browser to follow the work. alpha grew out of asHub, whose repository is now private. Independent versioning starts at v0.0.1.
+
+[Desktop downloads](https://alpha.aihao.world/#download) · [Source](https://github.com/firslov/alpha). If no packages are listed, run from source. The desktop app ID is `world.aihao.alpha`; local data lives in `~/.alpha`. Electron uses the generic update feed at <https://alpha.aihao.world/updates/>.
 
 ## Run from source
 
@@ -14,7 +16,7 @@ npm run build
 npm start
 ```
 
-Open `http://127.0.0.1:7878` in a local browser. If the port is busy, use `npm start -- --port 8080` and open the corresponding address. Keep the service on loopback; mobile access does not require exposing this port.
+Open `http://127.0.0.1:7879` in a local browser. If the port is busy, use `npm start -- --port 8080` and open the corresponding address. Keep the service on loopback; mobile access does not require exposing this port.
 
 For the desktop app, run `npm run electron:dev` instead of `npm start`. It builds the host first and also builds the desktop-control helper on macOS.
 

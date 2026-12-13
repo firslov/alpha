@@ -29,4 +29,5 @@ ol{padding-left:1.3em}li{padding:0 0 14px 6px}details{border-top:1px solid #ffff
 footer{padding:26px max(6%,calc(50% - 540px));font-size:13px;color:#606064;gap:16px;flex-wrap:wrap}
 @media(max-width:850px){#workflow,#mobile{grid-template-columns:1fr;gap:38px}figure{max-width:580px;margin:auto}nav{gap:18px}}
 @media(max-width:600px){header{height:auto;padding-block:10px 0;flex-wrap:wrap}nav{order:3;width:100%;justify-content:space-evenly;font-size:13px}nav a{padding:10px 0}section{scroll-margin-top:90px}h1 span{display:block}h1{font-size:13vw}#projects p:not(.label){font-size:min(4.4vw,18px)}.actions{gap:18px;margin-bottom:38px}.button{padding:10px 18px}#projects img{border-width:2px;border-radius:9px}#projects{padding-inline:4%;padding-bottom:38px}figcaption{margin-top:20px}}
+#download{padding-block:48px;background:#faf9f6;overflow-wrap:anywhere}#download h2{font-size:30px;margin-top:0}#download a{color:#0061b8}#download small{color:#626267}#packages details{padding:2px 0 12px;font-size:14px}
 @media(forced-colors:active){h1 span{-webkit-text-fill-color:currentColor}}

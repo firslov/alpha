@@ -1,4 +1,4 @@
-appId: com.ashub.app
+appId: world.aihao.alpha
 productName: alpha
 copyright: Copyright © 2024
 
@@ -38,7 +38,7 @@ mac:
     - examples/extensions/desktop-control/docs/arc-cua-license.txt
     - examples/extensions/desktop-control/scripts/ashub-setup.mjs
     - examples/extensions/desktop-control/native/capture
-  artifactName: asHub-${version}-${arch}.${ext}
+  artifactName: alpha-${version}-${arch}.${ext}
   target:
     - target: dmg
       arch:
@@ -59,7 +59,7 @@ mac:
   icon: electron/icon.icns
 
 win:
-  artifactName: asHub-Setup-${version}.${ext}
+  artifactName: alpha-Setup-${version}.${ext}
   target:
     - target: nsis
       arch:
@@ -73,7 +73,7 @@ nsis:
   shortcutName: alpha
 
 linux:
-  artifactName: asHub-${version}.${ext}
+  artifactName: alpha-${version}.${ext}
   target:
     - target: AppImage
       arch:
@@ -82,9 +82,9 @@ linux:
   icon: electron/icon.png
 
 publish:
-  provider: github
-  owner: firslov
-  repo: ashub
+  # COS ALPHA_COS_BUCKET (ap-guangzhou): latest*.yml and packages share /updates/.
+  provider: generic
+  url: https://alpha.aihao.world/updates/
 
 directories:
   output: release

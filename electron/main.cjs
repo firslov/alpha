@@ -2,13 +2,14 @@ const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen, p
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
-// Keep Electron's existing package profile (including any --user-data-dir)
-// before changing the name used by native menus and dialogs.
-const profilePath = app.getPath('userData');
-const sessionPath = app.getPath('sessionData');
+// Isolate the profile before Chromium sessions and the single-instance lock.
 app.setName('alpha');
+if (process.platform === 'win32') app.setAppUserModelId('world.aihao.alpha');
+const profilePath = path.join(app.getPath('appData'), 'alpha');
+require('node:fs').mkdirSync(profilePath, { recursive: true, mode: 0o700 });
 app.setPath('userData', profilePath);
-app.setPath('sessionData', sessionPath);
+app.setPath('sessionData', profilePath);
+process.env.AGENT_SH_HOME = path.join(require('node:os').homedir(), '.alpha');
 
 process.env.ASHUB_UNDER = "1";
 // Legacy compat: extensions may still check the old variable name.
@@ -34,8 +35,8 @@ const Module = require("module");
 // =============================================================================
 // Extensions like haoai-backend have:
 //   node_modules/agent-sh -> ../../../..  (relative to extension dir)
-// When the extension is loaded from ~/.agent-sh/extensions/haoai-backend/,
-// the symlink resolves to ~/.agent-sh/ which is NOT a node_modules directory
+// When the extension is loaded from ~/.alpha/extensions/haoai-backend/,
+// the symlink resolves to ~/.alpha/ which is NOT a node_modules directory
 // and does NOT contain agent-sh. This causes require('agent-sh/...') to fail
 // with MODULE_NOT_FOUND or spawn ENOTDIR.
 //
@@ -51,8 +52,8 @@ Module._resolveFilename = function (request, parent, isMain, options) {
   // Exact match or subpath only: "agent-sh-xxx" package names must not match.
   if ((request === "agent-sh" || request.startsWith("agent-sh/")) && parent && parent.filename) {
     const parentDir = path.dirname(parent.filename);
-    // Check if the parent is inside ~/.agent-sh/extensions/
-    if (parentDir.includes(path.join(".agent-sh", "extensions"))) {
+    // Check if the parent is inside ~/.alpha/extensions/
+    if (parentDir.includes(path.join(".alpha", "extensions"))) {
       // Try to resolve from the hub's node_modules first
       try {
         return originalResolveFilename.call(this, request, {
@@ -68,7 +69,7 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 };
 
 const isDev = !app.isPackaged;
-const HUB_PORT = 7878;
+const HUB_PORT = 7879;
 const { createBackgroundController, isTrustedDesktopEvent } = require('./background.cjs');
 let background = null;
 let remoteStatusRef = () => ({});
@@ -137,57 +138,8 @@ const isAdhocSigned = detectAdhocSignature();
 
 const fs = require("fs");
 
-// ── Download mirror ────────────────────────────────────────────────────
-// Route auto-updater traffic through a mirror for faster GitHub access.
-// Falls back to GitHub directly if the mirror is unreachable.
-const MIRROR_URL = "https://mirror.aihao.world";
-const GITHUB_OWNER = "firslov";
-const GITHUB_REPO = "ashub";
-
-let mirrorFailed = false;
-
-// Activity reporting has no effect on update checks, downloads or sessions.
-let usageReporter = null;
-let appIsSuspended = false;
-let mirrorFailedAt = 0;
-function syncUsageHeaders() {
-  autoUpdater.requestHeaders = { ...(autoUpdater.requestHeaders || {}),
-    "X-Ashub-Stats": usageReporter?.enabled ? "activity" : "off" };
-}
-function checkForUpdatesWithRecovery() {
-  // Retry the mirror on a later user check, never switch an in-flight download.
-  if (mirrorFailed && Date.now() - mirrorFailedAt >= 15 * 60 * 1000 &&
-      !updateDownloadInProgress && !hasDownloadedUpdate()) setupMirrorFeed();
-  return autoUpdater.checkForUpdates();
-}
-let updateDownloadInProgress = false;
-
-function setupMirrorFeed() {
-  if (!MIRROR_URL || isDev) return;
-  mirrorFailed = false;
-  const feedUrl = MIRROR_URL;
-  syncUsageHeaders();
-  autoUpdater.setFeedURL({
-    provider: "generic",
-    url: feedUrl,
-  });
-  console.log("[updater] using mirror:", MIRROR_URL);
-}
-
-function fallbackToGitHub() {
-  if (mirrorFailed) return; // already on GitHub
-  mirrorFailed = true;
-  mirrorFailedAt = Date.now();
-  autoUpdater.setFeedURL({
-    provider: "github",
-    owner: GITHUB_OWNER,
-    repo: GITHUB_REPO,
-  });
-  console.log("[updater] mirror unreachable, fell back to GitHub");
-  autoUpdater.checkForUpdates().catch((err) => {
-    console.error("[updater] GitHub fallback check failed:", err.message);
-  });
-}
+// latest*.yml and the versioned alpha packages share this directory.
+const UPDATE_BASE_URL = "https://alpha.aihao.world/updates/";
 
 let mainWindow = null;
 let _shuttingDown = false;
@@ -365,6 +317,7 @@ function createWindow() {
 const { autoUpdater } = require("electron-updater");
 
 function setupAutoUpdater() {
+  autoUpdater.setFeedURL({ provider: "generic", url: UPDATE_BASE_URL });
   autoUpdater.autoDownload = false;
   // Ad-hoc macOS builds cannot pass Squirrel's cross-version signature check.
   // Keep the verified ZIP in the updater cache without invoking native install.
@@ -412,11 +365,6 @@ function setupAutoUpdater() {
 
 	autoUpdater.on("error", (err) => {
 	    console.error("[updater] error:", err.message);
-	    // If mirror fails, silently fall back to GitHub and retry
-	    if (!mirrorFailed && MIRROR_URL && !updateDownloadInProgress && !hasDownloadedUpdate()) {
-	      fallbackToGitHub();
-	      return;
-	    }
 	    if (mainWindow && !mainWindow.isDestroyed()) {
 	      mainWindow.webContents.send("update-error", err.message);
 	    }
@@ -471,7 +419,8 @@ function setupIPC() {
 
   ipcMain.handle("check-for-update", async () => {
     try {
-      const result = await checkForUpdatesWithRecovery();
+      if (isDev) return { updateAvailable: false };
+      const result = await autoUpdater.checkForUpdates();
       return { updateAvailable: !!result?.updateInfo, version: result?.updateInfo?.version };
     } catch (err) {
       return { error: err.message };
@@ -480,13 +429,10 @@ function setupIPC() {
 
   ipcMain.handle("start-update-download", async () => {
     try {
-      updateDownloadInProgress = true;
       await autoUpdater.downloadUpdate();
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err.message };
-    } finally {
-      updateDownloadInProgress = false;
     }
   });
 
@@ -558,7 +504,7 @@ function setupIPC() {
       console.error("[updater] reveal update file failed:", err.message);
     }
     try {
-      await shell.openExternal(`https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`);
+      await shell.openExternal(UPDATE_BASE_URL);
       return { ok: true, target: "releases" };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -879,35 +825,10 @@ if (!gotTheLock) {
     require('./media-permissions.cjs').installMediaPermissions(electronSession.defaultSession, {origin:`http://127.0.0.1:${HUB_PORT}`,BrowserWindow,systemPreferences});
     // Custom menu omits Cmd+W so the renderer can intercept it for tab close.
     const isMac = process.platform === "darwin";
-    if (!isDev) {
-      const { createUsageReporter } = require("./usage.cjs");
-      usageReporter = createUsageReporter({
-        userData: app.getPath("userData"), version: app.getVersion(),
-        disabled: process.env.ASHUB_USAGE_STATS === "0",
-        isActive: () => {
-          try { return !appIsSuspended && !!BrowserWindow.getFocusedWindow() && powerMonitor.getSystemIdleTime() < 300; }
-          catch { return false; }
-        },
-      });
-    }
     const template = [
       ...(isMac ? [{ role: "appMenu" }] : []),
       { role: "editMenu" },
       { role: "viewMenu" },
-      ...(!isDev ? [{ label: "隐私 / Privacy", submenu: [
-        { label: "分享安装活跃统计 / Share installation activity", type: "checkbox", checked: usageReporter.enabled,
-          click(item) {
-            const result = usageReporter.setEnabled(item.checked);
-            item.checked = result.enabled;
-            syncUsageHeaders();
-            if (!result.ok) dialog.showErrorBox("无法保存设置 / Could not save preference", "请检查应用数据目录的写入权限 / Check permission to write app data");
-          } },
-        { label: "统计说明 / About usage statistics", click() {
-          dialog.showMessageBox({ type: "info", title: "使用统计 / Usage statistics",
-            message: "仅统计安装活跃情况 / Installation activity only",
-            detail: "应用在前台且近期有操作时，通常每小时最多发送一次随机安装标识、应用版本及系统平台，跨北京时间日期可补报一次。不收集对话、文件内容、模型输入或 API 密钥。可在此菜单关闭，更新功能不受影响。\nWhen the app is focused and recently used, it sends a random installation ID, app version and platform at most hourly, with an extra report across a Shanghai date boundary. No conversations, files, prompts or API keys. Disabling this does not affect updates." });
-        } },
-      ] }] : []),
       {
         label: "Window",
         submenu: [
@@ -942,11 +863,6 @@ if (!gotTheLock) {
 
     if (!isDev) {
       setupAutoUpdater();
-      setupMirrorFeed();
-      usageReporter.start();
-      usageReporter.tick();
-      app.on("browser-window-focus", () => usageReporter.tick());
-      app.once("will-quit", () => usageReporter.stop());
       autoUpdater.checkForUpdates().catch((err) => {
         console.error("[updater] initial check failed:", err.message);
       });
@@ -954,14 +870,11 @@ if (!gotTheLock) {
 
     // Pause / resume SSE and rendering when the system sleeps or wakes.
     powerMonitor.on("suspend", () => {
-      appIsSuspended = true;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("app:suspend");
       }
     });
     powerMonitor.on("resume", () => {
-      appIsSuspended = false;
-      usageReporter?.tick();
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("app:resume");
       }

@@ -1,6 +1,6 @@
 {
-  "name": "ashub",
-  "version": "0.22.6",
+  "name": "alpha",
+  "version": "0.0.1",
   "description": "alpha: spawn and supervise headless agent-sh ACP sessions, expose them through a web UI on a single port.",
   "type": "module",
   "main": "electron/main.cjs",
@@ -9,7 +9,7 @@
     "node": ">=22.12.0 <26"
   },
   "bin": {
-    "ashub": "./bin/ashub.js"
+    "alpha": "./bin/alpha.js"
   },
   "scripts": {
     "start": "tsx src/cli.ts",

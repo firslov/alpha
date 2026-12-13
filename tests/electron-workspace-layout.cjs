@@ -249,9 +249,14 @@ app.whenReady().then(async () => {
         assert(await js(`document.querySelector('#version-label').getBoundingClientRect().right <= innerWidth &&
           document.querySelector('#conn').scrollWidth <= document.querySelector('#conn').clientWidth + 1`),
           'title bar status and version fit at 390px in '+language);
+        await js("Promise.all(document.querySelector('.app').getAnimations().map(a=>a.finished.catch(()=>{}))).then(()=>true)");
         assert(await js(`(()=>{const button=document.querySelector('#no-session-cta'),rect=button.getBoundingClientRect();
           return document.activeElement===button && button.matches(':focus-visible') && button.clientWidth+1>=button.scrollWidth &&
-            [...document.querySelectorAll('#no-session-empty .template')].every(b=>b.offsetWidth>=b.scrollWidth && b.getBoundingClientRect().right<=innerWidth);
+            rect.left>=0 && rect.right<=innerWidth && !document.querySelector('#no-session-empty .template') &&
+            ['.welcome-title','.welcome-description'].every(selector=>{
+              const el=document.querySelector('#no-session-empty '+selector);
+              return el.textContent.trim() && el.offsetWidth>0 && el.clientWidth>=el.scrollWidth && el.getBoundingClientRect().right<=innerWidth;
+            });
         })()`),'welcome actions fit at 390px in '+language);
       }
       win.setContentSize(1440,850);
@@ -259,15 +264,18 @@ app.whenReady().then(async () => {
       const folder = path.join(fixture.dir, 'starter');
       fs.mkdirSync(folder);
       await js("localStorage.setItem('ash.default-cwd'," + JSON.stringify(folder) + ')');
-      await js("document.querySelector('#no-session-empty .template').click()");
-      await until(
-        () => js("document.querySelector('#query').value.includes('review')"),
-        'editable starter draft',
-      );
+      await js("document.querySelector('#no-session-cta').click()");
+      await until(() => js(`document.querySelector('#no-session-empty').hidden &&
+        document.querySelector('#query:enabled:not([readonly])')?.getClientRects().length > 0`), 'new session composer');
+      assert.equal(await js("document.querySelector('#query').value"), '', 'new session starts without a preset');
+      await js("document.querySelector('#query').focus()");
+      await win.webContents.insertText('review');
+      await until(() => js("document.querySelector('#query').value === 'review' && !document.querySelector('#send-btn').disabled"),
+        'editable unsent draft');
       const created = await request('/sessions');
       assert.equal(created.length, 1);
       assert.equal(created[0].cwd, folder);
-      assert.equal(bridges.get(created[0].instanceId).messages.length, 0, 'no template auto-send');
+      assert.equal(bridges.get(created[0].instanceId).messages.length, 0, 'creating a session and editing a draft must not auto-send');
       await js(
         "import('/js/session-manager.js').then(m=>m.closeTab(" +
           JSON.stringify(created[0].instanceId) +

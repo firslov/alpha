@@ -1,3 +1,4 @@
+import './alpha-home.js';
 import { ComposerInputs } from './extensions/composer-inputs.js';
 import { BackendConnections, type PluginSecretStore } from './extensions/backends.js';
 import { ConversationEntries } from './extensions/conversation-entries.js';
@@ -214,7 +215,7 @@ const ACTIVITY_EVENTS = new Set([
 const SESSIONS_DIR = path.join(
   process.env.AGENT_SH_HOME
     ? path.resolve(process.env.AGENT_SH_HOME)
-    : path.join(os.homedir(), ".agent-sh"),
+    : path.join(os.homedir(), ".alpha"),
   "hub-sessions",
 );
 
@@ -2193,7 +2194,7 @@ function getVersion(res: http.ServerResponse): void {
 function settingsPath(): string {
   const home = process.env.AGENT_SH_HOME
     ? path.resolve(process.env.AGENT_SH_HOME)
-    : path.join(os.homedir(), ".agent-sh");
+    : path.join(os.homedir(), ".alpha");
   return path.join(home, "settings.json");
 }
 

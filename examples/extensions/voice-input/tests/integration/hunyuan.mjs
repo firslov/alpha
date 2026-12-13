@@ -10,7 +10,7 @@ test('TokenHub plugin through desktop HTTP and real remote gateway: formats, sco
  const managedData=Buffer.from(await wavBlob([new Int16Array([1, 2])], 2).arrayBuffer()).toString('base64');
  let expectedKey=config.apiKey, managedRoute;
  globalThis.fetch=async(url,opts)=>{
-  if(String(url)==='https://ashub.aihao.world/mobile/voice/transcribe')return originalFetch(managedRoute,opts);
+  if(String(url)==='https://alpha.aihao.world/mobile/voice/transcribe')return originalFetch(managedRoute,opts);
   if(String(url)!==config.endpoint)return originalFetch(url,opts);
   transforms++;assert.equal(opts.headers.Authorization,'Bearer '+expectedKey);assert.equal(opts.headers['Content-Type'],'application/json');assert.equal(opts.redirect,'error');
   assert.deepEqual(JSON.parse(opts.body),{model:config.model,data:Buffer.from('test audio').toString('base64')});

@@ -9,7 +9,7 @@ const KEY = 'ashub.network';
 export interface NetworkPolicy { proxyEnabled: boolean; sessions: Record<string, boolean> }
 const context = new AsyncLocalStorage<string>();
 const direct = new Agent();
-const policyFile = () => path.join(process.env.AGENT_SH_HOME ? path.resolve(process.env.AGENT_SH_HOME) : path.join(os.homedir(), '.agent-sh'), 'settings.json');
+const policyFile = () => path.join(process.env.AGENT_SH_HOME ? path.resolve(process.env.AGENT_SH_HOME) : path.join(os.homedir(), '.alpha'), 'settings.json');
 export function readNetworkPolicy(file = policyFile()): NetworkPolicy {
   let data: any;
   try { data = JSON.parse(fs.readFileSync(file, 'utf8'))[KEY]; } catch {}

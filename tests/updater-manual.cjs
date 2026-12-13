@@ -6,19 +6,25 @@ const { createRequire } = require('node:module');
 const { EventEmitter } = require('node:events');
 const path = require('node:path');
 
-test('native alpha menus retain existing profiles before the single-instance lock', () => {
+test('native alpha menus isolate profiles before the single-instance lock', () => {
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
-  const init = source.slice(source.indexOf('const profilePath ='), source.indexOf('process.env.ASHUB_UNDER'));
-  const paths = { userData: '/fixture/ashub', sessionData: '/fixture/custom-session' };
-  const original = { ...paths };
+  const init = source.slice(source.indexOf('app.setName('), source.indexOf('process.env.ASHUB_UNDER'));
+  const paths = { appData: '/fixture/apps', userData: '/fixture/ashub', sessionData: '/fixture/custom-session' };
+  const created = [], env = {};
   const app = {
     getPath: key => paths[key], setPath: (key, value) => { paths[key] = value; },
     setName(name) { this.name = name; paths.userData = paths.sessionData = `/fixture/${name}`; },
   };
-  vm.runInNewContext(init, { app });
+  vm.runInNewContext(init, { app, path: path.posix, process: { platform: 'darwin', env },
+    require: id => ({ 'node:os': { homedir: () => '/fixture/home' },
+      'node:fs': { mkdirSync: (dir, opts) => created.push([dir, { ...opts }]) } })[id],
+  });
   assert.equal(app.name, 'alpha');
-  assert.deepEqual(paths, original);
-  assert(source.indexOf('app.setName(') < source.indexOf('app.requestSingleInstanceLock('));
+  assert.deepEqual(created, [['/fixture/apps/alpha', { recursive: true, mode: 0o700 }]]);
+  assert.equal(paths.userData, '/fixture/apps/alpha');
+  assert.equal(paths.sessionData, paths.userData);
+  assert.equal(env.AGENT_SH_HOME, '/fixture/home/.alpha');
+  assert(source.indexOf('process.env.ASHUB_UNDER') < source.indexOf('app.requestSingleInstanceLock('));
 });
 
 test('ad-hoc update finishes without asking Squirrel to verify or install the ZIP', async () => {
@@ -36,7 +42,11 @@ test('ad-hoc update finishes without asking Squirrel to verify or install the ZI
   const source = fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
   const setup = source.slice(source.indexOf('function setupAutoUpdater()'), source.indexOf('function setupIPC()'));
   const context = { autoUpdater:updater, isAdhocSigned:true, console:{log(){},error(){}}, mainWindow:{isDestroyed:()=>false,setProgressBar(){},webContents:{send:(...args)=>sent.push(args)}},cachedUpdateFile:null,updaterReady:true };
+  context.UPDATE_BASE_URL = 'https://alpha.aihao.world/updates/';
+  const feeds = [];
+  updater.setFeedURL = feed => feeds.push({ ...feed });
   vm.runInNewContext(setup+'; setupAutoUpdater();',context);
+  assert.deepEqual(feeds, [{ provider: 'generic', url: context.UPDATE_BASE_URL }]);
   assert.equal(updater.autoInstallOnAppQuit,false); assert.equal(updater.autoDownload,false);
   updater.downloadedUpdateHelper={file:'/fixture/asHub-update.zip'};
   try {

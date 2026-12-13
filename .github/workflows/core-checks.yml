@@ -36,7 +36,7 @@ jobs:
       - name: Apply release version for validation
         if: inputs.version != ''
         env:
-          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
         run: node scripts/release-version.cjs
       - run: npm ci
       - run: npm run check:core
@@ -57,7 +57,7 @@ jobs:
       - name: Apply release version for validation
         if: inputs.version != ''
         env:
-          ASHUB_RELEASE_VERSION: ${{ inputs.version }}
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
         run: node scripts/release-version.cjs
       - run: npm ci
       # Keep this list in sync with kernel-compat.yml (checked by the release

@@ -23,23 +23,24 @@ function ancestors(jobs, name, result = new Set(), active = new Set()) {
 }
 
 function temporary(t, label) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ashub-${label}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `alpha-${label}-`));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test('alpha keeps the installed identity and existing update artifact names', () => {
+test('alpha uses its own CLI, installed identity, artifacts and update feed', () => {
   const build = yaml.load(read('electron-builder.yml'));
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.name, 'ashub');
-  assert.equal(pkg.bin.ashub, './bin/ashub.js');
-  assert.equal(build.appId, 'com.ashub.app');
+  assert.equal(pkg.name, 'alpha');
+  assert.equal(pkg.bin.alpha, './bin/alpha.js');
+  assert.equal(build.appId, 'world.aihao.alpha');
   assert.equal(build.productName, 'alpha');
   assert.equal(build.nsis.shortcutName, build.productName);
-  assert.equal(build.mac.artifactName, 'asHub-${version}-${arch}.${ext}');
-  assert.equal(build.win.artifactName, 'asHub-Setup-${version}.${ext}');
-  assert.equal(build.linux.artifactName, 'asHub-${version}.${ext}');
-  assert.equal(build.publish.repo, 'ashub');
+  assert.equal(build.mac.artifactName, 'alpha-${version}-${arch}.${ext}');
+  assert.equal(build.win.artifactName, 'alpha-Setup-${version}.${ext}');
+  assert.equal(build.linux.artifactName, 'alpha-${version}.${ext}');
+  assert.equal(build.publish.provider, 'generic');
+  assert.equal(build.publish.url, 'https://alpha.aihao.world/updates/');
   assert(read('.github/workflows/windows-compat.yml').includes(`release/win-unpacked/${build.productName}.exe`));
 });
 
@@ -53,7 +54,7 @@ test('all published releases and artifact builds require the shared verification
     }
   }
   assert.equal(release.concurrency['cancel-in-progress'], false);
-  assert.equal(release.concurrency.group, 'ashub-release');
+  assert.equal(release.concurrency.group, 'alpha-release');
   assert.equal(release.permissions.contents, 'read');
   assert.equal(release.jobs.tag.permissions.contents, 'write');
   assert.equal(artifacts.permissions.contents, 'read');
@@ -126,17 +127,30 @@ test('validation, tagging and artifact packaging use the same immutable source a
   assert.doesNotMatch(read('.github/workflows/release.yml'), /run: \|[\s\S]*?git (?:tag|commit)[^\n]*\$\{\{ inputs\.version/);
 });
 
-test('retaining a verified build skips only the publisher and never grants COS credentials', () => {
+test('default builds skip tagging and publishing but stage the validated version without COS credentials', () => {
   const release = workflow('release'), { jobs } = release;
   const input = release.on.workflow_dispatch.inputs.publish_to_cos;
   assert.equal(input.type, 'boolean');
-  assert.equal(input.default, true, 'existing one-click releases still upload');
+  assert.equal(input.default, false);
+  assert.equal(jobs.tag.steps.find(s => s.id === 'commit').if, 'inputs.publish_to_cos');
+  assert.equal(jobs.tag.outputs.commit, '${{ steps.commit.outputs.sha || needs.prepare.outputs.source }}');
+  const steps = jobs.build.steps;
+  const version = steps.find(s => s.run === 'node scripts/release-version.cjs');
+  assert.equal(version.if, '${{ !inputs.publish_to_cos }}');
+  assert.equal(version.env.ALPHA_RELEASE_VERSION, '${{ inputs.version }}');
+  assert(steps.indexOf(version) < steps.findIndex(s => s.run === 'npm ci'));
   const { release: publish, ...preparation } = jobs;
   assert.equal(publish.if, 'inputs.publish_to_cos');
   assert.deepEqual(needs(publish).sort(), ['build', 'tag']);
   assert.equal(publish.with.run_id, '${{ github.run_id }}');
   assert.equal(publish.with.source_commit, '${{ needs.tag.outputs.commit }}');
-  assert.doesNotMatch(JSON.stringify(preparation), /publish_to_cos|COS_SECRET|publish-cos\.yml|always\(\)|continue-on-error/);
+  assert.doesNotMatch(JSON.stringify(preparation), /COS_SECRET|publish-cos\.yml|always\(\)|continue-on-error/);
+  for (const job of Object.values(preparation)) {
+    assert.doesNotMatch(job.if || '', /publish_to_cos/);
+    for (const step of job.steps || []) {
+      if (step.id !== 'commit' && step !== version) assert.doesNotMatch(step.if || '', /publish_to_cos/);
+    }
+  }
   const staged = ancestors(jobs, 'build');
   for (const gate of ['core-checks', 'kernel-compat', 'windows-compat', 'tag']) assert(staged.has(gate));
 });
@@ -164,7 +178,13 @@ test('both COS publication entry points use the same read-only workflow and only
   assert.equal(download.with['run-id'], '${{ inputs.run_id }}');
   assert.equal(download.with.pattern, 'cos-*');
   assert(!download.with['merge-multiple']);
-  assert.equal(steps.filter(s => s.env?.COS_SECRET_ID).length, 1);
+  for (const key of ['ALPHA_COS_SECRET_ID', 'ALPHA_COS_SECRET_KEY']) {
+    const secret = '${{ secrets.' + key + ' }}';
+    assert.equal(first.secrets[key], secret);
+    assert.equal(retry.secrets[key], secret);
+    assert.equal(steps.at(-1).env[key], secret);
+  }
+  assert.doesNotMatch(JSON.stringify(steps.slice(0, -1)), /COS_SECRET/);
   assert.match(steps.at(-1).run, /cos-release\.py publish batch/);
   for (const document of [release, resume, publication]) {
     assert.doesNotMatch(JSON.stringify(document), /action-gh-release|gh release |\/releases\b/);
@@ -271,13 +291,13 @@ test('tag step creates an atomic main/tag pair, accepts an exact annotated tag a
 
 test('publication binding accepts the actual workflow identity, not a different run, repo, branch or tag', { skip: !bash || spawnSync('jq', ['--version']).status !== 0 }, t => {
   const dir = temporary(t, 'release-binding');
-  const commit = 'a'.repeat(40), annotation = 'b'.repeat(40), inner = 'd'.repeat(40), repo = 'fixture/asHub', id = '987';
+  const commit = 'a'.repeat(40), annotation = 'b'.repeat(40), inner = 'd'.repeat(40), repo = 'fixture/alpha', id = '987';
   fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/sh
 case "$2" in
-  repos/fixture/asHub/actions/runs/987) printf '%s\\n' "$RUN_JSON" ;;
-  repos/fixture/asHub/git/ref/tags/v1.2.3) printf '%s\\n' "$TAG_JSON" ;;
-  repos/fixture/asHub/git/tags/${annotation}) printf '%s\\n' "$ANNOTATION_JSON" ;;
-  repos/fixture/asHub/git/tags/${inner}) printf '%s\\n' '{"object":{"type":"commit","sha":"${commit}"}}' ;;
+  repos/fixture/alpha/actions/runs/987) printf '%s\\n' "$RUN_JSON" ;;
+  repos/fixture/alpha/git/ref/tags/v1.2.3) printf '%s\\n' "$TAG_JSON" ;;
+  repos/fixture/alpha/git/tags/${annotation}) printf '%s\\n' "$ANNOTATION_JSON" ;;
+  repos/fixture/alpha/git/tags/${inner}) printf '%s\\n' '{"object":{"type":"commit","sha":"${commit}"}}' ;;
   *) exit 79 ;;
 esac
 `, { mode: 0o755 });
@@ -299,7 +319,7 @@ esac
     'the publisher fails closed on cyclic tag data');
   assert.equal(binding({ GITHUB_RUN_ID: id, RUN_JSON: JSON.stringify({ ...proof, status: 'in_progress' }), EXPECTED_COMMIT: commit }).status, 0);
   for (const changes of [{ status: 'in_progress' }, { path: '.github/workflows/build.yml' }, { id: 100 },
-    { head_repository: { full_name: 'other/asHub' } }, { head_branch: 'feature' }]) {
+    { head_repository: { full_name: 'other/alpha' } }, { head_branch: 'feature' }]) {
     assert.notEqual(binding({ RUN_JSON: JSON.stringify({ ...proof, ...changes }) }).status, 0);
     assert.equal(fs.readFileSync(output, 'utf8'), '');
   }

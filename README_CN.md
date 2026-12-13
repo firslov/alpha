@@ -2,7 +2,9 @@
 
 [English](README.md) · 简体中文
 
-alpha 是在本机运行的 AI 智能体工作台。你可以启动 `agent-sh` 会话或连接兼容 ACP 的后端，在 Electron 桌面端或本地浏览器中查看执行过程。alpha 已独立开发，目前没有发布安装包或公开仓库链接。请使用本地源码启动。
+alpha 是在本机运行的 AI 智能体工作台。你可以启动 `agent-sh` 会话或连接兼容 ACP 的后端，在 Electron 桌面端或本地浏览器中查看执行过程。alpha 源自 asHub，原项目仓库已转为私有。alpha 从 v0.0.1 开始独立发布。
+
+[桌面端下载](https://alpha.aihao.world/#download) · [源码](https://github.com/firslov/alpha)。若暂无安装包，请从源码启动。桌面应用 ID 为 `world.aihao.alpha`，本地数据目录为 `~/.alpha`。Electron 使用 generic 更新源 <https://alpha.aihao.world/updates/>。
 
 ## 从源码启动
 
@@ -14,7 +16,7 @@ npm run build
 npm start
 ```
 
-在本机浏览器打开 `http://127.0.0.1:7878`。如果端口已占用，可改用 `npm start -- --port 8080` 并访问对应地址。建议只监听本机回环地址，手机远控不需要对外开放此端口。
+在本机浏览器打开 `http://127.0.0.1:7879`。如果端口已占用，可改用 `npm start -- --port 8080` 并访问对应地址。建议只监听本机回环地址，手机远控不需要对外开放此端口。
 
 使用桌面端时，将 `npm start` 换成 `npm run electron:dev`。该命令会先构建宿主，在 macOS 上还会构建桌面控制辅助程序。
 

@@ -40,7 +40,7 @@ export class DevicePublisher {
     gateway;
     constructor(opts) {
         this.opts = opts;
-        this.gateway = new URL(opts.gateway || process.env.ASHUB_REMOTE_URL || 'https://ashub.aihao.world/mobile/');
+        this.gateway = new URL(opts.gateway || process.env.ASHUB_REMOTE_URL || 'https://alpha.aihao.world/mobile/');
         if (this.gateway.protocol !== 'https:' && !(process.env.NODE_ENV === 'test' && this.gateway.hostname === '127.0.0.1'))
             throw Error('Remote gateway requires HTTPS');
         if (this.gateway.username || this.gateway.password || this.gateway.search || this.gateway.hash)
