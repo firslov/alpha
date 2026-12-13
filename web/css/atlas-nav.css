@@ -14,7 +14,12 @@
 .sidebar .projects-head > span, .sidebar #ordinary-toggle { padding-inline-start: 6px; gap: 6px; }
 .sidebar :is(#project-create,#sidebar-create,#sidebar-search-toggle) { border-radius: 8px; }
 .sidebar :is(#project-create,#sidebar-create):not(:hover):not(:disabled) { color: var(--accent-dim); background: var(--accent-soft); }
-.sidebar #projects { padding-inline: var(--nav-edge); }
+.sidebar #projects { padding-inline: clamp(0px, 50% - 85px, var(--nav-edge)); }
+@container project-list (max-width: 180px) {
+  .sidebar #projects .project-details { margin-inline-start: 0; border-inline-start: 1px solid transparent; }
+  .sidebar #projects .project-heading .project-toggle,
+  .sidebar #projects .project-details .project-chat { gap: 2px; padding-inline: 2px; }
+}
 .sidebar #ordinary-group #sessions {
   margin-inline: 0;
   padding: 0 var(--nav-edge) 4px calc(var(--nav-edge) + var(--nav-step));

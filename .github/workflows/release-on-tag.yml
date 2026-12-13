@@ -1,0 +1,51 @@
+name: Release on tag
+
+# release.yml is the sole build pipeline for COS publication. Forward the
+# exact source commit and version when a tag is pushed by hand. Package metadata
+# must already match that tag; publication never moves an existing version tag.
+#
+# Needs the workflow token to be allowed to dispatch workflows:
+#   Settings -> Actions -> General -> Workflow permissions.
+# If it is not, the step fails with the exact command to run by hand.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      # gh resolves the target repository from the working directory by
+      # default and fails with "not a git repository" without one.  The
+      # checkout plus the explicit --repo below keep it independent of that.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Forward this tag to the release pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag ${GITHUB_REF_NAME} is not vX.Y.Z — refusing to guess a version"
+            exit 1
+          fi
+          source_sha=$(git rev-parse HEAD)
+          # Ordinary tags only build. Require an explicit release annotation on main for publication.
+          publish=false
+          if [[ $(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME") == 'Publish to COS' && $(git ls-remote origin refs/heads/main | cut -f1) == "$source_sha" ]]; then
+            publish=true
+          fi
+          echo "tag ${GITHUB_REF_NAME} -> dispatching release.yml for version ${version} at ${source_sha}"
+          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f "version=${version}" -f "source_sha=${source_sha}" -f "publish_to_cos=${publish}"; then
+            echo "::error::could not dispatch release.yml. Run it manually: Actions -> Release -> Run workflow, version=${version}"
+            exit 1
+          fi
+          echo "dispatched; follow it at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/release.yml"

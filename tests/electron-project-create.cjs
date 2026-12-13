@@ -343,7 +343,8 @@ app.whenReady().then(async () => {
   await findKey('Escape');
   assert(await js(`!document.querySelector('.project-menu:popover-open') && document.activeElement.classList.contains('project-more')`));
   win.setContentSize(390,850);
-  await wait(`innerWidth<=700`);
+  await wait(`innerWidth<=700 && document.querySelector('.app').classList.contains('sidebar-collapsed')`);
+  await js(`document.querySelector('#sidebar-toggle').click()`);
   for (const control of ['session-close','session-archive-btn']) {
     const target = `document.querySelector('#sessions li[data-session-id] .${control}')`;
     await wait(`!document.querySelector('.app').classList.contains('sidebar-collapsed') && ${target}.getClientRects().length>0`);

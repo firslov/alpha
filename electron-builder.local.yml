@@ -1,0 +1,6 @@
+extends: ./electron-builder.yml
+publish:
+  provider: generic
+  url: https://alpha.aihao.world/updates/
+extraMetadata:
+  updateFeed: https://alpha.aihao.world/updates/
