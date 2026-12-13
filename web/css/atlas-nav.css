@@ -9,7 +9,7 @@
 @media (pointer: coarse) { .sidebar { --nav-row: 44px; } }
 .sidebar .conversation-entries { margin: 10px var(--nav-edge) 4px; gap: 4px; }
 .sidebar .conversation-entry { border-radius: 10px; }
-.sidebar .conversation-entry button { font-size: var(--nav-size); font-weight: 550; }
+.sidebar .conversation-entry button { font-size: var(--nav-size); font-weight: 500; }
 .sidebar .sidebar-head { padding: 4px var(--nav-edge); gap: 4px; }
 .sidebar .projects-head > span, .sidebar #ordinary-toggle { padding-inline-start: 6px; gap: 6px; }
 .sidebar :is(#project-create,#sidebar-create,#sidebar-search-toggle) { border-radius: 8px; }
