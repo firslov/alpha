@@ -25,7 +25,10 @@ jobs:
       - run: npm run build
       - run: npm run typecheck:web
       - name: Native storage and collaboration
-        run: node --test tests/project-usage.mjs tests/project-graph.mjs tests/subagent-usage.mjs tests/worktrees.mjs
+        shell: bash
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap tests/project-usage.mjs tests/project-graph.mjs tests/subagent-usage.mjs tests/worktrees.mjs 2>&1 | tee "$RUNNER_TEMP/native.tap" || { awk '/^not ok/{n=22} n>0{print "::error::" substr($0,1,180);n--}' "$RUNNER_TEMP/native.tap"; exit 1; }
       - if: runner.os == 'Windows'
         run: node tests/windows-runtime.mjs
       - if: runner.os == 'Windows'
