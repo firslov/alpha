@@ -7,7 +7,13 @@ const profile=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-updater-ui-'));
 app.setPath('userData',profile);
 let win,server;
 const watchdog=setTimeout(()=>finish(1),60000);
-function finish(code){clearTimeout(watchdog);win?.destroy();server?.close();fs.rmSync(profile,{recursive:true,force:true});app.exit(code);}
+function finish(code){
+ clearTimeout(watchdog);win?.destroy();server?.close();
+ // Chromium holds profile files until Electron exits on Windows.
+ try { fs.rmSync(profile,{recursive:true,force:true}); }
+ catch (err) { if (process.platform !== 'win32' || !['EBUSY','EPERM','ENOTEMPTY'].includes(err.code)) { console.error(err); code=1; } }
+ app.exit(code);
+}
 app.whenReady().then(async()=>{
  const html=fs.readFileSync(path.join(web,'index.html'),'utf8');
  const styles=[...html.matchAll(/<link\b[^>]*href="(\/css\/[^\"]+\.css)"[^>]*>/g)].map(m=>m[0]).join('');
@@ -26,7 +32,7 @@ app.whenReady().then(async()=>{
   res.setHeader('Content-Type',p.endsWith('.js')?'text/javascript':p.endsWith('.css')?'text/css':'application/octet-stream');res.end(fs.readFileSync(p));
  });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
- win=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false}});
+ win=new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false,contextIsolation:true,nodeIntegration:false}});
  const run=code=>win.webContents.executeJavaScript(code);
  await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
  assert(await run('window.ready'),'real updater initialized');

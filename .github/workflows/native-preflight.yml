@@ -37,10 +37,14 @@ jobs:
         run: npm run check:core
       - if: runner.os == 'macOS'
         run: npm run test:architecture:ui
-      - if: runner.os == 'Linux'
-        run: xvfb-run -a npm run test:updater:ui
-      - if: runner.os != 'Linux'
-        run: npm run test:updater:ui
+      - name: Native updater UI
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -o pipefail
+          prefix=()
+          if [[ "$RUNNER_OS" == Linux ]]; then prefix=(xvfb-run -a); fi
+          "${prefix[@]}" npm run test:updater:ui 2>&1 | tee "$RUNNER_TEMP/ui.log" || { tail -20 "$RUNNER_TEMP/ui.log" | awk '{print "::error::" substr($0,1,360)}'; exit 1; }
       - if: always() && runner.os == 'Linux'
         run: npx --no-install electron-builder --linux AppImage --x64 --publish never
       - if: always() && runner.os == 'macOS'
