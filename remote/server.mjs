@@ -316,7 +316,7 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
       }
       if (method !== 'GET') throw fail(405, 'Method not allowed');
       const name = route === '/' ? 'index.html' : route.slice(1);
-      const files = { 'conversation-history.js':'text/javascript', 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
+      const files = { 'appearance.js':'text/javascript', 'conversation-history.js':'text/javascript', 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
       if (/^katex\/(?:katex\.min\.(?:js|css)|fonts\/KaTeX_[A-Za-z0-9_-]+\.(?:woff2?|ttf))$/.test(name)) {
         const vendor = path.join(publicDir,name);
         if (!fs.existsSync(vendor) || !fs.statSync(vendor).isFile()) throw fail(404,'Not found');
@@ -331,7 +331,8 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
         res.writeHead(200, {'Content-Type':type}); fs.createReadStream(vendor).pipe(res); return;
       }
       if (!files[name]) throw fail(404, 'Not found');
-      res.writeHead(200, { 'Content-Type': `${files[name]}; charset=utf-8` }); res.end(fs.readFileSync(path.join(publicDir, name)));
+      const body = fs.readFileSync(path.join(publicDir, name));
+      res.writeHead(200, { 'Content-Type': `${files[name]}; charset=utf-8` }); res.end(body);
     } catch (e) { if (res.destroyed) return; if (!res.headersSent) json(res, e.status || 500, { error: e.status ? e.message : '服务暂不可用' }); else res.end(); }
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: LIMIT, perMessageDeflate: false });

@@ -1,0 +1,56 @@
+name: Native release preflight
+on:
+  push:
+    branches: [verify/preflight-fbdaea9]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck:web
+      - name: Native storage and collaboration
+        run: node --test tests/project-usage.mjs tests/project-graph.mjs tests/subagent-usage.mjs tests/worktrees.mjs
+      - if: runner.os == 'Windows'
+        run: node tests/windows-runtime.mjs
+      - if: runner.os == 'Windows'
+        run: npm run test:windows
+      - if: runner.os == 'Linux'
+        run: npm run check:core
+      - if: runner.os == 'macOS'
+        run: npm run test:architecture:ui
+      - if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:updater:ui
+      - if: runner.os != 'Linux'
+        run: npm run test:updater:ui
+      - if: always() && runner.os == 'Linux'
+        run: npx --no-install electron-builder --linux AppImage --x64 --publish never
+      - if: always() && runner.os == 'macOS'
+        run: npx --no-install electron-builder --mac dmg --arm64 --publish never
+      - if: always() && runner.os == 'Windows'
+        run: npx --no-install electron-builder --win nsis --x64 --publish never
+      - if: runner.os == 'Windows'
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+        run: |
+          & (Resolve-Path 'release/win-unpacked/alpha.exe') (Resolve-Path 'tests/windows-runtime.mjs') (Resolve-Path 'release/win-unpacked/resources/app')
+          exit $LASTEXITCODE
+      - if: runner.os == 'Linux'
+        run: ELECTRON_RUN_AS_NODE=1 release/linux-unpacked/alpha -e "require('node:sqlite');console.log(process.platform)"
+      - if: runner.os == 'macOS'
+        run: ELECTRON_RUN_AS_NODE=1 release/mac-arm64/alpha.app/Contents/MacOS/alpha -e "require('node:sqlite');console.log(process.platform)"

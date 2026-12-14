@@ -1,12 +1,15 @@
 import { networkPolicy, saveNetworkPolicy, loadNetworkPolicy } from "./network-settings.js";
 import { thinkingLabel } from "./thinking-control.js";
+import { routingPreferences, saveRouting, taskTypes, recommendRoute, priceKey, readPrices } from './project-routing.js';
 import { toast } from "./toast.js";
 import { projectSessionStatus } from "./project-status.js";
+import { mountGraph } from './project-graph.js';
 import { allSessions, setSessions } from "./store.js";
 import { activeSessionId, spaEnabled, switchTo, closeTab, openTabs, sessions, setSessionKind } from "./session-manager.js";
 import { effect, signal } from "../vendor/signals-core.js";
 import { t } from "./i18n.js";
 import { features } from "./extensions/feature-state.js";
+import { cachedQuotaWindows } from "./extensions/codex-quota.js";
 import { projectWorkflowCounts, selectProjectProgress } from "./extensions/project-progress.js";
 
 const root = document.getElementById("projects");
@@ -75,6 +78,8 @@ function publishGroups(next, notify = true) {
   loaded = true;
   if (notify) sidebarProjects.value = next;
   syncProjectProgress();
+  syncUsage?.(true);
+  graphView?.draw();
 }
 // A host invalidation retires all sidebar reads together, but a slow read
 // must time out independently of the other reads in its generation.
@@ -239,8 +244,10 @@ function buildGroup(p) {
   view.menu.panel.className += " project-group-actions";
   view.newChat = view.menu.item("", "project-new-chat", newProjectChat);
   view.history = view.menu.item("", "project-history", taskHistory);
-  view.manage = view.menu.item("", "project-manage", edit);
+  view.usage = view.menu.item('', 'project-usage', openProjectUsage);
   view.workflows = view.menu.item('', 'project-workflows', ({ id }) => openProjectProgress(id, view.menu.trigger));
+  view.graph = view.menu.item('', 'project-graph', openProjectGraph);
+  view.manage = view.menu.item("", "project-manage", edit);
   view.workflows.setAttribute('aria-haspopup', 'dialog');
   view.progress = button('', () => openProjectProgress(view.p.id, view.progress), 'project-sidebar-progress');
   view.progress.setAttribute('aria-haspopup', 'dialog');
@@ -430,14 +437,18 @@ function render() {
     setClass(v.summary, "project-summary " + (failed ? "failed" : attention ? "attention" : running ? "running" : unread ? "unread" : "queued"));
     setHidden(v.summary, !summary); setText(v.summary, failed ? "×" : attention ? "!" : ""); setTitle(v.summary, summary);
     setAttr(v.toggle, "aria-label", [p.name, members.length, summary].filter(s => s !== "").join(" · "));
-    const { running: workflowRunning, confirmation } = projectWorkflowCounts(p, workflowStatusKnown ? progressSelection : null);
+    const { running: workflowRunning, confirmation, rejected } = projectWorkflowCounts(p, workflowStatusKnown ? progressSelection : null);
     const signal = confirmation ? 'confirmation' : workflowRunning ? 'running' : '';
     const menuVisible = open || !!progressSelection;
     if (!menuVisible && v.menu.panel.matches(":popover-open")) v.menu.panel.hidePopover();
     setHidden(v.details, !open); setHidden(v.menu.trigger, !menuVisible);
     setClass(v.heading, progressSelection ? 'project-heading has-workflows' : 'project-heading');
+    setText(v.graph, t('projects.graph'));
+    setText(v.usage, t('projects.usage'));
     setHidden(v.workflows, !progressSelection);
-    setText(v.workflows, t('projects.collaborationProgress'));
+    const workflowNote = !workflowStatusKnown ? t('projects.workflowUnsynced') :
+      rejected ? t('projects.workflowRejected', { n: rejected }) : '';
+    setText(v.workflows, [t('projects.collaborationProgress'), workflowNote].filter(Boolean).join(' · '));
     setMenuLabel(v.menu, t('projects.actions') + ': ' + p.name);
     setText(v.newChat, t('projects.newChat'));
     setText(v.history, t('projects.tasks')); setText(v.manage, t('projects.manage'));
@@ -574,12 +585,22 @@ async function projectApi(route, body, signal) {
         if (typeof data.kind === 'string') kind = data.kind;
       }
     } catch {}
-    throw Object.assign(new Error(message), { instanceId, kind });
+    throw Object.assign(new Error(message), { instanceId, kind, status: res.status });
   }
   return res.json();
 }
+let graphView;
+function openProjectGraph({ id }) {
+  const view = projectDialog(t('projects.graph'));
+  if (!view) return;
+  graphView = mountGraph(view, () => groups.find(p => p.id === id),
+    (resource, signal) => projectApi(`/api/projects/${encodeURIComponent(id)}/${resource}`, null, signal), el, button);
+  view.node.addEventListener('close', () => { graphView = null; }, { once: true });
+}
+
 async function pollStatus(options) {
   if (!visible || document.hidden) return;
+  graphView?.poll();
   // Plugins and other clients can change project membership without a local
   // management action. Refresh that snapshot too, without flashing a loader or
   // letting a slow request hold up conversation status updates.
@@ -664,6 +685,323 @@ function projectDialog(title, { opener = document.activeElement, progress = fals
   document.body.append(node); node.showModal(); close.focus();
   return { node, content, close, heading, projectName };
 }
+const usageKinds = ['main', 'subagent', 'workflow'];
+const usageFields = ['input', 'output', 'cached'];
+const usageText = key => t('projects.usage.' + key);
+let syncUsage;
+
+const usageCount = n => Number.isSafeInteger(n) && n >= 0;
+
+function validUsage(row) {
+  return usageCount(row?.input) && usageCount(row.output) &&
+    (row.cached === null || (usageCount(row.cached) && row.cached <= row.input));
+}
+
+// Optional hints never override an exact count or invalidate otherwise usable data.
+function cacheFloor({ input, cached, cachedMin }) {
+  return cached ?? (usageCount(cachedMin) && cachedMin <= input ? cachedMin : null);
+}
+
+function usageMembers(data, id, ids) {
+  if (data?.projectId !== id || !Array.isArray(data.members)) throw new Error('Invalid usage project');
+  const members = new Map();
+  for (const m of data.members) {
+    if (!ids.has(m.id) || members.has(m.id) || typeof m.partial !== 'boolean') throw new Error('Invalid usage member');
+    for (const kind of usageKinds) {
+      const record = m[kind];
+      if (record !== null && !validUsage(record)) throw new Error('Invalid token count');
+    }
+    members.set(m.id, m);
+  }
+  return [...ids].map(id => members.get(id) ?? { id, partial: true, main: null, subagent: null, workflow: null });
+}
+
+function usageSum(records) {
+  const rows = records.filter(Boolean);
+  if (!rows.length) return null;
+  const sum = key => {
+    const n = rows.reduce((n, row) => n + (row[key] ?? NaN), 0);
+    return usageCount(n) ? n : null;
+  };
+  const total = { input: sum('input'), output: sum('output'), cached: sum('cached') };
+  if (total.cached === null) {
+    const known = rows.map(cacheFloor).filter(usageCount);
+    const min = known.reduce((a, b) => a + b, 0);
+    if (known.length && usageCount(min)) total.cachedMin = min;
+  }
+  return total;
+}
+
+const usageNumber = n => Number.isSafeInteger(n) ? n.toLocaleString() : usageText('unknown');
+
+function usageTokens(row) {
+  return row.input === null || row.output === null ? null : row.input + row.output;
+}
+
+function usageTotal(record) {
+  return usageText('total') + ': ' + usageNumber(usageTokens(record));
+}
+
+function cacheDisplay(record, rate = false) {
+  const n = cacheFloor(record);
+  if (n === null || (rate && !record.input)) return usageText('unknown');
+  const partial = record.cached === null;
+  if (partial && n === 0) return usageText('partialCache');
+  let value = usageNumber(n);
+  if (rate) {
+    // Floor in integer basis points so rounding never overstates a lower bound.
+    const percent = partial ? Number(10000n * BigInt(n) / BigInt(record.input)) / 100 : 100 * n / record.input;
+    if (n > 0 && percent < 0.01) return partial ? '>0%' : '<0.01%';
+    if (!partial && n < record.input && percent > 99.99) return '>99.99%';
+    value = percent.toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%';
+  }
+  return partial ? t('projects.usage.atLeast', { value }) : value;
+}
+
+function usageRow(label, record) {
+  const row = el('div', 'usage-row');
+  const caption = el('span');
+  if (label) caption.append(label);
+  const hit = `${usageText('hitRate')}: ${cacheDisplay(record, true)}`;
+  caption.append(label ? el('small', '', hit) : hit);
+  row.append(caption);
+  for (const key of usageFields) {
+    const cell = el('span');
+    const value = key === 'cached' ? cacheDisplay(record) : usageNumber(record[key]);
+    cell.append(el('small', '', usageText(key)), document.createTextNode(value));
+    row.append(cell);
+  }
+  return row;
+}
+
+function modelPrices(container, { provider, model, input, cached, output }) {
+  const key = priceKey(provider, model);
+  const saved = readPrices(provider, model);
+  const fields = el('div', 'usage-prices');
+  const estimate = el('strong');
+  const inputs = ['uncached', 'cached', 'output'].map((name, index) => {
+    const label = el('label', '', usageText(name));
+    const field = el('input');
+    field.type = 'number'; field.min = '0'; field.step = 'any'; field.placeholder = '—';
+    field.value = saved[index];
+    label.append(field); fields.append(label);
+    return field;
+  });
+  function calculate() {
+    const [regular, hit, generated] = inputs.map(field => field.validity.valid ? field.valueAsNumber : NaN);
+    const usd = cached == null || cached > input ? NaN : ((input - cached) * regular + cached * hit + output * generated) / 1e6;
+    estimate.textContent = usageText('estimate') + ': ' + (Number.isFinite(usd)
+      ? '$' + usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 10 }) : usageText('unknown'));
+  }
+  const warning = el('p', 'usage-note');
+  warning.setAttribute('role', 'alert');
+  warning.hidden = true;
+  fields.addEventListener('input', () => {
+    calculate();
+    if (inputs.some(field => !field.validity.valid)) {
+      warning.hidden = false;
+      warning.textContent = usageText('pricesUnsaved');
+      return;
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify(inputs.map(field => field.value.startsWith('-') && field.valueAsNumber === 0 ? '0' : field.value)));
+      warning.hidden = true;
+      warning.textContent = '';
+    } catch {
+      warning.hidden = false;
+      warning.textContent = usageText('pricesUnsaved');
+    }
+  });
+  calculate();
+  const settings = el('details', 'usage-settings');
+  settings.append(el('summary', '', usageText('configure')), el('p', 'usage-note', usageText('prices')), fields, warning);
+  container.append(estimate, settings);
+}
+
+function quotaCaption() {
+  return usageText('subscription') + ' · ' + (cachedQuotaWindows() || usageText('notFetched'));
+}
+
+function usageFold(title, render, count) {
+  const fold = el('details', 'usage-fold');
+  const summary = el('summary', '', title);
+  if (count != null) summary.append(el('span', 'usage-count', usageNumber(count)));
+  fold.append(summary);
+  fold.addEventListener('toggle', () => {
+    if (fold.open && !summary.nextElementSibling) fold.append(render());
+  });
+  return fold;
+}
+
+function usageItem(list, name, record, render) {
+  if (!record || list.length <= 5) return render(false);
+  const fold = usageFold('', () => render(true));
+  fold.classList.add('usage-item');
+  const line = el('span', 'usage-item-line');
+  const title = el('span');
+  title.append(typeof name === 'function' ? name() : name);
+  line.append(title, el('span', 'usage-count', usageTotal(record)));
+  fold.firstChild.replaceChildren(line);
+  return fold;
+}
+
+function usageModels(models) {
+  const section = el('section', 'usage-section usage-models');
+  for (const row of models) {
+    const { provider, model } = row;
+    const attributed = provider?.trim() && model?.trim();
+    const name = attributed ? `${provider.trim()} · ${model.trim()}` : usageText('unattributed');
+    section.append(usageItem(models, name, row, folded => {
+      const card = el('div', 'usage-model');
+      if (!folded) card.append(el('strong', '', name));
+      card.append(usageRow(null, row));
+      if (!attributed) card.append(el('p', 'usage-note', usageText('noEstimate')));
+      else if (provider.trim().toLowerCase() === 'codex') card.append(el('p', 'usage-note usage-quota', quotaCaption()));
+      else modelPrices(card, row);
+      return card;
+    }));
+  }
+  return section;
+}
+
+function usageMemberTitle(name, id) {
+  return name ? `${name} · ${id}` : id;
+}
+
+const usageReasons = ['unavailable', 'compacted', 'invalid', 'estimated', 'pending', 'ledger'];
+
+function usageMembersList(members, memberText) {
+  const list = el('div', 'usage-section usage-members');
+  for (const member of members) {
+    const { id, partial, reasons } = member;
+    const total = usageSum(usageKinds.map(kind => member[kind]));
+    const title = () => memberText(id);
+    list.append(usageItem(members, title, total, folded => {
+      const card = el('div', 'usage-member');
+      if (!folded) {
+        const heading = el('strong');
+        heading.append(title());
+        card.append(heading);
+      }
+      if (partial) {
+        const notes = [usageText(total ? 'partial' : 'unavailable')];
+        if (Array.isArray(reasons)) {
+          for (const key of usageReasons) if (reasons.includes(key)) notes.push(usageText('reason.' + key));
+        }
+        card.append(el('span', 'usage-warning', notes.join(' · ')));
+      } else if (!total) card.append(el('p', 'usage-note', usageText('noUsage')));
+      if (total) card.append(usageRow(folded ? null : usageTotal(total), total));
+      return card;
+    }));
+  }
+  return list;
+}
+
+function usageOverview(name, total, rows, partial) {
+  const panel = el('section', 'usage-overview');
+  const heading = el('h3', '', name);
+  if (partial) heading.append(el('span', 'usage-warning', usageText('partial')));
+  panel.append(heading);
+  if (!total) {
+    panel.append(el('p', 'usage-note', usageText(partial ? 'unavailable' : 'none')));
+    return panel;
+  }
+  const amount = usageTokens(total);
+  const metrics = el('div', 'usage-metrics');
+  for (const [key, value] of [
+    ['total', usageNumber(amount)], ['hitRate', cacheDisplay(total, true)],
+  ]) {
+    const metric = el('div', '', usageText(key));
+    metric.append(el('strong', '', value));
+    metric.title = key === 'total' ? `${usageText('input')}: ${usageNumber(total.input)} · ${usageText('output')}: ${usageNumber(total.output)}` : `${usageText('cached')}: ${cacheDisplay(total)}`;
+    metrics.append(metric);
+  }
+  const bar = el('div', 'usage-source-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  const legend = el('div', 'usage-legend');
+  usageKinds.forEach((kind, i) => {
+    const row = rows[i];
+    if (!row) return;
+    const n = usageTokens(row);
+    const share = usageCount(amount) && amount && usageCount(n) ? n / amount : null;
+    const segment = el('span', `usage-${kind}`);
+    segment.style.width = `${(share ?? 0) * 100}%`;
+    bar.append(segment);
+    const item = el('span', `usage-${kind}`, usageText(kind));
+    const ratio = share == null ? '—' : share.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 });
+    item.title = [usageTotal(row), `${usageText('input')}: ${usageNumber(row.input)}`,
+      `${usageText('output')}: ${usageNumber(row.output)}`, `${usageText('cached')}: ${cacheDisplay(row)}`].join('\n');
+    item.append(el('b', '', ratio));
+    legend.append(item);
+  });
+  panel.append(metrics, bar, legend, el('p', 'usage-note', usageText('scope')));
+  return panel;
+}
+
+async function openProjectUsage({ id, sessionIds }) {
+  const view = projectDialog(t('projects.usage'));
+  if (!view) return;
+  view.node.classList.add('project-usage-dialog');
+  const ids = new Set(sessionIds);
+  const controller = new AbortController();
+  const body = el('div', 'usage-body');
+  body.setAttribute('aria-live', 'polite');
+  view.content.append(body);
+  let members, models, projectName, failed = false;
+  const bindings = new Map();
+  let names = new Map();
+  function memberText(id) {
+    const node = document.createTextNode(usageMemberTitle(names.get(id), id));
+    bindings.set(id, node);
+    return node;
+  }
+  const stopNames = effect(() => {
+    names = new Map(allSessions.value.filter(s => ids.has(s.instanceId)).map(s => [s.instanceId, s.title]));
+    for (const [key, node] of bindings) setText(node, usageMemberTitle(names.get(key), key));
+  });
+  document.addEventListener('codex-quota-change', () => {
+    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption());
+  }, { signal: controller.signal });
+  function draw(snapshotOnly = false) {
+    if (!view.node.open) return;
+    const project = groups.find(p => p.id === id);
+    if (!project || project.sessionIds.length !== ids.size || project.sessionIds.some(key => !ids.has(key))) {
+      view.node.close(); return;
+    }
+    if (snapshotOnly === true && projectName === project.name) return;
+    projectName = project.name;
+    setText(view.heading, t('projects.usage'));
+    setAttr(view.close, 'aria-label', t('close'));
+    body.replaceChildren();
+    if (!members) {
+      body.append(el('p', '', failed ? usageText('error') : t('loading'))); return;
+    }
+    const totals = usageKinds.map(kind => usageSum(members.map(m => m[kind])));
+    bindings.clear();
+    const total = usageSum(totals);
+    body.append(usageOverview(project.name, total, totals, members.some(m => m.partial)));
+    if (members.length) body.append(usageFold(usageText('members'), () => usageMembersList(members, memberText), members.length));
+    if (models?.length) body.append(usageFold(usageText('models'), () => usageModels(models), models.length));
+  }
+  syncUsage = draw;
+  document.addEventListener('langchange', draw, { signal: controller.signal });
+  view.node.addEventListener('close', () => {
+    controller.abort();
+    stopNames();
+    if (syncUsage === draw) syncUsage = null;
+  }, { once: true });
+  draw();
+  try {
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    const data = await projectApi(`/api/projects/${encodeURIComponent(id)}/usage`, null, signal);
+    members = usageMembers(data, id, ids);
+    if (Array.isArray(data.models) && data.models.every(row => row &&
+      [row.provider, row.model].every(value => value === null || typeof value === 'string') &&
+      validUsage(row))) models = data.models;
+  } catch { failed = true; }
+  draw();
+}
+
 function syncProjectProgress() {
   if (!activeProgress?.view.node.open) return;
   const { view, projectId, pluginId } = activeProgress;
@@ -813,17 +1151,34 @@ function taskHistoryLabel(key, fallback) {
 function taskDelivery(delivery) {
   const section = el('section', 'project-task-delivery');
   section.append(
-    el('strong', '', taskHistoryLabel('projects.delivery', 'Member-reported delivery')),
+    el('strong', '', t('projects.delivery')),
+    el('div', 'project-note', t('projects.deliveryCount', { count: delivery.unresolved.length })),
     el('pre', 'project-task-result', delivery.summary),
   );
-  function appendList(key, fallback, items) {
-    if (!items.length) return;
+  if (delivery.artifacts.length) {
     const list = el('ul');
-    for (const item of items) list.append(el('li', '', item));
-    section.append(el('strong', '', taskHistoryLabel(key, fallback)), list);
+    for (const { label, path } of delivery.artifacts) {
+      const item = el('li', '', label + ': ');
+      const status = el('span'); status.setAttribute('role', 'status');
+      const copy = button(t('projects.copyPath'), async () => {
+        copy.disabled = true; status.textContent = '';
+        try {
+          await navigator.clipboard.writeText(path);
+          status.textContent = t('copied');
+        } catch {
+          status.textContent = t('projects.copyFailed');
+        } finally { copy.disabled = false; }
+      });
+      item.append(el('code', '', path), ' ', copy, ' ', status);
+      list.append(item);
+    }
+    section.append(el('strong', '', t('projects.deliveryReferences')), list);
+  } else section.append(el('p', 'project-note', t('projects.deliveryEmpty')));
+  if (delivery.unresolved.length) {
+    const list = el('ul');
+    for (const issue of delivery.unresolved) list.append(el('li', '', issue));
+    section.append(el('strong', '', t('projects.deliveryUnresolved')), list);
   }
-  appendList('projects.deliveryReferences', 'References (not verified)', delivery.artifacts.map(({ label, path }) => `${label}: ${path}`));
-  appendList('projects.deliveryUnresolved', 'Unresolved issues', delivery.unresolved);
   return section;
 }
 
@@ -912,6 +1267,55 @@ function newProjectChat(project) {
   let selectedModel = null, selectedBackend = null, thinking = 'default', proxyEnabled = null;
   let catalog = [], catalogLoaded = false, catalogLoading = false, backends = [];
   let backendRead, needsModelChoice = false;
+  const tr = (cn, en) => document.documentElement.lang.startsWith('zh') ? cn : en;
+  const prefs = routingPreferences(project.id);
+  const routing = el('div', 'project-field');
+  const selector = (name, label, entries) => {
+    const field = el('label', 'project-field', label);
+    const select = el('select', 'p-input'); select.name = name;
+    for (const [value, caption] of entries) select.add(new Option(caption, value));
+    field.append(select); routing.append(field); return select;
+  };
+  const mode = selector('routingMode', tr('项目模型选择', 'Project model selection'), [
+    ['manual', tr('手动', 'Manual')], ['recommend', tr('仅推荐', 'Recommend only')], ['auto', tr('自动预填（仍需点击创建）', 'Autofill (click Create to confirm)')]
+  ]);
+  mode.value = prefs.mode;
+  const task = selector('routingTask', tr('任务类型', 'Task type'), [['', tr('根据标题', 'From title')], ...Object.entries(taskTypes())]);
+  const allowed = selector('routingProvider', tr('仅允许此提供商自动预填', 'Allow autofill only from'), [['', tr('未选择', 'None selected')]]);
+  const reason = el('p', 'project-note'); reason.setAttribute('aria-live', 'polite');
+  const storageNote = el('p', 'project-note');
+  routing.append(reason, storageNote);
+  // A user click (even on Default) owns both model and effort for this dialog.
+  let explicitChoice = false;
+  const updateRoute = () => {
+    if (busy || createdId || selectedBackend || needsModelChoice) return;
+    const auto = mode.value === 'auto', manual = mode.value === 'manual';
+    task.parentElement.style.display = manual ? 'none' : '';
+    allowed.parentElement.style.display = auto ? '' : 'none';
+    const route = !manual && catalogLoaded ? recommendRoute({ title: title.value, task: task.value,
+      catalog, mode: mode.value, provider: allowed.value, quota: cachedQuotaWindows() }) : null;
+    reason.hidden = manual;
+    reason.textContent = route?.reason ?? (catalogLoading ? t('projects.loading') : tr('模型目录不可用', 'Catalog unavailable'));
+    if (auto && explicitChoice) reason.textContent += tr(' · 保留手动选择', ' · Keeping manual selection');
+    if (!explicitChoice) {
+      const fill = auto && route?.choice;
+      selectedModel = fill?.model ?? null;
+      thinking = fill?.thinking ?? 'default';
+      syncOptions();
+      if (!modelList.hidden) drawModels();
+      return true;
+    }
+  };
+  const changePreferences = () => {
+    prefs.mode = mode.value;
+    if (catalogLoaded) prefs.provider = allowed.value;
+    storageNote.textContent = saveRouting(project.id, prefs.mode, prefs.provider) ? '' : tr('偏好未保存', 'Preferences not saved');
+    updateRoute();
+  };
+  mode.addEventListener('change', changePreferences);
+  allowed.addEventListener('change', changePreferences);
+  task.addEventListener('change', updateRoute);
+  title.addEventListener('input', () => { if (mode.value !== 'manual') updateRoute(); });
   const syncChoices = (container, choices, selected, select) => {
     const disabled = busy || !!createdId || !!selectedBackend;
     const existing = Array.from(container.children);
@@ -932,7 +1336,7 @@ function newProjectChat(project) {
   };
   const chooseLevel = () => {
     const choices = ['default', ...(selectedModel?.thinkingLevels || [])];
-    syncChoices(levels, choices.map(level => [level, thinkingLabel(level)]), thinking, level => { thinking = level; chooseLevel(); });
+    syncChoices(levels, choices.map(level => [level, thinkingLabel(level)]), thinking, level => { explicitChoice = true; thinking = level; syncOptions(); updateRoute(); });
   };
   const chooseVpn = () => {
     syncChoices(vpnChoices, [[null, t('network.reset')], [true, t('network.on')], [false, t('network.off')]], proxyEnabled,
@@ -940,10 +1344,11 @@ function newProjectChat(project) {
   };
   const chooseModel = (model, backend = null) => {
     if (busy || createdId || (backend && !backends.includes(backend))) return;
+    explicitChoice = true;
     selectedModel = model; selectedBackend = backend; thinking = 'default';
     if (needsModelChoice) error.textContent = '';
     needsModelChoice = false;
-    syncOptions();
+    syncOptions(); updateRoute();
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus();
   };
   const drawModels = () => {
@@ -973,14 +1378,21 @@ function newProjectChat(project) {
   };
   const loadModels = async () => {
     if (catalogLoading) return;
-    catalogLoading = true; drawModels();
+    catalogLoading = true;
+    if (!updateRoute()) { syncOptions(); drawModels(); }
     try {
-      const data = await projectApi('/api/models'); if (!view.node.open) return;
-      catalog = (data.providers || []).flatMap(p => p.models.map(m => ({ ...m, provider: p.name })));
+      const data = await projectApi('/api/models', null, AbortSignal.timeout(15000)); if (!view.node.open) return;
+      if (!Array.isArray(data?.providers)) throw new Error('Invalid model catalog');
+      catalog = data.providers.flatMap(p => p.models.map(m => ({ ...m, provider: p.name,
+        thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels.filter(v => typeof v === 'string' && v.trim()) : []
+      }))).filter(m => typeof m.provider === 'string' && m.provider.trim() && typeof m.id === 'string' && m.id.trim());
+      for (const provider of new Set(catalog.map(m => m.provider))) allowed.add(new Option(provider, provider));
+      allowed.value = prefs.provider;
+      if (allowed.selectedIndex < 0) allowed.value = '';
       catalogLoaded = true;
     } catch {} finally {
       catalogLoading = false;
-      if (view.node.open) drawModels();
+      if (view.node.open && !updateRoute()) { syncOptions(); drawModels(); }
     }
   };
   const loadBackends = async () => {
@@ -1020,12 +1432,17 @@ function newProjectChat(project) {
   isolated.addEventListener('change', () => { hint.hidden = !!selectedBackend || !isolated.checked; });
   const error = el('p', 'project-error'); error.setAttribute('role', 'alert');
   let busy = false, createdId = '';
+  const creationBlocked = () => needsModelChoice || (selectedBackend ? !!backendRead :
+    !explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading);
   const syncOptions = () => {
     const external = !!selectedBackend;
     modelToggle.textContent = selectedBackend?.label ?? (selectedModel ? selectedModel.id + ' · ' + selectedModel.provider : t('projects.defaultModel'));
     if (external) modelToggle.setAttribute('aria-describedby', backendHint.id);
     else modelToggle.removeAttribute('aria-describedby');
-    create.disabled = busy || (!createdId && (needsModelChoice || (external && !!backendRead)));
+    create.disabled = busy || (!createdId && creationBlocked());
+    routing.style.display = external || needsModelChoice ? 'none' : '';
+    mode.disabled = task.disabled = busy || !!createdId || external || needsModelChoice;
+    allowed.disabled = mode.disabled || !catalogLoaded;
     backendHint.hidden = !external;
     setText(backendHint, t(selectedBackend?.taskProfile === 'inline-review' ? 'projects.inlineReviewHint' : 'projects.taskBackendHint'));
     // These fields have explicit flex display rules, so hide them visually as well.
@@ -1042,7 +1459,7 @@ function newProjectChat(project) {
   const create = button(t('projects.createIsolated'), async () => {
     if (busy) return;
     if (createdId) { openCreated(); return; }
-    if (needsModelChoice || (selectedBackend && backendRead)) return;
+    if (creationBlocked()) return;
     // Bind creation to the root displayed when this dialog opened.
     const body = { projectId: project.id, cwd: projectRoot,
       ...(title.value.trim() ? { title: title.value.trim() } : {}),
@@ -1076,6 +1493,7 @@ function newProjectChat(project) {
       busy = false; view.close.disabled = false;
       title.disabled = modelToggle.disabled = !!createdId;
       syncOptions();
+      if (!createdId && view.node.open) updateRoute();
     }
   }, 'project-button primary');
   const refreshBackends = event => {
@@ -1083,14 +1501,16 @@ function newProjectChat(project) {
   };
   document.addEventListener('ash:host-state-changed', refreshBackends);
   document.addEventListener('ash:integration-settings-changed', refreshBackends);
+  document.addEventListener('codex-quota-change', updateRoute);
   view.node.addEventListener('close', () => {
     backendRead?.abort();
+    document.removeEventListener('codex-quota-change', updateRoute);
     document.removeEventListener('ash:host-state-changed', refreshBackends);
     document.removeEventListener('ash:integration-settings-changed', refreshBackends);
   }, { once: true });
   view.node.addEventListener('cancel', ev => { if (busy) ev.preventDefault(); });
-  view.content.append(titleField, modelField, backendHint, thinkingField, vpnField, field, option, hint, error, create);
-  syncOptions(); void loadModels(); void loadBackends(); title.focus();
+  view.content.append(titleField, routing, modelField, backendHint, thinkingField, vpnField, field, option, hint, error, create);
+  void loadModels(); void loadBackends(); title.focus();
 }
 export function createProject() { edit(null); }
 
@@ -1229,14 +1649,14 @@ function edit(project) {
     if (!cwd.value.trim()) { cwd.focus(); return; }
     const add = [...selected].filter(id => !initial.has(id));
     const remove = [...initial].filter(id => !selected.has(id));
-    const rootChanged = cwd.value.trim() !== initialRoot;
+    const rootChanged = cwd.value !== initialRoot;
     // An edit always writes the name. Don't undo another window's rename when only changing members.
     if (project && !rootChanged && name.value.trim() === initialName.trim()) {
       void persist({ action: 'members', id: project.id, add, remove });
       return;
     }
     void persist({ action: project ? 'edit' : 'create', id: project?.id, name: name.value, add, remove,
-      ...(!project || rootChanged ? { cwd: cwd.value.trim() } : {}) });
+      ...(!project || rootChanged ? { cwd: cwd.value } : {}) });
   });
   form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, deleteOptions, status, footer); dialog.append(form);
   if (addConversation) {

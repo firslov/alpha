@@ -5,6 +5,25 @@ import { runSubagentModelAttempt } from '../dist/subagent-request.js';
 
 const prompt = [{ role: 'user', content: 'a fixture request' }];
 
+test('child raw cache: explicit zero, native hits, missing fields and Codex proxy placeholders', async () => {
+  const usage = new SubagentUsage(new SubagentBudget(5, 10000));
+  async function sample(fields, codex) {
+    usage.begin(prompt);
+    const settle = usage.reserveAttempt(20, undefined, () => ({prompt_tokens:100, cached_tokens:fields.prompt_tokens_details?.cached_tokens}));
+    const stream = await usage.observeResponse(async () => (async function*(){yield {usage:fields};})(), codex);
+    for await (const chunk of stream) assert.equal(chunk.usage, fields);
+    settle(); usage.report({prompt_tokens:100,completion_tokens:1,cached_tokens:0});
+  }
+  await sample({prompt_tokens_details:{cached_tokens:0}});
+  assert.equal(usage.cacheReported,true);
+  await sample({prompt_cache_hit_tokens:40});
+  assert.equal(usage.cacheReported,true);
+  await sample({prompt_tokens_details:{cached_tokens:0}},{url:'https://example.invalid'});
+  assert.equal(usage.cacheReported,false);
+  await sample({}); usage.finish();
+  assert.equal(usage.snapshot().cached,40);
+});
+
 test('independent runs share request and reported input budgets without resetting on continuation', () => {
   const group = new SubagentBudget(2, 500);
   const first = new SubagentUsage(group);

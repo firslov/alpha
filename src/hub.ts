@@ -10,6 +10,7 @@ import { PluginActivities } from './services/plugin-activities.js';
 import { ExtensionMessages } from './services/extension-messages.js';
 import { PluginInteractions } from './extensions/interactions.js';
 import { SessionLifecycle } from "./services/session-lifecycle.js";
+import { deleteUsageLedger, recordUsageFrame } from "./services/project-usage.js";
 import type { RestoredSession } from "./services/session-lifecycle-types.js";
 import { readBodyWithSignal } from "./transport/body-reader.js";
 import { createProviderBalanceService } from "./services/provider-balance.js";
@@ -18,6 +19,7 @@ import { createSkillsMarketplaceService } from "./services/skills-marketplace.js
 import { handleFeatureRequest, type FeatureServices } from "./transport/feature-http.js";
 import { ApplicationExtensionRegistry, type ApplicationExtensionContext } from "./extensions/application.js";
 import { isProjectManagementBroker } from './project-management-broker.js';
+import { pluginDataDirectory } from './extensions/data-directory.js';
 import { installedApplicationDefinitions } from "./extensions/installed.js";
 import { HOST_PLUGIN_CAPABILITIES } from "./extensions/manifest.js";
 import { handleProjectRequest } from "./transport/project-http.js";
@@ -1490,7 +1492,13 @@ export function startHub(opts: HubOpts): {
     if (await handleFeatureRequest(req, res, featureServices, extensions)) return;
     if (url === "/api/mobile" || url.startsWith("/api/mobile/")) { if(legacyMobile)return legacyMobile.handle(req,res); if(req.headers["x-ashub-local"]!=="1"){res.writeHead(403);res.end("Local application request required");return;} res.setHeader('Content-Type','application/json'); res.statusCode = req.method === 'GET' && url === '/api/mobile' ? 200 : 410; res.end(JSON.stringify(req.method === 'GET' && url === '/api/mobile' ? sharing.status() : {error:'请在设备互联插件中管理本机访问'})); return; }
 
-    if (await handleProjectRequest(req, res, { sessions, projects, activities: (id, snapshot) => pluginActivities.list(id, snapshot), collaboration: opts.collaboration!, worktreesDirectory: path.join(SESSIONS_DIR, "worktrees"), readBody,
+    if (await handleProjectRequest(req, res, { sessions, projects,
+        workLedger() {
+          const file = settingsPath();
+          const brokers = pluginCatalog(file).filter(p => isProjectManagementBroker(p.id, p));
+          if (brokers.length === 1) return path.join(pluginDataDirectory(file, brokers[0]!.id), 'work.sqlite');
+        },
+        activities: (id, snapshot) => pluginActivities.list(id, snapshot), collaboration: opts.collaboration!, worktreesDirectory: path.join(SESSIONS_DIR, "worktrees"), readBody,
       sessionBackends: opts.projectSessionBackends,
       create: (cwd, workerKind) => createSession(sessions, opts, cwd, undefined, workerKind ?? "agent", undefined, workerKind ? true : undefined),
       saveSessionMetaDebounced, setSessionTitle })) return;
@@ -2522,6 +2530,20 @@ async function restoreSessions(sessions: Map<string, Session>, opts: HubOpts): P
 let idleWatchdogSeq = 0;
 type DirectTurn = { stopRequested: boolean; cancellationSent: boolean; taskId?: string; workflowDelivery?: string };
 const directTurns = new WeakMap<Session, DirectTurn>();
+const usageQueues = new WeakMap<Session, string>();
+
+// The collaboration transcript also supports legacy query matching. Usage
+// requires an exact host turn/queue binding, never that text fallback.
+function usageBinding(session: Session) {
+  const store = session.collaboration;
+  const taskId = store?.activeTaskId(session.id);
+  if (!store || !taskId || !session.isProcessing) return;
+  const task = store.get(taskId);
+  if (!task.projectId || task.recipientId !== session.id) return;
+  if (task.queueId ? session._queuedWdToken === undefined || usageQueues.get(session) !== task.queueId
+                   : directTurns.get(session)?.taskId !== taskId) return;
+  return { taskId, projectId: task.projectId };
+}
 
 /** The native cancel boundary can discard the entire queue. Never use it
  * from a workflow-specific stop if other submissions could be affected. */
@@ -2637,6 +2659,10 @@ function routeEvent(session: Session, e: BusEvent): void {
     ts: Date.now(),
     id: `hub:${session.id}:${session.segmentSeq}`,
     name: e.name,
+    ...(e.name === 'agent:usage' ? {
+      usageBinding: usageBinding(session),
+      usageModel: { provider: session.provider ?? null, model: session.model ?? null },
+    } : {}),
   };
 
   if (e.name === "shell:cwd-change") {
@@ -2726,6 +2752,9 @@ function routeEvent(session: Session, e: BusEvent): void {
       }, { message: String(err) }));
     });
     session._queuedWdToken = queuedToken;
+    const queueId = (e.payload as { queueId?: string }).queueId;
+    if (queuedItem && queueId) usageQueues.set(session, queueId);
+    else usageQueues.delete(session);
     const query = (e.payload as { query?: string })?.query ?? "";
     // Generate fresh meta for each frame so they don't share the same
     // id / ts — mirroring submit()'s non-queued path.
@@ -2945,6 +2974,11 @@ function pushFrame(session: Session, name: string, frame: string, opts?: { trans
     // growth is modest, and tail=N subscribers slice at send time anyway.
     session.replay.push(frame);
     persistReplayFrame(session.id, frame);
+    // Only live appends, never replay rewrites or restored history.
+    if (name === "agent:usage" || name === "subagent:started" || name === "subagent:done") {
+      try { recordUsageFrame(SESSIONS_DIR, session.id, frame); }
+      catch (err) { console.error("[hub] failed to record usage frame:", err); }
+    }
   }
   // Preserve the sequence seen by clients even for transient UI notices.
   const m = frame.match(frameIdRe);
@@ -3357,7 +3391,7 @@ async function spawnSession(
       }
       kind = parsed.kind;
     }
-    if (parsed.cwd) cwd = path.resolve(expandHome(parsed.cwd.trim()));
+    if (parsed.cwd) cwd = path.resolve(expandHome(parsed.cwd));
   } catch {}
   const unavailable = opts.backendUnavailable?.({kind});
   if (unavailable) { res.writeHead(403); res.end(unavailable); return; }
@@ -3458,7 +3492,7 @@ function pickDir(res: http.ServerResponse): void {
       cmd: "powershell",
       args: [
         "-NoProfile", "-Command",
-        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select working directory'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select working directory'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }",
       ],
     });
   } else {
@@ -3494,7 +3528,7 @@ function pickDir(res: http.ServerResponse): void {
         res.end(JSON.stringify({ error: `pick-dir failed: ${stderr.trim() || err.message}` }));
         return;
       }
-      const cwd = stdout.trim();
+      const cwd = stdout.replace(process.platform === 'win32' ? /\r?\n$/ : /\n$/, '');
       if (!cwd) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ cancelled: true }));
@@ -3517,7 +3551,11 @@ async function listDirs(res: http.ServerResponse, prefix: string): Promise<void>
   else { parent = path.dirname(raw); partial = path.basename(raw); }
 
   let entries: fs.Dirent[];
-  try { entries = await fs.promises.readdir(parent, { withFileTypes: true }); }
+  try {
+    // Resolve symlinks before path.join can collapse a POSIX link/.. component.
+    if (process.platform !== 'win32' && parent.split('/').includes('..')) parent = await fs.promises.realpath(parent);
+    entries = await fs.promises.readdir(parent, { withFileTypes: true });
+  }
   catch {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ items: [] }));
@@ -3530,7 +3568,12 @@ async function listDirs(res: http.ServerResponse, prefix: string): Promise<void>
     if (!e.isDirectory() || e.name.startsWith(".")) continue;
     if (partial && !e.name.toLowerCase().startsWith(partialLower)) continue;
     let full = path.join(parent, e.name) + path.sep;
-    if (usedTilde && full.startsWith(home)) full = "~" + full.slice(home.length);
+    if (usedTilde) {
+      const relative = path.relative(home, full);
+      if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)) {
+        full = path.join('~', relative) + path.sep;
+      }
+    }
     items.push({ name: full, description: "" });
     if (items.length >= 50) break;
   }
@@ -3617,6 +3660,7 @@ async function deleteSession(sessions: Map<string, Session>, id: string, approve
       await Promise.allSettled([_writeLocks.get(id), storeWrites, session?.contextLock, _metaLocks.get(id), session?._restorePromise, ...(session?._uploads ?? [])].filter(Boolean));
       await session?.store?.seal();
       await deleteSessionFiles(id);
+      deleteUsageLedger(SESSIONS_DIR, id);
       _replayOwners.delete(id);
       // Retain only the tiny tombstone; successful DELETE is idempotent.
     })();
@@ -4945,6 +4989,8 @@ async function rebuildReplay(
       }
     }
   }
+  // A legacy session may roll back before its first usage query.
+  recordUsageFrame(SESSIONS_DIR, session.id, session.replay);
   const frames = synthesizeBranchFrames(session, messages, entryIds, session.replay, interruptedReplies);
   latestDesktopQueries.delete(session);
   session.replay = frames;

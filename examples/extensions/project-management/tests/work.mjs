@@ -662,6 +662,75 @@ test('live streak matches project and mobile panels before review without changi
   await inspect(0);assert.equal(JSON.parse(stored()).iteration.streak,0);
 });
 
+test('desktop review cycles require fresh confirmation and start without evidence or automation',async t=>{
+  const {Continuation}=await import('../continuation.mjs');
+  const f=fixture(t),spec=iterativeSpec(f,{maxRounds:2}),{work}=spec;
+  await f.run('plan',spec);
+  await f.run('review',await iterativeDelivery(f,f,spec,1,{outcome:'progress',progressKey:'first'}));
+  await f.run('review',await iterativeDelivery(f,f,spec,2,{outcome:'met'}));
+  const ids=['lead','worker','reviewer'],sessions=ids.map(instanceId=>({instanceId,kind:'agent'}));
+  let now=Date.now(),grants=0;
+  const services={dataDirectory:f.dir,host:{snapshot:()=>({projects:[{id:'p',sessionIds:ids}],sessions})},
+    messages:{workflowPolicies:()=>[{id:'policy',available:true,owner:'lead',projectId:'p',enabledAt:0}],workflowGrant:()=>{grants++;}},
+    collaboration:{snapshot:()=>Array.from(f.tasks,([id,task])=>({...task,id})),workflowRequests:()=>[]}};
+  const open=()=>{const app=new Continuation(services,{now:()=>now});t.after(()=>app.stop());return app;};
+  const app=open(),other=open(),scope={projectId:'p',viewKey:'ended-0'};
+  const stored=()=>app.db.prepare('SELECT name,data FROM work ORDER BY rowid').all();
+  const before=stored(),original=JSON.parse(before[0].data);
+  const start=app.readProjectView(scope).rows[0].actions.find(a=>a.id==='new-review-cycle');
+  const prepare=(runtime,a)=>runtime.prepare(a.id,a.values,scope);
+  const formFor=runtime=>prepare(runtime,start).execute().form;
+  const confirm=(runtime,form=formFor(runtime),maxRounds=form.fields[0].value)=>
+    runtime.prepare(form.action,{...form.values,maxRounds},scope);
+  const form=formFor(app);
+  assert.equal(form.action,'confirm-review-cycle');
+  assert.equal(form.fields[0].id,'maxRounds');assert.equal(form.fields[0].type,'number');assert.equal(form.fields[0].value,8);
+  for(const invalid of [0,-1,1,2.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,'9',null,true])
+    assert.throws(()=>confirm(app,form,invalid),/正安全整数/);
+  assert.throws(()=>app.prepare(form.action,form.values,scope));
+  assert.match(confirm(app,form).preview.fields.at(-1).value,/最多 8 轮/);
+  assert.throws(()=>confirm(app,form,9),/过期/);
+  const changed=formFor(app),input={...changed.values,maxRounds:2};
+  const bound=app.prepare(changed.action,input,scope);
+  input.maxRounds=3;assert.throws(()=>bound.execute(),/过期/);
+  assert.deepEqual(stored(),before);
+  assert.throws(()=>app.prepare(start.id,start.values,{}));
+  assert.throws(()=>app.prepare(start.id,start.values,{projectId:'another'}));
+  assert.throws(()=>app.prepare('confirm-review-cycle',start.values,scope));
+  const expired=confirm(app);now+=300001;
+  assert.throws(()=>expired.execute(),/过期/);
+  const stale=confirm(app),current=confirm(app,formFor(app),12),race=confirm(other);
+  assert.match(current.preview.fields.at(-1).value,/最多 12 轮，须连续达标 2 次/);
+  assert.throws(()=>stale.execute());
+  sessions[2].backendUnavailable=true;
+  assert.throws(()=>current.execute());
+  sessions[2].backendUnavailable=false;
+  assert.deepEqual(stored(),before);
+  assert.match(current.preview.fields.at(-1).value,/不继承证据或审批/);
+  const refresh=app.view;
+  app.view=()=>{throw Error('offline')};
+  const registered=current.execute();
+  app.view=refresh;
+  assert.match(registered.note,/已登记 review-.*尚未派发.*刷新失败/);
+  const row=app.readProjectView({projectId:'p'}).rows[0];
+  assert.throws(()=>current.execute());assert.throws(()=>race.execute());
+  assert.throws(()=>prepare(other,start));
+  const rows=stored(),child=JSON.parse(rows[1].data);
+  assert.equal(rows.length,2);assert.deepEqual(rows[0],before[0]);
+  assert.equal(child.reviewCycle.source,work);assert.notEqual(child.generation,original.generation);
+  assert.deepEqual(child.spec,{...original.spec,iteration:{...original.spec.iteration,maxRounds:12}});
+  assert.deepEqual(child.iteration,{round:1,streak:0,state:'active',history:[]});
+  assert.deepEqual(child.steps,child.spec.steps.map(s=>({...s,attempts:[]})));
+  assert.equal(f.guardedSends.size,2);assert.deepEqual(app.records(),[]);
+  assert.equal(row.title,rows[1].name);assert(!row.actions.some(a=>a.id==='enable'));
+  assert.throws(()=>app.prepare('enable',{id:row.rowId,epoch:''},scope),/不支持自动接续/);
+  const next={...spec,work:row.title};
+  const result=await f.run('review',await iterativeDelivery(f,f,next,1,{outcome:'met'}));
+  assert.equal(result.streak,1);assert.equal(result.iterationState,'active');
+  app.tick();assert.equal(grants,0);assert.deepEqual(app.records(),[]);
+  assert.deepEqual(stored()[0],before[0]);
+});
+
 test('a failed prerequisite breaks the streak and retry cannot extend the round budget', async t => {
   const f=fixture(t), spec=iterativeSpec(f,{maxRounds:2}), {work}=spec;
   spec.steps[0].dependsOn=['prepare'];
@@ -691,7 +760,7 @@ test('local failure resets confirmations without dispatching a review or increas
   let calls=0;
   spec.steps[0].dependsOn=['local'];
   spec.steps.unshift({id:'local',executor:{kind:'subagent',task:'Read only fixture'},output:'Observation',criteria:'Verified'});
-  for (const limits of [{maxRounds:9},{maxRounds:1,confirmations:2},{confirmations:0}]) {
+  for (const limits of [{maxRounds:0},{maxRounds:1.5},{maxRounds:null},{maxRounds:Number.MAX_SAFE_INTEGER+1},{maxRounds:1,confirmations:2},{confirmations:0}]) {
     await assert.rejects(runtime.run('plan',{...spec,iteration:{...spec.iteration,...limits}}),/迭代轮次/);
   }
   await runtime.run('plan',spec);

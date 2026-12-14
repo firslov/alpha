@@ -8,6 +8,10 @@ import { unicodeSlice } from "../unicode.js";
 import { selectSessionModel, selectSessionThinking } from "../services/session-configuration.js";
 import type { Session } from "../services/session-types.js";
 import type { ProjectService } from "../services/project-service.js";
+import { projectUsage } from "../services/project-usage.js";
+
+import { projectGraph } from '../services/project-graph.js';
+let usageReads = 0;
 import type { SessionKind } from "../bridges/types.js";
 import type { CollaborationTask, CollaborationTasks } from "../collaboration.js";
 import type { ProjectWorkerBackend } from "../integrations.js";
@@ -18,6 +22,7 @@ export interface ProjectHttpRuntime {
   sessions: Map<string, Session>;
   projects: ProjectService;
   collaboration: CollaborationTasks;
+  workLedger?(): string | undefined;
   activities?(projectId: string, snapshot?: ActivityProjectSnapshot): PluginActivity[];
   worktreesDirectory: string;
   readBody(req: http.IncomingMessage): Promise<string>;
@@ -31,6 +36,38 @@ export interface ProjectHttpRuntime {
 export async function handleProjectRequest(req: http.IncomingMessage, res: http.ServerResponse, runtime: ProjectHttpRuntime): Promise<boolean> {
   const { sessions, projects, readBody, saveSessionMetaDebounced, setSessionTitle } = runtime;
   const url = req.url ?? "/";
+    const usage = /^\/api\/projects\/([^/?]+)\/(usage|graph)(?:\?.*)?$/.exec(url);
+    if (usage && req.method === 'GET') {
+      const graph = usage[2] === 'graph';
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      const fail = (status: number) => {
+        res.writeHead(status);
+        res.end(JSON.stringify({ error: graph ? 'Project graph unavailable' : 'Project usage unavailable' }));
+        return true;
+      };
+      if (graph && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')) return fail(403);
+      let projectId: string;
+      try { projectId = decodeURIComponent(usage[1]!); } catch { return fail(400); }
+      if (usageReads >= 2) return fail(429);
+      usageReads++;
+      try {
+        const project = projects.list().find(p => p.id === projectId);
+        if (!project) return fail(404);
+        const ids = [...project.sessionIds];
+        const data = graph ? projectGraph(projectId, ids, runtime.collaboration, runtime.workLedger)
+          : { projectId, ...await projectUsage(ids, sessions, path.dirname(runtime.worktreesDirectory), {
+              projectId, collaboration: runtime.collaboration, workLedger: runtime.workLedger,
+            }) };
+        const current = projects.list().find(p => p.id === projectId);
+        if (!current) return fail(404);
+        if (current.sessionIds.length !== ids.length || ids.some((id, i) => current.sessionIds[i] !== id)) return fail(409);
+        res.writeHead(200);
+        res.end(JSON.stringify(data));
+        return true;
+      } catch { return fail(500); }
+      finally { usageReads--; }
+    }
     if (req.method === "GET" && url === "/api/projects/session-backends") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ backends: (runtime.sessionBackends ?? []).map(({ id, label, taskProfile }) => ({ id, label, taskProfile })) }));

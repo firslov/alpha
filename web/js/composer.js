@@ -74,6 +74,8 @@ const imageDrafts = new Map();
 const decodingImages = new Map();
 // Keep a failed attachment notice with its original draft, not its current tab.
 const failedImageDrafts = new WeakSet();
+const imageOrder = new WeakMap();
+let nextImageOrder = 0;
 const textDrafts = new Map();
 const pendingSubmits = new Set();
 let attachedImages = [];
@@ -185,10 +187,20 @@ const addImage = async (file, sid = currentSessionId()) => {
   const editingDraft = () => sid === currentSessionId() && imageDrafts.get(sid) === draft;
   if (editingDraft()) updateSendBtn();
   try {
+    // Keep selection order across concurrent jobs without adding fields to the payload.
+    const order = nextImageOrder++;
     const data = await compressImage(file);
     if (imageDrafts.get(sid) !== draft) return;
-    draft.push({ data, mimeType: file.type || "image/png" });
-    if (editingDraft()) { attachedImages = draft; renderImagePreviews(); }
+    const image = { data, mimeType: file.type || "image/png" };
+    imageOrder.set(image, order);
+    const later = draft.findIndex(item => imageOrder.get(item) > order);
+    const index = later < 0 ? draft.length : later;
+    draft.splice(index, 0, image);
+    if (editingDraft()) {
+      attachedImages = draft;
+      // Keep the open dialog's blob URL and native focus-return target intact.
+      insertImagePreview(image, index);
+    }
   } catch (e) {
     console.error("Failed to attach image:", e);
     if (imageDrafts.get(sid) === draft) failedImageDrafts.add(draft);
@@ -206,40 +218,88 @@ const removeImage = (index) => {
   updateSendBtn();
 };
 
+let previewDialog;
+const enlargeImage = (url) => {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'composer-image-dialog';
+  dialog.setAttribute('aria-label', t('image.enlarge'));
+  const full = document.createElement('img');
+  full.src = url;
+  full.alt = '';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = '×';
+  close.setAttribute('aria-label', t('close'));
+  dialog.append(full, close);
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'Escape') event.stopPropagation(); // Native close only, not cancelTurn.
+  });
+  dialog.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => {
+    if (previewDialog === dialog) previewDialog = null;
+    dialog.remove();
+  });
+  document.body.appendChild(dialog);
+  previewDialog = dialog;
+  dialog.showModal();
+};
+
 const renderImagePreviews = () => {
   if (!imagePreviews) return;
+  previewDialog?.close();
   // Revoke old blob URLs before replacing
   imagePreviews.querySelectorAll("img").forEach((img) => {
     if (img.src?.startsWith("blob:")) URL.revokeObjectURL(img.src);
   });
   imagePreviews.innerHTML = "";
   imagePreviews.hidden = attachedImages.length === 0;
-  for (let i = 0; i < attachedImages.length; i++) {
-    const img = attachedImages[i];
-    const wrap = document.createElement("div");
-    wrap.className = "image-preview-item";
-    const url = img.id ? "/api/uploads/" + encodeURIComponent(img.id) : toBlobUrl(img.data, img.mimeType);
-    wrap.innerHTML =
-      `<img src="${url}" alt="preview">` +
-      `<button type="button" class="image-preview-remove" data-i18n-title="remove" title="Remove">&times;</button>`;
-    wrap.querySelector(".image-preview-remove").addEventListener("click", () => removeImage(i));
-    imagePreviews.appendChild(wrap);
-  }
+  attachedImages.forEach(insertImagePreview);
+};
+
+const insertImagePreview = (img, index) => {
+  if (!imagePreviews) return;
+  imagePreviews.hidden = false;
+  const wrap = document.createElement("div");
+  wrap.className = "image-preview-item";
+  const url = img.id ? "/api/uploads/" + encodeURIComponent(img.id) : toBlobUrl(img.data, img.mimeType);
+  wrap.innerHTML =
+    `<button type="button" class="image-preview-zoom" data-i18n-title="image.enlarge"><img src="${url}" alt=""></button>` +
+    `<button type="button" class="image-preview-remove" data-i18n-title="remove">&times;</button>`;
+  const zoom = wrap.querySelector('.image-preview-zoom');
+  zoom.title = t('image.enlarge');
+  zoom.addEventListener('click', () => enlargeImage(url));
+  const remove = wrap.querySelector('.image-preview-remove');
+  remove.title = t('remove');
+  remove.setAttribute('aria-label', remove.title);
+  remove.addEventListener('click', () => {
+    const current = attachedImages.indexOf(img);
+    if (current !== -1) removeImage(current);
+  });
+  imagePreviews.insertBefore(wrap, imagePreviews.children.item(index));
 };
 
 // Paste handler for images
 document.addEventListener("paste", (ev) => {
   const session = activeSession.peek();
   if (!canCompose(session) || !session.agentInfo?.modalities?.includes("image")) return;
-  if (document.activeElement !== input) return;
-  const items = ev.clipboardData?.items;
-  if (!items) return;
-  for (const item of items) {
-    if (item.type.startsWith("image/")) {
-      ev.preventDefault();
-      addImage(item.getAsFile());
-      break;
-    }
+  if (ev.defaultPrevented || !input || document.activeElement !== input || input.readOnly || input.disabled) return;
+  const clipboard = ev.clipboardData;
+  if (!clipboard || session._backendSwitchPending || session.id !== draftSessionId) return;
+  const files = Array.from(clipboard.items ?? [])
+    .filter(item => item.type.startsWith('image/'))
+    .map(item => item.getAsFile()).filter(Boolean);
+  if (!files.length) {
+    for (const file of clipboard.files ?? []) if (file.type.startsWith('image/')) files.push(file);
+  }
+  if (!files.length) return;
+
+  // Snapshot clipboard data and register all pending jobs before input listeners run.
+  const text = clipboard.getData?.('text/plain')?.replace(/\r\n?/g, '\n');
+  ev.preventDefault();
+  for (const file of files) addImage(file, session.id);
+  if (text) {
+    input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }));
   }
 });
 
@@ -295,11 +355,16 @@ const finishDraftSelection = (restore) => {
   if (restore.id === draftSessionId && input.value === restore.text) {
     const { start, end, direction } = restore.selection;
     input.setSelectionRange(start, end, direction);
+    input.scrollTop = restore.scrollTop;
   }
 };
 // A direct pointer gesture in the textarea chooses its own edit position.
 input?.addEventListener('pointerdown', () => { pendingDraftSelection = null; });
-input?.addEventListener('input', () => { pendingDraftSelection = null; });
+input?.addEventListener('input', () => {
+  pendingDraftSelection = null;
+  // Native edits and mixed pastes emit input; history navigation does not.
+  if (queryHistory._index !== -1) queryHistory.reset();
+});
 input?.addEventListener('focus', () => finishDraftSelection(pendingDraftSelection));
 document.addEventListener("ash:prepare-backend-switch", event => {
   const { id } = event.detail;
@@ -327,10 +392,12 @@ effect(() => {
   if (id === draftSessionId) return;
   if (draftSessionId) {
     const text = input?.value ?? "";
-    const selection = pendingDraftSelection?.id === draftSessionId && pendingDraftSelection.text === text
-      ? pendingDraftSelection.selection
-      : input ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection } : null;
-    textDrafts.set(draftSessionId, { text, selection });
+    const pending = pendingDraftSelection?.id === draftSessionId && pendingDraftSelection.text === text
+      ? pendingDraftSelection : null;
+    const selection = pending?.selection ?? (input
+      ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection } : null);
+    const scrollTop = pending?.scrollTop ?? input?.scrollTop ?? 0;
+    textDrafts.set(draftSessionId, { text, selection, scrollTop });
   }
   pendingDraftSelection = null;
   draftSessionId = id;
@@ -343,10 +410,13 @@ effect(() => {
     const { start, end, direction } = (text === draft?.text && draft.selection)
       || { start: text.length, end: text.length, direction: 'none' };
     input.setSelectionRange(start, end, direction);
+    // Restore after field sizing and caret placement; the browser clamps short drafts to zero.
+    const scrollTop = text === draft?.text ? draft.scrollTop ?? 0 : 0;
+    input.scrollTop = scrollTop;
     // Chromium can clear the textarea's selection after a tab click changes
     // focus. Reapply once after the gesture, or when keyboard focus returns.
     if (text && document.activeElement !== input && typeof requestAnimationFrame === 'function') {
-      const restore = pendingDraftSelection = { id, text, selection: { start, end, direction } };
+      const restore = pendingDraftSelection = { id, text, scrollTop, selection: { start, end, direction } };
       requestAnimationFrame(() => finishDraftSelection(restore));
     }
   }
@@ -555,7 +625,7 @@ const doSubmit = async (query) => {
   queryHistory.push(query);
   pendingSubmits.add(sv.id);
   sv.state.isSubmitting = true;
-  failedImageDrafts.delete(attachedImages);
+  const hadImageFailure = failedImageDrafts.delete(attachedImages);
   input.value = "";
   input.style.height = "";
   // Return from the Send button while the submit gesture still owns focus.
@@ -632,6 +702,7 @@ const doSubmit = async (query) => {
     optimisticBox?.remove();
     optimisticSep?.remove();
     toast(t("submit.failed"), { type: "error", detail: String(e?.message || e) });
+    if (hadImageFailure) failedImageDrafts.add(draft);
     restoreDraft(sid, query);
   } finally {
     pendingSubmits.delete(sid);
@@ -662,11 +733,6 @@ const killRange = (start, end) => {
 
 input?.addEventListener("keydown", (ev) => {
   if (ev.isComposing || ev.keyCode === 229 || !canCompose(activeSession.peek())) return;
-  // Reset history navigation when user starts modifying the recalled text
-  if (queryHistory._index !== -1 && ev.key !== "ArrowUp" && ev.key !== "ArrowDown"
-      && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-    queryHistory.reset();
-  }
   if (isMac && ev.altKey && !ev.metaKey && !ev.ctrlKey && (ev.code === "KeyB" || ev.code === "KeyF")) {
     ev.preventDefault();
     const forward = ev.code === "KeyF";

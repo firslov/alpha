@@ -5,7 +5,7 @@ import "./background-settings.js";
 // which prefers the main process's process.platform over navigator.platform)
 const platform = document.documentElement.dataset.platform;
 const isMac = platform === "darwin";
-const isWin = platform === "win32";
+const isWin = platform === "win32" && window.electronAPI?.platform === "win32";
 document.documentElement.classList.add(isMac ? "os-mac" : "os-other");
 if (isWin) document.documentElement.classList.add("os-win32");
 

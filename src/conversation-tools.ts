@@ -39,21 +39,24 @@ export function conversationBatchTool(access: ConversationAccess, send: BatchSen
         const { items, common = '' } = args as {items?: unknown; common?: unknown};
         if (Object.keys(args).some(k => k !== 'items' && k !== 'common') || !Array.isArray(items) || items.length < 2 || items.length > 12 ||
             typeof common !== 'string' || common.length > 4000) throw Error('Expected 2–12 independent sends and an optional shared preamble');
-        const ids = new Set<string>(), keys = new Set<string>();
-        const normalized: BatchItem[] = items.map(value => {
+        const ids = new Set<string>(), keyPositions = new Map<string, number>();
+        const normalized: BatchItem[] = items.map((value, index) => {
           if (!value || typeof value !== 'object' || Object.keys(value).some(k => !['id','message','requestKey'].includes(k))) throw Error('Invalid batch item');
           const {id, message, requestKey} = value;
           if (typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id) || typeof message !== 'string' || !message.trim() ||
-              !validDispatchKey(requestKey) || ids.has(id) || keys.has(requestKey)) throw Error('Invalid or duplicate batch recipient or dispatch key');
+              !validDispatchKey(requestKey)) throw Error('Invalid batch recipient or dispatch key');
+          const first = keyPositions.get(requestKey);
+          if (first !== undefined) throw Error(`Batch items ${first} and ${index + 1} have a duplicate requestKey (1-based)`);
+          if (ids.has(id)) throw Error('Invalid or duplicate batch recipient or dispatch key');
           const body = common ? common + '\n\n' + message : message;
           if (body.length > 8000) throw Error('Each combined message must be at most 8000 characters');
-          ids.add(id); keys.add(requestKey);
+          ids.add(id); keyPositions.set(requestKey, index + 1);
           return Object.freeze({id, message:body, requestKey});
         });
         const binding = prepare([...ids], signal);
         // Reject inconsistent keys and invalid recipients before any dispatch.
         const existing = normalized.map(item=>binding.receipt(item));
-        const results: Array<{id:string; requestKey:string; state:'accepted'|'busy'|'not_started'|'receipt_pending'; taskId?:string; taskState?:string; reused?:boolean}> = [];
+        const results: Array<{id:string; requestKey:string; state:'accepted'|'busy'|'not_started'|'receipt_pending'; taskId?:string; taskState?:string; reused?:boolean; nextAction?:string}> = [];
         for (const [index,item] of normalized.entries()) {
           // Cancellation between items leaves the whole suffix unattempted.
           if (signal?.aborted) break;
@@ -79,12 +82,20 @@ export function conversationBatchTool(access: ConversationAccess, send: BatchSen
             let committed:ReturnType<typeof binding.receipt>=null;
             try { committed=binding.receipt(item); } catch { /* Scope or receipt became unavailable. */ }
             if (committed) results.push({id,requestKey,taskId,state:'accepted',taskState:committed.state});
-            else if (admitted || existing[index]) results.push({id,requestKey,taskId,state:'receipt_pending'});
+            else if (admitted || existing[index]) results.push({
+              id,requestKey,taskId,state:'receipt_pending',
+              nextAction:'Call conversation_task with only this item’s original requestKey. Do not resend, even if not_found.',
+            });
             else results.push({id,requestKey,state:'not_started'});
             break;
           }
         }
-        return {content:JSON.stringify({results,notAttempted:normalized.slice(results.length).map(item=>item.id)}),exitCode:0,isError:false};
+        const suffix = normalized.slice(results.length);
+        return {content:JSON.stringify({
+          results,
+          notAttempted:suffix.map(item=>item.id),
+          notAttemptedRequestKeys:Object.fromEntries(suffix.map(({id,requestKey})=>[id,requestKey])),
+        }),exitCode:0,isError:false};
       } catch (err) { return {content:String(err),exitCode:1,isError:true}; }
     },
   };

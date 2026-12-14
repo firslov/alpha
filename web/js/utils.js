@@ -1,4 +1,4 @@
-import { t } from "./i18n.js";
+import { lang, t } from "./i18n.js";
 import { extractMath, renderMathIn } from "./math.js";
 import { scheduleIdleWork } from "./stream/idle-work.js";
 
@@ -95,6 +95,43 @@ export const mdToHtml = (raw) => {
 
 export { renderMathIn };
 
+// Electron does not support window.prompt. Keep the exact payload selectable
+// without interpreting Markdown/HTML or placing it inside the copied message.
+export const copyWithFallback = async (text, kind) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const zh = lang.peek() === 'zh';
+    const subject = zh ? { reply: '回复', code: '代码', excerpt: '摘录' }
+      : { reply: 'reply', code: 'code', excerpt: 'excerpt' };
+    const label = zh ? `复制失败，请手动复制${subject[kind]}`
+      : `Copy failed. Copy the ${subject[kind]} manually.`;
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('aria-label', label);
+    const field = document.createElement('textarea');
+    field.readOnly = true;
+    field.rows = 10;
+    field.style.cssText = 'display:block;width:min(70vw,40rem);margin:1em 0;user-select:text';
+    field.setAttribute('aria-label', label);
+    field.value = text;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = zh ? '关闭' : 'Close';
+    close.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('keydown', e => {
+      if (e.key === 'Escape') e.stopPropagation();
+    });
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    dialog.append(label, field, close);
+    document.body.append(dialog);
+    dialog.showModal();
+    field.focus();
+    field.select();
+    return false;
+  }
+};
+
 /** Highlight a single code element. Extracted so both sync and async paths share it. */
 const highlightCodeEl = (el) => {
   try { window.hljs.highlightElement(el); el.dataset.highlighted = "1"; } catch {}
@@ -115,15 +152,14 @@ const highlightCodeEl = (el) => {
     btn.title = t("copy");
     btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>`;
     btn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(el.textContent || "");
+      if (await copyWithFallback(el.textContent || "", 'code')) {
         btn.classList.add("copied");
         btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 6 5 9 10 2"/></svg>`;
         setTimeout(() => {
           btn.classList.remove("copied");
           btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>`;
         }, 1200);
-      } catch (e) { console.error("clipboard", e); }
+      }
     });
     pre.appendChild(btn);
   }

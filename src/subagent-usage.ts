@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events';
+import { observeCodexUsage } from './providers/codex-usage.js';
 import { estimateContextTokens } from './history/context-memory.js';
 
 export interface ChildUsage {
@@ -8,7 +9,12 @@ export interface ChildUsage {
 }
 
 type RawUsage = Partial<ChildUsage>;
-type PendingRequest = { estimate: number; prompt?: number; observed?: () => RawUsage | undefined };
+type ProviderCache = { codex: boolean; hit?: number; stop?: () => void; opened?: true };
+type UsageModel = Readonly<{ provider: string; model: string }>;
+type PendingRequest = { estimate: number; prompt?: number; observed?: () => RawUsage | undefined; cache?: ProviderCache };
+
+const cacheCount = (value: unknown) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 const count = (n: number | undefined) => typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 
@@ -111,8 +117,13 @@ export class SubagentUsage {
   #cached = 0;
   #output = 0;
   #pending?: PendingRequest;
+  // Per run, not per shared workflow/checkpoint budget. null is irreversible.
+  #model?: UsageModel | null;
+  get usageModel() { return this.#model ?? undefined; }
   #settleAttempts = new Set<() => void>();
   #unreported = 0;
+  #cacheReports = 0;
+  get cacheReported() { return this.#requests > 0 && this.#cacheReports === this.#requests; }
   #ended?: number;
   constructor(readonly budget: SubagentBudget) { budget.open(); }
 
@@ -150,10 +161,15 @@ export class SubagentUsage {
     // Transport retries share one logical request. Only the latest stream
     // can correspond to the kernel sample, but each attempt is charged.
     const pending = this.#pending;
-    if (pending) pending.observed = observed;
+    const cache: ProviderCache = { codex: false };
+    if (pending) {
+      pending.observed = observed;
+      pending.cache = cache;
+    }
     const settle = () => {
       if (!this.#settleAttempts.delete(settle)) return;
       listener?.[Symbol.dispose]();
+      cache.stop?.();
       const raw = observed();
       charge(raw?.completion_tokens);
       // Make the best known input visible to siblings before retry backoff.
@@ -164,6 +180,43 @@ export class SubagentUsage {
     const listener = signal && addAbortListener(signal, settle);
     this.#settleAttempts.add(settle);
     return settle;
+  }
+
+  /** Called inside the reserved attempt, before the SDK opens the stream. */
+  async observeResponse<T>(open: () => Promise<AsyncIterable<T>>, codex?: { url: string; sessionId?: string },
+    identity?: { provider?: unknown; model?: unknown }) {
+    const cache = this.#pending?.cache;
+    if (!cache) return open();
+    cache.opened = true;
+    const { provider, model } = identity ?? {};
+    if (typeof provider !== 'string' || !provider.trim() || typeof model !== 'string' || !model.trim() ||
+      (this.#model && (this.#model.provider !== provider || this.#model.model !== model))) {
+      this.#model = null;
+    } else if (this.#model === undefined) {
+      this.#model = Object.freeze({ provider, model });
+    }
+    if (codex) {
+      // The proxy maps absent Responses cache counters to zero. Observe only
+      // this child's upstream session, never the foreground's last response.
+      cache.codex = true;
+      if (codex.sessionId) {
+        cache.stop = observeCodexUsage(codex.url, codex.sessionId, usage => {
+          cache.hit = cacheCount(usage.input_tokens_details?.cached_tokens);
+        });
+      }
+      return open();
+    }
+    const stream = await open();
+    return (async function* () {
+      for await (const chunk of stream) {
+        const usage = (chunk as { usage?: { prompt_cache_hit_tokens?: unknown;
+          prompt_tokens_details?: { cached_tokens?: unknown } } } | null)?.usage;
+        // DeepSeek's native counter takes precedence over OpenAI details.
+        const hit = cacheCount(usage?.prompt_cache_hit_tokens) ?? cacheCount(usage?.prompt_tokens_details?.cached_tokens);
+        if (hit !== undefined) cache.hit = hit;
+        yield chunk;
+      }
+    })();
   }
 
   report(usage: ChildUsage) {
@@ -186,14 +239,20 @@ export class SubagentUsage {
     const pending = this.#pending;
     this.#pending = undefined;
     const raw = pending?.observed?.();
-    if (!core && !raw) return;
+    const provider = pending?.cache;
+    // Even an undispatched logical request contributes estimated input.
+    if ((pending || core) && !provider?.opened) this.#model = null;
+    if (!core && !raw && provider?.hit === undefined) return;
     // The kernel fills absent prompt/completion counts with zero. Do not let
     // those placeholders erase observed provider data. Prefer its cache decoder.
     const reported = count(core?.prompt_tokens) || count(raw?.prompt_tokens);
     if (pending) this.#reconcilePrompt(pending, reported);
-    // An absent cache field is also decoded as zero by the kernel. Fall back
-    // to the last explicit raw value, including a later explicitly reported zero.
-    const cached = Math.min(reported || pending?.prompt || 0, count(core?.cached_tokens) || count(raw?.cached_tokens));
+    // Neither kernel zero nor a translated Codex zero proves a cache miss.
+    const rawHit = cacheCount(raw?.cached_tokens);
+    const hit = provider?.hit ?? (cacheCount(core?.cached_tokens) ||
+      (provider?.codex && rawHit === 0 ? undefined : rawHit));
+    if (pending && hit !== undefined) this.#cacheReports++;
+    const cached = Math.min(reported || pending?.prompt || Infinity, hit ?? 0);
     const output = count(core?.completion_tokens) || count(raw?.completion_tokens);
     this.#cached += cached;
     this.#output += output;

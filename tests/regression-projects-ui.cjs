@@ -6,10 +6,14 @@ const tick=()=>new Promise(r=>setImmediate(r));
 function setup(options = {}) {
   class Node extends El {
     constructor(tag='div'){super();this.tagName=tag.toUpperCase();this.textContent='';this.disabled=false;}
+    get parentElement(){return this.parentNode??null;}
+    add(option){this.appendChild(option);if(this.children.length===1)this.value=option.value;}
+    get selectedIndex(){return this.children.findIndex(option=>option.value===this.value);}
     get lastChild(){return this.children.at(-1);}
     get firstChild(){return this.children[0]??null;}
     get nextSibling(){return this.parentNode?.children[this.parentNode.children.indexOf(this)+1]??null;}
     insertBefore(node,before){node.remove();node.parentNode=this;node.isConnected=true;this.children.splice(before?this.children.indexOf(before):this.children.length,0,node);return node;}
+    append(...nodes){for(const n of nodes)this.appendChild(typeof n==='string'?Object.assign(new Node('#text'),{textContent:n}):n);}
     appendChild(node){return this.insertBefore(node,null);}
     remove(){if(this.parentNode)this.parentNode.children.splice(this.parentNode.children.indexOf(this),1);this.parentNode=null;super.remove();}
     focus(){if(document.activeElement!==this){document.activeElement=this;document.dispatchEvent({type:'focusin'});}}
@@ -37,7 +41,7 @@ function setup(options = {}) {
   const window=Object.assign(new Node(),{location:{}});
   const project={id:'project',name:'Existing',cwd:'/workspace',sessionIds:['a','archived']};
   let fail=false;
-  const document={body,activeElement:null,createElement:tag=>new Node(tag),getElementById:id=>id==='projects'?root:null,
+  const document={body,documentElement:{lang:'en'},activeElement:null,createElement:tag=>new Node(tag),getElementById:id=>id==='projects'?root:null,
     addEventListener(type,fn){(handlers[type]??=[]).push(fn);},
     removeEventListener(type,fn){handlers[type]=(handlers[type]??[]).filter(f=>f!==fn);},
     dispatchEvent(e){events.push(e.type);for(const fn of handlers[e.type]??[])fn(e);}};
@@ -46,8 +50,8 @@ function setup(options = {}) {
     './toast.js':{toast(){}},
     './store.js':{setSessions:v=>{snapshots.push(v);if(options.liveSessions){allSessions.value=v;effects.forEach(fn=>fn());}},allSessions},
     './session-manager.js':{activeSessionId,spaEnabled:()=>options.spa || false,openTabs:{peek:()=>options.tabs || []},closeTab:async id=>{closed.push(id);if(activeSessionId.value===id)activeSessionId.value='';},sessions:new Map()},
-    '../vendor/signals-core.js':{signal:value=>({value,peek(){return this.value;}}),effect:fn=>{effects.push(fn);fn();}}, './i18n.js':{t:key=>key},
-  }, globals:{document,window,AbortSignal:options.AbortSignal ?? AbortSignal,location:{pathname:options.pathname||'/'},localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,val)=>storage.set(key,val)},fetch:async(url,opts)=>{
+    '../vendor/signals-core.js':{signal:value=>({value,peek(){return this.value;}}),effect:fn=>{effects.push(fn);fn();}}, './i18n.js':options.i18n ?? {t:key=>key},
+  }, globals:{document,window,Option:class extends Node{constructor(text,value){super('option');this.textContent=text;this.value=value;}},AbortSignal:options.AbortSignal ?? AbortSignal,location:{pathname:options.pathname||'/'},localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,val)=>storage.set(key,val)},fetch:async(url,opts)=>{
     if (url === '/sessions') return {ok:true,json:async()=>options.sessionList ? options.sessionList(opts) : []};
     if (url === '/api/projects/workspaces') return {ok:true,json:async()=>options.workspaces ? options.workspaces(opts) : {}};
     calls.push({url,body:opts?.body?JSON.parse(opts.body):null});
@@ -244,19 +248,26 @@ for (const text of ['', 'Chat transcript']) test(`external task history displays
  const delivery={summary:'Review finished\n<em>Member report</em>',
    artifacts:[{label:'<img src=x>',path:'javascript:alert(1)'},{label:'Report',path:'/private/report.txt'}],
    unresolved:['Second check still pending']};
- const s=setup({fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
+ const i18n=env({modules:{'../vendor/signals-core.js':{signal:value=>({value})}},
+   globals:{document:{documentElement:new El(),readyState:'loading',addEventListener(){}}}}).load('web/js/i18n.js');
+ const s=setup({i18n,fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
    ? {state:'completed',text,nextOffset:text.length,hasMore:false}
    : [{id:'external-task',sourceId:'a',recipientId:'b',message:'Review',state:'completed',totalChars:text.length,delivery}]})});
  s.mod.audit.taskHistory(s.project);await tick();
  const card=s.body.children.at(-1).querySelectorAll('details')[0];
  card.open=true;
- card.querySelectorAll('button')[0].dispatchEvent({type:'click'});await tick();
+ card.children.find(n=>n.tagName==='BUTTON').dispatchEvent({type:'click'});await tick();
  const section=card.querySelectorAll('.project-task-delivery')[0];
  assert.deepEqual(section.querySelectorAll('strong').map(n=>n.textContent),[
    'Member-reported delivery','References (not verified)','Unresolved issues']);
  assert.equal(section.querySelectorAll('pre')[0].textContent,delivery.summary);
  const [references,unresolved]=section.querySelectorAll('ul');
- assert.deepEqual(references.children.map(n=>n.textContent),['<img src=x>: javascript:alert(1)','Report: /private/report.txt']);
+ // The mock stores direct text separately from the path and copy controls.
+ assert.deepEqual(references.children.map(n=>n.textContent),['<img src=x>: ','Report: ']);
+ for(const [i,item] of references.children.entries()){
+   assert.deepEqual(item.querySelectorAll('code').map(n=>n.textContent),[delivery.artifacts[i].path]);
+   assert.deepEqual(item.querySelectorAll('button').map(n=>n.textContent),['Copy path']);
+ }
  assert.deepEqual(unresolved.children.map(n=>n.textContent),delivery.unresolved);
  assert.equal(section.querySelectorAll('a,img,em').length,0,'delivery must render as literal text');
  const result=card.children.find(n=>n.tagName==='PRE');
@@ -497,11 +508,21 @@ test('membership-only save omits stale metadata after a concurrent rename and ro
  b.checked=true;b.dispatchEvent({type:'change'});
  await s.mod.audit.refresh();assert.equal(s.mod.sidebarProjects.value[0],latest);
  assert.equal(name.value,'Existing');assert.equal(cwd.value,'/workspace');
- name.value=' Existing ';cwd.value=' /workspace '; // No effective metadata change after trimming.
+ name.value=' Existing '; // Names are trimmed, but whitespace in a directory path is significant.
  form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
  assert.equal(s.calls.length,2,'only the simulated refresh and one save');
  assert.deepEqual(s.calls[1].body,{action:'members',id:'project',add:['b'],remove:[]});
  assert.equal(dialog.open,false);
+});
+
+test('project editor preserves whitespace changes to the root when adding members',async()=>{
+ const s=setup();s.mod.audit.edit(s.project);
+ const form=s.body.children.at(-1).children[0];
+ const [,cwd,,,b]=form.querySelectorAll('input');
+ b.checked=true;b.dispatchEvent({type:'change'});
+ cwd.value=' /workspace ';
+ form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
+ assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',name:'Existing',cwd:' /workspace ',add:['b'],remove:[]});
 });
 
 test('project editor still sends an intentionally changed root',async()=>{

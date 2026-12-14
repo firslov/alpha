@@ -1,14 +1,22 @@
 const {env,Res,req,Bridge,check,assert,results,fs,path,root,ts}=require('./harness.cjs');
 const tick=()=>new Promise(r=>setImmediate(r));
 class El {
- constructor(){this.events={};this.value='';this.dataset={};this.style={setProperty(){}};this.children=[];this.hidden=false;this.isConnected=true;this._cls=new Set();this.classList={add:(...xs)=>xs.forEach(x=>this._cls.add(x)),remove:(...xs)=>xs.forEach(x=>this._cls.delete(x)),contains:x=>this._cls.has(x),toggle:(x,on)=>{if(on??!this._cls.has(x))this._cls.add(x);else this._cls.delete(x);return this._cls.has(x);}};this.parts=new Map();}
+ constructor(){this.events={};this.value='';this.dataset={};this.style={setProperty(){}};this.children=Object.defineProperty([], 'item', {value(index){return this[index]??null;}});this.hidden=false;this.isConnected=true;this._cls=new Set();this.classList={add:(...xs)=>xs.forEach(x=>this._cls.add(x)),remove:(...xs)=>xs.forEach(x=>this._cls.delete(x)),contains:x=>this._cls.has(x),toggle:(x,on)=>{if(on??!this._cls.has(x))this._cls.add(x);else this._cls.delete(x);return this._cls.has(x);}};this.parts=new Map();}
+ insertBefore(node,before){
+  if(before!=null&&!this.children.includes(before))throw new Error('NotFoundError');
+  if(node===before)return node;
+  const siblings=node.parentNode?.children,index=siblings?.indexOf(node);
+  if(index>=0)siblings.splice(index,1);
+  this.children.splice(before==null?this.children.length:this.children.indexOf(before),0,node);
+  node.parentNode=this;return node;
+ }
  addEventListener(n,f){(this.events[n]??=[]).push(f);}
  dispatchEvent(e){for(const f of this.events[e.type]??[])f(e);}
  querySelector(s){if(!this.parts.has(s))this.parts.set(s,new El());return this.parts.get(s);}
  querySelectorAll(s){return s==='.permission-btn'?[this.querySelector('.approve'),this.querySelector('.deny'),this.querySelector('.approve-all')]:[];}
  appendChild(n){this.children.push(n);n.parentNode=this;return n;}
  append(...ns){ns.forEach(n=>this.appendChild(n));}
- replaceChildren(...nodes){this.children=[];this.innerHTML="";this.append(...nodes);}
+ replaceChildren(...nodes){this.children.length=0;this.innerHTML="";this.append(...nodes);}
  replaceWith(n){const p=this.parentNode;if(p){p.children.splice(p.children.indexOf(this),1,n);n.parentNode=p;this.parentNode=null}}
  remove(){this.removed=true;this.isConnected=false;}
  focus(){} setSelectionRange(){} setAttribute(k,v){this[k]=v;}getAttribute(k){return this[k]??null;}removeAttribute(k){delete this[k];}hasAttribute(){return false;}

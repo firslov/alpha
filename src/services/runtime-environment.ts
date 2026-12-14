@@ -87,7 +87,9 @@ export class RuntimeEnvironment implements RuntimeProvider {
     this.run = options.run ?? run;
   }
   private directories(extra: string[] = [], discovered: string[] = []) {
-    const key = pathKey(this.env, this.platform), inherited = (this.env[key] ?? '').split(path.delimiter).filter(absolute);
+    const key = pathKey(this.env, this.platform);
+    const inherited = (this.env[key] ?? '').split(path.delimiter)
+      .map(dir => this.platform === 'win32' ? dir.replace(/^"([^"\r\n]+)"$/, '$1') : dir).filter(absolute);
     const home = this.home;
     let standard: string[];
     if (this.standardDirectories) standard = this.standardDirectories;
@@ -173,7 +175,8 @@ export class RuntimeEnvironment implements RuntimeProvider {
       }
     } else if (this.platform === 'win32') {
       const roots = [this.env.LOCALAPPDATA && path.join(this.env.LOCALAPPDATA, 'Programs/Python'),
-        this.env.ProgramW6432 && path.join(this.env.ProgramW6432, 'Python'), this.env.ProgramFiles && path.join(this.env.ProgramFiles, 'Python')].filter(Boolean);
+        ...unique([this.env.ProgramW6432, this.env.ProgramFiles, this.env['ProgramFiles(x86)']])
+          .flatMap(base => base && absolute(base) ? [base, path.join(base, 'Python')] : [])].filter(Boolean);
       for (const root of roots) {
         let versions = ['Python314', 'Python313', 'Python312'];
         try {

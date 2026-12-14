@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import { win32 as path } from "node:path";
-import { spawnSync } from "node:child_process";
 
 /** Git's default Windows installer exposes git.exe, but not bash.exe, on PATH. */
 export function configureWindowsEnvironment(env = process.env, platform = process.platform): void {
@@ -8,12 +7,10 @@ export function configureWindowsEnvironment(env = process.env, platform = proces
   const key = Object.keys(env).find(k => k.toLowerCase() === "path") || "Path";
   const original = env[key] || "";
   const roots: string[] = [];
-  const where = path.join(env.SystemRoot || "C:\\Windows", "System32", "where.exe");
-  const found = spawnSync(where, ["git.exe"], { env, encoding: "utf8", windowsHide: true, timeout: 3000 });
-  if (found.status === 0) {
-    for (const file of found.stdout.trim().split(/\r?\n/)) {
-      if (file) roots.push(path.resolve(path.dirname(file), ".."));
-    }
+  // Use Unicode PATH entries directly; where.exe output depends on the console code page.
+  for (const entry of original.split(';')) {
+    const dir = path.normalize(entry.trim().replace(/^"|"$/g, ''));
+    if (path.isAbsolute(dir) && /^(cmd|bin)$/i.test(path.basename(dir))) roots.push(path.dirname(dir));
   }
   for (const base of [env.ProgramW6432, env.ProgramFiles, env["ProgramFiles(x86)"]]) {
     if (base) roots.push(path.join(base, "Git"));

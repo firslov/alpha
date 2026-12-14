@@ -21,7 +21,7 @@
     else scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight - anchor.distance;
   }
 
-  function create(scroller, metadata, { read, current, onRead, onPosition, resync, bindFile }) {
+  function create(scroller, metadata, { read, current, onRead, onPosition, resync, bindFile, addReplyActions }) {
     const root = element('section', 'conversation-history');
     root.setAttribute('aria-label', '对话历史'); root.tabIndex = -1;
     const rows = element('div', 'conversation-history-rows');
@@ -33,13 +33,26 @@
     let paused = false, disposed = false, earlierLoaded = false, tailCursor;
     let activityReads = new AbortController();
     const available = () => !paused && !disposed && current() && root.isConnected;
+    async function timedRead(parent, load) {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      if (parent.aborted) cancel();
+      parent.addEventListener('abort', cancel, { once: true });
+      const timer = setTimeout(cancel, 12000);
+      try {
+        const result = await load(controller.signal);
+        if (controller.signal.aborted) throw new DOMException('Read cancelled', 'AbortError');
+        return result;
+      } finally {
+        clearTimeout(timer);
+        parent.removeEventListener('abort', cancel);
+      }
+    }
     const activity = info => globalThis.AsHubConversationPresentation?.historyActivity(info, {
       read: async value => {
         if (!available()) return null;
         onRead();
-        const signal = AbortSignal.any([activityReads.signal, AbortSignal.timeout(12000)]);
-        const result = await read('detail', value, signal);
-        signal.throwIfAborted();
+        const result = await timedRead(activityReads.signal, signal => read('detail', value, signal));
         return available() ? result : null;
       }, change: move, stale: () => { staleDetail = true; refresh.hidden = false; },
     });
@@ -91,7 +104,7 @@
       // The request map blocks reactivation without blurring the focused button.
       move(() => { action.go.setAttribute('aria-disabled', 'true'); action.status.textContent = '正在读取…'; });
       try {
-        const result = await load(cursor, AbortSignal.any([request.signal, AbortSignal.timeout(12000)]));
+        const result = await timedRead(request.signal, signal => load(cursor, signal));
         if (!valid()) return;
         move(() => { apply(result); action.status.textContent = ''; visibility(); });
       } catch (error) {
@@ -108,7 +121,11 @@
           } else action.status.textContent = '无法读取历史，请重试。';
         });
       } finally {
-        if (valid()) { requests.delete(action); action.go.removeAttribute('aria-disabled'); }
+        if (requests.get(action) === request) {
+          requests.delete(action);
+          action.go.removeAttribute('aria-disabled');
+          if (!available()) action.status.textContent = '';
+        }
       }
     }
     function row(message, pin = false) {
@@ -122,6 +139,7 @@
       const render = () => {
         if (user || !presentation?.renderHistoryContent) body.textContent = text;
         else presentation.renderHistoryContent(body, text, bindFile, globalThis.AsHubMath);
+        if (!user && !pin && !more && text.trim()) addReplyActions?.(body, text, scroller);
       };
       const card = !pin && activity(message.activity);
       if (card) article.append(card);

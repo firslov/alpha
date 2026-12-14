@@ -246,6 +246,18 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
     font: var(--fs-xs)/1.25 var(--font-sans);
     text-align: start;
   }
+  /* Let localized actions grow vertically without widening the rail. */
+  [data-tool-labels] .toolbar > :is(#export-btn, #theme-toggle) {
+    height: auto;
+    min-height: 36px;
+    padding-block: 3px;
+  }
+  [data-tool-labels] .toolbar > :is(#export-btn, #theme-toggle)::after {
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+  }
   [data-tool-labels] .toolbar > .extension-menu[aria-label]::after { content: attr(aria-label) / ""; }
 }
 .toolbar-btn.rail-unpinned { display: none; }

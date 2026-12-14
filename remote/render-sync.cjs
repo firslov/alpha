@@ -99,8 +99,14 @@ const server=http.createServer(async(req,res)=>{
     const flushed=()=>new Promise(resolve=>setTimeout(resolve,0));
     segment('**已完成的工作记录**');await flushed();
     const article=reply.el;
-    let paints=0;
-    const observer=new MutationObserver(records=>{paints+=records.filter(r=>r.addedNodes.length).length;});
+    let paints=0,actionAppends=0;
+    const observer=new MutationObserver(records=>{
+      for(const {addedNodes} of records){
+        if(!addedNodes.length)continue;
+        if(addedNodes.length===1&&addedNodes[0].matches?.('.reply-actions'))actionAppends++;
+        else paints++;
+      }
+    });
     observer.observe(article,{childList:true});
     await new Promise(resolve=>setTimeout(resolve,150));
     const strong=article.querySelector('strong');
@@ -112,11 +118,13 @@ const server=http.createServer(async(req,res)=>{
     segment(' **末尾**');emitTest('agent:processing-done');
     segment('取消前');emitTest('agent:response-done');await flushed();
     const partial=reply.el;emitTest('agent:cancelled');await flushed();
-    return {paints,stable,tail:tail.textContent.trim(),bold:tail.querySelector('strong')?.textContent,
+    const body=tail.cloneNode(true);
+    body.querySelector(':scope > .reply-actions').remove();
+    return {paints,actionAppends,stable,tail:body.textContent.trim(),bold:tail.querySelector('strong')?.textContent,
       stopped:partial.querySelectorAll('.reply-stopped').length,closed:reply===null&&renderTimer===null};
   });
   console.log(`timer + response-done + processing-done: ${replyProbe.paints} Markdown paints`);
-  assert.deepEqual(replyProbe,{paints:1,stable:true,tail:'开头 末尾',bold:'末尾',stopped:1,closed:true});
+  assert.deepEqual(replyProbe,{paints:1,actionAppends:1,stable:true,tail:'开头 末尾',bold:'末尾',stopped:1,closed:true});
   assert(await page.locator('#send').isDisabled());assert(await page.locator('#sync-retry').isHidden());
   await page.evaluate(()=>emitTest('hub:replay-done'));await page.waitForFunction(()=>streamReady);
   assert.equal(await page.evaluate(async()=>{

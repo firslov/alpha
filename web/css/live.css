@@ -1146,7 +1146,7 @@ session-view[hidden] { display: none; }
   flex: 1;
   display: flex;
   align-items: center;
-  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: var(--fs-sm);
   padding-left: 12px;
   color: var(--text-dim);

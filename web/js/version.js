@@ -32,7 +32,17 @@ if (versionCurrent && versionUpdate && api?.onUpdateAvailable && api.checkForUpd
     if (!availableVersion || checking) return;
     checking = true;
     try {
-      await api.checkForUpdate();
+      const result = await api.checkForUpdate();
+      if (result?.error) throw new Error(result.error);
+      if (result?.updateAvailable === false) {
+        document.dispatchEvent(new Event('alpha:update-not-available'));
+        availableVersion = "";
+        versionUpdate.hidden = true;
+        versionCurrent.hidden = false;
+      }
+    } catch {
+      versionUpdate.textContent = t("update.failed.hint");
+      versionUpdate.title = versionUpdate.textContent;
     } finally {
       checking = false;
     }

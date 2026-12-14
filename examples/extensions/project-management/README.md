@@ -207,7 +207,7 @@
 
 ## 有界迭代计划
 
-用户明确要求重复检查、修复或寻优时，可用 `project_work_plan` 的 `iteration: { reviewStep, maxRounds, confirmations }` 登记一个固定目标。`maxRounds` 为 1–8；同一协调对话只自动接续一个迭代目标。步骤每轮复用，结算步骤由普通项目成员执行、使用结构化检查并依赖其余全部步骤。`criteria` 检查本轮验证过程与证据是否有效，而不是用检查项代替整轮达标结论。
+用户明确要求重复检查、修复或寻优时，可用 `project_work_plan` 的 `iteration: { reviewStep, maxRounds, confirmations }` 登记一个固定目标。新计划省略 `maxRounds` 时默认上限为 8 轮。仅在用户明确指定有限轮数时填写 `maxRounds`，可超过 8。`maxRounds` 和必填的 `confirmations` 均须为正安全整数，后者不得超过实际轮次上限。同一协调对话只自动接续一个迭代目标。步骤每轮复用，结算步骤由普通项目成员执行、使用结构化检查并依赖其余全部步骤。`criteria` 检查本轮验证过程与证据是否有效，而不是用检查项代替整轮达标结论。
 
 派发、复核和本地执行带 `status` 提供的 `round`，派发使用 `project_work_dispatch` 或 compact 简报，不能脱离账本发送。成员在结构化交付增加 `roundResult`，协调者独立核实本轮回执及证据后提交匹配结论：
 

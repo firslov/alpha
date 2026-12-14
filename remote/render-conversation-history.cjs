@@ -105,7 +105,8 @@ async function test(engine, base) {
     assert.equal(await earlier.evaluate(b=>document.getElementById(b.getAttribute('aria-controls'))?.classList.contains('conversation-history-rows')),true);
     await reachTop(); await earlier.tap(); await untilRequest(1);
     assert.deepEqual(pending[0].args,{session:'cold',cursor:'cold-older',mode:'before'});
-    reply(0,{messages:previous,before:'cold-more'});
+    const saved = {id:'old-7',role:'assistant',text:'**原文**',more:'saved-detail'};
+    reply(0,{messages:[...previous.slice(0,-1),saved],before:'cold-more'});
     await root.locator('[data-history-id="old-7"]').waitFor();
     const cold = attempts.find(a=>a.sid==='cold');
     const offset=await scroller.evaluate(n=>{
@@ -125,6 +126,18 @@ async function test(engine, base) {
     await wait(() => streamReady);
     assert.equal(await root.locator('.conversation-history-message').count(),16,'live readiness must not reset the paged history or duplicate the original page');
     assert.equal(attempts.filter(a=>a.sid==='cold').length,1,'paging keeps the same live subscription');
+    assert.equal(await root.locator('.history-user .reply-actions').count(),0);
+    assert.equal(await root.locator('[data-history-id="cold-1"] .reply-actions').count(),1);
+    const savedRow = root.locator('[data-history-id="old-7"]');
+    assert.equal(await savedRow.locator('.reply-actions').count(),0,'never offer a partial original');
+    await detail.tap(); await untilRequest(2);
+    reply(1,{text:'\n`续段`',more:null});
+    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}}));
+    await savedRow.getByRole('button',{name:'复制原文'}).tap();
+    assert.equal(await page.evaluate(()=>window.copied),'**原文**\n`续段`');
+    await page.locator('#query').fill('草稿');
+    await savedRow.locator('.reply-quote').tap();
+    assert.equal(await page.locator('#query').inputValue(),'草稿\n\n> **原文**\n> `续段`\n\n');
     pending.length=0;
     await select('分页会话','alpha');
     assert.equal(a().history,'recent'); assert.equal(a().paged,'1');

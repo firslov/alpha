@@ -282,7 +282,7 @@ function conversationAccess(sourceId: string, runtime: ConversationRuntime,
           // have recovered their receipt but before creating a new task.
           if (s.projectWorker && (s.isProcessing || s._taskAbort)) throw new Error("Project worker only accepts a new task while idle");
           if (s.bridge.isProcessing?.() && !s.bridge.supportsQueue) throw new Error("backend turn already in progress");
-          store.create(sourceId, id, message, query, taskId, requestKey === undefined ? undefined : { requestKey, projectId });
+          store.create(sourceId, id, message, query, taskId, requestKey === undefined ? undefined : { requestKey, projectId }, projectId);
           created = true;
         }, taskId, undefined, undefined, s.projectWorker ? turnSignal => {
           const bridge = s.bridge;

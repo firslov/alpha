@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { ensurePlanTables, isUnguardedWorkDispatching, isWorkDispatching, isWorkLocalRunning, stopWorkLocal, recordDispatchTask, validWriteDirectory, verifiedDispatchTask, writeDutyConflict } from './work.mjs';
-import { currentRound, iterationLimit, iterationStreak, iterationTerminal, iterationView, planClosure, planEndState as endState } from './iteration.mjs';
+import { normalizePlan, recordPlan, ensurePlanTables, isUnguardedWorkDispatching, isWorkDispatching, isWorkLocalRunning, stopWorkLocal, recordDispatchTask, validWriteDirectory, verifiedDispatchTask, writeDutyConflict } from './work.mjs';
+import { currentRound, defaultMaxRounds, iterationLimit, iterationStreak, iterationTerminal, iterationView, planClosure, planEndState as endState } from './iteration.mjs';
 
 function eligibleCoordinator(s) {
   return s.kind==='agent'&&!s.readOnlyContext&&!s.projectWorker&&s.projectAccess!=='read-only'&&!s.backendUnavailable;
@@ -180,6 +180,9 @@ export class Continuation {
     this.db=new DatabaseSync(path.join(services.dataDirectory,'work.sqlite'));
     this.db.exec('PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS continuation (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, attempt TEXT NOT NULL)');
     ensurePlanTables(this.db);
+    // Keep a one-way claim even if the child is later removed from the board.
+    this.db.exec('CREATE TABLE IF NOT EXISTS review_cycle_claims (source TEXT PRIMARY KEY)');
+    this.cycleConfirmations=new Map();
     // Observe work changes only (including writes from older plugin connections).
     // Continuation checkpoints and receipts must not invalidate work projections.
     this.db.exec(`CREATE TABLE IF NOT EXISTS work_poll_revision (id INTEGER PRIMARY KEY, content INTEGER NOT NULL, membership INTEGER NOT NULL);
@@ -449,6 +452,7 @@ export class Continuation {
     const active=new Set(records.filter(r=>r.enabled && works.has(r.id)).map(r=>works.get(r.id).owner));
     const query=this.db.prepare(`SELECT project,owner,name,data FROM work AS w WHERE project=? AND owner=?
       AND json_extract(data,'$.createdAt')>? AND coalesce(json_extract(data,'$.iteration.state'),'active')='active'
+      AND json_extract(data,'$.reviewCycle') IS NULL
       AND json_extract(data,'$.closure') IS NULL AND (
         EXISTS (SELECT 1 FROM json_each(w.data,'$.steps') AS s WHERE json_type(s.value,'$.attempts[#-1].taskId')='text'
           OR json_type(s.value,'$.attempts[#-1].requestKey')='text')
@@ -493,7 +497,7 @@ export class Continuation {
           }
           continue;
         }
-        if(!w||!w.membersValid||hash(w.plan.spec)!==r.spec) {this.pause(r,'blocked','项目、成员或任务范围已变化，请重新确认');continue;}
+        if(!w||w.plan.reviewCycle||!w.membersValid||hash(w.plan.spec)!==r.spec) {this.pause(r,'blocked','项目、成员或任务范围已变化，请重新确认');continue;}
         if(!w.writeScopeValid) {this.pause(r,'blocked','项目根目录或成员工作目录已变化，请重新确认写入范围');continue;}
         const grant=this.s.messages.authorization(r.grantId);
         if(!grant||grant.revoked) {this.pause(r,'paused','授权已撤销，或用户已停止协调对话');continue;}
@@ -825,7 +829,11 @@ export class Continuation {
       }
       const selectionKey=projectId ? this.selectionKey(w,stored) : undefined;
       const rowActions=this.fault||outcome||r?.state==='unknown'?[]:r?.enabled?[action('pause',t('暂停接续','Pause auto-continue'),values)]:
-        !scopeIssue&&!progress?.problem?[action('enable',state==='off'?t('开启自动接续','Enable auto-continue'):t('恢复接续','Resume auto-continue'),values)]:[];
+        !w.plan.reviewCycle&&!scopeIssue&&!progress?.problem?[action('enable',state==='off'?t('开启自动接续','Enable auto-continue'):t('恢复接续','Resume auto-continue'),values)]:[];
+      if(projectId&&history&&!this.fault&&outcome==='limited') {
+        const candidate=this.cycleSource(w,host);
+        if(candidate)rowActions.push(action('new-review-cycle',t('新建审查周期…','New review cycle…'),{id:w.id,token:candidate.token}));
+      }
       const stopPrimary=projectId&&!outcome&&(fact?.executing||request);
       if(projectId&&!outcome) {
         const params={id:w.id,token:this.planToken(w)};
@@ -854,7 +862,8 @@ export class Continuation {
       const approvalNote=request?t('关联步骤正在等待你的批准，请打开原请求核对。','A linked workflow step is waiting for your approval. Open the original request to review.'):null;
       const factsDetail=projectId&&!outcome?stepSummary(progress,fact,status,locale):null;
       const coordinator=t(`协调对话：${owner}`,`Coordinator: ${owner}`), auto=continuationStatus(r,outcome,locale);
-      const byline=keyed&&outcome?coordinator:coordinator+t(` · 自动接续：${auto}`,` · Auto-continue: ${auto}`);
+      const byline=w.plan.reviewCycle?coordinator+t(` · 手动审查周期，来源：${w.plan.reviewCycle.source}`,` · Manual review cycle from ${w.plan.reviewCycle.source}`):
+        keyed&&outcome?coordinator:coordinator+t(` · 自动接续：${auto}`,` · Auto-continue: ${auto}`);
       const detail=keyed?[closedNote,stopNote,!outcome&&problem,en?null:prior,factsDetail,rounds[0],...localDetail,byline]:
         projectId?[w.plan.goal,approvalNote,byline,closedNote,stopNote,outcome?null:problem,prior,factsDetail,...rounds,...localDetail]
         :[`${w.projectName} · ${owner}`,w.plan.goal,closedNote,stopNote,outcome?null:problem??previousReason,...rounds];
@@ -921,6 +930,80 @@ export class Continuation {
       }};
   }
   planToken(w) {return hash([w.id,w.plan.generation??w.data]);}
+  cycleSource(w,host) {
+    const {plan}=w, i=plan.iteration;
+    if(!plan.generation||plan.closure||i?.state!=='limited'||!w.membersValid||!eligibleCoordinator(w.ownerInfo))return;
+    const limit=iterationLimit(plan);
+    if(limit?.kind!=='rounds'||limit.used!==limit.max||i.round!==limit.max||i.streak>=plan.spec.iteration.confirmations||
+      !i.history.every((r,n)=>r.round===n+1&&!r.repeated&&['met','progress'].includes(r.outcome))||
+      !plan.steps.every(s=>s.attempts.at(-1)?.review?.decision==='accepted'))return;
+    const source=this.planToken(w);
+    if(this.db.prepare('SELECT 1 FROM review_cycle_claims WHERE source=?').get(source))return;
+    const project=host.projects.find(p=>p.id===w.project);
+    const members=new Map(host.sessions.filter(s=>project.sessionIds.includes(s.instanceId)&&s.instanceId!==w.owner&&availableWorkflowMember(s)).map(s=>[s.instanceId,s]));
+    // Rebuild only the declarative spec. Accepted steps were exempt from the
+    // board's write check, but are unstarted again in the new cycle.
+    let spec;
+    try {spec=normalizePlan(plan.spec,members,true,project.cwd,true);} catch {return;}
+    if(hash(spec)!==hash(plan.spec)||spec.steps.some(s=>writeDutyConflict(s,members.get(s.member),project.cwd,spec.writeRoot)))return;
+    return {source,spec,members,token:hash([source,w.data,project.cwd])};
+  }
+  reviewCycle(actionId,input,scope) {
+    const {projectId,locale}=scope,t=wording(locale),pending=this.cycleConfirmations;
+    const stale=()=>{throw Error(t('审查周期确认已过期或计划已变化，请刷新','Confirmation expired or workflow changed. Refresh and try again.'));};
+    const check=()=>{
+      if(!projectId||this.stopped||this.fault)stale();
+      const host=this.s.host.snapshot();
+      const [w]=this.works((id,p)=>p===projectId&&id===input.id,host);
+      const candidate=w&&this.cycleSource(w,host);
+      if(!candidate||candidate.token!==input.token)stale();
+      return {w,...candidate};
+    };
+    const {w,source,spec}=check(),{confirmations}=spec.iteration;
+    const title=t('新建独立审查周期','Create independent review cycle');
+    if(actionId==='new-review-cycle')return {execute:()=>{
+      check();
+      const now=this.now(),nonce=randomUUID(),name=`review-${randomUUID()}`;
+      for(const [key,value] of pending)if(value.expires<=now)pending.delete(key);
+      pending.set(source,{nonce,name,token:input.token,expires:now+300000});
+      return {refresh:false,rows:[],note:`${w.name} → ${name}`,actions:[this.boardBack(scope)],
+        form:{action:'confirm-review-cycle',values:{id:w.id,token:input.token,nonce},submit:t('预览并确认','Review and confirm'),
+          fields:[{id:'maxRounds',type:'number',value:Math.max(defaultMaxRounds,confirmations),label:t(`新周期轮次上限（至少 ${confirmations} 轮）`,`Round limit for new cycle (minimum ${confirmations})`)}]}};
+    }};
+    const ticket=pending.get(source),{maxRounds}=input;
+    if(actionId!=='confirm-review-cycle'||!hasRound(maxRounds)||maxRounds<confirmations)
+      throw Error(t(`轮次上限须为不小于 ${confirmations} 的正安全整数`,`Round limit must be a positive safe integer of at least ${confirmations}.`));
+    const verify=(bind=false)=>{
+      if(!ticket||ticket!==pending.get(source)||ticket.nonce!==input.nonce||ticket.token!==input.token||this.now()>=ticket.expires)stale();
+      // A different limit after the first preview requires a fresh form.
+      if(bind)ticket.maxRounds??=maxRounds;
+      if(input.maxRounds!==maxRounds||ticket.maxRounds!==maxRounds)stale();
+    };
+    verify(true);
+    const {name}=ticket;
+    const effect=t(`从第 1 轮开始，最多 ${maxRounds} 轮，须连续达标 ${confirmations} 次。原计划保持已结束；只复制目标与步骤，不继承证据或审批，不自动接续或派发。`,
+      `Start at round 1, up to ${maxRounds} rounds with ${confirmations} consecutive passes required. The original stays ended. Only the goal and steps carry over. No evidence, approvals, automatic continuation or dispatch.`);
+    return {preview:{title,fields:[{label:t('原计划','Original workflow'),value:w.name},{label:t('新周期','New cycle'),value:name},
+      {label:t('目标','Goal'),value:spec.goal},{label:t('影响','Effect'),value:effect}]},execute:(_grant,context)=>{
+      verify();
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const current=check();
+        verify();
+        const target=[w.project,w.owner,name];
+        if(this.db.prepare('SELECT 1 FROM work WHERE project=? AND owner=? AND name=?').get(...target)||
+          this.db.prepare('SELECT 1 FROM continuation WHERE id=?').get(hash(target)))stale();
+        this.db.prepare('INSERT INTO review_cycle_claims VALUES(?)').run(source);
+        const next={...current.spec,iteration:{...current.spec.iteration,maxRounds:ticket.maxRounds}};
+        recordPlan(this.db,target,next,current.members,{source:w.name,sourceGeneration:w.plan.generation});
+        this.db.exec('COMMIT');
+      } catch(error) {this.db.exec('ROLLBACK');throw error;}
+      pending.delete(source);
+      const note=t(`已登记 ${name}，尚未派发。`,`Registered ${name}. Nothing dispatched.`);
+      try { return {...this.view(0,{...scope,...context,projectId},false,true),note}; }
+      catch { return {refresh:false,rows:[],note:note+t(' 列表刷新失败，请重新打开查看。',' Refresh failed. Reopen the list to check.')}; }
+    }};
+  }
   closePlan(actionId,input,scope) {
     const {projectId,locale}=scope,en=locale==='en';
     const eligible=()=>{
@@ -1005,6 +1088,7 @@ export class Continuation {
     }};
   }
   prepare(actionId,input,scope={}) {
+    if(['new-review-cycle','confirm-review-cycle'].includes(actionId))return this.reviewCycle(actionId,input,scope);
     if(actionId==='delete-plans')return this.prepareDelete(input,scope);
     if(['policy-setup','policy-confirm','policy-off'].includes(actionId))return this.projectPolicy(actionId,input,scope);
     if(['stop-work','choose-successor','supersede-work'].includes(actionId))return this.closePlan(actionId,input,scope);
@@ -1019,6 +1103,7 @@ export class Continuation {
       const w=works.find(w=>w.id===input.id&&(!scope.projectId||w.project===scope.projectId)),r=records.find(r=>r.id===input.id);
       if(!w||(r?.epoch??'')!==input.epoch||(actionId==='pause'?!r?.enabled:!w.membersValid))throw Error('工作或配置已变化，请刷新');
       if(actionId==='enable') {
+        if(w.plan.reviewCycle)throw Error('独立审查周期不支持自动接续');
         if(!w.writeScopeValid)throw Error('项目根目录或成员工作目录已变化，请重新确认写入范围');
         const ended=endState(w.plan);
         if(ended==='completed')throw Error('本工作流已全部验收，无需接续');

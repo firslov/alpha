@@ -50,7 +50,7 @@ export class ProjectService extends ProjectStore {
     const { sessions } = this.runtime;
     const affected = this.list().find(p => p.id === input.id)?.sessionIds ?? [];
     if ([...affected, ...(Array.isArray(input.add) ? input.add : [])].some(id => sessions.get(id)?._hostOperation)) throw new Error('Conversation operation in progress');
-    if ((input.action === 'create' || input.action === 'edit') && typeof input.cwd === 'string') input.cwd = this.runtime.expandHome(input.cwd.trim());
+    if ((input.action === 'create' || input.action === 'edit') && typeof input.cwd === 'string') input.cwd = this.runtime.expandHome(input.cwd);
     if (input.action === 'delete' && input.deleteConversations !== undefined && typeof input.deleteConversations !== 'boolean') throw new Error('Invalid deleteConversations option');
     if (input.action === 'delete' && input.deleteConversations === true) {
       const project = this.list().find(p => p.id === input.id);

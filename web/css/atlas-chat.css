@@ -50,7 +50,7 @@
 
 .live-input .send-btn:enabled:not(.busy):hover {
   background: var(--accent-hover);
-  color: var(--bg);
+  color: var(--on-accent);
 }
 .live-input .send-btn.busy:enabled:hover {
   background: color-mix(in srgb, var(--error-bg) 86%, var(--red));

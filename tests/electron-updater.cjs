@@ -38,14 +38,15 @@ app.whenReady().then(async()=>{
   for(const theme of ['light','dark'])for(const lang of ['zh','en']){
    await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
    assert(await run('window.ready'));
-   for(const state of ['available','downloading','downloaded','manual','error']){
+   for(const state of ['available','downloading','error','downloaded','manual']){
    const result=await run(`(async()=>{
     document.documentElement.dataset.theme=${JSON.stringify(theme)};setLang(${JSON.stringify(lang)});
     events.error('reset');events.available('0.21.2');
     if(${state==='downloading'}){events.progress({percent:25,transferred:1048576,total:4194304,bytesPerSecond:1024});events.progress({percent:50,transferred:2097152,total:4194304,bytesPerSecond:2048});}
-    if(${state==='downloaded'||state==='manual'})events.downloaded('0.21.2');
+    if(${state==='downloaded'||state==='manual'}){events.downloaded('0.21.2');events.error('recheck offline');}
     if(${state==='manual'}){resolveMode({manual:true});await Promise.resolve();await Promise.resolve();}
-    if(${state==='error'})events.error('Download failed: '+ 'x'.repeat(500));
+    if(${state==='available'})events.error('recheck offline');
+    if(${state==='error'}){events.progress({percent:12});events.error('Download failed: '+ 'x'.repeat(500));}
     await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
     const card=document.querySelector('.update-card'),body=card.querySelector('.update-card-body'),actions=card.querySelector('.update-actions');
     const c=card.getBoundingClientRect(),b=body.getBoundingClientRect(),a=actions.getBoundingClientRect();
@@ -58,6 +59,7 @@ app.whenReady().then(async()=>{
    assert(result.card.left>=0&&result.card.right<=width+1&&result.card.top>=0&&result.card.bottom<=721,label+' contained card');
    assert(!result.overflow,label+' no horizontal overflow');
    if(result.hasButtons)assert(result.actionsTop>=result.bodyBottom,label+' actions below copy');
+   if(state==='error')assert(await run(`document.querySelector('.update-card').textContent.includes('Download failed: ')`));
    if(state==='downloading')assert.equal(result.progress,'50%');
    if(state==='manual')assert.equal(result.label,lang==='zh'?'打开下载文件':'Show Downloaded File');
    if(state==='downloaded')assert.equal(result.label,lang==='zh'?'重启并安装':'Restart & Install');

@@ -1,8 +1,8 @@
 const {env,check,assert,results,fs,path,root,ts,vm}=require('./harness.cjs');
 const {Node}=require('./stream-dom.cjs');
 function setup(extra={}){
- const document=new Node(),raf=[],cancelled=new Set();document.createElement=t=>new Node(t);let language='en',nextFrameId=0;
- const e=env({modules:{'../utils.js':{escape:s=>String(s??'')},'../i18n.js':{t:(key,p)=>language+':'+key+(p?.n??'')},...extra.modules},globals:{document,requestAnimationFrame:cb=>{const id=++nextFrameId;raf.push(()=>{if(!cancelled.has(id))cb();});return id;},cancelAnimationFrame:id=>cancelled.add(id),...extra.globals}});
+ const document=new Node(),raf=[],cancelled=new Set();document.createElement=t=>new Node(t);document.getSelection=()=>null;let language='en',nextFrameId=0;
+ const e=env({modules:{'../utils.js':{escape:s=>String(s??'')},'../i18n.js':{lang:{peek:()=>language},t:(key,p)=>language+':'+key+(p?.n??'')},...extra.modules},globals:{document,requestAnimationFrame:cb=>{const id=++nextFrameId;raf.push(()=>{if(!cancelled.has(id))cb();});return id;},cancelAnimationFrame:id=>cancelled.add(id),...extra.globals}});
  const groups=e.load('web/js/stream/tool-group.js'),compact=e.load('web/js/stream/compact.js');
  const session={streamEl:new Node(),state:{replaying:true},toolGroup:{}};document.append(session.streamEl);
  function addGroup(s=session){for(let i=0;i<2;i++){const row=new Node();row.className='tool-row';row.dataset.toolName='bash';groups.appendToGroup(s,row);groups.bumpToolCount(s);}return s.toolGroup.current;}

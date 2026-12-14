@@ -173,7 +173,11 @@ test('batch rejects duplicate recipients/keys and ineligible members before send
   const f=await setup(t), c=await f.peer(), outside=await f.peer(false), run=batchFixture(f);
   const first=batchItem(f.b,'one'),second=batchItem(c,'two');
   await assert.rejects(run([first,{...second,id:first.id}]),/duplicate/);
-  await assert.rejects(run([first,{...second,requestKey:first.requestKey}]),/duplicate/);
+  await assert.rejects(run([first,second,batchItem(outside,'two')],'private preamble'), err=>{
+    assert.match(err.message,/items 2 and 3 .*duplicate requestKey/);
+    assert.doesNotMatch(err.message,/fixture|private preamble|batch-key/);
+    return true;
+  });
   await assert.rejects(run([first,batchItem(outside,'three')]),/outside this project/);
   c.kind='antigravity'; c.projectWorker=true;
   await assert.rejects(run([first,second]),/ordinary/);
@@ -208,12 +212,17 @@ test('batch recovers a committed receipt after a lost reply and stops on unknown
   const a=await lost(items);
   assert.equal(a.results[0].state,'accepted');
   assert.deepEqual(a.notAttempted,[c.id,d.id]);
+  assert.deepEqual(a.notAttemptedRequestKeys,{[c.id]:items[1].requestKey,[d.id]:items[2].requestKey});
+  assert.equal(a.results[0].nextAction,undefined);
   assert.equal(f.tasks.list().length,1);
   const ambiguous=batchFixture(f,async(_item,admit)=>{admit();throw Error('no receipt was available');});
   const b=await ambiguous(items.slice(1));
   assert.equal(b.results[0].state,'receipt_pending');
   assert.equal(b.results[0].taskId,f.access.prepareBatch([c.id]).taskId(items[1].requestKey));
+  assert.equal(b.results[0].requestKey,items[1].requestKey);
+  assert.match(b.results[0].nextAction,/conversation_task.*only.*original requestKey.*Do not resend/);
   assert.deepEqual(b.notAttempted,[d.id]);
+  assert.deepEqual(b.notAttemptedRequestKeys,{[d.id]:items[2].requestKey});
   assert.equal(f.tasks.list().length,1);
 });
 
