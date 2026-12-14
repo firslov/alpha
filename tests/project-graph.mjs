@@ -7,12 +7,14 @@ const { env, fs, path, root, Bridge } = harness;
 
 test('graph joins only current, verified receipts and projects no work or task text', t => {
   const e = env();
-  t.after(() => fs.rmSync(e.dir, {recursive:true, force:true}));
   const { projectGraph } = e.load('src/services/project-graph.ts');
   const { dispatchId } = e.load('src/services/conversation-service.ts');
   const file = path.join(e.dir, 'work.sqlite');
   const db = new DatabaseSync(file);
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(e.dir, {recursive:true, force:true});
+  });
   db.exec('CREATE TABLE work(project,owner,name,data,PRIMARY KEY(project,owner,name)); CREATE TABLE work_rounds(project,owner,name,round,data)');
   const receipts = new Map();
   function attempt(requestKey, state) {
