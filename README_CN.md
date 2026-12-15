@@ -7,9 +7,9 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.5 源码](https://github.com/firslov/alpha/tree/v0.0.5)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.6 源码](https://github.com/firslov/alpha/tree/v0.0.6)
 
-**0.0.5 更新**：通过工作流图查看步骤依赖，按成员和模型核对协作用量。远控端支持分段加载历史消息，并保持阅读位置。[更新日志](CHANGELOG.md)
+**0.0.6 更新**：在工作流图中逐轮查看验收结果。调试时可单独授权同一任务在 10 分钟内继续一次。远控端优化了长会话列表的导航体验。[更新日志](CHANGELOG.md)
 
 **Codex 余量**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
 

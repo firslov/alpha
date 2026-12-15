@@ -7,9 +7,9 @@ Desktop and mobile start in Ivory or Graphite based on your system appearance. U
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.5 source](https://github.com/firslov/alpha/tree/v0.0.5)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.6 source](https://github.com/firslov/alpha/tree/v0.0.6)
 
-**New in 0.0.5:** Review workflow dependencies, track usage by member and model, and read earlier messages on mobile without losing your place. [Release notes](CHANGELOG.md)
+**New in 0.0.6:** Review workflow results by round, optionally approve one resume of the same debug run within 10 minutes, and navigate long conversation lists more efficiently on mobile. [Release notes](CHANGELOG.md)
 
 **Codex quota:** Enable Provider balance and click the Codex quota beside the model to see remaining usage, reset times and credits when available. On mobile, connect to an updated desktop and tap the quota above the composer. This release also improves project grouping, long mobile titles and sticky task lists.
 
