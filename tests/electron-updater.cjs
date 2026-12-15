@@ -6,7 +6,11 @@ const root=path.resolve(__dirname,'..'),web=path.join(root,'web');
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-updater-ui-'));
 app.setPath('userData',profile);
 let win,server;
-const watchdog=setTimeout(()=>finish(1),60000);
+function failure(err){
+ if(process.env.RUNNER_TEMP)fs.writeFileSync(path.join(process.env.RUNNER_TEMP,'updater-failure.txt'),String(err.stack||err));
+ console.error(err);finish(1);
+}
+const watchdog=setTimeout(()=>failure(new Error('Updater fixture timeout')),60000);
 function finish(code){
  clearTimeout(watchdog);win?.destroy();server?.close();
  // Chromium holds profile files until Electron exits on Windows.
@@ -82,4 +86,4 @@ app.whenReady().then(async()=>{
  await run("document.querySelector('.update-btn.primary').click()");
  assert.deepEqual(await run('calls'),['open'],'manual action uses the existing download handler');
  console.log(`PASS updater: ${checked} viewport/theme/language/state cases, progress updates and manual download action`);
-}).then(()=>finish(0),e=>{console.error(e);finish(1)});
+}).then(()=>finish(0),failure);
