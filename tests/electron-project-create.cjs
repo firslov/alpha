@@ -332,12 +332,20 @@ app.whenReady().then(async () => {
   // The grid transition can still be at its initial width immediately after focus.
   await wait(`document.querySelector('.sidebar').getBoundingClientRect().width === 200 &&
     !document.querySelector('.app').getAnimations().some(a => a.transitionProperty === 'grid-template-columns' && a.playState === 'running')`);
-  const layout=await js(`(() => {
+  const measureNarrow=()=>js(`(() => {
     const title=document.querySelector('[data-project-group="scale-29"] .project-other-list .project-chat:not(.current) .project-chat-name');
     return {sidebar:document.querySelector('.sidebar').getBoundingClientRect().width,
       row:title.closest('.project-chat-row').clientWidth, title:title.getBoundingClientRect().width};
   })()`);
+  const layout=await measureNarrow();
   assert(layout.sidebar===200 && layout.title>100,`Unexpected narrow sidebar layout: ${JSON.stringify(layout)}`);
+  // Exercise a constrained content box independently of OS scrollbar settings.
+  await js(`(() => { const list=document.querySelector('#projects');
+    list.style.paddingInlineEnd=Math.max(0,list.clientWidth-parseFloat(getComputedStyle(list).paddingInlineStart)-150)+'px'; })()`);
+  const gutter=await measureNarrow();
+  console.log('Narrow sidebar',layout,gutter);
+  assert(gutter.sidebar===200 && gutter.title>100,JSON.stringify(gutter));
+  await js(`document.querySelector('#projects').style.paddingInlineEnd=''`);
   await js(`document.activeElement.click()`);
   assert(await js(`!!document.activeElement.closest('.project-menu:popover-open')`));
   await findKey('Escape');

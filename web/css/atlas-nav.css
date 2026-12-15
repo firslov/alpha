@@ -51,6 +51,11 @@
   background: var(--border-light); font-size: .92em; font-weight: 500;
 }
 .sidebar #projects .project-other-list { padding-inline-start: 16px; }
+@container project-list (max-width: 205px) {
+  .sidebar #projects .project-other-list { padding-inline-start: clamp(0px, 100cqi - 165px, 8px); }
+  .sidebar #projects .project-details { margin-inline-start: 0; padding-inline-start: 2px; }
+  .sidebar #projects .project-details .project-chat { gap: 2px; padding-inline: 2px; }
+}
 @media (pointer: coarse) {
   .sidebar #projects .project-other-toggle { min-height: 36px; }
 }
