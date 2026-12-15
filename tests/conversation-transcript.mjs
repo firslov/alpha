@@ -92,6 +92,57 @@ test('a tool-only replay cut does not duplicate an already-saved reply or swallo
   }
 });
 
+const segment = text => event('agent:response-segment', {text});
+const oversized = event('agent:tool-completed', {rawOutput:'界'.repeat(17000)});
+const flood = Array(350).fill(event('agent:tool-started'));
+const prose = replay => replay.frames.filter(f => nameOf(f) === 'agent:response-segment');
+for (const [kind, tools] of [['oversized', [oversized]], ['count', flood]]) {
+  test(`active mobile reconnect restores prose across ${kind} cut`, () => {
+    const a = segment('A'), b = segment('B');
+    const frames = [event('agent:query'), a, ...tools, b];
+    const replay = desktopHistory(frames, nameOf, undefined, true, 'mobile');
+    assert.deepEqual(prose(replay), [a,b]);
+    assert(replay.metadata.limited && !replay.seal);
+    assert(!replay.frames.includes(oversized));
+    assert(replay.frames.length <= 320);
+    assert.deepEqual(prose(desktopHistory(frames, nameOf, undefined, true)), [b]);
+    assert.deepEqual(prose(desktopHistory(frames, nameOf, undefined, false, 'mobile')), [b]);
+  });
+}
+
+test('mobile recovery respects turn boundaries on either side of the cut and verified saved prefixes', async t => {
+  const {store} = fixture(t);
+  const [entryId] = await store.appendMessages([user('q'), reply('AC')]);
+  const query = event('agent:query', {queryId:'q'}), tag = event('agent:query-tagged', {queryId:'q', entryId});
+  const a = segment('A'), c = segment('C'), b = segment('B');
+  const replay = frames => desktopHistory(frames, nameOf, store.getTranscript(), true, 'mobile');
+  assert.deepEqual(prose(replay([query, a, tag, oversized, c, ...flood, b])), [b]);
+  assert.deepEqual(prose(replay([query, a, oversized, c, ...flood, b])), [a,c,b]);
+  for (const name of ['agent:query','agent:processing-start','agent:processing-done','agent:cancelled',
+    'agent:error','hub:branch-switched','agent:response-done']) {
+    for (const gap of [[event(name), oversized], [oversized, event(name)]]) {
+      assert.deepEqual(prose(replay([query, a, ...gap, b])), [b], name);
+    }
+  }
+});
+
+test('mobile recovery bounds bytes, count and lookback; merges checkpoints and distinct segment IDs in order', () => {
+  const replay = frames => desktopHistory([event('agent:query'), ...frames], nameOf, undefined, true, 'mobile');
+  const a = segment('A'), b = segment('B'), marker = markerFrame('mid');
+  const identified = id => a.replace('"meta":{', `"meta":{"id":"${id}",`);
+  const parse = frame => JSON.parse(frame.split('data: ')[1]).meta.name;
+  assert.deepEqual(desktopHistory([event('agent:query'), identified(1), identified(2), marker, oversized, flood[0], identified(2), b],
+    parse, undefined, true, 'mobile').frames, [identified(1), marker, flood[0], identified(2), b]);
+  const many = Array.from({length:50}, (_,i) => segment(String(i)));
+  assert.deepEqual(prose(replay([...many, oversized, b])), [...many.slice(-32), b]);
+  assert.deepEqual(prose(replay([a, ...Array(2400).fill(flood[0]), b])), [b]);
+  const large = segment('界'.repeat(15000));
+  const tool = event('agent:tool-completed', {rawOutput:'界'.repeat(14000)});
+  const result = replay([large, large, ...Array(7).fill(tool), b]);
+  assert.deepEqual(prose(result), [large,b]);
+  assert(Buffer.byteLength(result.frames.join('')) <= 256 * 1024);
+});
+
 test('mobile history uses eight saved rows without sacrificing a recent replay-only partial reply', async t => {
   const {store}=fixture(t);
   const a='A'.repeat(36*1024),b='B'.repeat(36*1024);

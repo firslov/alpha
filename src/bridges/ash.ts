@@ -724,7 +724,8 @@ export class AshBridge extends EventEmitter implements Bridge {
       (extCtx as unknown as { agent: { registerInstruction(name: string, text: string): void } }).agent.registerInstruction("conversation-brief", instructions);
     }
     const notifyChild = (id: string, message: string) => core.bus.emit("ui:info", { message: `(subagent ${id}) ${message}` });
-    const guardClient = (client: LlmClient, child?: { id: string; source: LlmClient; usage: SubagentUsage;
+    const usageModels = new WeakMap<SubagentUsage, {provider:string; model:string} | null>();
+    const guardClient = (client: LlmClient, child?: { id: string; source: LlmClient; provider?: string; usage: SubagentUsage;
       signal: AbortSignal; validate: () => void; beforeRequest?: () => void; onBudgetStop: (error: SubagentBudgetError) => void }): void => {
       guardLlmUnicode(client);
       guardImageContext(client, path.join(CONFIG_DIR, "hub-sessions", "uploads"), sessionId);
@@ -746,7 +747,18 @@ export class AshBridge extends EventEmitter implements Bridge {
             return runSubagentModelAttempt(child.usage, options.max_tokens as number | undefined, signal, () => {
               signal?.throwIfAborted();
               child.beforeRequest?.();
-              return open();
+              const provider = child.provider;
+              const model = (options as { model?: string }).model ?? client.model;
+              const prior = usageModels.get(child.usage);
+              usageModels.set(child.usage, provider && model && (prior === undefined ||
+                (prior?.provider === provider && prior.model === model)) ? { provider, model } : null);
+              const childSession = (options.headers as Record<string, string> | undefined)?.["x-agent-sh-session"];
+              return child.usage.observeResponse(open, codex ? {
+                url: extCtx.getExtensionSettings("codex-provider", {
+                  upstreamURL: "https://chatgpt.com/backend-api/codex/responses",
+                }).upstreamURL,
+                sessionId: childSession?.startsWith(`${sessionId}:subagent:`) ? childSession : undefined,
+              } : undefined);
             }, child.onBudgetStop);
           }, codex);
           // Only the exact message array announced by the kernel's main request
@@ -1066,7 +1078,7 @@ export class AshBridge extends EventEmitter implements Bridge {
             const messages = sanitizeSubagentCompactionMarkers(options.messages);
             return guardedStream(messages === options.messages ? options : { ...options, messages });
           };
-          guardClient(child, { id, source: parent, usage, signal: opts.signal,
+          guardClient(child, { id, source: parent, provider: scope.provider, usage, signal: opts.signal,
             beforeRequest: stage?.beforeRequest,
             validate: () => {
               stage?.validateDispatch?.(opts.signal);
@@ -1167,7 +1179,7 @@ export class AshBridge extends EventEmitter implements Bridge {
       (core.bus.emit as (name: string, payload: unknown) => void)(
         "subagent:done", {
           task, degraded, tokensUsed,
-          ...(usage ? { usage: usage.snapshot() } : {}),
+          ...(usage ? { usage: usage.snapshot(), usageModel: usageModels.get(usage) ?? undefined, cacheReported: usage.cacheReported, workflow: !!workflowStage.getStore() } : {}),
           ...(subagentId ? { subagentId } : {}),
           ...(toolCallId ? { toolCallId } : {}),
           ...(resumable !== undefined ? { resumable } : {}),

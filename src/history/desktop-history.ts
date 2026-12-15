@@ -337,6 +337,56 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     return compactionBoundary(item) ? [{frame: compactionGap(item.frame), name:'hub:compaction-gap'}] : [];
   });
 }
+type PositionedItem = ReplayItem & { index: number };
+const proseBarrier = (name: string) => compactionBoundaries.has(name) || name === 'agent:response-done';
+
+// Only trade older tool diagnostics for whole live segments. Keep the newest
+// suffix if the turn itself is too large; never infer identity from text.
+function recoverMobileProse(frames: readonly string[], nameOf: (frame: string) => string,
+  scan: number, selected: ReplayItem[], bytes: number, recovered: PositionedItem[]) {
+  const included = new Set<number>();
+  if (selected.some(item => proseBarrier(item.name))) return included;
+  const seen = new Set<string>();
+  const tools: ReplayItem[] = [];
+  for (const item of selected) {
+    if (item.name.startsWith('agent:tool-')) tools.push(item);
+    if (item.name === 'agent:response-segment') {
+      const id = data(item.frame)?.meta?.id;
+      if (typeof id === 'string' && id) seen.add(id);
+    }
+  }
+  const slots = Math.min(32, MAX_FRAMES - selected.length + tools.length);
+  const allowance = Math.min(64 * 1024, MAX_BYTES - bytes + tools.reduce((n, t) => n + Buffer.byteLength(t.frame), 0));
+  let count = 0, added = 0;
+  for (let i = scan; i >= 0 && scan - i < CHECKPOINT_LOOKBACK; i--) {
+    const frame = frames[i]!, name = nameOf(frame);
+    if (proseBarrier(name)) break;
+    if (name !== 'agent:response-segment') continue;
+    if (frame.length > MAX_FRAME) break;
+    const size = Buffer.byteLength(frame);
+    if (size > MAX_FRAME) break;
+    const parsed = data(frame), id = parsed?.meta?.id;
+    if (typeof parsed?.payload?.text !== 'string') break;
+    if (typeof id === 'string' && id) {
+      if (seen.has(id)) { included.add(i); continue; }
+      seen.add(id);
+    }
+    if (added + size > allowance || count >= slots) break;
+    count++;
+    added += size;
+    included.add(i);
+    recovered.push({frame, name, index:i});
+  }
+  const dropped = new Set<ReplayItem>();
+  while (selected.length + count - dropped.size > MAX_FRAMES || bytes + added > MAX_BYTES) {
+    const tool = tools.pop()!;
+    bytes -= Buffer.byteLength(tool.frame);
+    dropped.add(tool);
+  }
+  if (dropped.size) selected.splice(0, selected.length, ...selected.filter(item => !dropped.has(item)));
+  return included;
+}
+
 export function desktopHistory(frames: readonly string[], nameOf: (frame: string) => string, index?: TranscriptIndex,
   active = false, view: HistoryView = 'desktop') {
   const selected: Array<{ frame: string; name: string }> = [];
@@ -345,19 +395,20 @@ export function desktopHistory(frames: readonly string[], nameOf: (frame: string
     const frame = frames[scan]!;
     const name = nameOf(frame);
     if (frame.length > MAX_FRAME || Buffer.byteLength(frame) > MAX_FRAME) { intact = false; break; }
-    bytes += Buffer.byteLength(frame);
-    if (bytes > MAX_BYTES) break;
+    const size = Buffer.byteLength(frame);
+    if (bytes + size > MAX_BYTES) break;
+    bytes += size;
     selected.push({frame, name});
     // Only diagnostics use this byte/frame budget. Conversation rows come
     // from the branch transcript even when none of its SSE frames fit.
   }
   // Walk only the omitted tool-only gap at the physical cut. A newer
   // retained query doesn't change whether this older gap has boundaries.
+  const recovered: PositionedItem[] = [];
   const first = selected.at(-1);
   if (scan >= 0 && (!first || !compactionBoundary(first))) {
     const marker = 'hub:compaction-marker';
     const seen = new Set(selected.filter(item => item.name === marker).map(item => data(item.frame)?.payload?.checkpointId).filter(Boolean));
-    const recovered: Array<{ frame: string; name: string; index: number }> = [];
     const byId = new Map<string, typeof recovered[number]>();
     for (let i = scan; i >= 0 && scan - i < CHECKPOINT_LOOKBACK; i--) {
       const frame = frames[i]!;
@@ -372,8 +423,10 @@ export function desktopHistory(frames: readonly string[], nameOf: (frame: string
       if (id) byId.set(id, item);
       recovered.push(item);
     }
-    selected.push(...recovered.sort((a,b) => b.index - a.index));
   }
+  const restored = active && view === 'mobile' && scan >= 0
+    ? recoverMobileProse(frames, nameOf, scan, selected, bytes, recovered) : undefined;
+  selected.push(...recovered.sort((a,b) => b.index - a.index));
   const page = conversationHistoryWindow(index, view);
   // Inspect the original frames for a terminal even when their prose has
   // already been materialized by the independent transcript snapshot.
@@ -392,7 +445,7 @@ export function desktopHistory(frames: readonly string[], nameOf: (frame: string
         if (name === 'agent:query') return p?.command ? undefined : p?.entryId ?? tags.get(p?.queryId);
         if (typeof p?.queryId === 'string' && typeof p.entryId === 'string' && !tags.has(p.queryId)) tags.set(p.queryId, p.entryId);
       } else if (ownsTerminal.has(name) || name === 'hub:branch-switched' ||
-          (!forTools && (name === 'agent:response-segment' || name === 'agent:response-done'))) {
+          (!forTools && !restored?.has(i) && (name === 'agent:response-segment' || name === 'agent:response-done'))) {
         return undefined;
       }
     }

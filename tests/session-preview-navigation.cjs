@@ -110,6 +110,27 @@ process.env.AGENT_SH_HOME = e.dir;
         await open(b);
         assert.equal(await input.inputValue(),'替换稿件');
         assert.deepEqual((await selection()).slice(0,2),[4,4],'programmatic replacement must not inherit old coordinates');
+        const long = '长草稿内容\n'.repeat(100);
+        const scroll = () => input.evaluate(async el => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return el.scrollTop;
+        });
+        for (const [id, top] of [[b,360],[a,120]]) {
+          await open(id); await input.fill(long);
+          await input.evaluate(el => el.setSelectionRange(1,3,'backward'));
+          await page.locator('#sidebar-create').focus();
+          await input.evaluate((el,y) => el.scrollTop=y,top);
+          assert.equal(await scroll(),top);
+        }
+        await page.evaluate(async ids => {
+          const { openTab } = await import('/js/session-manager.js');
+          for (const id of ids) await openTab(id);
+        },[b,a,b]);
+        assert.equal(await scroll(),360,'rapid switches preserve the final draft viewport');
+        assert.deepEqual(await selection(),[1,3,'backward']);
+        await open(a); assert.equal(await scroll(),120);
+        await input.fill('短稿'); await open(b); assert.equal(await scroll(),360);
+        await open(a); assert.equal(await scroll(),0);
         assert.deepEqual(turnRequests,[],'navigation does not submit or cancel a turn');
         assert.deepEqual(errors,[]);
         console.log(`PASS ${engine}: replacement, background close, last-tab empty view, and ordinary focus retention`);

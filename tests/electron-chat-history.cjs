@@ -66,7 +66,8 @@ app.whenReady().then(async()=>{try{
  const expectedResult={heading:'结果曲线',links:[['逐日净值 CSV',`/${id}/artifacts`,resultPath],['高清图',`/${id}/artifacts`,'实验报告/曲线.png']],inert:true,encoded:false};
  assert.deepEqual(await resultInfo(),expectedResult,'replayed assistant prose must retain headings and readable session-bound file links');
  const shortCopy=`[data-history-id="${ids[49]}"] .reply-copy-btn`;
- assert(await js(`document.querySelector(${JSON.stringify(shortCopy)})?.title==='复制'`),'complete saved reply offers a named copy control');
+ assert.deepEqual(await js(`(()=>{const btn=document.querySelector(${JSON.stringify(shortCopy)});return [btn.title,btn.getAttribute('aria-label')];})()`),
+  ['复制整条回复','复制整条回复'],'complete saved reply identifies whole-reply copy by tooltip and accessible name');
  await js(`document.querySelector(${JSON.stringify(shortCopy)}).click()`);
  assert.deepEqual(await js('fixtureCopies'),[data[49].content],'copy uses the original Markdown, not rendered HTML or time');
  assert.equal(await withinReply("row.querySelectorAll('.reply-copy-btn').length"),0,'partial prose must not expose whole-reply copy');

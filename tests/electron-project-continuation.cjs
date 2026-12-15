@@ -124,7 +124,13 @@ app.whenReady().then(async()=>{try{
  const updateHints=code=>js(`(async()=>{${code};document.dispatchEvent(new CustomEvent('ash:host-state-changed',{detail:{domains:['projects']}}));await (await import('/js/projects.js')).loadSidebarProjects()})()`);
  await updateHints('window.failWorkflowCatalog=true').catch(()=>{});
  assert(await js(`(${projectEntry(project)}).hidden`),'stale directory counts are not presented as live after a project read fails');
+ const workflowMenu=`${groupFor(project)}.querySelector('.project-workflows').textContent`;
+ assert.equal(await js(workflowMenu),'工作流 · 进度未同步');
  await updateHints('window.failWorkflowCatalog=false');await wait(`!(${projectEntry(project)}).hidden`);await js(`(${projectEntry(project)}).focus()`);
+ assert.equal(await js(workflowMenu),'工作流');
+ await updateHints(`workflowHints=['a','a','b'].map(id=>({...workflowHints[0],id}))`);
+ await wait(`(${projectEntry(project)}).title==='项目协作验证 · 工作流，2 条进行中'`);
+ assert.equal(await js(workflowMenu),'工作流 · 已忽略 1 条进度');
  await updateHints(`workflowHints=[{...workflowHints[0],progress:{...workflowHints[0].progress,running:1,confirmation:2}},
   {...workflowHints[0],pluginId:'wrong-plugin',progress:{...workflowHints[0].progress,running:12,confirmation:12}},
   {...workflowHints[0],sessionId:'outsider',progress:{...workflowHints[0].progress,running:12,confirmation:12}},
@@ -132,6 +138,7 @@ app.whenReady().then(async()=>{try{
   {...workflowHints[0],progress:{...workflowHints[0].progress,running:1.5,confirmation:12}},
   {sessionId:${JSON.stringify(owner)},label:'Legacy approval',state:'confirmation'}]`);
  await wait(`(${projectEntry(project)}).dataset.state==='confirmation'`);
+ assert.equal(await js(workflowMenu),'工作流 · 已忽略 1 条进度','only malformed counts from the selected source are reported');
  assert.equal(await js(`(${projectEntry(project)}).title`),'项目协作验证 · 工作流，2 条待你确认，1 条进行中');
  assert(await js(`document.activeElement===(${projectEntry(project)})`),'shape changes without replacing the focused button');
  for(const [theme,color] of [['light','rgb(128, 89, 23)'],['dark','rgb(215, 177, 111)']]){
@@ -455,6 +462,30 @@ app.whenReady().then(async()=>{try{
  console.log('PASS project policy choose/confirm/off, running card stop and narrow desktop layout');
  await js(`import('/js/extensions/feature-state.js').then(({features})=>features.setEnabled(${JSON.stringify(f.feature.id)},false))`);
  await wait(`!document.querySelector('.project-progress-dialog') && (${projectEntry(project)}).hidden && document.activeElement===(${projectToggle(project)})`);
+ const rawPath='https://example.invalid/a%20b/../报告?x=1&y=2#part';
+ const report=f.collaboration.create(owner,member,'Delivery UI','Delivery UI');f.collaboration.start(report.id);
+ f.collaboration.deliver(report.id,member,{summary:'交付摘要',artifacts:[{label:'报告',path:rawPath}],unresolved:['待核对','待签字']});
+ await js(`(${projectMore(project)}).click();${groupFor(project)}.querySelector('.project-history').click()`);
+ const delivery=`document.querySelector('.project-task-delivery')`;
+ await wait(`!!${delivery}?.querySelector('button')`);
+ await js(`${delivery}.closest('details').open=true`);
+ await wait(`${delivery}.closest('details').querySelector(':scope > button').hidden`);
+ assert.match(await js(`${delivery}.innerText`),/未决：2 项.*交付摘要.*待核对.*待签字/s);
+ assert.equal(await js(`!!${delivery}.querySelector('a')`),false);
+ await js(`window.pathWrites=[];Object.defineProperty(navigator,'clipboard',{configurable:true,value:{async writeText(p){if(pathWrites.push(p)>1)throw Error('denied')}}});${delivery}.querySelector('button').click()`);
+ assert.deepEqual(await js('pathWrites'),[rawPath]);
+ await js(`${delivery}.querySelector('button').click()`);
+ await wait(`${delivery}.textContent.includes('复制失败')`);
+ await js('delete navigator.clipboard');
+ f.collaboration.deliver(report.id,member,{summary:'更新摘要',artifacts:[],unresolved:[]});
+ await js(`document.querySelector('.project-task-list').previousElementSibling.click()`);
+ await wait(`${delivery}?.textContent.includes('更新摘要')`);
+ await js(`${delivery}.closest('details').open=true`);
+ await wait(`${delivery}.closest('details').querySelector(':scope > button').hidden`);
+ assert.match(await js(`${delivery}.innerText`),/未决：0 项.*更新摘要.*未附材料/s);
+ assert.equal(await js(`!!${delivery}.querySelector('button,a')`),false);
+ await js(`document.querySelector('.project-dialog[open]').close()`);
+ await wait(`!document.querySelector('.project-task-list')`);
  await openManagement(project);
  console.log('PASS collaboration progress: sidebar-only entry, project scope, light/dark 1100/390/320px list and confirmation, keyboard filtering and paging, focus recovery, project deletion and plugin disable');
 }finally{clearTimeout(timeout);win?.destroy();db?.close();await f?.hub.shutdown();}}).then(()=>app.exit(0),e=>{console.error(e);app.exit(1)});

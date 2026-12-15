@@ -174,10 +174,6 @@ function showProgress(projectId, indicator=false) {
     progressBinding=()=>{const live=progressSources(groups.find(p=>p.id===projectId)); return device===did && onlineDevice() && sources.every(s=>live.some(v=>identity(v)===identity(s)));};
   }
 }
-function projectMembers(project) {
-  const members = sessions.filter(s => !pluginEntryFor(s.instanceId) && (s.projectId !== undefined ? s.projectId === project.id : project.sessionIds.includes(s.instanceId)));
-  return sortProjectMembers(project, members);
-}
 function sortProjectMembers(project, members) {
   const pins = new Map((project.pinnedSessionIds || []).filter(id => members.some(s => s.instanceId === id)).map((id, i) => [id, i]));
   return members.sort((a, b) => (pins.get(a.instanceId) ?? pins.size) - (pins.get(b.instanceId) ?? pins.size));
@@ -198,25 +194,6 @@ function rememberSession(id) {
   }
   saveNavigation();
 }
-const themeNames = { light: '象牙白', dark: '石墨灰', blue: 'Atlas 靛蓝' };
-const themes = Object.keys(themeNames);
-const nextTheme = () => themes[(themes.indexOf(document.documentElement.dataset.theme) + 1) % themes.length];
-function setTheme() {
-  const saved = storage.get('ashub-mobile-theme');
-  const theme = themes.includes(saved) ? saved : (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
-  document.documentElement.dataset.theme = theme;
-  document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
-  for (const id of ['theme', 'auth-theme', 'selection-theme']) {
-    const button = $(id);
-    if (!button) continue;
-    button.title = `切换至${themeNames[nextTheme()]}`;
-    button.setAttribute('aria-label', button.title);
-  }
-}
-function toggleTheme() { storage.set('ashub-mobile-theme', nextTheme()); setTheme(); }
-setTheme(); $('theme').onclick = $('auth-theme').onclick = toggleTheme;
-if ($('selection-theme')) $('selection-theme').onclick = toggleTheme;
 let noticeSource, stopAttempt;
 function settleStop() {
   stopAttempt = undefined;
@@ -397,8 +374,9 @@ const appDisplay = matchMedia('(display-mode: standalone)');
 const inPwa = () => appDisplay.matches || navigator.standalone === true;
 function updateAppGestures() {
   document.documentElement.dataset.pwa = String(inPwa());
-  document.querySelector('meta[name="viewport"]')?.setAttribute('content',
-    'width=device-width, initial-scale=1, viewport-fit=cover' + (inPwa() ? ', maximum-scale=1, user-scalable=no' : ''));
+  const viewport = document.querySelector('meta[name="viewport"]');
+  const value = 'width=device-width, initial-scale=1, viewport-fit=cover' + (inPwa() ? ', maximum-scale=1, user-scalable=no' : '');
+  if (viewport && viewport.content !== value) viewport.setAttribute('content', value);
 }
 appDisplay.addEventListener?.('change', updateAppGestures); updateAppGestures();
 for (const name of ['gesturestart', 'gesturechange']) document.addEventListener(name, event => {
@@ -527,7 +505,30 @@ function catalogDirectories() {
   }
   return directories;
 }
-function sessionRow(s, project, context = false, recent = false, directoryHint = '') {
+// Show one matching component, never the path or surrounding folders.
+function matchedDirectoryPart(s, directory, terms) {
+  if (!directory) return '';
+  const parts = normalizeDirectory(s.cwd).split('/');
+  for (const {path} of terms) {
+    if (!path) continue;
+    const start = directory.path.indexOf(path);
+    if (start < 0) continue;
+    let offset = 0;
+    for (const part of parts) {
+      const lower = part.toLocaleLowerCase(), end = offset + lower.length;
+      if (part && !/^[a-z]:$/i.test(part) && start < end && start + path.length > offset) {
+        const chars = Array.from(part);
+        if (chars.length <= 18) return part;
+        const hit = Array.from(lower.slice(0, Math.max(0, start - offset))).length;
+        const left = Math.max(0, Math.min(hit - 3, chars.length - 16));
+        return (left ? '…' : '') + chars.slice(left, left + 16).join('') + (left + 16 < chars.length ? '…' : '');
+      }
+      offset = end + 1;
+    }
+  }
+  return '';
+}
+function sessionRow(s, project, context = false, recent = false, directoryHint = '', match = '') {
   const did = device;
   const b = button('', () => { if (did === device) return openSession(s.instanceId, true); }, 'session-button' + (s.instanceId === session ? ' active' : ''));
   b.dataset.sessionId = s.instanceId;
@@ -541,12 +542,13 @@ function sessionRow(s, project, context = false, recent = false, directoryHint =
   b.append(title);
   const caption = [context ? sessionContext(s, project) : '', directoryHint, label].filter(Boolean).join(' · ');
   if (caption) b.append(el('small', caption));
+  if (match && !directoryHint.split(' · ')[0].split('/').includes(match)) b.append(el('small', '目录命中 · ' + match));
   if (project && s.cwd && (s.projectExternal ?? (project.sessionIds.map(id => sessions.find(s => s.instanceId === id)).find(s => s?.cwd)?.cwd !== s.cwd))) {
     const row = el('div', undefined, 'session-entry'); row.dataset.sessionId = s.instanceId;
-    const folder = s.cwd.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || s.cwd;
+    const folder = normalizeDirectory(s.cwd).split('/').filter(part => part && !/^[a-z]:$/i.test(part)).at(-1) || '根目录';
     const directory = button('其他目录 · ' + folder, () => { if (did === device) modal('工作目录', [el('p', s.cwd, 'directory-detail')]); }, 'session-directory');
     directory.dataset.navKey = 'directory:' + b.dataset.navKey;
-    directory.title = s.cwd; directory.setAttribute('aria-label', '查看工作目录：' + s.cwd);
+    directory.setAttribute('aria-label', `查看工作目录：${s.title || '新对话'} · 其他目录 · ${folder}`);
     row.append(b, directory); return row;
   }
   return b;
@@ -717,7 +719,7 @@ function confirmSessionDeletion(did, sid, title) {
       if (!valid()) return;
       resetSession(); sessions = sessions.filter(s => s.instanceId !== sid);
       navigation.recent = navigation.recent.filter(id => id !== sid); if (navigation.last === sid) navigation.last = ''; saveNavigation();
-      storage.remove(draftKey); storage.remove(draftKey + ':images'); imageDrafts.delete(draftKey); renderSessions();
+      storage.remove(draftKey); storage.remove(draftKey + ':images'); imageDrafts.delete(draftKey); draftSelections.delete(draftKey); renderSessions();
       const after = generation;
       try { await refreshSessions(); } catch (e) { if (generation === after && device === did) notice('对话已删除，列表暂时无法刷新：' + e.message); }
     } catch (e) { if (valid()) { error.textContent = e.message; confirm.textContent = '重试确认'; } }
@@ -817,17 +819,34 @@ function renderSessions() {
   let nodes;
   if (!query) nodes = renderNavigation(directories);
   else {
-    const pathQuery = normalizeDirectory(query);
-    const directoryMatch = s => !!pathQuery && !!directories.get(s.instanceId)?.path.includes(pathQuery);
-    const visible = sessions.filter(s => directoryMatch(s) || [s.title || '新对话', projectFor(s)?.name || '', pluginEntryFor(s.instanceId)?.label || ''].some(text => text.toLocaleLowerCase().includes(query)));
-    nodes = visible.map(s => {
+    const terms = [...new Set(query.split(/\s+/))].map(text => ({text, path:normalizeDirectory(text)}));
+    const visible = sessions.filter(s => {
+      const fields = [s.title || '新对话', projectFor(s)?.name || '', pluginEntryFor(s.instanceId)?.label || ''].map(text => text.toLocaleLowerCase());
+      return terms.every(t => fields.some(text => text.includes(t.text)) || (t.path && directories.get(s.instanceId)?.path.includes(t.path)));
+    });
+    const exact = [], other = [];
+    for (const s of visible) {
+      const title = (s.title || '新对话').trim().toLocaleLowerCase();
+      (title === query ? exact : other).push(s);
+    }
+    nodes = exact.concat(other).map(s => {
       const directory = directories.get(s.instanceId);
-      return sessionRow(s, projectFor(s), true, false,
-        directory?.hint || (directoryMatch(s) && directory.leaf) || '');
+      const match = matchedDirectoryPart(s, directory, terms);
+      return sessionRow(s, projectFor(s), true, false, directory?.hint || (match && directory.leaf) || '', match);
     });
   }
+  const count = $('session-match-count');
+  if (count) count.textContent = query ? `${nodes.length} 项` : '';
   if (!nodes.length && (query || $('plugin-entries').hidden)) {
     nodes.push(el('p', sessions.length ? '没有符合条件的对话' : '暂无共享对话，请在桌面端「设备互联 → 允许其他设备访问本机 → 设置共享目录」添加工作目录', 'empty-list'));
+    if (query && sessions.length) {
+      const clear = button('清空重搜', () => {
+        const input = $('session-search');
+        input.value = ''; input.oninput(); input.focus();
+      });
+      clear.dataset.navKey = 'clear-search';
+      nodes.push(clear);
+    }
   }
   list.replaceChildren(...nodes);
   list._navigationSignature = signature;
@@ -921,7 +940,16 @@ function closeSessionSearch(focus = true) {
   renderSessions();
   if (focus) $('session-search-toggle').focus();
 }
-$('session-search').oninput = () => { cancelSessionRestore(); sessionSearchExpanded = true; renderSessions(); };
+if ($('session-search-panel') && !document.getElementById('session-match-count')) {
+  const counter = el('small', '', 'session-match-count');
+  counter.id = 'session-match-count';
+  counter.setAttribute('role','status');
+  $('session-search').after(counter);
+}
+$('session-search').oninput = () => {
+  cancelSessionRestore(); sessionSearchExpanded = true; renderSessions();
+  $('sessions').scrollTop = 0;
+};
 if ($('session-search-toggle') && $('session-search-panel') && $('session-search-close')) {
 $('session-search-toggle').onclick = () => {
   cancelSessionRestore();
@@ -1031,12 +1059,40 @@ function storeImages(k, value) {
   // Persist small upload references from withdrawn messages, not large image data.
   storage.set(k + ':images', JSON.stringify(value.filter(x => x.id)));
 }
-function saveDraft() { if (user && device && session) { storage.set(key('draft'), $('query').value); storeImages(key('draft'), images); } }
+const draftSelections = new Map();
+function saveDraft() {
+  if (!user || !device || !session) return;
+  const k = key('draft'), query = $('query');
+  storage.set(k, query.value); storeImages(k, images);
+  const { value, selectionStart: start, selectionEnd: end, selectionDirection: direction } = query;
+  if (value && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && end <= value.length) {
+    draftSelections.set(k, { value, start, end, direction });
+  } else draftSelections.delete(k);
+}
+function restoreDraft() {
+  const k = key('draft'), query = $('query'), saved = draftSelections.get(k);
+  query.value = storage.get(k) || '';
+  // Identical text in two sessions need not reset the textarea's selection.
+  // A background rewrite, on the other hand, invalidates even in-bounds offsets.
+  if (saved && saved.value === query.value) {
+    query.setSelectionRange?.(saved.start, saved.end, saved.direction || 'none');
+  } else {
+    draftSelections.delete(k);
+    query.setSelectionRange?.(query.value.length, query.value.length, 'none');
+  }
+}
 let queuedMessages = [], queueTimer, queueRevision = 0;
 const withdrawing = new Set();
+// A pending withdraw-and-edit will merge into this draft before it can be sent.
+function withdrawalInFlight(pendingKey = key('withdrawals')) {
+  return withdrawing.has(pendingKey);
+}
+function sendBlocked() { return sending || withdrawalInFlight(); }
 function pendingWithdrawals(k = key('withdrawals')) {
   try { return JSON.parse(storage.get(k) || '[]'); } catch { return []; }
 }
+// Keep manual typing available, but never merge text into an unconfirmed send.
+function draftMergeBlocked() { return sending || !!pendingSend; }
 function renderLegacyQueue() {
   const container = $('queued-messages'); if (!container) return;
   // Queue RPCs settle after replay. Capture following intent before the
@@ -1051,7 +1107,7 @@ function renderLegacyQueue() {
     const row = el('div', undefined, 'queued-message');
     const label = el('span', item.query || '图片消息'); label.title = item.query || '图片消息';
     const edit = button(pending.some(p => p.id === item.id) ? '恢复草稿' : '撤回编辑', () => void withdrawMessage(item), 'text-button');
-    edit.disabled = !streamReady || sending || withdrawing.has(key('withdrawals') + ':' + item.id);
+    edit.disabled = !streamReady || draftMergeBlocked() || withdrawalInFlight();
     row.append(el('small', item.delivery === 'steer' ? '等待接入' : '排队中'), label, edit); container.append(row);
   }
   scroll(near);
@@ -1087,9 +1143,9 @@ function renderQueueEditRecovery(container, entries, owner, transferFocus) {
   const message = entries.length === 1 ? '排队消息已离队，未保存的改稿可带回。' : `${entries.length} 条消息已离队，未保存的改稿可带回。`;
   if (card.children[0].textContent !== message) card.children[0].textContent = message;
   const restore = card.children[1], query = $('query');
-  restore.disabled = query.disabled;
+  restore.disabled = query.disabled || draftMergeBlocked();
   restore.onclick = () => {
-    if (owner !== queueEditOwner() || !restore.isConnected || query.disabled) return;
+    if (owner !== queueEditOwner() || !restore.isConnected || query.disabled || draftMergeBlocked()) return;
     const drafts = [...queueEditRecoveries.entries()].filter(([, draft]) => draft.owner === owner);
     if (!drafts.length) return;
     query.value += (query.value ? '\n' : '') + drafts.map(([, draft]) => draft.text).join('\n');
@@ -1144,6 +1200,7 @@ function renderQueue(transferFocus = false) {
     for (const control of row.querySelectorAll('.queue-action')) control.disabled = !streamReady || state.busy || (control.dataset.action === 'promote' && (item.delivery === 'steer' || !!state.editor));
     row.classList.toggle('queue-editing', !!state.editor);
     if (state.editor && state.editor.parentElement !== row) row.append(state.editor);
+    if (state.editor?.conflict) state.editor.review(item);
     if (!state.editor) row.querySelector('.queue-editor')?.remove();
     let error = row.querySelector('.queue-error');
     if (state.error) { if (!error) { error = el('div', '', 'queue-error'); error.setAttribute('role', 'status'); row.append(error); } error.textContent = state.error; }
@@ -1159,7 +1216,7 @@ function renderQueue(transferFocus = false) {
     recovery.replaceChildren();
     for (const item of recovering) {
       const recover = button('恢复此前撤回的草稿', () => void withdrawMessage(item), 'text-button');
-      recover.disabled = !streamReady || withdrawing.has(key('withdrawals') + ':' + item.id);
+      recover.disabled = !streamReady || draftMergeBlocked() || withdrawalInFlight();
       recovery.append(recover);
     }
   } else recovery?.remove();
@@ -1172,14 +1229,29 @@ function editQueue(item) {
   const form = el('form', undefined, 'queue-editor'), input = el('textarea');
   input.value = state.originalQuery = item.query || ''; input.rows = 3; input.maxLength = QUEUE_EDIT_LIMIT; input.setAttribute('aria-label', '编辑排队消息');
   const actions = el('div', undefined, 'queue-editor-actions');
-  const close = () => { state.editor = null; renderQueue(); };
+  const close = () => { state.editor = null; state.error = ''; renderQueue(); };
   // The form owns saving/busy state. The generic async button wrapper disables
   // before native submission and captures an auth epoch that cached editors outlive.
   const cancel = el('button', '取消', 'text-button'); cancel.type = 'button'; cancel.onclick = close;
   const save = el('button', '保存', 'text-button'); save.type = 'submit';
   actions.append(el('span', '保留原位置和附件'), cancel, save); form.append(input, actions);
-  const revision = item.revision || 0;
-  form.onsubmit = async e => { e.preventDefault(); if (await changeQueue(item, 'edit', input.value, revision)) close(); };
+  let revision = item.revision || 0;
+  const latest = el('div');
+  latest.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:10em;overflow:auto';
+  form.review = current => {
+    save.disabled = !(current.revision > revision);
+    if (save.disabled) return;
+    // Pin the displayed version until the user submits, even if SSE refreshes again.
+    revision = current.revision;
+    form.conflict = false;
+    latest.textContent = `最新版本（${revision}），请核对后再保存：\n${current.query || '图片消息'}`;
+    form.prepend(latest);
+    save.textContent = '重试保存';
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!form.conflict && await changeQueue(item, 'edit', input.value, revision)) close();
+  };
   input.onkeydown = e => { if (e.isComposing || state.busy) return; if (e.key === 'Escape') { e.preventDefault(); close(); } if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit(); } };
   state.editor = form; renderQueue(); input.focus();
 }
@@ -1204,6 +1276,7 @@ async function changeQueue(item, action, query, revision = item.revision || 0) {
     return true;
   } catch (e) {
     if (e.status === 400 || e.status === 409) state.request = null;
+    if (e.status === 409 && action === 'edit' && state.editor) state.editor.conflict = true;
     state.error = e.status === 409 ? '消息已变更或开始处理，请核对队列后重试' : '操作未完成，请重试';
     if (active()) notice(state.error); return false;
   } finally {
@@ -1248,13 +1321,13 @@ function scheduleQueue() {
 async function withdrawMessage(item) {
   const sid = session, did = device, owner = user, draftKey = key('draft'), pendingKey = key('withdrawals');
   const isActive = () => user === owner && device === did && session === sid;
-  const lock = pendingKey + ':' + item.id; if (withdrawing.has(lock) || sending) return;
+  if (withdrawalInFlight(pendingKey) || draftMergeBlocked()) return;
   let pending = pendingWithdrawals(pendingKey), entry = pending.find(p => p.id === item.id);
+  if (images.length + ((entry || item).images?.length || 0) > 4) { notice('请先整理输入框中的图片，再撤回这条消息'); return; }
   if (!entry) {
-    if (images.length + (item.images?.length || 0) > 4) { notice('请先整理输入框中的图片，再撤回这条消息'); return; }
     entry = { ...item, requestId: crypto.randomUUID() }; pending.push(entry); storage.set(pendingKey, JSON.stringify(pending));
   }
-  withdrawing.add(lock); renderQueue();
+  withdrawing.add(pendingKey); controls();
   try {
     // Same request ID makes retries safe if the connection drops after removal.
     const message = await rpc('queue-withdraw', { session: sid, id: item.id, requestId: entry.requestId }, did);
@@ -1272,7 +1345,7 @@ async function withdrawMessage(item) {
     // no effect and can be dismissed without recovering any draft.
     if (e.status === 409 || e.status === 400) storage.set(pendingKey, JSON.stringify(pendingWithdrawals(pendingKey).filter(p => p.id !== item.id)));
     if (isActive()) notice(e.message);
-  } finally { withdrawing.delete(lock); if (isActive()) { renderQueue(); scheduleQueue(); } }
+  } finally { withdrawing.delete(pendingKey); if (isActive()) { controls(); scheduleQueue(); } }
 }
 $('query').oninput = saveDraft;
 let deliveryMode = storage.get('ash.delivery-mode') === 'queue' ? 'queue' : 'steer';
@@ -1281,11 +1354,12 @@ $('delivery-mode').onclick = () => {
   storage.set('ash.delivery-mode', deliveryMode); controls();
 };
 function controls() {
+  for (const quote of $('messages').querySelectorAll('.reply-quote')) quote.disabled = draftMergeBlocked();
   renderConnectionStatus();
   syncSessionActions();
   $('delivery-mode').hidden = !session || !streamReady || !activity || !capabilities.steering;
   $('delivery-mode').textContent = deliveryMode === 'steer' ? '中途补充' : '排队发送';
-  $('delivery-mode').title = deliveryMode === 'steer' ? '当前思考和工具调用结束后接入，点击切换为排队' : '当前任务结束后处理，点击切换为中途补充'; syncWorkspaceView(); const enabled = !!session && devices.some(d => d.id === device && d.online) && streamReady; $('query').disabled = !enabled; $('send').disabled = !enabled || sending; $('model').disabled = !enabled || activity; $('image-input').disabled = !enabled; $('stop').hidden = !enabled || !activity; modelPicker?.render(); renderQueue(); }
+  $('delivery-mode').title = deliveryMode === 'steer' ? '当前思考和工具调用结束后接入，点击切换为排队' : '当前任务结束后处理，点击切换为中途补充'; syncWorkspaceView(); const enabled = !!session && devices.some(d => d.id === device && d.online) && streamReady; $('query').disabled = !enabled; $('send').disabled = !enabled || sendBlocked(); $('model').disabled = !enabled || activity; $('image-input').disabled = !enabled || withdrawalInFlight(); $('stop').hidden = !enabled || !activity; modelPicker?.render(); renderQueue(); }
 let fullHistory = false, conversationHistory = null;
 let historyReplayAnchor = null, awaitingHistory = false;
 function receiveConversationHistory(metadata) {
@@ -1304,6 +1378,7 @@ function receiveConversationHistory(metadata) {
     }
     const g = generation, did = device, sid = session, auth = authGeneration;
     conversationHistory = presentation.create(messages, metadata, {
+      addReplyActions,
       current: () => g === generation && did === device && sid === session && auth === authGeneration && !viewHidden(),
       read: (mode, cursor, signal) => rpc('conversation-history', { session: sid, cursor, mode }, did, signal),
       bindFile: (a, href) => {
@@ -1723,7 +1798,41 @@ function renderReply() {
   scroll(near);
 }
 function chunk(text) { if (!text) return; requestPhase = ''; replayRequestPhase = null; responseStreaming = true; if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails(); refreshProgress(); if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); } reply.text += text; if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100); }
-function finishReply() { clearTimeout(renderTimer); renderTimer = null; renderReply(); reply = null; }
+function finishReply() {
+  clearTimeout(renderTimer); renderTimer = null; renderReply();
+  if (reply?.text.trim()) addReplyActions(reply.el, reply.text);
+  reply = null;
+}
+function addReplyActions(article, text, owner = article.closest?.('#messages')) {
+  // Paged rows are built off-DOM; only the active transcript opts in.
+  if (owner !== $('messages')) return;
+  const actions = el('div', undefined, 'reply-actions');
+  const quote = el('button', '引用', 'text-button'), copy = el('button', '复制原文', 'text-button');
+  quote.type = copy.type = 'button';
+  quote.title = '引用回复原文到草稿';
+  quote.classList.add('reply-quote');
+  quote.disabled = draftMergeBlocked();
+  quote.onclick = () => {
+    if (draftMergeBlocked()) return;
+    const query = $('query');
+    const block = text.split(/\r\n?|\n/).map(line => '> ' + line).join('\n');
+    query.value += (query.value ? '\n\n' : '') + block + '\n\n';
+    query.focus();
+    query.setSelectionRange(query.value.length, query.value.length);
+    query.scrollTop = query.scrollHeight;
+    saveDraft();
+  };
+  copy.setAttribute('aria-live', 'polite');
+  let reset;
+  copy.onclick = async () => {
+    clearTimeout(reset); copy.disabled = true;
+    try { await navigator.clipboard.writeText(text); copy.textContent = '已复制'; }
+    catch { copy.textContent = '复制失败，请重试'; }
+    copy.disabled = false;
+    reset = setTimeout(() => { copy.textContent = '复制原文'; }, 2200);
+  };
+  actions.append(quote, copy); article.append(actions);
+}
 // Presentation only: lifecycle and late-event ownership remain in diagnostic().
 const diagnosticPreviewLimit = 4;
 function refreshDiagnosticDigest(phase, collapsedByUser = false) {
@@ -2112,7 +2221,7 @@ function syncQuota() {
 $('codex-quota').onclick = () => {
   if (!quotaView) return;
   quotaView.panel = el('div',undefined,'quota-panel');
-  modal('Codex 剩余额度',[quotaView.panel],$('codex-quota'));
+  modal('Codex 剩余额度',[quotaView.panel],()=>$('codex-quota').focus());
   paintQuota(quotaView);
 };
 document.addEventListener('visibilitychange',()=>{ if (!document.hidden && quotaView) void readQuota(quotaView); });
@@ -2365,7 +2474,7 @@ async function openSession(id, fromSidebar = false) {
     return;
   }
   composerMedia?.cancel(); fullHistory = false; clearFrameQueue(); saveDraft(); closeSource(); generation++; globalThis.AsHubFilePreview?.close(); taskView++; $('modal').close(); session = id; queuedMessages = []; images = draftImages(); renderAttachments(); sending = false; pendingSend = null;
-  $('query').value = storage.get(key('draft')) || ''; rememberSession(id); syncChatTitle(); notice(); menu(false); resetMessages(); connectStream();
+  restoreDraft(); rememberSession(id); syncChatTitle(); notice(); menu(false); resetMessages(); connectStream();
   if (fromSidebar && mobileLayout.matches) $('menu').focus({preventScroll:true});
   renderSessions();
   const pending = storage.get(key('pending')); if (pending) { sending = true; controls(); void checkPending(pending, generation, key('pending')); }
@@ -2387,11 +2496,28 @@ async function waitRequest(requestId, target = device, signal) {
 function sendNotice(message, { terminal = false } = {}) {
   if (terminal || noticeSource !== 'stop') notice(message, 'send');
 }
+function newerPending(key, id) {
+  try {
+    const persisted = localStorage.getItem(key);
+    return persisted && persisted !== id ? persisted : null;
+  } catch { return null; }
+}
 async function checkPending(id, g, pendingKey) {
   const did = device, transfer = inFlightSends.get(pendingKey), check = {};
   pendingChecks.set(pendingKey, check);
   try {
     const r = await rpc('request-status', { requestId: id }, did); if (g !== generation || storage.get(pendingKey) !== id) return;
+    if (newerPending(pendingKey, id)) {
+      // Another tab owns the persisted request. Release only this tab's memory.
+      for (const suffix of ['', ':draft', ':images']) memoryStorage.set(pendingKey + suffix, null);
+      pendingChecks.delete(pendingKey);
+      sending = false;
+      if (pendingSend?.id === id) pendingSend = null;
+      pendingImageSends.delete(pendingKey);
+      controls();
+      sendNotice('另一页面正在确认发送，请在该页面查看结果。');
+      return;
+    }
     // An older nonterminal snapshot must not undo a newer confirmation. A done
     // receipt is definitive for this request and may still settle it out of order.
     if (pendingChecks.get(pendingKey) !== check && r.state !== 'done') return;
@@ -2411,7 +2537,13 @@ async function checkPending(id, g, pendingKey) {
       renderAttachments(); storeImages(key('draft'), images); pendingImageSends.delete(pendingKey);
       storage.remove(pendingKey + ':images');
       if (pendingSend?.id === id && pendingSend.key === pendingKey) pendingSend = null;
-      if ($('query').value === storage.get(pendingKey + ':draft')) { $('query').value = ''; saveDraft(); }
+      if ($('query').value === storage.get(pendingKey + ':draft')) {
+        const draftKey = key('draft');
+        const otherDraft = newerPending(draftKey, $('query').value);
+        $('query').value = '';
+        if (otherDraft) memoryStorage.delete(draftKey);
+        else saveDraft();
+      }
       storage.remove(pendingKey); storage.remove(pendingKey + ':draft');
       if (noticeSource === 'send') notice();
     } else {
@@ -2419,10 +2551,10 @@ async function checkPending(id, g, pendingKey) {
       setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 2500);
     }
   } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { sendNotice('无法确认发送状态，恢复连接后再检查'); setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 15000); } }
-  finally { if (pendingChecks.get(pendingKey) === check && !storage.get(pendingKey)) pendingChecks.delete(pendingKey); if (g === generation) { sending = !!storage.get(pendingKey); if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); } controls(); } }
+  finally { if (pendingChecks.get(pendingKey) === check && !storage.get(pendingKey)) pendingChecks.delete(pendingKey); if (g === generation && !newerPending(pendingKey, id)) { sending = !!storage.get(pendingKey); if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); } controls(); } }
 }
 $('composer').onsubmit = async e => {
-  e.preventDefault(); if (sending || !streamReady || (!$('query').value.trim() && !images.length)) return;
+  e.preventDefault(); if (sendBlocked() || !streamReady || (!$('query').value.trim() && !images.length)) return;
   const requestId = crypto.randomUUID(), g = generation, k = key('pending'), query = $('query').value, submittedImages = [...images]; pendingSend = { id: requestId, key: k, images: submittedImages }; sending = true; storage.set(k, requestId); storage.set(k + ':draft', query); controls();
   const transfer = { id: requestId }; inFlightSends.set(k, transfer);
   pendingImageSends.set(k, { id: requestId, images: submittedImages }); storage.set(k + ':images', JSON.stringify(submittedImages.filter(img => img.id).map(img => img.id)));
@@ -2488,7 +2620,8 @@ $('image-input').onchange = async e => {
   const files = [...e.target.files];
   e.target.value = '';
   if (!files.length || !user || !device || !session) return;
-  const epoch = authGeneration, draftKey = key('draft');
+  const epoch = authGeneration, draftKey = key('draft'), pendingKey = key('withdrawals');
+  if (withdrawalInFlight(pendingKey)) { notice('撤回编辑中，请稍后再添加图片'); return; }
   saveDraft();
   const active = () => key('draft') === draftKey;
   const current = () => epoch === authGeneration && imageDrafts.has(draftKey);
@@ -2514,6 +2647,7 @@ $('image-input').onchange = async e => {
     // File reading can outlast a conversation switch. Keep the image in the
     // original draft, unless the account changed or the draft was deleted.
     if (!current()) return;
+    if (withdrawalInFlight(pendingKey)) { warn('撤回编辑中，请稍后重新选择图片'); return; }
     const draft = draftImages(draftKey);
     if (draft.length >= 4) { warn('最多 4 张图片，每张不超过 3 MB'); continue; }
     const totalSize = draft.reduce((size, image) => size + (image.data?.length || 0), data.length);

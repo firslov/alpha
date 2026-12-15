@@ -1,5 +1,5 @@
 import { artifactLink } from '../links.js';
-import { mdToHtml, highlightWithin, renderMathIn, stripAnsi } from "../utils.js";
+import { copyWithFallback, mdToHtml, highlightWithin, renderMathIn, stripAnsi } from "../utils.js";
 import { append } from "./tool-group.js";
 import { maybeScroll } from "./scroll.js";
 import { lang, t } from "../i18n.js";
@@ -7,24 +7,165 @@ import { lang, t } from "../i18n.js";
 const COPY_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>';
 const CHECK_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 6 5 9 10 2"/></svg>';
 
+// One delegated listener, even when replay replaces hundreds of replies.
+const copyHosts = new WeakSet();
+let excerptBtn;
+const selectedExcerpt = () => {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return;
+  const owner = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest('.agent-reply');
+  const reply = owner(selection.anchorNode);
+  if (!reply || owner(selection.focusNode) !== reply) return;
+  // History mounts its actions as a sibling, after addReplyCopyBtn runs.
+  const host = copyHosts.has(reply) ? reply
+    : reply.parentElement?.querySelector(':scope > .conversation-history-copy');
+  if (!copyHosts.has(host)) return;
+  const text = selection.toString();
+  if (text.trim()) return { host, text, reply, selection };
+};
+
+// Work in viewport coordinates, then translate to the (possibly animated)
+// reply or history action bar. Never move the range to measure it.
+function placeExcerpt({ reply, selection, host }) {
+  const btn = excerptBtn;
+  const range = selection.getRangeAt?.(0);
+  if (!range) return;
+  const rect = range.getBoundingClientRect();
+  const gap = 6;
+  let left = gap, right = innerWidth - gap, top = gap, bottom = innerHeight - gap;
+  for (let el = reply.parentElement; el; el = el.parentElement) {
+    if (getComputedStyle(el).overflowY === 'visible') continue;
+    const box = el.getBoundingClientRect();
+    left = Math.max(left, box.left + gap);
+    right = Math.min(right, box.right - gap);
+    top = Math.max(top, box.top + gap);
+    bottom = Math.min(bottom, box.bottom - gap);
+  }
+  const parent = btn.offsetParent;
+  btn.style.visibility = 'hidden';
+  if (!parent || rect.bottom < top || rect.top > bottom || rect.right < left || rect.left > right) return;
+  const ancestor = range.commonAncestorContainer;
+  const table = (ancestor.nodeType === 1 ? ancestor : ancestor.parentElement)?.closest('tbody, tfoot')?.closest('table');
+  if (table) {
+    const bounds = table.getBoundingClientRect();
+    top = Math.max(top, table.tHead?.getBoundingClientRect().bottom ?? bounds.top);
+    bottom = Math.min(bottom, bounds.bottom);
+    if (rect.bottom <= top || rect.top >= bottom || rect.right <= bounds.left || rect.left >= bounds.right) return;
+  }
+  const { offsetWidth: w, offsetHeight: h } = btn;
+  const center = Math.max(left, Math.min(right - w, rect.left + (rect.width - w) / 2));
+  const full = host.querySelector('.reply-copy-btn')?.getBoundingClientRect();
+  const origin = parent.getBoundingClientRect();
+  const positions = [[center, rect.top - gap - h], [center, rect.bottom + gap],
+    [rect.right + gap, rect.top], [rect.left - gap - w, rect.top]];
+  // When neither end is visible, overlay an edge of the clipped selection.
+  if (rect.top <= top && rect.bottom >= bottom) {
+    positions.push([center, top], [center, bottom - h]);
+  }
+  for (const [x, y] of positions) {
+    if (x < left || x + w > right || y < top || y + h > bottom) continue;
+    if (full && x < full.right && x + w > full.left && y < full.bottom && y + h > full.top) continue;
+    btn.style.left = `${x - origin.left - parent.clientLeft}px`;
+    btn.style.top = `${y - origin.top - parent.clientTop}px`;
+    btn.style.visibility = 'visible';
+    break;
+  }
+}
+
+function repositionExcerpt() {
+  if (excerptBtn) updateExcerpt();
+}
+
+// Selection is live; snapshot both endpoints even when two excerpts read alike.
+let excerptCopy;
+function resetExcerptCopy() {
+  if (!excerptCopy) return;
+  clearTimeout(excerptCopy.timer);
+  excerptBtn.textContent = excerptCopy.label;
+  excerptCopy = undefined;
+}
+
+const updateExcerpt = () => {
+  const selected = selectedExcerpt();
+  if (excerptCopy && !excerptCopy.matches(selected)) resetExcerptCopy();
+  if (!selected) {
+    excerptBtn?.remove();
+    excerptBtn = undefined;
+    return;
+  }
+  if (excerptBtn?.parentElement === selected.host) return placeExcerpt(selected);
+  excerptBtn?.remove();
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'reply-excerpt-btn';
+  btn.style.visibility = 'hidden';
+  const label = lang.peek() === 'zh' ? '复制摘录' : 'Copy excerpt';
+  btn.textContent = label;
+  btn.addEventListener('mousedown', event => event.preventDefault());
+  btn.addEventListener('click', async () => {
+    // Recheck synchronously: selectionchange can still be queued.
+    const current = selectedExcerpt();
+    if (!current || current.host !== btn.parentElement) return;
+    resetExcerptCopy();
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = current.selection;
+    const copy = excerptCopy = {
+      label,
+      matches: next => btn.parentElement === current.host && next?.host === current.host && next.text === current.text &&
+        next.selection.anchorNode === anchorNode && next.selection.anchorOffset === anchorOffset &&
+        next.selection.focusNode === focusNode && next.selection.focusOffset === focusOffset,
+    };
+    const ok = await copyWithFallback(current.text, 'excerpt');
+    if (excerptCopy !== copy) return;
+    if (!ok || !copy.matches(selectedExcerpt())) return resetExcerptCopy();
+    btn.textContent = '✓ ' + label;
+    copy.timer = setTimeout(() => {
+      resetExcerptCopy();
+      repositionExcerpt();
+    }, 1200);
+    repositionExcerpt();
+  });
+  selected.host.appendChild(btn);
+  excerptBtn = btn;
+  placeExcerpt(selected);
+  document.addEventListener('scroll', repositionExcerpt, true);
+  window.addEventListener?.('resize', repositionExcerpt);
+};
+
 export const addReplyCopyBtn = (el, text) => {
   if (el.querySelector(".reply-copy-btn")) return;
   const btn = document.createElement("button");
   btn.className = "reply-copy-btn";
-  btn.title = t("copy");
+  btn.type = 'button';
+  btn.title = lang.peek() === 'zh' ? '复制整条回复' : 'Copy entire reply';
+  btn.setAttribute('aria-label', btn.title);
   btn.innerHTML = COPY_ICON_SVG;
+  const status = document.createElement('span');
+  status.className = 'reply-copy-status';
+  status.setAttribute('role', 'status');
+  status.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);user-select:none';
+  let resetTimer;
+  let attempt = 0;
+  const resetCopy = () => {
+    status.textContent = '';
+    btn.classList.remove("copied");
+    btn.innerHTML = COPY_ICON_SVG;
+  };
   btn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      btn.classList.add("copied");
-      btn.innerHTML = CHECK_ICON_SVG;
-      setTimeout(() => {
-        btn.classList.remove("copied");
-        btn.innerHTML = COPY_ICON_SVG;
-      }, 1200);
-    } catch (e) { console.error("clipboard", e); }
+    const current = ++attempt;
+    clearTimeout(resetTimer);
+    resetCopy();
+    const ok = await copyWithFallback(text, 'reply');
+    if (!ok || current !== attempt) return;
+    status.textContent = lang.peek() === 'zh' ? '回复已复制' : 'Reply copied';
+    btn.classList.add("copied");
+    btn.innerHTML = CHECK_ICON_SVG;
+    resetTimer = setTimeout(resetCopy, 1200);
   });
+  el.appendChild(status);
   el.appendChild(btn);
+  copyHosts.add(el);
+  document.addEventListener('selectionchange', updateExcerpt);
+  updateExcerpt();
 };
 
 const HIGHLIGHT_DEBOUNCE_MS = 100; // re-highlight at most 10×/second during streaming

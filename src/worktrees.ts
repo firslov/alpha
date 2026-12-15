@@ -9,7 +9,7 @@ const git = (cwd: string, args: string[]) => new Promise<string>((resolve, rejec
   const executable = runtimes.resolveCommand("git");
   if (!executable) { reject(new Error("Git is not available. Install Git or configure its standard installation path.")); return; }
   execFile(executable, ["-C", cwd, ...args], { timeout: 30000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-    if (error) reject(new Error(stderr.trim() || error.message)); else resolve(stdout.trim());
+    if (error) reject(new Error(stderr.trim() || error.message)); else resolve(stdout.replace(/\n$/, ''));
   });
 });
 export interface WorkspaceInfo { root: string; branch?: string; git: boolean; gitError?: string }

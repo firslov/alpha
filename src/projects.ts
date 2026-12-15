@@ -199,8 +199,8 @@ export class ProjectStore {
     if (b.action !== "create" && !p) throw new Error("Project no longer exists");
     let cwd: string | undefined;
     if (b.action === "create" || (b.action === "edit" && b.cwd !== undefined)) {
-      if (typeof b.cwd !== "string" || !path.isAbsolute(b.cwd.trim())) throw new Error("Choose an existing absolute project directory");
-      cwd = path.resolve(b.cwd.trim());
+      if (typeof b.cwd !== "string" || !path.isAbsolute(b.cwd)) throw new Error("Choose an existing absolute project directory");
+      cwd = path.resolve(b.cwd);
       if ((b.action === "create" || cwd !== p?.cwd) && !fs.statSync(cwd).isDirectory()) throw new Error("Project directory must be a folder");
     }
     if (b.action === "create" || b.action === "rename" || b.action === "edit") {

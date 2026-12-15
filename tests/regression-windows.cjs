@@ -4,11 +4,36 @@ function setup(files, output='C:\\Program Files\\Git\\cmd\\git.exe\r\n') {
  const e=env({modules:{'node:fs':{existsSync:p=>files.includes(p)},'node:child_process':{spawnSync:()=>({status:output?0:1,stdout:output})}}});
  return e.load('src/windows-environment.ts').configureWindowsEnvironment;
 }
+test('update availability and taskbar progress follow updater events', async()=>{
+ const source=require('node:fs').readFileSync(require.resolve('../electron/main.cjs'),'utf8').replace(/\r\n/g,'\n');
+ const updater=new (require('node:events').EventEmitter)();
+ const progress=[]; let check;
+ const context={autoUpdater:updater,mainWindow:{isDestroyed:()=>false,setProgressBar:v=>progress.push(v),webContents:{send(){}}},
+   ipcMain:{handle:(name,fn)=>{if(name==='check-for-update')check=fn;else context.download=fn}},isDev:false,UPDATE_BASE_URL:'mock',console:{error(){}}};
+ const snippet=(start,end)=>{const i=source.indexOf(start),j=source.indexOf(end,i);assert(i>=0&&j>i);return source.slice(i,j)};
+ require('node:vm').runInNewContext(snippet('autoUpdater.on("download-progress"','\n}\n\nfunction setupIPC')+snippet('let downloading = false;', 'ipcMain.handle("quit-and-install"'),context);
+ updater.downloadUpdate=async()=>{};
+ const pending=context.download();
+ assert.equal((await check()).busy,true);
+ await pending;
+ for(const available of [true,false,null]){
+   updater.checkForUpdates=async()=>available===null?null:{isUpdateAvailable:available,updateInfo:{version:'1.0'}};
+   assert.equal((await check()).updateAvailable,available===true);
+ }
+ updater.emit('download-progress',{percent:40});updater.emit('error',Error('offline'));
+ assert.deepEqual(progress,[0.4,-1]);
+});
 const git=['C:\\Program Files\\Git\\bin\\bash.exe','C:\\Program Files\\Git\\cmd\\git.exe'];
 test('default Git installation exposes Bash without duplicate Windows Path keys',()=>{
  const configure=setup(git), e={Path:'C:\\Windows\\System32;C:\\Program Files\\Git\\cmd'};
  configure(e,'win32');assert.equal(e.Path,'C:\\Program Files\\Git\\bin;C:\\Windows\\System32;C:\\Program Files\\Git\\cmd');
  configure(e,'win32');assert.equal(e.Path.split(';').length,3);assert.equal(e.PATH,undefined);
+});
+test('Unicode Git paths survive quoted PATH entries without console decoding',()=>{
+ const root='D:\\工具 目录\\Git';
+ const e={Path:`"${root}\\cmd";C:\\Windows`};
+ setup([root+'\\bin\\bash.exe',root+'\\cmd\\git.exe'],'����')(e,'win32');
+ assert.equal(e.Path.split(';')[0],root+'\\bin');
 });
 test('per-user installation is discovered when Git is absent from PATH',()=>{
  const root='C:\\Users\\Test User\\AppData\\Local';
@@ -20,6 +45,16 @@ test('missing Git Bash and non-Windows environments keep their PATH intact',()=>
  setup([])(e,'win32');assert.equal(e.PATH,'/usr/bin');
 });
 
+test('Windows plugin case aliases merge only when native paths agree',()=>{
+ const win=require('node:path').win32,fs=require('node:fs');
+ const settings='C:\\cfg\\settings.json', spec='C:\\Plugins\\Demo.mjs';
+ for(const same of [true,false]) {
+   const fake={...fs,realpathSync:{native:p=>same?spec:p},existsSync:()=>false,readdirSync:()=>[],statSync:()=>({isFile:()=>true,isDirectory:()=>false}),
+     readFileSync(p){if(p===settings)return JSON.stringify({extensions:[spec,spec.toLowerCase()]}); throw Object.assign(Error(),{code:'ENOENT'});}};
+   const e=env({modules:{'node:path':win,'node:fs':fake}});
+   assert.equal(e.load('src/plugins.ts').pluginCatalog(settings).length,same?1:2);
+ }
+});
 test('configured relative Windows extension path resolves independently from npm names',()=>{
  const win=require('node:path').win32,fs=require('node:fs');
  const spec='团队 工具\\审阅 #1.mjs', expected=win.resolve('C:\\工作',spec);

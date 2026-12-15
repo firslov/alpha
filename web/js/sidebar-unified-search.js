@@ -11,6 +11,8 @@ export function findSidebarItems(projects, sessions, value, translate = t, local
   const query = textKey(value);
   if (!query) return { projects: [], sessions: [] };
   const pathQuery = pathKey(query);
+  const terms = query.split(/\s+/u);
+  const leaf = path => path.replace(/\/+$/, '').split('/').pop();
   const byId = new Map(projects.map(p => [p.id, p]));
   const membership = new Map();
   const titleCounts = new Map(), directoryCounts = new Map();
@@ -23,11 +25,33 @@ export function findSidebarItems(projects, sessions, value, translate = t, local
     const titleKey = `${type}\0${key}`;
     titleCounts.set(titleKey, (titleCounts.get(titleKey) ?? 0) + 1);
     directoryCounts.set(dirKey, (directoryCounts.get(dirKey) ?? 0) + 1);
-    const rank = key === query ? 0 : key.startsWith(query) ? 1 : key.includes(query) ? 2
-      : pathKey(cwd).includes(pathQuery) ? 3
-      : (projectId && (textKey(context).includes(query) || pathKey(projectCwd).includes(pathQuery))) ? 4 : -1;
-    if (rank < 0) return;
-    candidates.push({ type, id, title, cwd, context, projectId, rank, titleKey, dirKey, timestamp });
+    const dir = pathKey(cwd), parent = pathKey(projectCwd);
+    const name = projectId ? textKey(context) : '';
+    // Prefer a contiguous phrase anywhere to a distributed AND match.
+    const dirLeaf = leaf(dir), parentLeaf = leaf(parent);
+    let rank = key === query ? 0 : key.startsWith(query) ? 1 : key.includes(query) ? 2
+      : dirLeaf === pathQuery || parentLeaf === pathQuery ? 3
+      : dir.includes(pathQuery) ? 4
+      : name.includes(query) || parent.includes(pathQuery) ? 5 : 6;
+    let contextMatch = '', dirMatch = '', parentMatch = '';
+    let exactDirectory = false;
+    for (const term of rank === 6 ? terms : [query]) {
+      const part = pathKey(term);
+      const exact = dirLeaf === part || parentLeaf === part;
+      exactDirectory ||= exact;
+      if (key.includes(term)) continue;
+      if (exact) {
+        if (dirLeaf === part) dirMatch ||= part;
+        else parentMatch ||= part;
+      } else if (dir.includes(part)) dirMatch ||= part;
+      else if (name.includes(term)) contextMatch ||= term;
+      else if (parent.includes(part)) parentMatch ||= part;
+      else return;
+    }
+    if (rank === 6 && !exactDirectory) rank = 7;
+    candidates.push({ type, id, title, cwd, context, projectId, rank, titleKey, dirKey, timestamp,
+      coverage: rank < 6 ? 0 : [...new Set(terms)].filter(term => key.includes(term)).length,
+      contextMatch, dirMatch, parentMatch });
   }
   for (const p of projects) add('project', p.id, p.name, p.cwd, '');
   for (const s of sessions) {
@@ -38,17 +62,17 @@ export function findSidebarItems(projects, sessions, value, translate = t, local
       s.cwd, origin, projectId, s.lastModified ?? s.startedAt ?? 0, p?.cwd);
   }
   const formatter = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'short' });
-  const order = (a, b) => a.rank - b.rank || b.timestamp - a.timestamp || a.title.localeCompare(b.title, locale) || compareId(a, b);
+  const order = (a, b) => a.rank - b.rank || b.coverage - a.coverage || b.timestamp - a.timestamp || a.title.localeCompare(b.title, locale) || compareId(a, b);
   const hits = { projects: [], sessions: [] };
   for (const x of candidates.sort(order)) {
     const duplicate = titleCounts.get(x.titleKey) > 1;
     const sameTail = directoryCounts.get(x.dirKey) > 1;
     const date = dateFor(x.timestamp);
-    const projectPath = x.rank === 4 && !textKey(x.context).includes(query) && byId.get(x.projectId)?.cwd;
+    const projectPath = x.parentMatch && byId.get(x.projectId)?.cwd;
     const tail = pathTail(x.cwd);
-    // A directory hit can be outside the two components normally displayed.
-    const path = (duplicate && sameTail) || (x.rank === 3 && !pathKey(tail).includes(pathQuery)) ? x.cwd : tail;
-    const meta = [x.context, projectPath, (duplicate || x.rank === 3) && path].filter(Boolean);
+    // Distributed matches can involve multiple components outside the tail.
+    const path = (duplicate && sameTail) || (x.dirMatch && (x.rank >= 6 || !pathKey(tail).includes(x.dirMatch))) ? x.cwd : tail;
+    const meta = [x.context, projectPath, (duplicate || x.dirMatch) && path].filter(Boolean);
     if (duplicate && sameTail) {
       if (x.timestamp && Number.isFinite(+date)) meta.push(formatter.format(date));
       meta.push(x.id.slice(-8));
@@ -66,7 +90,7 @@ function matchRange(text, query, path) {
   const start = key.indexOf(path ? pathKey(query) : query);
   if (start < 0) return null;
   const end = start + query.length;
-  if (key.length === text.length && !/[\p{M}\u200d\u{1F3FB}-\u{1F3FF}]/u.test(text)) return [start, end];
+  if (/^[\x20-\x7e]*$/.test(text) && key.length === text.length) return [start, end];
   segmenter ??= new Intl.Segmenter();
   let offset = 0, from = 0;
   for (const { segment, index } of segmenter.segment(text)) {
@@ -86,24 +110,34 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
   };
   function label(text, cls, needle, offset = 0, path = false) {
     const node = el('span', cls);
-    const match = needle && matchRange(text.slice(offset), needle, path);
-    if (!match) { node.textContent = text; return node; }
-    const [start, end] = match.map(i => i + offset);
+    const needles = Array.isArray(needle) ? needle : needle ? [needle] : [];
+    const ranges = needles.map(term => matchRange(text.slice(offset), term, path))
+      .filter(Boolean).sort((a, b) => a[0] - b[0]);
+    if (!ranges.length) { node.textContent = text; return node; }
+    // Distinct terms may overlap or normalize to the same original grapheme.
+    const merged = [];
+    for (const range of ranges) {
+      const last = merged.at(-1);
+      if (last && range[0] < last[1]) last[1] = Math.max(last[1], range[1]);
+      else merged.push(range);
+    }
     // Preserve spaces next to the mark without introducing multi-line rows.
     text = text.replace(/[\r\n\t]/g, ' ');
     node.className += ' has-match';
-    if (start) node.append(el('span', '', text.slice(0, start)));
-    node.append(el('mark', '', text.slice(start, end)));
-    if (end < text.length) node.append(el('span', '', text.slice(end)));
+    if (merged.length > 1) node.className += ' multi-match';
+    let cursor = 0;
+    for (const [start, end] of merged) {
+      if (cursor < start + offset) node.append(el('span', '', text.slice(cursor, start + offset)));
+      node.append(el('mark', '', text.slice(start + offset, end + offset)));
+      cursor = end + offset;
+    }
+    if (cursor < text.length) node.append(el('span', '', text.slice(cursor)));
     return node;
   }
-  function renderLabels(option, hit, needle) {
-    const titleHit = hit.rank < 3;
-    const pathHit = hit.rank === 3 || (hit.rank === 4 && !textKey(hit.context).includes(needle));
-    const offset = pathHit && hit.context ? hit.context.length + ' · '.length : 0;
-    const title = label(hit.title, 'sidebar-search-title', titleHit && needle);
-    option.replaceChildren(title);
-    if (hit.detail) option.append(label(hit.detail, 'sidebar-search-context', !titleHit && needle, offset, pathHit));
+  function renderLabels(option, hit) {
+    const pathHit = hit.parentMatch || hit.dirMatch;
+    option.replaceChildren(label(hit.title, 'sidebar-search-title', titleTerms));
+    if (hit.detail) option.append(label(hit.detail, 'sidebar-search-context', pathHit ? titleTerms.map(pathKey).filter(Boolean) : titleTerms, 0, !!pathHit));
     option.setAttribute('aria-label', [hit.title, hit.detail].filter(Boolean).join(' · '));
   }
   const message = el('p', 'sidebar-search-message');
@@ -115,7 +149,17 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-autocomplete', 'list');
   input.setAttribute('aria-controls', list.id);
-  results.append(message, list);
+  const clear = el('button', 'sidebar-search-clear');
+  clear.type = 'button';
+  clear.hidden = true;
+  clear.addEventListener('click', () => {
+    if (!open || composing) return;
+    input.value = '';
+    setQuery('');
+    input.focus();
+  });
+  results.append(message, list, clear);
+  let titleTerms = [];
 
   let open = false, composing = false, projects = [], sessions = [];
   let query = '', queryChanged = false, activeIndex = -1, signature = '', entries = [];
@@ -143,12 +187,12 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
   function render() {
     if (!open || composing) return;
     const locale = lang.value;
-    const needle = textKey(query);
     const hits = findSidebarItems(projects, sessions, query, t, locale);
     const missingLabel = query.trim() ? 'sidebar.find.noMatch' : 'sidebar.find.hint';
     const next = JSON.stringify([locale, !hits.projects.length && !hits.sessions.length && missingLabel,
       ...Object.values(hits).map(choices => choices.map(x => [keyOf(x), x.projectId, x.title, x.detail, x.cwd]))]);
     const reset = queryChanged;
+    if (reset) titleTerms = [...new Set(textKey(query).split(/\s+/u))];
     queryChanged = false;
     if (next === signature) {
       // Presentation is unchanged, but callers should get the latest hit
@@ -156,7 +200,7 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
       let index = 0;
       for (const choices of Object.values(hits)) for (const hit of choices) {
         const entry = entries[index++];
-        if (reset || hit.rank !== entry.hit.rank) renderLabels(entry.node, hit, needle);
+        if (reset || hit.rank !== entry.hit.rank) renderLabels(entry.node, hit);
         entry.hit = hit;
       }
       if (reset) setActive(0);
@@ -184,8 +228,8 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
         option.id = `${list.id}-${entries.length}`;
         option.setAttribute('role', 'option');
         option.setAttribute('aria-selected', 'false');
-        option.title = [hit.title, hit.detail, hit.cwd].filter(Boolean).join('\n');
-        renderLabels(option, hit, needle);
+        option.title = [hit.title, hit.detail, hit.detail.includes(hit.cwd) ? '' : hit.cwd].filter(Boolean).join('\n');
+        renderLabels(option, hit);
         const entry = { node: option, hit };
         const index = entries.length;
         option.addEventListener('mousedown', event => { if (event.button === 0) event.preventDefault(); });
@@ -198,8 +242,11 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     list.replaceChildren(...groups);
     list.hidden = !entries.length;
     list.setAttribute('aria-label', t('sidebar.find.label'));
-    message.hidden = !!entries.length;
-    message.textContent = entries.length ? '' : t(missingLabel);
+    message.className = entries.length ? 'sidebar-search-total' : 'sidebar-search-message';
+    const status = entries.length ? t('sidebar.find.total', { count: entries.length }) : t(missingLabel);
+    if (message.textContent !== status) message.textContent = status;
+    clear.hidden = !!entries.length || !query.trim();
+    clear.textContent = t('sidebar.find.clear');
     input.setAttribute('aria-expanded', String(!!entries.length));
     const selected = Math.max(0, entries.findIndex(({ hit }) => keyOf(hit) === activeKey));
     setActive(selected);
@@ -215,7 +262,7 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
   input.addEventListener('compositionstart', () => { composing = true; });
   input.addEventListener('compositionend', () => { composing = false; if (open) setQuery(input.value); });
   input.addEventListener('keydown', event => {
-    if (!open || !['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(event.key)) return;
+    if (!open || !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Enter', 'Escape'].includes(event.key)) return;
     // Escape during composition belongs to the IME, not the active conversation.
     event.stopPropagation();
     if (composing || event.isComposing || event.keyCode === 229) return;
@@ -224,7 +271,14 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     if (!entries.length) return;
     const i = activeIndex;
     if (event.key === 'Enter') { if (i >= 0) onSelect(entries[i].hit); return; }
-    const next = Math.max(0, Math.min(entries.length - 1, i + (event.key === 'ArrowDown' ? 1 : -1)));
+    let step = 1;
+    if (event.key.startsWith('Page')) {
+      const row = entries[i].node;
+      const height = row.getBoundingClientRect?.().height || row.offsetHeight;
+      if (height && results.clientHeight) step = Math.max(1, Math.floor(results.clientHeight / height));
+    }
+    const delta = event.key.endsWith('Down') ? step : -step;
+    const next = Math.max(0, Math.min(entries.length - 1, i + delta));
     setActive(next, true);
   });
   input.setAttribute('aria-expanded', 'false');

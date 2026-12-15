@@ -13,6 +13,11 @@ const path=require('node:path'),assert=require('node:assert/strict');
   const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
   await page.addInitScript(()=>{
    Object.defineProperty(navigator,'standalone',{value:true});
+   window.fixtureReplyText=article=>{
+    const copy=article.cloneNode(true);
+    copy.querySelector(':scope > .reply-actions').remove();
+    return copy.textContent.trim();
+   };
    window.fetch=async()=>({ok:false,status:401,json:async()=>({error:'Synthetic test'})});
   });
   await page.goto(pathToFileURL(path.join(__dirname,'public/index.html')).href);
@@ -32,7 +37,7 @@ const path=require('node:path'),assert=require('node:assert/strict');
    const first=[...phases][0];flushDiagnostics(first);renderThinkingContent(first.thinking,first.thinking._source);
    const replies=[...$('messages').querySelectorAll('.reply')];
    return {order:[...$('messages').children].filter(n=>n.matches('.detail,.reply')).map(n=>n.matches('.detail')?'summary':'reply'),
-    sameNode:replies[0]===original,texts:replies.map(n=>n.textContent.trim()),
+    sameNode:replies[0]===original,texts:replies.map(fixtureReplyText),
     paragraphs:first.thinking.querySelectorAll('p').length,summaries:[...first.thinking.querySelectorAll('strong')].map(n=>n.textContent)};
   });
   assert.deepEqual(order.order,['summary','reply','summary','reply']);assert(order.sameNode&&order.paragraphs===2);
@@ -55,7 +60,7 @@ const path=require('node:path'),assert=require('node:assert/strict');
      toolStayed:toolPhase.callRows.has('tool:parallel')&&!summaryPhase.callRows?.size,
      chronological:!!(toolPhase.box.compareDocumentPosition(summaryPhase.box)&Node.DOCUMENT_POSITION_FOLLOWING)&&!!(summaryPhase.box.compareDocumentPosition($('messages').querySelector('.reply'))&Node.DOCUMENT_POSITION_FOLLOWING),
      order:[...$('messages').children].filter(n=>n.matches('.detail,.reply')).map(n=>n.matches('.detail')?'detail':'reply'),
-     answer:$('messages').querySelector('.reply').textContent.trim()};
+     answer:fixtureReplyText($('messages').querySelector('.reply'))};
    },replyEvent);
    assert(parallel.samePhase,'late parallel result split the current reply summary');
    assert.equal(parallel.count,2);assert(parallel.toolStayed);
@@ -81,7 +86,7 @@ const path=require('node:path'),assert=require('node:assert/strict');
     flushDiagnostics(owner);flushDiagnostics(current);
     const call=owner.callRows.get(child?'tool:worker-tool-1':'tool:old-tool');
     const result={same,summary:current.thinking?._source,output:call?.output?.textContent,
-     contaminated:!!current.callRows?.size,reply:$('messages').querySelector('.reply').textContent.trim(),
+     contaminated:!!current.callRows?.size,reply:fixtureReplyText($('messages').querySelector('.reply')),
      originalFirst:!!(owner.box.compareDocumentPosition(current.box)&Node.DOCUMENT_POSITION_FOLLOWING)};
     resetMessages();
     result.ownersAfterReset=diagnosticOwners.size;
@@ -110,7 +115,7 @@ const path=require('node:path'),assert=require('node:assert/strict');
     flushDiagnostics(currentTool);flushDiagnostics(summary);
     return {cleared,ownedByNew,oldResult:old.callRows.get('tool:reused').result.rawOutput,
      newResult:currentTool.callRows.get('tool:reused').result.rawOutput,summary:summary.thinking._source,
-     body:$('messages').querySelector('.reply').textContent.trim(),summaryCalls:summary.callRows?.size||0,
+     body:fixtureReplyText($('messages').querySelector('.reply')),summaryCalls:summary.callRows?.size||0,
      oldDetached:boundary!=='branch-reset'||!old.box.isConnected};
    },boundary);
    assert(replayed.cleared&&replayed.ownedByNew&&replayed.oldDetached);

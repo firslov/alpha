@@ -17,11 +17,6 @@
   --shadow-popup:0 4px 12px rgba(40,37,30,.07),0 24px 64px rgba(40,37,30,.15);
 }
 *{box-sizing:border-box}
-html[data-theme=blue]{
-  --bg:#fafbfe;--panel:#eef1f7;--surface:#fff;
-  --text:#172338;--muted:#596981;--line:rgba(23,35,56,.12);
-  --accent:#3457cb;--accent-hover:#2845af;--on-accent:#fff;
-}
 html[data-theme=dark]{
   color-scheme:dark;
   --bg:#272824;--panel:#21221f;--surface:#30322d;
@@ -260,7 +255,9 @@ dialog input { width: 100%; font-size: 16px; }
 dialog .choice { min-height: 44px; overflow-wrap: anywhere; }
 @media(max-width:760px) {
   aside { padding-top: max(18px,env(safe-area-inset-top)); padding-bottom: max(16px,env(safe-area-inset-bottom)); }
-  .chat-header { padding-top: max(10px,env(safe-area-inset-top)); }
+  .chat-header { padding-top: calc(10px + env(safe-area-inset-top, 0px)); background:var(--bg); }
+  /* Keep the standalone status area opaque even during overscroll. */
+  body::before { content:''; position:fixed; inset:0 0 auto; height:env(safe-area-inset-top, 0px); background:var(--bg); pointer-events:none; z-index:1000; }
   #messages { padding: 20px 16px; }
   .message.user { padding: 11px 14px; border: 0; border-radius: 14px; }
   .message pre { padding: 12px; max-width: 100%; }
@@ -427,7 +424,7 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 #sidebar button:focus-visible { outline-offset: -2px; }
 .sidebar-search:has(#session-search:focus-visible) { outline: 2px solid var(--accent); outline-offset: -1px; }
 @media (max-width:760px), (pointer:coarse) {
-  .chat-header .icon-button, #close-sidebar, #selection-theme { min-width: 44px; min-height: 44px; flex: none; }
+  .chat-header .icon-button, #close-sidebar { min-width: 44px; min-height: 44px; flex: none; }
 }
 .device-label { flex: none; }
 @media (hover: hover) { .sidebar-icon-btn:hover, .new-chat:hover, .account-button:hover { background: var(--soft); color: var(--text); } }
@@ -440,13 +437,12 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 }
 
 /* On phones, choosing a conversation is the home screen, not an empty chat. */
-.selection-intro,.selection-device-label,#selection-theme,#selection-state,#selection-notice{display:none}
+.selection-intro,.selection-device-label,#selection-state,#selection-notice{display:none}
 @media(max-width:760px){
   #workspace.choosing-session main{display:none}
   #workspace.choosing-session #sidebar{position:relative;inset:auto;transform:none;transition:none;width:100%;max-width:640px;height:100%;margin:0 auto;padding:max(22px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left));background:var(--bg);z-index:auto;overflow-y:auto;overscroll-behavior:contain}
   .choosing-session .sidebar-top{margin-bottom:24px}
   .choosing-session #close-sidebar{display:none}
-  .choosing-session #selection-theme{display:inline-grid;color:var(--muted)}
   .choosing-session .selection-intro{display:block;flex:none;margin:0 0 26px}
   .selection-intro h1{font-size:24px;font-weight:550;letter-spacing:-.6px;line-height:1.4;margin:0 0 8px}
   .selection-intro p{font-size:13px;color:var(--muted);margin:0}
@@ -537,7 +533,7 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 .queue-action:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .queue-editor, .queue-error { grid-column:1/-1; }
 .queue-editor { margin-top:6px; }
-.queue-editor textarea { box-sizing:border-box; width:100%; min-height:84px; max-height:200px; resize:vertical; padding:9px; border-radius:8px; font:inherit; font-size:16px; line-height:1.5; }
+.queue-editor textarea { box-sizing:border-box; width:100%; min-height:68px; max-height:min(30dvh, 200px); field-sizing:content; overflow-y:auto; resize:none; padding:9px; border-radius:8px; font:inherit; font-size:16px; line-height:1.5; }
 .queue-editor-actions { display:flex; align-items:center; gap:12px; padding-top:3px; }
 .queue-editor-actions span { flex:1; color:var(--muted); font-size:10px; }
 .queue-modern .queue-editor button { font-size:12px; }
@@ -828,8 +824,6 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 .auth-actions { flex-wrap: wrap; gap: 0 8px; }
 .auth-actions .text-button { min-height: 44px; font-size: 13px; }
 #auth-mode { color: var(--accent); font-weight: 550; }
-#auth-theme { display: inline-flex; align-items: center; gap: 6px; }
-#auth-theme svg { width: 16px; height: 16px; }
 .auth-card .privacy-note { margin: 22px 0 0; padding-top: 18px; line-height: 1.85; }
 @media (hover: hover) {
   #auth-submit:enabled:hover { background: var(--accent-hover); }
@@ -1055,10 +1049,13 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
   tab-size: 4;
 }
 #messages .reply pre code { font-size: inherit; }
-#messages .reply table { margin-block: 1em; line-height: 1.6; }
+#messages .reply table { width: fit-content; max-width: 100%; box-sizing: border-box; margin-block: 1em; line-height: 1.6; }
 #messages .reply th { background: var(--code); font-weight: 600; }
 #messages .reply > :first-child { margin-top: 0; }
 #messages .reply > :last-child { margin-bottom: 0; }
+.reply-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; user-select:none; }
+.reply-actions .text-button { min-height:36px; padding:4px 8px; color:var(--muted); font-size:13px; }
+.reply-actions .text-button:hover { color:var(--accent); }
 
 #messages .detail { font-size: 13px; line-height: 1.6; }
 #messages .detail summary { border-radius: 5px; overflow-wrap: anywhere; }

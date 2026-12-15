@@ -180,9 +180,10 @@
 
   /* Canonical font stacks — use these vars instead of repeating literals.
      Sans: UI text; Mono: code and technical metadata. */
-  --font-sans: 'Geist', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'Geist Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', monospace;
-  --font-serif: 'Source Serif 4', 'Noto Serif SC', Georgia, serif;
+  --font-cjk: 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC';
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', var(--font-cjk), system-ui, sans-serif;
+  --font-mono: 'Geist Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', ui-monospace, var(--font-cjk), monospace;
+  --font-serif: var(--font-sans);
 
   /* Spacing scale — shared rhythm for padding/margin/gap in component
      styles (live.css). Prefer these over ad-hoc rem literals. */

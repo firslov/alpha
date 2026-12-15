@@ -159,7 +159,7 @@ export function ensurePlanTables(conn) {
   ensureResultIndex(conn);
 }
 
-export function recordPlan(conn, scope, spec, members) {
+export function recordPlan(conn, scope, spec, members, reviewCycle) {
   const existing = conn.prepare("SELECT data FROM work WHERE project=? AND owner=? AND name=?").get(...scope);
   if (existing) {
     const plan = JSON.parse(existing.data);
@@ -175,6 +175,7 @@ export function recordPlan(conn, scope, spec, members) {
       throw Error(`${step.id}：${reviewOnly ? '该成员仅审阅提供的文字，请改为 inline-review 步骤；文件操作、测试和文件交付须另行分配' : '该成员未声明 inline-review 能力'}`);
   }
   const plan = { generation: randomUUID(), createdAt:Date.now(), spec, goal: spec.goal, steps: spec.steps.map(s => ({ ...s, attempts: [] })),
+    ...(reviewCycle ? { reviewCycle } : {}),
     ...(spec.iteration ? { iteration: { round:1, streak:0, state:'active', history:[] } } : {}) };
   conn.prepare("INSERT INTO work VALUES(?,?,?,?)").run(...scope, JSON.stringify(plan));
   return snapshot(plan);
@@ -875,7 +876,7 @@ export function workflow(ctx) {
     if (action === "status") {
       if (args.view==='evidence' && (args.step!==undefined || args.round!==undefined || args.historyOffset!==undefined))
         throw Error('验收材料只汇总当前轮；查询具体记录请使用 step / round');
-      const selectedRound= args.round ?? currentRound(plan);
+      const selectedRound = args.round === undefined ? currentRound(plan) : args.round;
       if (args.round !== undefined) {
         if (!plan.iteration || !args.step || !Number.isSafeInteger(selectedRound) || selectedRound < 1 || selectedRound > currentRound(plan))
           throw Error('请指定有效的迭代轮次和步骤');

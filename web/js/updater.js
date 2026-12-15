@@ -51,10 +51,10 @@ const ensureCard = () => {
 
 const dismiss = () => {
   if (!el) return;
-  el.classList.add("update-card-exit");
-  setTimeout(() => {
-    if (el) { el.remove(); el = null; }
-  }, 200);
+  const closing = el;
+  el = null;
+  closing.classList.add("update-card-exit");
+  setTimeout(() => closing.remove(), 200);
   state = "idle";
 };
 
@@ -136,7 +136,7 @@ const render = () => {
         ];
         break;
       }
-      detail = t("update.downloaded.hint");
+      detail = errorMsg || t("update.downloaded.hint");
       buttons = [
         [t("update.restart"), "primary", onRestart],
         [t("update.later"), "ghost", dismiss],
@@ -187,6 +187,7 @@ const render = () => {
 
 const onDownload = async () => {
   if (!window.electronAPI?.startUpdateDownload) return;
+  progress = { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 };
   state = "downloading";
   render();
   try {
@@ -213,12 +214,12 @@ const onRestart = async () => {
     // (e.g. no pending download), surface it instead of doing nothing.
     if (res && res.ok === false) {
       errorMsg = res.error || "";
-      state = "error";
+      state = res.needsDownload ? "error" : "downloaded";
       render();
     }
   } catch (err) {
     errorMsg = String(err?.message ?? err ?? "");
-    state = "error";
+    state = "downloaded";
     render();
   }
 };
@@ -249,6 +250,9 @@ const bindEvents = () => {
   const api = window.electronAPI;
   if (!api) return;
 
+  document.addEventListener('alpha:update-not-available', () => {
+    if (state === 'available' || state === 'error') dismiss();
+  });
   api.onUpdateAvailable((newVersion) => {
     // A re-check can re-fire update-available while a download is in
     // flight (e.g. the user clicked the version label) — don't clobber
@@ -273,6 +277,7 @@ const bindEvents = () => {
   });
 
   api.onUpdateDownloaded((ver) => {
+    errorMsg = "";
     if (ver) version = String(ver);
     state = "downloaded";
     render();
@@ -282,7 +287,7 @@ const bindEvents = () => {
     // The error event also fires for update CHECK failures (e.g. mirror +
     // GitHub both unreachable at startup) before any card was shown.
     // Stay silent then — the user never started a download.
-    if (state === "idle") return;
+    if (state !== "downloading") return;
     errorMsg = String(msg ?? "");
     state = "error";
     render();

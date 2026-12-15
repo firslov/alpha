@@ -275,6 +275,36 @@ test('late initial refresh cannot overwrite a different account or its polling',
   pending.resolve(failure(503,'Alice private error')); await first;
   assert.equal(r.run('user'), 'bravo'); assert.equal(r.$('notice').textContent, ''); assert.equal(r.intervals.size, 1);
 });
+test('mobile draft selections follow account, device and session without focusing the composer', async () => {
+  const r = setup({mobile:true}), q = r.$('query');
+  q.setSelectionRange = (selectionStart, selectionEnd, selectionDirection) => Object.assign(q, {selectionStart, selectionEnd, selectionDirection});
+  const selection = () => [q.selectionStart, q.selectionEnd, q.selectionDirection];
+  r.run("user='alice';device='phone';session='abcdef'");
+  q.value = 'a🙂bcd'; q.oninput(); q.setSelectionRange(1, 4, 'backward');
+  for (const [user, device, session] of [['alice','phone','second'], ['alice','tablet','abcdef'], ['bob','phone','abcdef']]) {
+    await r.run(`resetSession();user='${user}';device='${device}';storage.set('ashub-mobile:${user}:${device}:${session}:draft','a🙂bcd');openSession('${session}')`);
+    assert.deepEqual(selection(), [6,6,'none']);
+    q.setSelectionRange(3,3,'none');
+    await r.run("resetSession();user='alice';device='phone';openSession('abcdef')");
+    assert.deepEqual(selection(), [1,4,'backward']);
+  }
+  await r.run("openSession('second')");
+  assert.deepEqual(selection(), [3,3,'none']);
+  q.setSelectionRange(0,4,'forward');
+  await r.run("openSession('abcdef')");
+  await r.run("openSession('second')");
+  assert.deepEqual(selection(), [0,4,'forward']);
+  assert(!q.focused);
+  const reply = deferred(); r.fetch(() => reply.promise);
+  const pending = r.run("withdrawMessage({id:'queued'})");
+  await r.run("openSession('abcdef')");
+  reply.resolve(ok({query:'returned'})); await pending;
+  await r.run("openSession('second')");
+  assert.equal(q.value, 'returned\na🙂bcd');
+  assert.deepEqual(selection(), [q.value.length,q.value.length,'none']);
+  assert(!q.focused);
+});
+
 test('same-name drafts have separate previews and only the matching remove button changes the draft', async () => {
   const r = setup({mobile:true}); let requests = 0;
   r.fetch(() => { requests++; throw Error('unexpected attachment request'); });
@@ -1295,6 +1325,25 @@ test('expired and cleaned-up approvals cannot leave a waiting indicator', () => 
   }
 });
 
+
+test('mobile exact title first preserves ties and source order', () => {
+  const r=setup();
+  r.run("sessions=['Paper notes','PAPER','Paper review','Paper'].map((title,i)=>({title,instanceId:String(i)}));renderSessions()");
+  const q=r.$('session-search'); q.value='paper';q.oninput();
+  assert.equal(r.$('sessions').children.map(n=>n.dataset.sessionId).join(), '1,3,0,2');
+  assert.equal(r.run('sessions.map(s=>s.instanceId).join()'),'0,1,2,3');
+});
+
+test('multi-word project search counts hits and resets scroll on input, not polling', () => {
+  const r=setup();
+  r.run("sessions=[{instanceId:'a',title:'Paper review'},{instanceId:'b',title:'Report'}];groups=[{id:'p',name:'Research',sessionIds:['a','b']}];renderSessions()");
+  const search=r.$('session-search'), list=r.$('sessions');
+  list.scrollTop=88; search.value='paper  RESEARCH'; search.oninput();
+  assert.equal(list.children[0].dataset.sessionId,'a');
+  assert.equal(list.scrollTop,0); assert.equal(r.$('session-match-count').textContent,'1 项');
+  list.scrollTop=23; r.run('renderSessions()');assert.equal(list.scrollTop,23);
+  search.value='paper absent';search.oninput();assert.equal(r.$('session-match-count').textContent,'0 项');
+});
 
 test('sidebar search is disclosed on demand and clearing preserves the expanded project', () => {
   const r=setup();

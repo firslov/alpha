@@ -173,8 +173,8 @@ test('language sync and dormant preferences never reveal hidden windows', t => {
 test('tray starts after the local Hub listens, including when the fallback window exists', () => {
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
   const readyBlock = source.slice(source.indexOf('  app.whenReady().then'), source.indexOf('  app.on("window-all-closed"'));
-  const listenBlock = source.slice(source.indexOf('  server.on("listening", () => {\n    // The 10s fallback'), source.indexOf('  const fallbackTimeout'));
-  for (const hasWindow of [false, true]) {
+  const listenBlock = source.slice(source.indexOf('  const onListening ='), source.indexOf('const gotTheLock')).trim().slice(0,-1);
+  for (const listening of [false,true]) for (const hasWindow of [false, true]) {
     const calls = [], app = new EventEmitter(), server = new EventEmitter();
     app.whenReady = () => ({ then: fn => fn() });
     const context = {
@@ -192,7 +192,10 @@ test('tray starts after the local Hub listens, including when the fallback windo
     };
     vm.runInNewContext(readyBlock, context);
     assert.deepEqual(calls, ['starting-server'], 'tray must not expose links before imports and server startup complete');
-    vm.runInNewContext(listenBlock, context); server.emit('listening');
+    server.listening = listening;
+    vm.runInNewContext(listenBlock, context);
+    if (!listening) assert.deepEqual(calls, ['starting-server']);
+    server.emit('listening');
     assert.deepEqual(calls, hasWindow ? ['starting-server', 'tray'] : ['starting-server', 'tray', 'window']);
   }
 });

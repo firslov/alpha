@@ -1,16 +1,17 @@
 // Optional, bounded rounds on the existing project work ledger. A round is
 // settled only by the designated structured review, never by a model turn.
-export const maxRounds = 8;
+export const defaultMaxRounds = 8;
 export const maxAttemptsPerRound = 3;
 const latest = s => s.attempts.at(-1);
 
 export function normalizeIteration(input, steps, structured) {
   if (input === undefined) return undefined;
+  const maxRounds = input?.maxRounds === undefined ? defaultMaxRounds : input.maxRounds;
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(k => !['reviewStep','maxRounds','confirmations'].includes(k)) ||
-      !Number.isInteger(input.maxRounds) || input.maxRounds < 1 || input.maxRounds > maxRounds ||
-      !Number.isInteger(input.confirmations) || input.confirmations < 1 || input.confirmations > input.maxRounds)
-    throw Error(`迭代轮次须在 1–${maxRounds} 之间，连续达标次数不得超过轮次上限`);
+      !Number.isSafeInteger(maxRounds) || maxRounds < 1 ||
+      !Number.isSafeInteger(input.confirmations) || input.confirmations < 1 || input.confirmations > maxRounds)
+    throw Error('迭代轮次上限和连续达标次数须为正安全整数，连续达标次数不得超过轮次上限');
   const review = steps.find(s => s.id === input.reviewStep);
   if (!review || review.executor || review.mode || !structured(review.criteria))
     throw Error('迭代结算步骤须由普通成员提供结构化验证');
@@ -24,7 +25,7 @@ export function normalizeIteration(input, steps, structured) {
   };
   visit(review);
   if (depends.size !== steps.length - 1) throw Error('迭代结算步骤须直接或间接依赖其他全部步骤');
-  return { reviewStep: review.id, maxRounds: input.maxRounds, confirmations: input.confirmations };
+  return { reviewStep: review.id, maxRounds, confirmations: input.confirmations };
 }
 
 export function normalizeRoundResult(plan, step, decision, input) {
@@ -130,5 +131,7 @@ export function iterationView(plan) {
   const { round, history } = plan.iteration;
   const streak = iterationStreak(plan);
   const limit = iterationLimit(plan);
-  return { round, streak, history, settledRounds:history.length, ...plan.spec.iteration, state: iterationTerminal(plan) ?? 'active', ...(limit ? {limit} : {}) };
+  // Only bound the status projection; full rounds remain available by step and round.
+  const recent = history.slice(-12);
+  return { round, streak, history:recent, ...(recent.length < history.length ? { omittedRounds: history.length - recent.length } : {}), settledRounds:history.length, ...plan.spec.iteration, state: iterationTerminal(plan) ?? 'active', ...(limit ? {limit} : {}) };
 }

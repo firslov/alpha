@@ -376,8 +376,41 @@
   }
 }
 
+.live-wrap .conversation-history-copy { position: relative; }
+.reply-excerpt-btn {
+  position: absolute;
+  z-index: 3;
+  user-select: none;
+  cursor: pointer;
+  white-space: nowrap;
+  padding: .35rem .65rem;
+  background: var(--bg3, Canvas);
+  color: var(--text, CanvasText);
+  border: 1px solid var(--border-mid, currentColor);
+  border-radius: var(--radius-md, 6px);
+  box-shadow: 0 2px 8px #0002;
+}
+
 /* ── Tables ──────────────────────────────────────────────────────── */
+/* Keep both axes in one scrollport; no cloned header or changes to streaming DOM. */
+.live-wrap .agent-reply table:has(> tbody > tr:nth-child(10)) {
+  display: block;
+  overflow: auto;
+  max-height: 55vh;
+  scroll-padding-top: 3em;
+}
+.live-wrap .agent-reply table > thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg, Canvas);
+}
 .live-wrap .agent-reply table {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: auto;
   font-size: var(--fs-md);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-md);

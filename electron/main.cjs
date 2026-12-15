@@ -87,7 +87,9 @@ const browserPages = require('./browser-pages.cjs').createBrowserPages({
 const { performFileAction } = require('./files.cjs');
 const desktopReady = new WeakSet();
 const pendingPlugin = new WeakMap();
+let hubReady = false;
 function showMainWindow() {
+  if (!hubReady) return; // Startup opens the window once the Hub is listening.
   if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   else {
     if (mainWindow.isMinimized()) mainWindow.restore();
@@ -167,7 +169,10 @@ function hasDownloadedUpdate() {
     if (fs.existsSync(cachedUpdateFile)) return true;
     cachedUpdateFile = null;
   }
-  try { return !!autoUpdater.downloadedUpdateHelper?.file; } catch { return false; }
+  try {
+    const file = autoUpdater.downloadedUpdateHelper?.file;
+    return !!file && fs.existsSync(file);
+  } catch { return false; }
 }
 
 // If an update is found before the renderer's update card is subscribed,
@@ -323,6 +328,12 @@ function setupAutoUpdater() {
   // Ad-hoc macOS builds cannot pass Squirrel's cross-version signature check.
   // Keep the verified ZIP in the updater cache without invoking native install.
   autoUpdater.autoInstallOnAppQuit = !isAdhocSigned;
+  if (process.platform === 'linux') {
+    // Run before BaseUpdater's quit listener, including exits without an IPC install request.
+    app.prependListener('quit', () => {
+      if (!hasDownloadedUpdate()) autoUpdater.autoInstallOnAppQuit = false;
+    });
+  }
   autoUpdater.logger = { info: console.log, warn: console.warn, error: console.error, debug: console.log };
 
   autoUpdater.on("update-available", (info) => {
@@ -364,12 +375,13 @@ function setupAutoUpdater() {
     console.log("[updater] already up to date");
   });
 
-	autoUpdater.on("error", (err) => {
-	    console.error("[updater] error:", err.message);
-	    if (mainWindow && !mainWindow.isDestroyed()) {
-	      mainWindow.webContents.send("update-error", err.message);
-	    }
-	  });
+  autoUpdater.on("error", (err) => {
+    console.error("[updater] error:", err.message);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setProgressBar(-1);
+      mainWindow.webContents.send("update-error", err.message);
+    }
+  });
 }
 
 function setupIPC() {
@@ -418,11 +430,13 @@ function setupIPC() {
     return { cwd: result.filePaths[0] };
   });
 
+  let downloading = false;
   ipcMain.handle("check-for-update", async () => {
+    if (downloading) return { busy: true };
     try {
       if (isDev || !UPDATE_BASE_URL) return { updateAvailable: false };
       const result = await autoUpdater.checkForUpdates();
-      return { updateAvailable: !!result?.updateInfo, version: result?.updateInfo?.version };
+      return { updateAvailable: result?.isUpdateAvailable === true, version: result?.updateInfo?.version };
     } catch (err) {
       return { error: err.message };
     }
@@ -431,7 +445,10 @@ function setupIPC() {
   ipcMain.handle("start-update-download", async () => {
     try {
       if (!UPDATE_BASE_URL) return { ok: false, error: "No update feed configured" };
-      await autoUpdater.downloadUpdate();
+      if (downloading) return { ok: true };
+      downloading = true;
+      try { await autoUpdater.downloadUpdate(); }
+      finally { downloading = false; }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -445,7 +462,7 @@ function setupIPC() {
     // hub shutdown.  Refuse early instead.
     if (!hasDownloadedUpdate()) {
       console.warn("[updater] quit-and-install requested but no update is downloaded");
-      return { ok: false, error: "No downloaded update to install" };
+      return { ok: false, needsDownload: true, error: "No downloaded update to install" };
     }
     // Ad-hoc signed builds can never pass Squirrel's designated-requirement
     // check across versions (CDHash differs per build), so quitAndInstall
@@ -792,26 +809,13 @@ async function startServer() {
     app.quit();
   });
 
-  server.on("listening", () => {
-    // The 10s fallback below may have already created the window.
-    // Tray actions may open the UI, so expose them only once the Hub is reachable.
+  const onListening = () => {
+    hubReady = true;
     background.start();
-    if (mainWindow) return;
-    createWindow();
-  });
-
-  const fallbackTimeout = setTimeout(() => {
-    if (!mainWindow) {
-      console.warn("[electron] listening event not received after 10s, creating window anyway");
-      createWindow();
-    }
-  }, 10000);
-
-  const origCreate = createWindow;
-  createWindow = function () {
-    clearTimeout(fallbackTimeout);
-    origCreate();
+    if (!mainWindow) createWindow();
   };
+  if (server.listening) onListening();
+  else server.once("listening", onListening);
 }
 
 const gotTheLock = app.requestSingleInstanceLock();

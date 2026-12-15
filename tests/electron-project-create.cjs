@@ -44,7 +44,7 @@ app.whenReady().then(async () => {
    const f=path.join(root, new URL(req.url,'http://localhost').pathname==='/'?'index.html':new URL(req.url,'http://localhost').pathname);
    if(!f.startsWith(root+path.sep)||!fs.existsSync(f)||!fs.statSync(f).isFile()){res.writeHead(404);res.end();return;}
    let content=fs.readFileSync(f);
-   if(f.endsWith('/sidebar.js'))content=content.toString()+'\nexport { renderSessions as auditRenderSessions };';
+   if(path.basename(f)==='sidebar.js')content=content.toString()+'\nexport { renderSessions as auditRenderSessions };';
    if(f.endsWith('.html'))content=content.toString().replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
    res.setHeader('Content-Type',f.endsWith('.js')?'text/javascript':f.endsWith('.css')?'text/css':'text/html');res.end(content);
   });

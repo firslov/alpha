@@ -47,6 +47,7 @@ export interface CollaborationTask {
   revision?: number; signals?: TaskSignal[]; delivery?: TaskDelivery; supplements?: TaskSupplement[]; queueId?: string;
   state: TaskState; createdAt: number; updatedAt: number; text: string; error?: string;
   startedAt?: number; finishedAt?: number;
+  projectId?: string;
   dispatch?: { requestKey: string; projectId: string };
 }
 export const validDispatchKey = (value: unknown): value is string =>
@@ -155,9 +156,9 @@ export class CollaborationTasks {
       throw e;
     }
   }
-  create(sourceId: string, recipientId: string, message: string, query: string, id: string = randomUUID(), dispatch?: CollaborationTask["dispatch"]) {
+  create(sourceId: string, recipientId: string, message: string, query: string, id: string = randomUUID(), dispatch?: CollaborationTask["dispatch"], projectId = dispatch?.projectId) {
     if (dispatch && this.findDispatch(id)) throw new Error("Dispatch already exists");
-    const task: CollaborationTask = { id, sourceId, recipientId, message, query, state: "queued", revision: 0, createdAt: Date.now(), updatedAt: Date.now(), text: "", ...(dispatch ? { dispatch } : {}) };
+    const task: CollaborationTask = { id, sourceId, recipientId, message, query, state: "queued", revision: 0, createdAt: Date.now(), updatedAt: Date.now(), text: "", ...(projectId ? { projectId } : {}), ...(dispatch ? { dispatch } : {}) };
     this.save(task, !!dispatch); this.remember(task); return task;
   }
   private remember(task: CollaborationTask) {

@@ -46,9 +46,12 @@ test('both titlebars share the font-independent alpha wordmark', () => {
   const words = html.match(/<svg class="brand-wordmark"[\s\S]*?<\/svg>/g);
   assert.equal(words.length, 2);
   assert.match(words[0], /<use href="#alpha-type"/);
-  assert.match(words[1], /<g id="alpha-type"/);
+  assert.match(words[1], /<use href="#alpha-type"/);
+  const shared = html.match(/<g id="alpha-type"[\s\S]*?<\/g>/g);
+  assert.equal(shared.length, 1);
+  assert.match(shared[0], /url\(#alpha-title-ink\)/);
   assert.equal(paths(asset).length, 6);
-  assert.deepEqual(paths(words[1]), paths(asset));
+  assert.deepEqual(paths(shared[0]), paths(asset));
   for (const svg of [...words, asset]) {
     assert.match(svg, /viewBox="0 0 112 56"/);
     assert.doesNotMatch(svg, /<text\b/);

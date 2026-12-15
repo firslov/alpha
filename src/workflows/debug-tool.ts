@@ -42,7 +42,8 @@ const writeTools = new Set(['write_file', 'edit_file']);
 export const debugFileTools = new Set([...readTools, ...writeTools]);
 
 function debugNodeCommand(root: string) {
-  if (process.platform !== 'darwin' || process.versions.electron || !process.allowedNodeEnvironmentFlags.has('--permission'))
+  const electron = Boolean(process.versions.electron);
+  if (process.platform !== 'darwin' || !process.allowedNodeEnvironmentFlags.has('--permission'))
     throw Error('A verified restricted Node CLI test runtime is not available on this host.');
   // Node 22 exposes no isolation flag in NODE_OPTIONS but accepts the older
   // CLI spelling. Never omit the flag: the same argv is probed before use.
@@ -65,7 +66,7 @@ function debugNodeCommand(root: string) {
     (deny file-read-data ${privateRoots.map(name => `(subpath ${literal(name)})`).join(' ')})
     (allow file-read-data (literal ${literal(exec)}) (subpath ${literal(root)}))`;
   return { argv: ['-p', profile, exec, '--permission', `--allow-fs-read=${root}`, '--no-addons', isolation],
-    env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } };
+    electron, env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', ...(electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } };
 }
 
 /** Probe only built-in trusted Node, never project code, before asking approval. */
@@ -74,17 +75,24 @@ export async function preflightRestrictedDebugTests(root: string, signal: AbortS
   const command = debugNodeCommand(root);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return await new Promise(resolve => {
-    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, '--version'], {
+    // A GUI launch or ignored flags must not count as a successful Node probe.
+    const probe = command.electron ? ['-e', `const p = process.permission;
+      if (process.versions.electron && p?.has('fs.read', process.cwd()) && !p.has('fs.write') &&
+          !p.has('child') && !p.has('worker') && !p.has('addons')) process.exit(42);
+      process.exit(1);`] : ['--version'];
+    const child = spawn('/usr/bin/sandbox-exec', [...command.argv, ...probe], {
       cwd: root, shell: false, env: command.env, stdio: 'ignore',
     });
     const stop = () => { child.kill('SIGKILL'); };
-    const unavailable = 'Restricted Node test runtime failed its preflight; no workflow was started.';
+    const unavailable = command.electron
+      ? 'Electron could not verify its restricted Node runtime for this project. Check the app installation and RunAsNode support. No workflow was started.'
+      : 'Restricted Node test runtime failed its preflight; no workflow was started.';
     deadline.addEventListener('abort', stop, { once: true });
     if (deadline.aborted) stop();
     child.once('error', () => resolve(unavailable));
     child.once('close', code => {
       deadline.removeEventListener('abort', stop);
-      resolve(code === 0 && !deadline.aborted ? undefined : unavailable);
+      resolve(code === (command.electron ? 42 : 0) && !deadline.aborted ? undefined : unavailable);
     });
   });
 }

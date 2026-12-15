@@ -102,6 +102,7 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
   const platform = host.platform ?? process.platform;
   const entries = new Map<string, PluginEntry>();
   const explicitIds = new Map<string, string[]>();
+  const windowsPaths = new Map<string, string>();
   const add = (spec: string, directoryName?: string, bundledId?: string) => {
     let resolved = spec, packageRoot: string | undefined;
     let manifest: NormalizedPluginManifest | undefined, compatibility: PluginCompatibility | undefined;
@@ -112,6 +113,15 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
     const local = spec.startsWith('.') || path.isAbsolute(spec) || windowsPath || (spec.includes('/') && !spec.startsWith('@'));
     if (local) {
       resolved = path.resolve(spec);
+      if (path.sep === '\\') {
+        // Keep the first spelling (and its saved ID) only for the same on-disk path.
+        try {
+          const key = fs.realpathSync.native(resolved);
+          const first = windowsPaths.get(key);
+          if (!first) windowsPaths.set(key, resolved);
+          else if (first.toLowerCase() === resolved.toLowerCase()) resolved = first;
+        } catch { /* Missing plugins retain their existing diagnostics. */ }
+      }
       packageRoot = pluginPackageRoot(resolved, root);
       try {
         if (packageRoot) {
@@ -185,7 +195,7 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
     if (entry.isSymbolicLink()) { try { dir = fs.statSync(full).isDirectory(); } catch { continue; } }
     const index = dir ? PLUGIN_ENTRY_FILES.map(entry => path.join(full, entry)).find(p => fs.existsSync(p)) : undefined;
     if (dir && fs.existsSync(path.join(full, 'ashub-plugin.json'))) add(full, entry.name);
-    else if (index || (!dir && scripts.some(ext => entry.name.endsWith(ext)))) add(index ?? full, entry.name.replace(/\.[^.]+$/, ''));
+    else if (index || (!dir && scripts.some(ext => entry.name.endsWith(ext)))) add(index ?? full, dir ? entry.name : entry.name.replace(/\.[^.]+$/, ''));
   }
   // A user's installed copy keeps its original identity, toggle and consent.
   const installed = new Set([...entries.values()].flatMap(includedPackageIds));
@@ -255,7 +265,8 @@ export function restorableApps(file: string, catalog?: PluginEntry[], platform: 
   });
 }
 export function setPluginEnabled(file: string, id: string, enabled: boolean): void {
-  const plugin = pluginCatalog(file).find(p => p.id === id);
+  const catalog = pluginCatalog(file);
+  const plugin = catalog.find(p => p.id === id);
   if (!plugin) throw new Error('Plugin no longer installed; refresh the list');
   if (enabled && plugin.includedApp && plugin.compatibilityError) throw new Error(plugin.compatibilityError);
   updateSettingsFile(file, data => {
@@ -271,8 +282,14 @@ export function setPluginEnabled(file: string, id: string, enabled: boolean): vo
     }
     const disabled = new Set<string>(data[PLUGIN_DISABLED] ?? []);
     if (enabled) disabled.delete(id); else disabled.add(id);
+    if (enabled && Array.isArray(data.disabledExtensions)) {
+      const removed = new Set(data.disabledExtensions.filter((n: string) => plugin.directoryNames.includes(n)));
+      for (const other of catalog) {
+        if (!other.enabled && other.id !== id && other.directoryNames.some(name => removed.has(name))) disabled.add(other.id);
+      }
+      data.disabledExtensions = data.disabledExtensions.filter((n: string) => !removed.has(n));
+    }
     data[PLUGIN_DISABLED] = [...disabled];
-    if (enabled && Array.isArray(data.disabledExtensions)) data.disabledExtensions = data.disabledExtensions.filter((n: string) => !plugin.directoryNames.includes(n));
     return data;
   });
 }

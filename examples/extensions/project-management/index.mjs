@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { maxAttemptsPerRound, maxRounds } from './iteration.mjs';
+import { maxAttemptsPerRound, defaultMaxRounds } from './iteration.mjs';
 import { resultKey, resultVersion } from './results.mjs';
 
 /** Project-specific orchestration. Mutations and authorization belong to the host. */
@@ -149,7 +149,7 @@ pending 只表示等待送入；consumed 只表示进入模型上下文，不证
     const step = {type:'string', description:'方案内的步骤编号'};
     const attempt = {type:'string', description:'由 brief 或 status 返回的派发尝试编号'};
     const taskId = {type:'string', description:'本步骤实际派发回执中的 taskId'};
-    const round = {type:'integer',minimum:1,maximum:maxRounds,description:'迭代计划必填：status 返回的当前轮次。'};
+    const round = {type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER,description:'迭代计划必填：status 返回的当前轮次。'};
     const scenarioText = {type:'string', minLength:1, maxLength:240};
     let workRuntime;
     const executeWork = async (action,args,signal) => {
@@ -181,10 +181,10 @@ pending 只表示等待送入；consumed 只表示进入模型上下文，不证
     }
     workTool('plan','登记本次工作的目标与步骤。负责人必须来自当前项目；支持本地执行器时，每步在 member 与 executor 中二选一。相同 work 和相同方案可安全重复调用。', {
       work, goal:{type:'string',description:'本次目标与共同约束'},
-      ...(ctx.list().includes('ashub:work:guard-dispatch') ? {iteration:{type:'object',additionalProperties:false,required:['reviewStep','maxRounds','confirmations'],
+      ...(ctx.list().includes('ashub:work:guard-dispatch') ? {iteration:{type:'object',additionalProperties:false,required:['reviewStep','confirmations'],
         description:'只用于用户明确要求的有限迭代。复用同一组步骤，每轮独立核查；不授予工具或后台权限。',
         properties:{reviewStep:{...step,description:'结构化结算成员步骤，须直接或间接依赖其余全部步骤。'},
-          maxRounds:{...round,description:`总轮次上限 1–${maxRounds}；每步每轮最多尝试 ${maxAttemptsPerRound} 次。`},
+          maxRounds:{...round,default:defaultMaxRounds,description:`仅按用户明确指定的有限轮次填写正安全整数，省略默认 ${defaultMaxRounds} 轮；每步每轮最多尝试 ${maxAttemptsPerRound} 次。`},
           confirmations:{...round,description:'所需连续独立验收 met 次数，不能超过 maxRounds。失败、返工或阻塞清零；未核验不计。'}}}} : {}),
       steps:{type:'array',minItems:1,maxItems:12,items:{
         type:'object',additionalProperties:false,required:localSupported?['id','output','criteria']:['id','member','output','criteria'],properties:{
@@ -267,7 +267,7 @@ pending 只表示等待送入；consumed 只表示进入模型上下文，不证
     const dispatchGuide = dispatchSupported
       ? `对已获授权的 ready 步骤，优先用 project_work_dispatch 准备、派发并登记；只需准备时用 compact brief。${batchSupported ? '同一计划的多个普通成员首次派发可用 steps 合并。' : ''}`
       : `对 ready 步骤生成 brief，在已授权范围内将返回的 send 参数原样传给 conversation_send${receiptSupported ? '（包含返回的 requestKey）' : ''}。`;
-    ctx.agent.registerInstruction('project-work', `需正式记录成员依赖、验收或限定文字评审时用 project_work_plan；单次独立普通成员交接可直接发送，不登记 Workflow 内部步骤。${dispatchGuide}${receiptGuide}按实际证据 review；结构化检查带核对过的 taskRevision，材料不足记 unverified。completed 不等于 accepted；未通过的条件不能用例外替代，只有 accepted 才放行后继。用户明确要求成员计划反复验证或连续达标时，优先复用 iteration，不靠聊天循环或额外模型选路。按当前 round 和原目标重新取证，结算成员的 summary 同时包含 checks 和 roundResult，返工不能删减字段；协调者独立复核后提交匹配的 roundResult。只有核验通过的 met 累加，失败、返工、阻塞或非 met 结算清零；返工后通过从 1 重计。最多 ${maxRounds} 轮，每步每轮最多 ${maxAttemptsPerRound} 次尝试；次数不是轮数。重复证据和结果不明不算进展，不用新编号绕过上限或授权。`);
+    ctx.agent.registerInstruction('project-work', `需正式记录成员依赖、验收或限定文字评审时用 project_work_plan；单次独立普通成员交接可直接发送，不登记 Workflow 内部步骤。${dispatchGuide}${receiptGuide}按实际证据 review；结构化检查带核对过的 taskRevision，材料不足记 unverified。completed 不等于 accepted；未通过的条件不能用例外替代，只有 accepted 才放行后继。用户明确要求成员计划反复验证或连续达标时，优先复用 iteration，不靠聊天循环或额外模型选路。按当前 round 和原目标重新取证，结算成员的 summary 同时包含 checks 和 roundResult，返工不能删减字段；协调者独立复核后提交匹配的 roundResult。只有核验通过的 met 累加，失败、返工、阻塞或非 met 结算清零；返工后通过从 1 重计。用户未指定轮数时省略 maxRounds（默认 ${defaultMaxRounds} 轮），仅按用户明确指定的有限正安全整数设置上限；confirmations 不得超过该上限。每步每轮最多 ${maxAttemptsPerRound} 次尝试；次数不是轮数。重复证据和结果不明不算进展，不用新编号绕过上限或授权。`);
     ctx.agent.registerInstruction('project-results', '协调对话回答已有结论时先查 project_work_result；版本不符、例外影响结论或需验证当前文件时回查原证据。仅在独立验收通过时为可复用结论登记 result，不从旧聊天猜测，也不把最新当最优。');
     ctx.agent.registerInstruction('project-member-capabilities', '规划或直接派发前先查 project_management_catalog，核对既有职责与拟写文件；范围不明先澄清，不据计划扩大权限。projectAccess 为 read-only 的成员不承担写入工作；需要修改文件的计划步骤写 requiresWrite: true 并在 output 写明独占文件范围。创建明确只读的普通成员时，使用 projectAccess: read-only，另写职责说明；这是调度约束，不授予工具权限。projectTaskProfile 为 inline-review 的项目成员只能审阅明确提供的文字：把审阅单独登记为 mode: inline-review，负责指出问题，不分配文件读取、改动、测试或文件交付。生成 brief 时用 reviewMaterial 提供已明确允许向该成员发送的问题和必要正文或摘录。文件引用、整段历史及内部工作记录不能代替材料；没有已获授权的材料就暂停该步骤，不绕过 brief 直接发送。由有权限的执行成员处理意见并独立验证；评审结束不代表测试通过。');
     ctx.agent.registerInstruction('project-management-delivery', `项目协作交付约定：在用户授权范围内分派任务时，明确每位成员的职责、文件写入范围、验收方式和交付物，不复制整段会话历史。已有成员优先用 project_management_catalog({view:'project'})。若有 conversation_send_batch，把独立短任务合批，忙碌成员不入队；有依赖的正式步骤仍用 project_work_dispatch。同目录写入仍需分工。

@@ -18,9 +18,14 @@ const level = value => value <= 10 ? 'low' : value <= 30 ? 'watch' : 'normal';
 // One snapshot for the application's active OAuth login. No browser storage.
 let snapshot, request, timer, expires = 0;
 const buttons = new Set();
+const windowText = rows => rows.map(w => `${period(w.seconds,true)} ${w.remaining}%`).join(' · ');
+export function cachedQuotaWindows() {
+  return snapshot?.is_available && featureEnabled('provider-balance') && Date.now() < expires
+    ? windowText(snapshot.windows) : '';
+}
 function paint(button) {
   const rows = snapshot?.windows || [];
-  const text = rows.map(w => `${period(w.seconds,true)} ${w.remaining}%`).join(' · ');
+  const text = windowText(rows);
   const title = label('Codex 剩余额度','Codex remaining quota');
   button.textContent = text || (snapshot?.credits != null ? `${amount(snapshot.credits)} Credits` : label('额度','Quota') + (request ? ' …' : ' —'));
   button.title = title;
@@ -61,10 +66,15 @@ function paint(button) {
   panel.style.top = `${Math.max(10,Math.min(innerHeight-panel.offsetHeight-10,r.top-panel.offsetHeight-8))}px`;
 }
 function update() {
+  document.dispatchEvent(new Event('codex-quota-change'));
   for (const b of buttons) if (!b.isConnected) buttons.delete(b); else paint(b);
 }
 function load(force = false) {
-  if (request || !featureEnabled('provider-balance') || ![...buttons].some(b => b.isConnected && b.getClientRects().length)) return;
+  if (request) return;
+  if (!featureEnabled('provider-balance') || ![...buttons].some(b => b.isConnected && b.getClientRects().length)) {
+    if (snapshot && expires <= Date.now()) { snapshot = null; update(); }
+    return;
+  }
   if (!force && Date.now() < expires) return;
   clearTimeout(timer);
   if (expires <= Date.now()) snapshot = null;
@@ -85,6 +95,7 @@ export function invalidateQuota() {
   request?.abort(); request = null; clearTimeout(timer); expires = 0; snapshot = null;
   for (const b of buttons) { b.nextElementSibling?.remove(); b.remove(); }
   buttons.clear();
+  update();
 }
 export function syncQuota(session) {
   const picker = session.modelEl?.closest?.('.model-picker');
@@ -107,6 +118,8 @@ export function syncQuota(session) {
   }
   buttons.add(button); paint(button); requestAnimationFrame(()=>load());
 }
-window.addEventListener('focus',()=>load());
-window.addEventListener('resize',update);
-document.addEventListener('langchange',update);
+if (typeof window !== 'undefined') {
+  window.addEventListener('focus',()=>load());
+  window.addEventListener('resize',update);
+  document.addEventListener('langchange',update);
+}

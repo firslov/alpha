@@ -78,7 +78,7 @@ app.whenReady().then(async () => {
     controller.start();
     // Exercise the real main-process navigation and tray routing, not a direct send.
     const mainSource = fs.readFileSync(path.join(root, 'electron/main.cjs'), 'utf8');
-    lifecycle = vm.createContext({ background: controller, desktopReady: new WeakSet(), pendingPlugin: new WeakMap(),
+    lifecycle = vm.createContext({ hubReady: true, background: controller, desktopReady: new WeakSet(), pendingPlugin: new WeakMap(),
       remoteSettingsTargetRef: () => target,
       windowZOrder: [], mainWindow: null, createWindow: () => assert.fail('must reuse the existing window') });
     vm.runInContext(mainSource.slice(mainSource.indexOf('function showMainWindow()'), mainSource.indexOf('// ── Update install capability'))

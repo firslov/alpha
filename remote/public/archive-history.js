@@ -3,7 +3,7 @@
   function create({ rpc, context, supported, online, onOpen, onClose }) {
     const $ = id => document.getElementById(id);
     const trigger = $('archive-open'), dialog = $('archive-dialog');
-    if (!trigger || !dialog) return null; // A cached shell can predate this control.
+    if (!dialog) return null; // A cached shell can predate the viewer.
     const catalog = $('archive-catalog'), reader = $('archive-reader');
     const filter = $('archive-search'), list = $('archive-items'), messages = $('archive-messages');
     const title = $('archive-heading'), back = $('archive-back'), more = $('archive-more');
@@ -102,13 +102,17 @@
       const card = document.createElement('article'); card.className = 'archive-message';
       const label = document.createElement('h3'); label.textContent = role === 'user' ? '你' : '助手';
       const body = document.createElement('div'); body.className = 'message archive-text';
-      if (globalThis.marked && globalThis.DOMPurify) {
+      if (role !== 'user' && globalThis.marked && globalThis.DOMPurify) {
         // This reader renders text formatting only: even valid links and images
         // display no active navigation or network resources from old messages.
         body.innerHTML = DOMPurify.sanitize(marked.parse(text), {
           ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
-          ALLOWED_ATTR: [], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
+          ALLOWED_ATTR: ['start'], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
         });
+        if (!body.textContent.trim() && text.trim()) {
+          body.textContent = text;
+          body.classList.add('archive-plain');
+        }
       } else { body.textContent = text; body.classList.add('archive-plain'); }
       card.append(label, body); return card;
     }
@@ -174,14 +178,15 @@
       (Array.from(list.querySelectorAll('button')).find(node => node.dataset.archiveId === id) || filter).focus({ preventScroll: true });
     }
 
-    trigger.onclick = () => {
+    function open() {
       if (!supported() || !online() || dialog.open) return;
       clear();
       onOpen();
       view = { ...context(), items: [], itemsLoaded: false, history: null };
       dialog.showModal();
       loadList(view);
-    };
+    }
+    if (trigger) trigger.onclick = open;
     $('archive-close').onclick = () => close(true);
     back.onclick = showList;
     retryList.onclick = () => { if (view && active(view) && !pending) loadList(view); };
@@ -198,9 +203,11 @@
       if (view?.history) showList(); else close(true);
     });
     dialog.addEventListener('close', () => { if (!dialog.open) clear(); });
-    return { close, sync() {
-      trigger.hidden = !supported();
-      trigger.disabled = !online();
+    return { open, close, sync() {
+      if (trigger) {
+        trigger.hidden = !supported();
+        trigger.disabled = !online();
+      }
       if (view && !active(view)) close();
     } };
   }
