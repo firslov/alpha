@@ -36,7 +36,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: npm run check:core
       - if: runner.os == 'macOS'
-        run: npm run test:architecture:ui
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run test:architecture:ui 2>&1 | tee "$RUNNER_TEMP/architecture.log" || { tail -n 10 "$RUNNER_TEMP/architecture.log" | awk '{print "::error::" substr($0,1,280)}'; exit 1; }
       - name: Native updater UI
         timeout-minutes: 4
         shell: bash
