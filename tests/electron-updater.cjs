@@ -10,7 +10,8 @@ function failure(err){
  if(process.env.RUNNER_TEMP)fs.writeFileSync(path.join(process.env.RUNNER_TEMP,'updater-failure.txt'),String(err.stack||err));
  console.error(err);finish(1);
 }
-const watchdog=setTimeout(()=>failure(new Error('Updater fixture timeout')),60000);
+let stage='startup';
+const watchdog=setTimeout(()=>failure(new Error(`Updater fixture timeout: ${stage}`)),60000);
 function finish(code){
  clearTimeout(watchdog);win?.destroy();server?.close();
  // Chromium holds profile files until Electron exits on Windows.
@@ -36,7 +37,8 @@ app.whenReady().then(async()=>{
   res.setHeader('Content-Type',p.endsWith('.js')?'text/javascript':p.endsWith('.css')?'text/css':'application/octet-stream');res.end(fs.readFileSync(p));
  });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
- win=new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false,contextIsolation:true,nodeIntegration:false}});
+ stage='loading fixture';
+ win=new BrowserWindow({show:false,webPreferences:{offscreen:process.platform==='win32',backgroundThrottling:false,contextIsolation:true,nodeIntegration:false}});
  const run=code=>win.webContents.executeJavaScript(code);
  await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
  assert(await run('window.ready'),'real updater initialized');
@@ -49,6 +51,7 @@ app.whenReady().then(async()=>{
    await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
    assert(await run('window.ready'));
    for(const state of ['available','downloading','error','downloaded','manual']){
+   stage=`${width}/${theme}/${lang}/${state}`;
    const result=await run(`(async()=>{
     document.documentElement.dataset.theme=${JSON.stringify(theme)};setLang(${JSON.stringify(lang)});
     events.error('reset');events.available('0.21.2');
