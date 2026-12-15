@@ -177,7 +177,10 @@ app.whenReady().then(async () => {
     await js("document.cookie='recovery=yes; SameSite=Strict; Secure';localStorage.recovery='retained';void 0");
     const deferredAbort=new AbortController();
     const deferred=call('browser_download',{ref:await ref('Deferred download')},deferredAbort.signal);
-    await sleep(80);deferredAbort.abort();
+    // Wait for actual click dispatch, not a runner-dependent startup delay.
+    for(let i=0;i<300 && !await js("typeof window.lateDownload==='function'");i++)await sleep(10);
+    assert(await js("typeof window.lateDownload==='function'"),'deferred click must precede cancellation');
+    deferredAbort.abort();
     await assert.rejects(deferred,/cancelled/);
     const following=call('browser_download',{ref:await ref('Wait')}).then(value=>({value}),error=>({error}));
     await sleep(80);await js('lateDownload()');
