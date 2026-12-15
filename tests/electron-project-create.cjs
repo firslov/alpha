@@ -340,8 +340,14 @@ app.whenReady().then(async () => {
   const layout=await measureNarrow();
   assert(layout.sidebar===200 && layout.title>100,`Unexpected narrow sidebar layout: ${JSON.stringify(layout)}`);
   // Exercise a constrained content box independently of OS scrollbar settings.
-  await js(`(() => { const list=document.querySelector('#projects');
-    list.style.paddingInlineEnd=Math.max(0,list.clientWidth-parseFloat(getComputedStyle(list).paddingInlineStart)-150)+'px'; })()`);
+  await js(`(() => {const list=document.querySelector('#projects');
+    list.style.paddingInlineEnd='0px';
+    const width=list.clientWidth-parseFloat(getComputedStyle(list).paddingInlineStart);
+    list.style.paddingInlineEnd=Math.max(0,width-150)+'px'; })()`);
+  await wait(`(() => {const list=document.querySelector('#projects'), css=getComputedStyle(list);
+    const delta=list.clientWidth-parseFloat(css.paddingInlineStart)-parseFloat(css.paddingInlineEnd)-150;
+    if(Math.abs(delta)<1)return true;
+    list.style.paddingInlineEnd=Math.max(0,parseFloat(css.paddingInlineEnd)+delta)+'px';return false;})()`);
   const gutter=await measureNarrow();
   console.log('Narrow sidebar',layout,gutter);
   assert(gutter.sidebar===200 && gutter.title>100,JSON.stringify(gutter));
