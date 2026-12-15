@@ -202,8 +202,12 @@ app.whenReady().then(async () => {
     assert.equal(fs.readFileSync(result.path,'utf8'),'date,return\n2026-01-01,0.05\n');
     await reopen();
     const abort=new AbortController();
-    const waiting=call('browser_download',{ref:await ref('Wait')},abort.signal);
-    await sleep(100);abort.abort();
+    const waitRef=await ref('Wait');
+    await js(`document.addEventListener('click',()=>{window.waitClicked=true},{once:true,capture:true});void 0`);
+    const waiting=call('browser_download',{ref:waitRef},abort.signal);
+    for(let i=0;i<300 && !await js('window.waitClicked===true');i++)await sleep(10);
+    assert(await js('window.waitClicked===true'),'wait click must precede cancellation');
+    abort.abort();
     await assert.rejects(waiting,/cancelled/);
     result=await call('browser_write',{ref:await ref('Strategy'),text:'after cancellation'});
     assert.equal(result.status,'verified','cancel releases browser operation lock');
