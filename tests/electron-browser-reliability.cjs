@@ -98,7 +98,19 @@ app.whenReady().then(async () => {
         assert.equal(service.status(id).pageId, pageId, 'retrying observation must not reopen the page');
       } finally { late.release(); }
       await sleep(50);
+      await js(`(() => {
+        const button = document.querySelector('button');
+        const rect = button.getBoundingClientRect();
+        const cover = document.createElement('div');
+        cover.id = 'center-cover';
+        Object.assign(cover.style, {position:'fixed', zIndex:'9999', width:'6px', height:'6px',
+          left:rect.left+rect.width/2-3+'px', top:rect.top+rect.height/2-3+'px'});
+        document.body.append(cover);
+        if(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)!==cover) throw Error('invalid fixture');
+      })()`);
       await pages.run({op:'click', ref:find(current,'Count')});
+      await js(`document.getElementById('center-cover').remove()`);
+      assert.equal(await js("document.querySelector('button').dataset.clicks"),'1');
       const stalled = holdAX('Accessibility.getFullAXTree', 0, 2);
       try {
         await assert.rejects(bounded(observe()), /accessibility.*timed out/i);
@@ -114,7 +126,7 @@ app.whenReady().then(async () => {
         current = await observe();
       } finally { cancelled.release(); }
       await sleep(50);
-      const stalledDispatch = holdAX('Accessibility.getPartialAXTree', 1);
+      const stalledDispatch = holdAX('Accessibility.getPartialAXTree', 3); // inspection + two geometry probes
       try {
         const count = approvals;
         await assert.rejects(bounded(pages.run({op:'click', ref:find(current,'Count')})), /could not confirm action.*accessibility.*timed out/i);

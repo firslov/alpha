@@ -4,7 +4,7 @@ const root=path.join(__dirname,'public');
 let enabled=true,paused=false,changes=0,grouped=false,legacyAccount=false,multipleDevices=false,holdCatalog,assistantShared=true,invalidCatalog=false;
 const results=new Map();
 const statusText='额度用完 · 明天 08:00 后继续';
-const overview=()=>({toggle:{label:'长期记忆',checked:!paused,action:paused?'authorize':'pause',...(!paused?{status:statusText}:{})},actions:[...(!paused?[{id:'pause',label:'关闭长期记忆',values:{}}]:[])],note:paused?'记忆已暂停 · 数据保留':'记忆已开启 · 只整理这段专属对话',rows:[]});
+const overview=()=>({toggle:{label:'长期记忆',checked:!paused,action:paused?'authorize':'pause',...(!paused?{status:statusText}:{})},manage:true,actions:!paused?[{id:'pause',label:'关闭长期记忆',values:{}},{id:'options',label:'其他选项',values:{}}]:[],note:paused?'记忆已暂停 · 数据保留':'记忆已开启 · 只整理这段专属对话',rows:[]});
 const server=http.createServer((req,res)=>{const u=new URL(req.url,'http://local');
  if(u.pathname.includes('/api/')){res.setHeader('Content-Type','application/json');if(u.pathname.endsWith('/me'))return res.end(JSON.stringify({username:'fixture'}));if(u.pathname.endsWith('/devices'))return res.end(JSON.stringify([{id:'desktop',name:'我的电脑',online:true},...(multipleDevices?[{id:'other',name:'旧电脑',online:true}]:[])]));
  if(u.pathname.endsWith('/rpc')){let raw='';req.on('data',d=>raw+=d);return req.on('end',()=>{const {op,args={}}=JSON.parse(raw);let value={};
@@ -45,9 +45,15 @@ const server=http.createServer((req,res)=>{const u=new URL(req.url,'http://local
 
  assert.equal(await page.getByRole('switch',{name:'长期记忆'}).getAttribute('aria-checked'),'true');
  assert.equal(await page.locator('#modal').evaluate(e=>e.open),false);
+ const manage=page.getByRole('button',{name:'对话选项',exact:true});
+ await manage.tap();
+ await page.locator('#modal').getByRole('button',{name:'其他选项'}).waitFor();
+ assert.equal(changes,0,'opening options must not toggle the resource');
+ await page.locator('#modal').evaluate(e=>e.close());
  await page.getByRole('switch',{name:'长期记忆'}).tap();
  await page.waitForFunction(()=>document.querySelector('.resource-inline-toggle')?.getAttribute('aria-checked')==='false');assert.equal(changes,1);
  assert.equal(await page.locator('.plugin-entry .resource-inline-status').count(),0);
+ assert.equal(await manage.count(),0,'manage alone cannot expose desktop-only actions');
  assert(await page.getByRole('switch',{name:'长期记忆'}).isDisabled(),'mobile cannot bypass desktop authorization');
  assert.equal(await page.locator('#modal').evaluate(e=>e.open),false);
  await page.locator('.plugin-entry-open').tap();await page.waitForFunction(()=>session==='abcdef');

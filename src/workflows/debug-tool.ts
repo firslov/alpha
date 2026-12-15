@@ -29,6 +29,7 @@ type Host<Agent extends ResolvedAgent> = {
   model(): string;
   catalog(signal: AbortSignal): Promise<unknown>;
   approve(preview: ApprovalPreview, signal: AbortSignal): Promise<boolean>;
+  approveDebug?(preview: ApprovalPreview, signal: AbortSignal, grant: () => void): Promise<boolean>;
   mayInvoke(): boolean;
   resolveAgent?(choice: AgentChoice, project: string): Agent;
   runChild(task: string, stage: StageContext<Agent>, signal: AbortSignal): Promise<unknown>;
@@ -202,6 +203,8 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
     agents: Partial<Record<AgentPhase, Agent>>; budget: SubagentBudget;
     files: string; completed: Record<string, unknown>; pending: Map<string, Phase>;
     touched: Set<string>; state: string; outcome?: Result; cleanTest: boolean; lastTest?: { passed: boolean; summary: string };
+    resumeUntil?: number;
+    unresolvedFix?: { path: string; issue: string; report: string };
   };
   const runs = new Map<string, Run>();
   let controller: AbortController | undefined;
@@ -263,6 +266,7 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
   const result = (value: unknown, isError = false) => ({ content: JSON.stringify(value), exitCode: isError ? 1 : 0, isError });
   const describe = (runId: string, run: Run) => ({ runId, state: run.state, ...run.outcome,
     ...(run.lastTest ? { lastTest: run.lastTest } : {}),
+    ...(run.unresolvedFix ? { unresolvedFix: run.unresolvedFix } : {}),
     ...(run.budget.snapshot().requests ? { usage: run.budget.snapshot() } : {}),
     needsManualReview: [...run.pending].filter(([, phase]) => phase === 'fix' || phase === 'test').map(([id]) => id),
     restartResume: false,
@@ -303,7 +307,12 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
           else if (JSON.stringify(run!.snapshot) !== JSON.stringify(await snapshot(signal))) throw Error('Workflow scope changed');
           return result(describe(runId!, run!));
         }
-        if (controller) throw Error('A debug workflow is already active');
+        if (controller) {
+          const reason = 'A debug workflow is already active';
+          // A busy resume has not validated the retained receipt either way.
+          if (run?.state === 'clean') return result({ runId, state: 'rejected', reason }, true);
+          throw Error(reason);
+        }
         owned = controller = new AbortController();
         const signal = AbortSignal.any([owned.signal, AbortSignal.timeout(15 * 60_000), ...(context?.signal ? [context.signal] : [])]);
         if (!run) {
@@ -337,17 +346,30 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
             }),
           ] }],
         };
-        if (await host.approve(preview, signal) !== true) return result({ state: 'denied' }, true);
+        // A separate, explicit choice can cover one resume of this retained run.
+        // Never share it across starts, projects, hosts or unknown write receipts.
+        const covered = action === 'resume' && (active.resumeUntil ?? 0) > Date.now();
+        delete active.resumeUntil;
+        let grant = false;
+        if (!covered) {
+          const allowed = host.approveDebug ? await host.approveDebug(preview, signal, () => { grant = true; })
+            : await host.approve(preview, signal);
+          if (allowed !== true) return result({ state: 'denied' }, true);
+        }
         await validate(active, signal);
+        signal.throwIfAborted();
+        if (grant) active.resumeUntil = Date.now() + 600_000;
+        if (covered) onChunk?.('已使用本次调试的单次继续授权 / Used one approved resume.\n');
         if (!runId) {
           while (runs.size >= maxRuns) runs.delete(runs.keys().next().value!);
           runId = randomUUID(); runs.set(runId, active);
         }
+        delete active.outcome;
         active.state = 'running'; started = true;
         onChunk?.(`Debug run ID: ${runId}\n`);
         const stageApproved = new Map<string, unknown>();
         const childBusy = new Set<string>();
-        active.outcome = await runner({ goal: active.goal, scopes: active.scopes, maxRounds: active.maxRounds }, {
+        let outcome = await runner({ goal: active.goal, scopes: active.scopes, maxRounds: active.maxRounds }, {
           onProgress: text => { if (!signal.aborted) onChunk?.(text.slice(0, 512) + '\n'); },
           stage: async (request, stageSignal) => {
             const s = AbortSignal.any([signal, stageSignal]);
@@ -471,6 +493,12 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
                 const output = await Promise.resolve().then(() => host.runChild(task, stage, s)).finally(() => { childSettled = true; });
                 await stage.validate(s);
                 value = normalizeOutput(parseChild(output));
+                if (phase === 'fix' && finding) {
+                  const fix = object(value);
+                  if (fix.fixed === false) active.unresolvedFix = {
+                    path: finding.path, issue: finding.summary, report: boundedText(fix.summary, 1200),
+                  };
+                }
               }
               s.throwIfAborted();
               stageApproved.set(request.id, value);
@@ -485,10 +513,11 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
         } });
         signal.throwIfAborted();
         await validate(active, signal);
-        if (active.pending.size || (active.outcome.status === 'clean' && !active.cleanTest)) {
-          active.outcome = { status: 'unresolved', rounds: active.outcome.rounds, reason: active.pending.size ? 'Unsettled fix/test stage; manual review required.' : 'Approved tests did not pass.' };
+        if (active.pending.size || (outcome.status === 'clean' && !active.cleanTest)) {
+          outcome = { status: 'unresolved', rounds: outcome.rounds, reason: active.pending.size ? 'Unsettled fix/test stage; manual review required.' : 'Approved tests did not pass.' };
         }
-        active.state = active.outcome.status;
+        active.outcome = outcome;
+        active.state = outcome.status;
         return result(describe(runId, active), active.state !== 'clean');
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);

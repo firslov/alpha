@@ -503,7 +503,6 @@ export class AshBridge extends EventEmitter implements Bridge {
     const selectedProvider = this.opts.provider ?? reservedProvider(this.opts.model);
     if (selectedProvider && !allowsProvider(selectedProvider)) throw new Error(`Model provider "${selectedProvider}" is unavailable. Enable its integration and restart alpha.`);
     const core = createCore({ model: this.opts.model, provider: this.opts.provider });
-    const defineOwned = prepareScopedHandlers(core.handlers);
     this.core = core;
     const sessionId = this.opts.sessionId || randomUUID();
     core.handlers.define("session:current-id", () => sessionId);
@@ -806,7 +805,7 @@ export class AshBridge extends EventEmitter implements Bridge {
 
     this.plugins = new PluginRuntime(path.join(CONFIG_DIR, "settings.json"), undefined, this.opts.bindBrowserPages
       ? id => this.opts.bindBrowserPages!(id, (preview, signal) => this.requestPluginApproval(preview, signal, id))
-      : undefined, (name, handler) => { noteCustomHandler(name); return defineOwned(name, handler); }, this.opts.imageResources, this.opts.pluginConversation,
+      : undefined, prepareScopedHandlers(core.handlers), this.opts.imageResources, this.opts.pluginConversation,
       ({ application, description, signal, remember }) => this.explicitApprovals.request({
         title: `Desktop control · ${application}`, description, scope: 'once', items: [],
       }, signal, { application, remember }));
@@ -1693,6 +1692,7 @@ export class AshBridge extends EventEmitter implements Bridge {
       };
       if (!parentAgent.getTools().some(tool => tool.name === "workflow_debug")) this.debugWorkflow = createDebugWorkflowTool({
         ...workflowHost,
+        approveDebug: (preview, signal, grant) => this.explicitApprovals.request(preview, signal, undefined, grant),
         preflight: preflightRestrictedDebugTests,
         test: runRestrictedDebugTests,
         resolveAgent: resolveWorkflowAgent,

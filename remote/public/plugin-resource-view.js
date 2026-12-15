@@ -14,6 +14,7 @@ export function validateResourceView(v) {
     if (v.openConversation !== undefined && (!text(v.openConversation,100) || !/^[-a-zA-Z0-9]+$/.test(v.openConversation)))
         throw Error('Invalid conversation reference');
     v.actions.forEach(action);
+    if (v.manage !== undefined && typeof v.manage !== 'boolean') throw Error('Invalid resource options');
     if (v.toggle !== undefined && (!v.toggle || !text(v.toggle.label,120) || typeof v.toggle.checked !== 'boolean' || !id(v.toggle.action) || (v.toggle.status !== undefined && !text(v.toggle.status,160))))
         throw Error('Invalid resource toggle');
     for (const r of v.rows) {
@@ -72,8 +73,7 @@ export function mountWorkflowProgress(container, request) {
     };
     const browse = a => {
         if (!a) return;
-        const { list, page } = a.values;
-        void load({ action: 'browse', values: { list, ...(page === undefined ? {} : { page }) } });
+        void load({ action: 'browse', values: a.values });
     };
     const tabs = ['current', 'ended'].map(list => {
         const label = list === 'current' ? '当前计划' : '已结束';
@@ -311,6 +311,12 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 b.title=v.toggle.label+' · '+local(v.toggle.checked?'已开启':'已关闭',v.toggle.checked?'On':'Off')+(v.toggle.status?' · '+v.toggle.status:'')+(!a?' · '+(v.note||local('当前不可更改','Currently unavailable')):'');
                 b.addEventListener('click',()=>{if(a)void send({action:a.id,values:a.values});});
                 content.append(b);
+                if(v.manage && options.onManage && v.actions.some(a=>a.id!==v.toggle.action)) {
+                    const manage=node('button','resource-inline-setup resource-inline-manage','···');
+                    manage.type='button';manage.setAttribute('aria-label',local('对话选项','Conversation options'));manage.setAttribute('aria-haspopup','dialog');
+                    manage.onclick=()=>options.onManage();
+                    content.append(manage);
+                }
                 if(v.toggle.status){
                     const status=node('span','resource-inline-status',v.toggle.status);status.id=noticeId;status.setAttribute('role','status');status.setAttribute('aria-live','polite');
                     b.setAttribute('aria-describedby',noticeId);content.append(status);

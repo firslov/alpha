@@ -388,7 +388,7 @@ app
       decision = () => null;
       const approvals = events.length;
       const pendingFillApproval = call(a, 'browser_act', {action:'fill', ref:item(approvalPage, '说明'), value:'not authorized'});
-      await until(() => events.length > approvals);
+      await Promise.race([until(() => events.length > approvals), pendingFillApproval.then(r => {throw Error(JSON.stringify(r))})]);
       service.turnSettled('aaaaaa');
       assert(!service.status('aaaaaa').collapsed, 'wait for the operation, including its approval');
       a.decidePermission(events.at(-1).requestId, 'denied', true);
@@ -575,9 +575,42 @@ app
       );
 
       page = await ok('browser_open', { url: host + '/form' });
+      await guest().executeJavaScript(`(() => {
+        document.body.innerHTML = '<ul><li>Run A<button>More</button></li><li>Run B<button>More</button></li></ul><div role="menu" aria-label="Run B" hidden><div role="menuitem" tabindex="0">Delete workflow run</div></div><dialog aria-label="Confirm B"><button>Cancel</button></dialog>';
+        const menu = document.querySelector('[role=menu]'), entry = menu.firstChild;
+        document.querySelector('li:last-child button').onclick = () => {menu.hidden=false;entry.focus()};
+        entry.onkeydown = e => window.lastKey = e.key;
+        entry.onclick = () => {menu.hidden=true;document.querySelector('dialog').showModal()};
+      })()`);
+      const recycled = item(await ok('browser_observe',{contains:'Run A'}),'More');
+      await guest().executeJavaScript(`document.querySelector('li').firstChild.data='Run C'`);
+      const wrongRow = await call(a,'browser_act',{action:'click',ref:recycled});
+      assert(wrongRow.isError);
+      assert.match(wrongRow.content,/target_changed/);
+      const more = item(await ok('browser_observe',{contains:'Run B'}),'More');
+      const menuResult = await ok('browser_act',{action:'click',ref:more});
+      const entry = menuResult.changes.find(c => c.role==='menuitem' && c.name==='Delete workflow run');
+      assert.match(entry.context,/Run B/);
+      assert.match((await call(a,'browser_act',{action:'click',ref:more})).content,/consumed_reference/);
+      assert((await call(a,'browser_act',{action:'key',ref:entry.ref,key:'Enter'})).isError);
+      const moved = await ok('browser_act',{action:'key',ref:entry.ref,key:'ArrowDown'});
+      assert(moved.changes?.some(c => c.focused && c.role === 'menuitem'));
+      assert.equal(await guest().executeJavaScript('window.lastKey'),'ArrowDown');
+      const activeEntry = item(await ok('browser_observe',{}),'Delete workflow run');
+      const dialogResult = await ok('browser_act',{action:'click',ref:activeEntry});
+      assert(dialogResult.changes.some(c => c.name==='Cancel' && c.context.includes('Confirm B')));
+      console.log('PASS scoped duplicate rows, portal menu, consumed ref, restricted navigation and dialog');
+      page = await ok('browser_open', { url: host + '/form' });
       const stale = item(page, '说明');
+      await ok('browser_observe', {contains:'no-matching-button'});
+      await ok('browser_observe', {offset:60});
+      assert.equal(item(await ok('browser_observe', {}), '说明'), stale);
+      await guest().executeJavaScript('document.querySelector("#description").outerHTML=document.querySelector("#description").outerHTML;true');
       page = await ok('browser_observe', {});
-      assert((await call(a, 'browser_act', { action: 'fill', ref: stale, value: 'stale' })).isError);
+      assert.notEqual(item(page, '说明'), stale);
+      const rejected = await call(a, 'browser_act', { action: 'fill', ref: stale, value: 'stale' });
+      assert(rejected.isError);
+      assert.match(rejected.content, /expired_reference/);
       await ok('browser_act', { action: 'fill', ref: item(page, '说明'), value: '资料审阅' });
       page = await ok('browser_observe', {});
       assert(
@@ -735,7 +768,7 @@ app
         send = debuggerApi.sendCommand;
       debuggerApi.sendCommand = async function (method, args) {
         const reply = await send.call(this, method, args);
-        if (method === 'Runtime.callFunctionOn' && args.arguments?.[2]?.value?.identity)
+        if (method === 'Runtime.callFunctionOn' && args.arguments?.[2]?.value?.identity && !args.arguments[2].value.probe)
           throw Error('Fixture: dispatch acknowledgement lost');
         return reply;
       };
@@ -845,7 +878,8 @@ app
         original = api.sendCommand;
       api.sendCommand = async function (method, args) {
         const reply = await original.call(this, method, args);
-        if (method === 'Accessibility.getPartialAXTree' && ++checks === 2) date = new Date(+date + 2);
+        // Initial inspection, two stable geometry probes, then final dispatch validation.
+        if (method === 'Accessibility.getPartialAXTree' && ++checks === 4) date = new Date(+date + 2);
         return reply;
       };
       let late;
@@ -854,7 +888,7 @@ app
       } finally {
         api.sendCommand = original;
       }
-      assert.equal(checks, 2, 'fixture crosses the deadline during the final target check');
+      assert.equal(checks, 4, 'fixture crosses the deadline during the final target check');
       assert.deepEqual(
         {
           reusedAcrossHosts,

@@ -528,7 +528,34 @@ function matchedDirectoryPart(s, directory, terms) {
   }
   return '';
 }
-function sessionRow(s, project, context = false, recent = false, directoryHint = '', match = '') {
+// Per-render only: legacy publishers lack projectExternal. Resolve the first
+// working directory in membership order once, not once per visible row.
+function navigationIndex() {
+  const bySession = new Map(), byProject = new Map(), pins = new Map(), roots = new Map();
+  for (const s of sessions) if (!bySession.has(s.instanceId)) bySession.set(s.instanceId, s);
+  for (const p of groups) {
+    if (!byProject.has(p.id)) byProject.set(p.id, p);
+    if (p.pinnedSessionIds?.length) pins.set(p, new Set(p.pinnedSessionIds));
+  }
+  let legacy;
+  function project(s) {
+    if (s.projectId !== undefined) return byProject.get(s.projectId);
+    if (!legacy) {
+      legacy = new Map();
+      for (const p of groups) for (const id of p.sessionIds) if (!legacy.has(id)) legacy.set(id, p);
+    }
+    return legacy.get(s.instanceId);
+  }
+  function root(p) {
+    if (!roots.has(p)) {
+      const first = p.sessionIds.find(id => bySession.get(id)?.cwd);
+      roots.set(p, bySession.get(first)?.cwd);
+    }
+    return roots.get(p);
+  }
+  return { bySession, pins, root, project };
+}
+function sessionRow(index, s, project, context = false, recent = false, directoryHint = '', match = '') {
   const did = device;
   const b = button('', () => { if (did === device) return openSession(s.instanceId, true); }, 'session-button' + (s.instanceId === session ? ' active' : ''));
   b.dataset.sessionId = s.instanceId;
@@ -536,14 +563,14 @@ function sessionRow(s, project, context = false, recent = false, directoryHint =
   b.setAttribute('aria-current', s.instanceId === session ? 'page' : 'false');
   const [status, label] = sessionStatus(s); b.dataset.status = status;
   const title = el('span', s.title || '新对话', 'session-name');
-  if (project?.pinnedSessionIds?.includes(s.instanceId)) {
+  if (index.pins.get(project)?.has(s.instanceId)) {
     const marker = el('span', '置顶', 'session-pin'); marker.title = '已在电脑端置顶'; title.append(marker);
   }
   b.append(title);
   const caption = [context ? sessionContext(s, project) : '', directoryHint, label].filter(Boolean).join(' · ');
   if (caption) b.append(el('small', caption));
   if (match && !directoryHint.split(' · ')[0].split('/').includes(match)) b.append(el('small', '目录命中 · ' + match));
-  if (project && s.cwd && (s.projectExternal ?? (project.sessionIds.map(id => sessions.find(s => s.instanceId === id)).find(s => s?.cwd)?.cwd !== s.cwd))) {
+  if (project && s.cwd && (s.projectExternal ?? (index.root(project) !== s.cwd))) {
     const row = el('div', undefined, 'session-entry'); row.dataset.sessionId = s.instanceId;
     const folder = normalizeDirectory(s.cwd).split('/').filter(part => part && !/^[a-z]:$/i.test(part)).at(-1) || '根目录';
     const directory = button('其他目录 · ' + folder, () => { if (did === device) modal('工作目录', [el('p', s.cwd, 'directory-detail')]); }, 'session-directory');
@@ -553,16 +580,16 @@ function sessionRow(s, project, context = false, recent = false, directoryHint =
   }
   return b;
 }
-function renderNavigation(directories) {
+function renderNavigation(directories, index) {
   const hint = s => directories.get(s.instanceId)?.hint;
-  const liveProjects = new Map(), bySession = new Map(), dedicated = new Set();
+  const { bySession } = index;
+  const liveProjects = new Map(), dedicated = new Set();
   const buckets = new Map(groups.map(p => [p.id, []])), independent = [], unlisted = [];
   const plugins = new Set(pluginEntries.map(e => e.sessionId));
   let legacy;
   for (const s of sessions) {
     const {instanceId, projectId} = s;
     liveProjects.set(instanceId, projectId);
-    if (!bySession.has(instanceId)) bySession.set(instanceId, s);
     if (plugins.has(instanceId)) {
       dedicated.add(projectFor(s)?.id);
       continue;
@@ -589,7 +616,7 @@ function renderNavigation(directories) {
   const nodes = [], recent = navigation.recent.map(id => bySession.get(id)).filter(s => s && !plugins.has(s.instanceId)).slice(0, 3);
   if (recent.length) {
     nodes.push(el('p', '最近使用', 'nav-section-label'));
-    nodes.push(...recent.map(s => sessionRow(s, projectFor(s), true, true, hint(s))));
+    nodes.push(...recent.map(s => sessionRow(index, s, index.project(s), true, true, hint(s))));
   }
   const section = (id, title, members, project) => {
     const group = el('section', undefined, 'nav-group'); group.dataset.groupId = id;
@@ -631,7 +658,7 @@ function renderNavigation(directories) {
         const tasks = button('协作任务', () => { if (did === device) return showTasks(project); }, 'nav-project-tasks');
         tasks.dataset.navKey = 'tasks:' + id; body.append(tasks);
       }
-      body.append(...members.map(s => sessionRow(s, project, false, false, hint(s))));
+      body.append(...members.map(s => sessionRow(index, s, project, false, false, hint(s))));
       if (!members.length) {
         const hasDedicatedEntry = project && dedicated.has(id);
         body.append(el('p', hasDedicatedEntry ? '暂无其他共享对话' : '暂无共享对话，请在桌面端「设备互联 → 允许其他设备访问本机 → 设置共享目录」检查工作目录。', 'empty-list'));
@@ -644,7 +671,7 @@ function renderNavigation(directories) {
   nodes.push(...groups.map(p => section(p.id, p.name, sortProjectMembers(p, buckets.get(p.id)), p)));
   if (independent.length) nodes.push(section('@independent', '独立对话', independent));
   // A failed project catalog must not make already-authorized sessions inaccessible.
-  if (unlisted.length) { nodes.push(el('p', '项目对话 · 信息待同步', 'nav-section-label')); nodes.push(...unlisted.map(s => sessionRow(s, null, false, false, hint(s)))); }
+  if (unlisted.length) { nodes.push(el('p', '项目对话 · 信息待同步', 'nav-section-label')); nodes.push(...unlisted.map(s => sessionRow(index, s, null, false, false, hint(s)))); }
   return nodes;
 }
 function syncSessionActions() {
@@ -817,11 +844,12 @@ function renderSessions() {
   if (list._navigationSignature === signature && list.children.length) return;
   const directories = catalogDirectories();
   let nodes;
-  if (!query) nodes = renderNavigation(directories);
+  const index = navigationIndex();
+  if (!query) nodes = renderNavigation(directories, index);
   else {
     const terms = [...new Set(query.split(/\s+/))].map(text => ({text, path:normalizeDirectory(text)}));
     const visible = sessions.filter(s => {
-      const fields = [s.title || '新对话', projectFor(s)?.name || '', pluginEntryFor(s.instanceId)?.label || ''].map(text => text.toLocaleLowerCase());
+      const fields = [s.title || '新对话', index.project(s)?.name || '', pluginEntryFor(s.instanceId)?.label || ''].map(text => text.toLocaleLowerCase());
       return terms.every(t => fields.some(text => text.includes(t.text)) || (t.path && directories.get(s.instanceId)?.path.includes(t.path)));
     });
     const exact = [], other = [];
@@ -832,7 +860,7 @@ function renderSessions() {
     nodes = exact.concat(other).map(s => {
       const directory = directories.get(s.instanceId);
       const match = matchedDirectoryPart(s, directory, terms);
-      return sessionRow(s, projectFor(s), true, false, directory?.hint || (match && directory.leaf) || '', match);
+      return sessionRow(index, s, index.project(s), true, false, directory?.hint || (match && directory.leaf) || '', match);
     });
   }
   const count = $('session-match-count');

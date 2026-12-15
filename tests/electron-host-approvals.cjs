@@ -130,6 +130,8 @@ app.whenReady().then(async()=>{
     return !!c.querySelector('.approve') && !!c.querySelector('.deny') && !c.querySelector('.approve-all');})()`),
     'a scoped file write can be approved only once');
   if (fs.existsSync(path.join(root,'remote/public/index.html'))) {
+  await win.webContents.executeJavaScript(`showRequest({requestId:'debug',explicit:true,manualOnly:true,scope:'once',debugResume:true,kind:'operation',title:'开始项目调试 / Start project debug',description:'Debug',items:[{title:'Scope',fields:[{label:'Project',value:'uuid'},{label:'Paths',value:'src/demo.ts'}]}]})`);
+  assert.ok(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('.approval-debug').closest('.permission-card');return c.querySelector('.approve-all').textContent.includes('10') && c.querySelector('details').open===false && c.innerText.includes('src/demo.ts') && !c.innerText.includes('uuid');})()`));
   await win.loadURL(base+'/remote/');
   await win.webContents.executeJavaScript(`user='fixture';device='desktop';session='source';$('auth').hidden=true;$('workspace').hidden=false;frame({meta:{name:'permission:request'},payload:${JSON.stringify(payload)}})`);
   for(const width of [390,320]){

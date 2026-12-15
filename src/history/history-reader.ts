@@ -53,15 +53,21 @@ export function createHistoryReader(getStore: () => SessionStore | null): Histor
     if (args.imageIndex !== undefined) throw new Error("An image lookup requires a source id");
     if (args.query !== undefined && (typeof args.query !== "string" || args.query.length > 300)) throw new Error("Invalid search text");
     const needle = args.query?.toLowerCase();
-    const matches = needle ? entries.filter(e => historyText(e.message).toLowerCase().includes(needle)) : entries;
-    // Offsets count from the newest end. Reverse only a copy of this page.
-    const end = Math.max(0, matches.length - offset);
-    const page = matches.slice(Math.max(0, end - limit), end).reverse();
-    return { entries: page.map(e => {
-      const text = historyText(e.message), hit = needle ? text.toLowerCase().indexOf(needle) : 0;
-      return { id: e.id, role: e.message.role, timestamp: e.timestamp,
-        preview: needle ? textPage(text, Math.max(0, hit - 100), 500).text : clipHeadTail(text, 350, 100) };
-    }), nextOffset: offset + limit < matches.length ? offset + limit : null, total: matches.length };
+    // Keep only the requested previews. Search must count all hits, but should
+    // never serialize tool calls twice or retain every matching message.
+    const page = [];
+    let total = needle ? 0 : entries.length;
+    for (let i = entries.length - 1 - (needle ? 0 : offset); i >= 0; i--) {
+      const e = entries[i]!;
+      const text = historyText(e.message);
+      const hit = needle ? text.toLowerCase().indexOf(needle) : 0;
+      if (hit < 0) continue;
+      if (needle && (total++ < offset || page.length === limit)) continue;
+      page.push({ id: e.id, role: e.message.role, timestamp: e.timestamp,
+        preview: needle ? textPage(text, Math.max(0, hit - 100), 500).text : clipHeadTail(text, 350, 100) });
+      if (!needle && page.length === limit) break;
+    }
+    return { entries: page, nextOffset: offset + limit < total ? offset + limit : null, total };
   };
 }
 

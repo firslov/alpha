@@ -39,6 +39,12 @@ test('graph joins only current, verified receipts and projects no work or task t
     {id:'check',member:'b',dependsOn:['build'],attempts:0,state:'waiting',taskIds:[]},
     {id:'local',member:null,dependsOn:[],attempts:0,state:'ready',taskIds:[]},
   ]}]});
+  raw.iteration.history.push({round:1,outcome:'progress',reason:'Checked',verified:[old]});
+  steps[0].title='Build artifacts'; save();
+  const graph=read().plans[0];
+  assert.equal(graph.steps[0].title,'Build artifacts');
+  assert.deepEqual(graph.timeline,[{round:1,outcome:'progress',reason:'Checked'}]);
+  raw.iteration.history.pop(); delete steps[0].title;
   for (const state of ['timed_out', 'denied', 'unavailable']) {
     steps.at(-1).attempts = [{localReceipt:{state}}];
     save();

@@ -71,6 +71,12 @@ export async function projectUsage(ids: readonly string[], sessions: Map<string,
   const receipts = new Map<string, { owner: string; member: string; requestKey: string }>();
   const attribute: Attribute = (memberId, { taskId, projectId }, sample) => {
     if (typeof taskId !== 'string' || projectId !== scope.projectId) return;
+    const prior = tasks.get(taskId);
+    // Each member's entries are processed synchronously after a single read.
+    if (prior?.memberId === memberId) {
+      tasks.set(taskId, { taskId, memberId, ...sum(prior, sample) });
+      return;
+    }
     let task;
     try { task = scope.collaboration.get(taskId); } catch { return; }
     if (task.id !== taskId || task.projectId !== projectId || task.recipientId !== memberId ||
@@ -80,7 +86,6 @@ export async function projectUsage(ids: readonly string[], sessions: Map<string,
       if (task.dispatch.projectId !== projectId || dispatchId(task.sourceId, requestKey) !== taskId) return;
       receipts.set(taskId, { owner: task.sourceId, member: memberId, requestKey });
     }
-    const prior = tasks.get(taskId);
     tasks.set(taskId, { taskId, memberId, ...(prior ? sum(prior, sample) : sample) });
   };
   const rows: Member[] = [];

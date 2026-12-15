@@ -11,7 +11,7 @@ const keys = a => Array.isArray(a) && a.every(key) && new Set(a).size === a.leng
 
 // Never present a partial sum as the step total, or choose between duplicate receipts.
 function tokenTotal(step, usage, project) {
-  if (!usage || (usage.completeMembers && !usage.completeMembers.has(step.member)) || !project.sessionIds.includes(step.member) ||
+  if (!usage || !project.sessionIds.includes(step.member) ||
       !keys(step.taskIds) || !step.taskIds.length ||
       step.taskIds.length !== step.attempts) return unknown();
   let total = 0;
@@ -22,7 +22,12 @@ function tokenTotal(step, usage, project) {
     if (memberId !== step.member || !count(input) || !count(output)) return unknown();
     total += input + output;
   }
-  return count(total) ? total.toLocaleString() : unknown();
+  if (!count(total)) return unknown();
+  if (usage.completeMembers && !usage.completeMembers.has(step.member)) {
+    if (!usage.partialMembers?.has(step.member)) return unknown();
+    return `${unknown()} (${lang.value === 'zh' ? '已记录' : 'recorded'} ${total.toLocaleString()})`;
+  }
+  return total.toLocaleString();
 }
 
 // Longest path in the DAG. A predecessor at depth d-1 witnesses each level.
@@ -100,6 +105,35 @@ export function mountGraph(view, getProject, read, el, button) {
   let localOnly = false;
   let savedScroll;
   const observers = [];
+  const expanded = new Set(), selected = new Map(), openedPlans = new Set();
+  function history(section, plan, id, zh) {
+    if (!plan.timeline?.length) return;
+    const details = el('details', 'graph-history');
+    details.open = expanded.has(id);
+    details.ontoggle = () => {
+      if (details.isConnected) details.open ? expanded.add(id) : expanded.delete(id);
+    };
+    const summary = el('summary', '', zh ? '轮次记录' : 'Round history');
+    const track = el('div', 'graph-track'), reason = el('p', 'usage-note');
+    const names = zh ? {met:'达标',progress:'有进展',stalled:'停滞'} : {met:'Met',progress:'Progress',stalled:'Stalled'};
+    const choose = r => {
+      // Following the latest verdict is the default, not a pinned selection.
+      if (r === latest) selected.delete(id);
+      else selected.set(id, r.round);
+      for (const b of track.children) b.setAttribute('aria-pressed', String(b.dataset.round === String(r.round)));
+      reason.textContent = `${t('projects.usage.round')} ${r.round} · ${names[r.outcome]}${r.reason ? ' — ' + r.reason : ''}`;
+    };
+    const latest = plan.timeline.at(-1);
+    summary.textContent += ` · ${latest.round} ${names[latest.outcome]}`;
+    for (const r of plan.timeline) {
+      const b = el('button', '', String(r.round));
+      b.type = 'button'; b.dataset.round = r.round; b.dataset.outcome = r.outcome;
+      b.title = `${r.round} · ${names[r.outcome]}`; b.setAttribute('aria-label', b.title);
+      b.onclick = () => choose(r); track.append(b);
+    }
+    choose(plan.timeline.find(r => r.round === selected.get(id)) ?? latest);
+    details.append(summary, track, reason); section.append(details);
+  }
   function disconnect() { for (const observer of observers.splice(0)) observer.disconnect(); }
 
   function draw() {
@@ -134,7 +168,9 @@ export function mountGraph(view, getProject, read, el, button) {
         : graph === null ? label('error') : t('loading');
       body.append(el('p', '', message)); return;
     }
-    body.append(el('p', 'usage-note graph-legend', label('legend')), el('p', 'usage-note', label('scope')));
+    const zh = lang.value === 'zh';
+    if (graph.plans.some(p => p.steps?.length > 1)) body.append(el('p', 'usage-note graph-legend', label('legend')));
+    body.append(el('p', 'usage-note', label('scope')));
     if (graph.partial || usage?.assignmentsPartial) body.append(el('span', 'usage-warning', t('projects.usage.partial')));
     if (usageError) body.append(el('span', 'usage-warning', t('projects.usage.error')));
     // Membership can change before the next graph response arrives.
@@ -145,12 +181,29 @@ export function mountGraph(view, getProject, read, el, button) {
       body.append(section);
       try {
         const { levels, nodes } = layout(plan);
+        const compact = nodes.size === 1;
+        const id = JSON.stringify([plan.owner, plan.work]);
         const title = el('h3', '', plan.work);
+        const phase = (zh ? {completed:'已完成',limited:'已达上限',stalled:'停滞',stopped:'已停止',superseded:'已替代'} :
+          {completed:'Completed',limited:'Limit reached',stalled:'Stalled',stopped:'Stopped',superseded:'Superseded'})[plan.phase];
+        if (phase) title.append(el('small', 'usage-note', phase));
         if (count(plan.round)) title.append(el('span', '', `${t('projects.usage.round')} ${plan.round}${count(plan.maxRounds) ? ' / ' + plan.maxRounds : ''}`));
         section.append(title, el('div', 'usage-note', `${label('owner')}: ${describe(plan.owner)}`));
+        if (phase && !compact) {
+          const open = openedPlans.has(id);
+          const toggle = button(open ? (zh ? '收起' : 'Collapse') : (zh ? '查看依赖图' : 'Show graph'), () => {
+            open ? openedPlans.delete(id) : openedPlans.add(id);
+            fingerprint = null; draw();
+          });
+          toggle.setAttribute('aria-expanded', String(open)); title.append(toggle);
+          if (!open) { history(section, plan, id, zh); continue; }
+        }
         if (!levels.length) { section.append(el('p', '', label('empty'))); continue; }
         const scroll = el('div', 'graph-scroll'), board = el('div', 'graph-board');
-        section.append(scroll); scroll.append(board);
+        if (!compact) { section.append(scroll); scroll.append(board); }
+        const names = zh ? {audit:'审查',scan:'排查',fix:'修复',verify:'验证',review:'评审',test:'测试'} :
+          {audit:'Audit',scan:'Scan',fix:'Fix',verify:'Verify',review:'Review',test:'Test'};
+        const display = step => step.title || (Object.hasOwn(names, step.id) ? names[step.id] : step.id);
         for (const level of levels) {
           const row = el('div', 'graph-level');
           board.append(row);
@@ -163,14 +216,19 @@ export function mountGraph(view, getProject, read, el, button) {
             const assignee = member === null && state === 'unknown' ? unknown() : describe(member);
             card.title = member || assignee;
             const head = el('div', 'graph-step-head');
-            head.append(el('strong', '', s.id), el('span', '', state === 'unknown' ? unknown() : label(state)));
+            const name = el('strong', '', display(s));
+            name.title = s.id;
+            head.append(name, el('span', '', state === 'unknown' ? unknown() : label(state)));
             card.append(head, el('div', '', assignee));
             if (s.dependsOn.length) card.append(el('div', 'usage-note', `${label('after')}: ${s.dependsOn.join(', ')}`));
             card.append(el('footer', '', `${label('attempts')}: ${count(s.attempts) ? s.attempts : unknown()} · Token: ${tokenTotal(s, usage, project)}`));
-            row.append(card);
+            if (compact) { card.className = 'graph-step graph-single'; section.append(card); }
+            else row.append(card);
           }
         }
-        scroll.dataset.planKey = JSON.stringify([plan.owner, plan.work]);
+        history(section, plan, id, zh);
+        if (compact) continue;
+        scroll.dataset.planKey = id;
         scroll.scrollLeft = left.get(scroll.dataset.planKey) ?? (scroll.scrollWidth - scroll.clientWidth) / 2;
         observers.push(connect(board, nodes));
       } catch { section.replaceChildren(el('p', 'usage-warning', label('error'))); }
@@ -199,13 +257,12 @@ export function mountGraph(view, getProject, read, el, button) {
     });
     if (manual) read('usage', signal).then(data => {
       if (data?.projectId !== project.id || !Array.isArray(data.tasks)) throw Error();
-      usage = {
-        assignmentsPartial: data.assignmentsPartial === true,
+      const members = data.members === undefined ? null : [...Map.groupBy(data.members, m => m?.id)];
+      const matching = partial => members && new Set(members.filter(([id, rows]) =>
+        id && rows.length === 1 && rows[0].partial === partial).map(([id]) => id));
+      usage = { assignmentsPartial: data.assignmentsPartial === true,
         tasks: Map.groupBy(data.tasks, task => task?.taskId),
-        completeMembers: data.members === undefined ? null : new Set(
-          [...Map.groupBy(data.members, m => m?.id)]
-            .filter(([id, rows]) => id && rows.length === 1 && rows[0].partial === false).map(([id]) => id))
-      };
+        completeMembers: matching(false), partialMembers: matching(true) };
       usageError = false;
     }).catch(() => { usage = null; usageError = true; }).finally(() => {
       usagePending = false;

@@ -62,10 +62,16 @@ function targetOperation(action, value, expected, dailyRequested) {
       tag === 'button' ||
       tag === 'a' ||
       (tag === 'input' && ['button', 'submit', 'checkbox', 'radio'].includes(node.type)) ||
-      ['button', 'link', 'checkbox', 'radio'].includes(node.getAttribute('role'))
+      (!['input','textarea','select','option'].includes(tag) && !node.isContentEditable &&
+        ['button','link','checkbox','radio','menuitem','menuitemcheckbox','menuitemradio','option','tab','switch','combobox','treeitem'].includes(node.getAttribute('role')))
     )
   )
     return { blocked: 'Unsupported control.' };
+  if (action === 'key' && (!['Escape','ArrowUp','ArrowDown'].includes(value) ||
+      !node.matches('[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"]') ||
+      !node.closest('[role="menu"],[role="menubar"]') || node.getRootNode().activeElement !== node ||
+      node.isContentEditable || node.matches('input,textarea,select') || node.form || node.closest('form')))
+    return { blocked: 'Only focused menu items support navigation. Observe again.' };
   const form = node.form || node.closest('form');
   // HTML forms expose named controls as properties (including "action", "method" and "elements").
   const formProperty = (key) =>
@@ -140,6 +146,8 @@ function targetOperation(action, value, expected, dailyRequested) {
     node.id,
     node.type,
     node.getAttribute('aria-label'),
+    node.getAttribute('role'), node.getAttribute('aria-expanded'), node.getAttribute('aria-selected'),
+    node.closest('[role="row"],tr,li,[role="listitem"]')?.innerText?.slice(0,320),
     node.innerText?.slice(0, 240),
     node.href,
     form && formProperty('action'),
@@ -186,19 +194,32 @@ function targetOperation(action, value, expected, dailyRequested) {
   if (identity !== expected.identity || (expected.daily && !dailyEligible)) return { changed: true };
   node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
   const box = node.getBoundingClientRect();
-  const x = box.left + box.width / 2,
-    y = box.top + box.height / 2;
-  // Hit testing retargets a shadow descendant to its host at each boundary.
-  // Verify every enclosing root so an overlay outside the component still blocks the action.
-  let target = node;
-  for (;;) {
-    const root = target.getRootNode();
-    const hit = root.elementFromPoint(x, y);
-    if (!hit || !target.contains(hit)) return { blocked: 'Control is covered. Use manual control.' };
-    if (!(root instanceof ShadowRoot)) break;
-    target = root.host;
-  }
+  const geometry = [box.left, box.top, box.width, box.height];
+  if (expected.geometry && geometry.some((v, i) => Math.abs(v - expected.geometry[i]) > 0.5))
+    return { changed: true };
+  const left = Math.max(0, box.left), visibleTop = Math.max(0, box.top);
+  const width = Math.min(innerWidth, box.right) - left, height = Math.min(innerHeight, box.bottom) - visibleTop;
+  // Every point must reach the same node through all enclosing shadow hosts.
+  const reachable = ([dx, dy]) => {
+    const x = left + dx * width, y = visibleTop + dy * height;
+    let target = node;
+    for (;;) {
+      const root = target.getRootNode();
+      const hit = root.elementFromPoint(x, y);
+      if (!hit || !target.contains(hit)) return false;
+      if (!(root instanceof ShadowRoot)) return true;
+      target = root.host;
+    }
+  };
+  const points = [[.5,.5],[.2,.5],[.8,.5],[.5,.2],[.5,.8],[.2,.2],[.8,.2],[.2,.8],[.8,.8]];
+  if (width <= 0 || height <= 0 || !points.some(reachable))
+    return { blocked: 'Control is covered. Use manual control.', covered: true };
+  if (expected.probe) return { geometry };
   if (action === 'upload') return { ready: true };
+  if (action === 'key') {
+    node.dispatchEvent(new KeyboardEvent('keydown', { key:value, code:value, bubbles:true, cancelable:true, composed:true }));
+    return { performed:true };
+  }
   if (action === 'click') node.click();
   else {
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -224,7 +245,16 @@ function targetOperation(action, value, expected, dailyRequested) {
   return true;
 }
 
-const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio']);
+const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio',
+  'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'tab', 'switch', 'combobox', 'treeitem']);
+const regions = new Set(['menu','menubar','dialog','alertdialog','row','listitem','tree','listbox','tablist']);
+function axState(n) {
+  const state = {};
+  for (const p of n.properties || []) {
+    if (['expanded','selected'].includes(p.name) && typeof p.value?.value === 'boolean') state[p.name] = p.value.value;
+  }
+  return state;
+}
 function checkedState(node) {
   const value = node.properties?.find((p) => p.name === 'checked')?.value?.value;
   if (value === undefined || value === 'mixed') return value;
@@ -253,8 +283,11 @@ async function snapshot(page, check, signal, references = true) {
   const items = [],
     refs = new Map(),
     prefix = randomUUID().slice(0, 12);
+  // Reconcile only consecutive live snapshots. Never look up a replacement by label.
+  const prior = new Map();
+  if (references) for (const [ref, entry] of page.refs) prior.set(entry.node, { ref, entry });
   let truncated = false;
-  function visit(id) {
+  function visit(id, context = '') {
     const n = byId.get(id);
     if (!n) return;
     if (items.length >= 1200) {
@@ -272,19 +305,35 @@ async function snapshot(page, check, signal, references = true) {
       (interactive.has(role) || ['heading', 'StaticText', 'status', 'alert'].includes(role)) &&
       (name || interactive.has(role))
     ) {
-      const item = { role, name };
+      const item = { role, name, ...axState(n) };
+      if (interactive.has(role) && n.properties?.some(p => p.name === 'focused' && p.value?.value === true))
+        item.focused = true;
+      if (context && interactive.has(role)) item.context = context;
       const checked = checkedState(n);
       if (checked !== undefined) item.checked = checked;
       if (n.properties?.some((p) => p.name === 'disabled' && p.value?.value)) item.disabled = true;
       if (references && !item.disabled && interactive.has(role) && n.backendDOMNodeId) {
-        item.ref = prefix + '-' + (refs.size + 1);
-        refs.set(item.ref, { node: n.backendDOMNodeId, role, name, checked });
+        const node = n.backendDOMNodeId;
+        const url = n.properties?.find(p => p.name === 'url')?.value?.value;
+        const old = prior.get(node);
+        const state = JSON.stringify(axState(n));
+        const same = old && old.entry.context === context && old.entry.state === state && old.entry.role === role && old.entry.name === name &&
+          old.entry.checked === checked && old.entry.url === url && name.length < 320;
+        item.ref = same ? old.ref : prefix + '-' + (refs.size + 1);
+        refs.set(item.ref, { node, role, name, checked, url, state, context });
       }
       items.push(item);
     }
     // Text descendants of fields can contain the human's current input.
-    if (edit || interactive.has(role)) return;
-    for (const child of n.childIds || []) visit(child);
+    if (edit || (interactive.has(role) && role !== 'treeitem')) return;
+    if (regions.has(role) && !n.ignored) {
+      // Use named containers or a non-editable heading/link, not arbitrary field contents.
+      const label = (role === 'row' || role === 'listitem')
+        ? (n.childIds || []).map(k => byId.get(k)).find(c => ['link','heading','rowheader','StaticText'].includes(c?.role?.value))?.name?.value || n.name?.sources?.find(s => s.type === 'attribute')?.value?.value
+        : name;
+      context = [context, label ? `${role}: ${String(label).slice(0,96)}` : role].filter(Boolean).join(' / ').slice(-180);
+    }
+    for (const child of n.childIds || []) visit(child, context);
   }
   if (nodes.length) visit(nodes[0].nodeId);
   if (references) page.refs = refs;
@@ -294,7 +343,7 @@ async function snapshot(page, check, signal, references = true) {
 
 async function resolveTarget(page, ref, check, signal, dailyRequested) {
   const entry = page.refs.get(ref);
-  if (!entry) throw Error('Expired element reference. Observe again.');
+  if (!entry) throw Error(page.consumed?.has(ref) ? 'Consumed element reference. Observe again.' : 'Expired element reference. Observe again.');
   const { frameTree } = await page.command('Page.getFrameTree');
   const world = await page.command('Page.createIsolatedWorld', {
     frameId: frameTree.frame.id,
@@ -315,6 +364,8 @@ async function resolveTarget(page, ref, check, signal, dailyRequested) {
         (n) =>
           !n.ignored &&
           !n.properties?.some((p) => p.name === 'disabled' && p.value?.value) &&
+          n.backendDOMNodeId === entry.node && JSON.stringify(axState(n)) === entry.state &&
+          n.properties?.find(p => p.name === 'url')?.value?.value === entry.url &&
           n.role?.value === entry.role &&
           checkedState(n) === entry.checked &&
           String(n.name?.value || '')

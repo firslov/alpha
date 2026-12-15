@@ -87,17 +87,40 @@ export function preparePluginRegistrations(ctx: Context): Map<string, Register> 
   ] as const) {
     const surface = target as any;
     const rawAdd = surface[add].bind(target), rawRemove = surface[remove].bind(target);
-    type Entry = { args: any[]; previous?: Entry; released: boolean };
+    type Entry = { args: any[]; previous?: Entry; released: boolean; bases?: Array<() => void> };
+    const releaseBases = (entry: Entry) => {
+      for (const off of entry.bases?.splice(0).reverse() ?? []) off();
+    };
+    const retire = (entry?: Entry) => {
+      while (entry) {
+        entry.released = true;
+        releaseBases(entry);
+        entry = entry.previous;
+      }
+    };
     const active = new Map<string, Entry>();
     // The native instruction/skill register methods remove their previous
     // contribution through the public method before replacing it.
     const removesDuringRegister = add === 'registerInstruction' || add === 'registerSkill';
     let replacing: string | undefined;
-    const replaceRaw = (key: string, args: any[]) => {
-      const outer = replacing;
+    const replaceRaw = (key: string, entry: Entry) => {
+      if (add === 'register') return rawAdd(...entry.args);
+      const outer = replacing, define: HostDefine = ctx.define;
       if (removesDuringRegister) replacing = key;
-      try { rawAdd(...args); }
-      finally { replacing = outer; }
+      // The synchronous surface drops define disposers and removes only pipe
+      // contributions. On rollback restore just the pipe: the original bases
+      // are still in their native positions, possibly below newer definitions.
+      const replay = !!entry.bases?.length;
+      const base = add === 'registerTool' ? `tool:${key}`
+        : add === 'registerInstruction' ? `instruction:${key}` : `skill:${key}:view`;
+      ctx.define = (name, fn) => {
+        if (name !== base && !(add === 'registerTool' && name === `${base}:schema`)) return define(name, fn);
+        if (replay) return;
+        const off = define(name, fn);
+        if (typeof off === 'function') (entry.bases ??= []).push(off);
+      };
+      try { rawAdd(...entry.args); }
+      finally { ctx.define = define; replacing = outer; }
     };
     // activateAgent registers native providers before this wrapper can attach.
     // Their pipe contributions are raw registrations (unlike advised tool,
@@ -112,23 +135,26 @@ export function preparePluginRegistrations(ctx: Context): Map<string, Register> 
       const prior = active.get(key);
       const entry: Entry = { args, previous: owned ? prior : undefined, released: false };
       active.set(key, entry);
-      try { replaceRaw(key, args); }
+      try { replaceRaw(key, entry); }
       catch (e) {
+        releaseBases(entry);
         if (active.get(key) === entry) {
           // Rejection is not a replacement, including for host registrations.
           if (prior) active.set(key, prior); else active.delete(key);
         }
         throw e;
       }
+      if (!owned) retire(prior);
       return () => {
         if (entry.released) return;
         entry.released = true;
+        releaseBases(entry);
         if (active.get(key) !== entry) return;
         let previous = entry.previous;
         while (previous?.released) previous = previous.previous;
         if (previous) {
           active.set(key, previous);
-          replaceRaw(key, previous.args);
+          replaceRaw(key, previous);
         } else {
           active.delete(key);
           rawRemove(key);
@@ -143,7 +169,10 @@ export function preparePluginRegistrations(ctx: Context): Map<string, Register> 
       return add === 'register' ? release : undefined;
     };
     surface[remove] = (key: string) => {
-      if (key !== replacing) active.delete(key);
+      if (key !== replacing) {
+        retire(active.get(key));
+        active.delete(key);
+      }
       rawRemove(key);
     };
   }
@@ -153,53 +182,14 @@ export function preparePluginRegistrations(ctx: Context): Map<string, Register> 
 type Handler = Parameters<Context['define']>[1];
 type ScopedDefine = (name: string, fn: Handler) => () => void;
 
-/** Install on a fresh kernel, before advice is registered. Plugin base handlers
- * can then be detached without deleting a host base or changing advice order. */
+/** Compatibility adapter. The kernel owns base stacking and advice order. */
 export function prepareScopedHandlers(registry: AgentShellCore['handlers']): ScopedDefine {
-  const bases = new Map<string, Array<{ handler: Handler }>>();
-  const advised = new Set<string>();
-  const advise = registry.advise.bind(registry);
-  let trackingBases = false;
-  registry.advise = (name, advisor) => {
-    if (!advised.has(name)) {
-      advised.add(name);
-      // Keep all ordinary advisors outside the selected base, even those
-      // registered before a plugin definition. The native base stays intact.
-      advise(name, (next, ...args) => (bases.get(name)?.at(-1)?.handler ?? next)(...args));
-    }
-    return advise(name, advisor);
-  };
-  return (name, handler) => {
-    if (!trackingBases) {
-      const define = registry.define.bind(registry), call = registry.call.bind(registry);
-      const list = registry.list.bind(registry), has = registry.has.bind(registry);
-      const hasBase = registry.hasBase.bind(registry);
-      registry.define = (key, fn) => {
-        const release = define(key, fn);
-        bases.delete(key); // A later host definition supersedes earlier owners.
-        return release;
-      };
-      registry.call = (key, ...args) => {
-        const base = !advised.has(key) && bases.get(key)?.at(-1);
-        return base ? base.handler(...args) : call(key, ...args);
-      };
-      registry.has = key => bases.has(key) || has(key);
-      registry.hasBase = key => bases.has(key) || hasBase(key);
-      registry.list = () => [...new Set([...list(), ...bases.keys()])];
-      trackingBases = true;
-    }
-    const stack = bases.get(name) ?? [];
-    const entry = { handler };
-    stack.push(entry);
-    bases.set(name, stack);
-    return () => {
-      if (bases.get(name) !== stack) return;
-      const index = stack.indexOf(entry);
-      if (index >= 0) stack.splice(index, 1);
-      if (!stack.length) bases.delete(name);
-    };
-  };
+  return (name, handler) => registry.define(name, handler);
 }
+
+// agent-sh 0.17 forwards HandlerRegistry.define's disposer from the host
+// context, although ExtensionContext declares the plugin-facing return as void.
+type HostDefine = (name: string, fn: Handler) => void | (() => void);
 
 /** Registrations belong to this activation, never to a process-global plugin name. */
 export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
@@ -258,7 +248,7 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
     // duplicate-command errors. Only own cleanup after the registry actually
     // defines our handler; otherwise a failed plugin could remove /help.
     const key = commandKey(name);
-    const define = ctx.define;
+    const define: HostDefine = ctx.define;
     let registered = false, active = false;
     let releaseBase: (() => void) | undefined;
     const retired = ({ name: removed }: { name: string }) => {
@@ -276,9 +266,10 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
     ctx.bus.on('command:unregister', retired);
     ctx.define = (definedName, fn) => {
       if (definedName === key && fn === handler) {
-        if (defineOwned) releaseBase = defineOwned(definedName, fn); else define(definedName, fn);
+        const off = (defineOwned ?? define)(definedName, fn);
+        if (typeof off === 'function') releaseBase = off;
         registered = true; active = true;
-      } else define(definedName, fn);
+      } else return define(definedName, fn);
     };
     try { publish(); }
     catch (e) { cleanup(); throw e; }
@@ -299,7 +290,11 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
     else (ctx.bus.emit as any)(event, payload);
   });
   const scoped: any = { ...ctx, bus, onDispose: remember, advise: tracked(ctx, 'advise'), adviseCommand: tracked(ctx, 'adviseCommand'),
-    define: guard((name, fn) => { if (defineOwned) remember(defineOwned(name, fn)); else ctx.define(name, fn); }), call: guard(ctx.call), quit: guard(ctx.quit), registerCommand: guard((name, description, handler) => {
+    define: guard((name, fn) => {
+      const define: HostDefine = defineOwned ?? ctx.define;
+      const off = define(name, fn);
+      if (typeof off === 'function') remember(off);
+    }), call: guard(ctx.call), quit: guard(ctx.quit), registerCommand: guard((name, description, handler) => {
       if (!registerScopedCommand(name, handler, () => ctx.registerCommand(name, description, handler))) {
         throw new Error(`Command "${name}" could not be registered; use adviseCommand for existing commands`);
       }

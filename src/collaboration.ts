@@ -222,14 +222,18 @@ export class CollaborationTasks {
     }
   }
   queuedTask(sessionId: string, queueId: string | undefined, query: string | undefined) {
-    let newest: CollaborationTask | undefined;
+    let exact: CollaborationTask | undefined;
+    let fallback: CollaborationTask | undefined;
     for (const task of this.byRecipient(sessionId)) {
       if (task.state !== "queued") continue;
-      if (queueId && task.queueId ? task.queueId !== queueId : task.query !== query) continue;
-      // Like list().find(), keep the first match when timestamps tie.
-      if (!newest || task.createdAt > newest.createdAt) newest = task;
+      // Prefer queue identity over text, keeping the first match on timestamp ties.
+      if (queueId && task.queueId) {
+        if (task.queueId === queueId && (!exact || task.createdAt > exact.createdAt)) exact = task;
+      } else if (task.query === query && (!fallback || task.createdAt > fallback.createdAt)) {
+        fallback = task;
+      }
     }
-    return newest;
+    return exact ?? fallback;
   }
   activeTaskId(recipient: string) {
     const id = this.active.get(recipient);
@@ -362,6 +366,7 @@ export class CollaborationTasks {
       }
     }
     if (name === "agent:steer-submit" || name === "agent:queued-submit" || (name === "agent:queued-done" && payload?.dropped)) {
+      let deliveryInvalidated = false;
       for (const task of this.byRecipient(sessionId)) {
         const updates = (task.supplements ?? []).filter(u => (u.state === "pending" || u.state === "uncertain") && u.queueId === payload?.queueId);
         if (!updates.length) continue;
@@ -370,15 +375,25 @@ export class CollaborationTasks {
             (update.mode === "queue" ? payload.query.includes(update.text) : payload.query === update.text)) ? "consumed" : "modified";
         }
         // A pre-correction delivery is no longer the final answer to this task.
-        if (!payload?.dropped) delete task.delivery;
+        if (!payload?.dropped && task.delivery) {
+          delete task.delivery;
+          deliveryInvalidated = true;
+        }
         task.revision = (task.revision ?? 0) + 1; task.updatedAt = Date.now();
         try { this.save(task); } catch (e) { console.error("[collaboration] supplement receipt save failed", e); }
       }
+      if (deliveryInvalidated) this.notify();
       if (name === "agent:steer-submit") return; // Never start a second task in the same turn.
     }
     if (name === "agent:queued-submit" || (name === "agent:queued-done" && payload?.dropped)) {
       const task = this.queuedTask(sessionId, payload?.queueId, payload?.query);
-      if (task) { if (payload?.dropped) this.finish(task.id, "cancelled"); else this.start(task.id); }
+      if (!task) return;
+      if (payload?.dropped) this.finish(task.id, "cancelled");
+      else {
+        // Persist the submit identity with start even when only the query matched.
+        if (!task.queueId && typeof payload?.queueId === "string" && payload.queueId) task.queueId = payload.queueId;
+        this.start(task.id);
+      }
       return;
     }
     const id = this.active.get(sessionId); if (!id) return;
@@ -396,8 +411,12 @@ export class CollaborationTasks {
       this.chunks.delete(id);
     } else if (name === "agent:error") this.finish(id, "failed", String(payload?.message ?? "Task failed"));
     else if (name === "agent:cancelled") this.finish(id, "cancelled");
-    else if (name === "agent:queued-done") this.finish(id, "completed");
-    task.updatedAt = Date.now();
+    else if (name === "agent:queued-done") {
+      if (task.queueId && payload?.queueId && task.queueId !== payload.queueId) return;
+      if (task.queueId && !payload?.queueId && typeof payload?.query === "string" && payload.query !== task.query) return;
+      this.finish(id, "completed");
+    }
+    if (!taskTerminal(task.state)) task.updatedAt = Date.now();
   }
   deliver(id: string, recipientId: string, value: unknown) {
     const task = this.get(id);
@@ -409,6 +428,7 @@ export class CollaborationTasks {
     const next = { ...task, delivery, revision: (task.revision ?? 0) + 1, updatedAt: Date.now() };
     // Report success only after durable storage; a failed save leaves memory unchanged.
     this.save(next); Object.assign(task, next);
+    this.notify();
     return { id, submitted: true };
   }
   private status(id: string) {

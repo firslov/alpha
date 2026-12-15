@@ -106,6 +106,19 @@
 .graph-step.critical { border-color:var(--accent-dim); box-shadow:0 0 0 2px var(--accent-soft); }
 .graph-step footer { margin-top:auto; padding-top:6px; border-top:1px solid var(--border-light); font-variant-numeric:tabular-nums; }
 .graph-step-head span { max-width:65%; font-weight:600; }
+.graph-plan h3 { flex-wrap:wrap; overflow-wrap:anywhere; }
+.graph-plan h3 small { margin-right:auto; font-weight:400; }
+.graph-step.graph-single { width:100%; margin-top:8px; display:grid; grid-template-columns:1fr auto; align-items:center; gap:5px 12px; font-size:var(--fs-sm); color:var(--text-dim); }
+.graph-single .graph-step-head { grid-column:1/-1; color:var(--text); }
+.graph-single footer { border:0; padding:0; margin:0; }
+.graph-history { margin-top:7px; font-size:var(--fs-sm); color:var(--text-dim); overflow-wrap:anywhere; }
+.graph-history summary { cursor:pointer; padding:4px 0; }
+.graph-track { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
+.graph-track button { font:inherit; font-variant-numeric:tabular-nums; color:inherit; background:var(--bg3); min-width:28px; min-height:28px; border-radius:7px; border:1px solid transparent; cursor:pointer; }
+.graph-track button[data-outcome=met]::before { content:'✓ '; }
+.graph-track button[data-outcome=stalled] { color:var(--warning); }
+.graph-track button:hover,.graph-track button[aria-pressed=true] { background:var(--accent-soft); border-color:var(--accent-dim); color:var(--accent-dim); }
+@media(max-width:540px) { .graph-step.graph-single { grid-template-columns:minmax(0,1fr); } }
 .graph-step:is([data-state=review],[data-state=running],[data-state=ready]) .graph-step-head span { color:var(--accent-dim); background:var(--accent-soft); }
 .graph-step:is([data-state=revise],[data-state=blocked],[data-state=failed]) .graph-step-head span { color:var(--warning); }
 .graph-step[data-state=accepted] .graph-step-head span::before { content:'✓ '; }

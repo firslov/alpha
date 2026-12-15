@@ -13,7 +13,30 @@ export function presentApproval(card, p) {
   const items = Array.isArray(p.items) ? p.items : [];
   const browser = p.browser;
   let heading = p.title || t('approval.operation');
-  if (browser && ['open', 'click', 'fill', 'write', 'upload', 'download'].includes(browser.action)) {
+  if (p.debugResume === true && p.explicit) {
+    const zh = lang.peek() === 'zh';
+    heading = hostTitle(p.title);
+    const desc = card.querySelector('.permission-desc');
+    if (desc) desc.textContent = zh ? '子代理仅检查所列范围，测试在受限环境运行。文件修改仍需遵守原有授权。' : 'Inspect listed paths and run listed tests in isolation. Existing write permissions still apply.';
+    const root = card.querySelector('.approval-items');
+    if (root) {
+      root.classList.add('approval-debug');
+      const title = root.querySelector('strong');
+      if (title) title.hidden = true;
+      const labels = {Directory:'工作目录',Goal:'目标',Rounds:'轮次上限',Paths:'检查范围',Tests:'测试','scan agent':'扫描代理','verify agent':'验证代理','fix agent':'修复代理'};
+      for (const dt of root.querySelectorAll('dt')) {
+        const field = dt.dataset.field ??= dt.textContent;
+        if (field === 'Project') {
+          const details = document.createElement('details');
+          const summary = document.createElement('summary');
+          details.append(summary,document.createTextNode(dt.nextElementSibling.textContent));
+          root.append(details); dt.nextElementSibling.remove(); dt.remove();
+        } else dt.textContent = zh && Object.hasOwn(labels,field) ? labels[field] : field;
+      }
+      const summary = root.querySelector('summary');
+      if (summary) summary.textContent = zh ? '项目编号' : 'Project ID';
+    }
+  } else if (browser && ['open', 'click', 'fill', 'write', 'upload', 'download'].includes(browser.action)) {
     heading = t('approval.' + browser.action, { source, origin: browser.origin });
     // Collapse only the original URL. The destination, submitted values, effects
     // and scope remain visible before the user decides.
@@ -81,6 +104,11 @@ export function presentApproval(card, p) {
       : p.acpExtendedOption
       ? confirming ? t('permission.confirmOption', { name: p.acpExtendedOption }) : p.acpExtendedOption
       : t(confirming ? 'permission.approve_all_confirm' : 'permission.approve_all');
+    if (p.debugResume === true) {
+      const zh = lang.peek() === 'zh';
+      all.title = zh ? '允许本次及 10 分钟内同一调试的一次继续，不含新任务或写入授权。' : 'Allow this run and one resume within 10 minutes. No new runs or write grants.';
+      all.querySelector('span').textContent = zh ? (confirming ? '确认授权继续一次' : '允许本次及 10 分钟内继续一次') : (confirming ? 'Confirm one resume' : 'Allow + one resume in 10 min');
+    }
   }
   const note = card.querySelector('.permission-timeout-note');
   if (note) note.textContent = t('permission.timeout_note');

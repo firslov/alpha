@@ -45,6 +45,31 @@ test('receipts track exact turn, preserve long Unicode output, wait without poll
   assert.throws(()=>f.tasks.page(receipt.taskId,8000),/offset/);
   assert.equal(new f.CollaborationTasks(path.join(f.e.dir,'tasks')).page(receipt.taskId).state,'completed');
 });
+test('legacy queued tasks retain submit identity and ignore unrelated completion', async t => {
+  const {tasks,a,b}=await setup(t);
+  const task=tasks.create(a.id,b.id,'legacy','legacy');
+  tasks.event(b.id,'agent:queued-submit',{queueId:'legacy-id',query:'legacy'});
+  assert.equal(tasks.get(task.id).queueId,'legacy-id');
+  for (const payload of [{queueId:'other'}, {query:'other'}]) {
+    tasks.event(b.id,'agent:queued-done',payload);
+    assert.equal(tasks.get(task.id).state,'running');
+  }
+  tasks.event(b.id,'agent:queued-done',{queueId:'legacy-id'});
+  assert.equal(tasks.get(task.id).state,'completed');
+});
+test('queue identity wins over newer identical text and unrelated completion cannot finish the active task', async t => {
+  const {tasks,e,a,b}=await setup(t);
+  const first=tasks.create(a.id,b.id,'same','same');
+  tasks.bindQueue(first.id,'queue-a');
+  e.clock(first.createdAt+10);
+  tasks.create(a.id,b.id,'same','same');
+  assert.equal(tasks.queuedTask(b.id,'queue-a','same').id,first.id);
+  tasks.start(first.id);
+  tasks.event(b.id,'agent:queued-done',{queueId:'queue-b'});
+  assert.equal(tasks.get(first.id).state,'running');
+  tasks.event(b.id,'agent:queued-done',{queueId:'queue-a'});
+  assert.equal(tasks.get(first.id).state,'completed');
+});
 test('collaboration timing separates queue and execution and never infers a finish from recovery', async t => {
   const { tasks, CollaborationTasks, e, a, b } = await setup(t);
   const task = tasks.create(a.id, b.id, 'timing fixture', 'timing fixture');

@@ -125,11 +125,17 @@ function renderSessions() {
     }
     const placed = new Set(dedicated);
     for (const group of groups) {
-        const rows = sessions.filter(s => !dedicated.has(s.instanceId) && ((group.sessionIds || []).includes(s.instanceId) || s.projectId === group.id)).filter(s => !search || (group.name + ' ' + s.title).toLowerCase().includes(search));
+        const members = new Set(group.sessionIds || []);
+        const rows = sessions.filter(s => !dedicated.has(s.instanceId) &&
+            (members.has(s.instanceId) || s.projectId === group.id) &&
+            (!search || (group.name + ' ' + s.title).toLowerCase().includes(search)));
         if (!rows.length)
             continue;
-        const pins = group.pinnedSessionIds || [];
-        rows.sort((a, b) => { const i = pins.indexOf(a.instanceId), j = pins.indexOf(b.instanceId); return (i < 0 ? Infinity : i) - (j < 0 ? Infinity : j); });
+        if (group.pinnedSessionIds?.length) {
+            const rank = new Map();
+            for (const id of group.pinnedSessionIds) if (!rank.has(id)) rank.set(id, rank.size);
+            rows.sort((a, b) => (rank.get(a.instanceId) ?? rank.size) - (rank.get(b.instanceId) ?? rank.size));
+        }
         entries.push({ label: group.name });
         for (const s of rows) {
             placed.add(s.instanceId);

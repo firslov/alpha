@@ -39,6 +39,37 @@ const checkpoint = async (hooks, options, phase, input, id = phase) => {
   return value;
 };
 
+test('an unresolved fix reports its scope and reason without replaying the stage on status', async t => {
+  const {host}=fixture(t);
+  let calls=0;
+  host.runChild=async()=>{calls++;return {fixed:false,summary:'missing fixture'};};
+  const {tool}=createDebugWorkflowTool(host,async (_,hooks,options)=>{
+    await checkpoint(hooks,options,'fix',{finding});
+    return {status:'unresolved',rounds:1,reason:'a confirmed finding was not fixed'};
+  });
+  const result=await execute(tool);
+  assert.deepEqual(result.unresolvedFix,{path:finding.path,issue:finding.summary,report:'missing fixture'},JSON.stringify(result));
+  assert.deepEqual((await execute(tool,{action:'status',runId:result.runId})).unresolvedFix,result.unresolvedFix);
+  assert.equal(calls,1);
+});
+
+test('explicit debug extension covers only one resume, never a new start', async t => {
+  const {host}=fixture(t);
+  let asks=0;
+  host.approveDebug=async (_,signal,grant)=>{ if (++asks===1) grant(); return true; };
+  const {tool}=createDebugWorkflowTool(host,async()=>({status:'unresolved',rounds:1,reason:'fixture'}));
+  const {runId}=await execute(tool);
+  const resume={action:'resume',runId};
+  await execute(tool);
+  assert.equal(asks,2);
+  await execute(tool,resume);
+  assert.equal(asks,2);
+  await execute(tool,resume);
+  assert.equal(asks,3);
+  await execute(tool,resume);
+  assert.equal(asks,4);
+});
+
 test('denial and project changes during approval do not start the runner', async t => {
   const { host, verdicts } = fixture(t);
   let ran = 0;
@@ -243,6 +274,12 @@ test('clean resume with default roles revalidates the binding before returning c
   assert.equal(started.state, 'clean');
   const resume = { action: 'resume', runId: started.runId };
   assert.deepEqual(await execute(tool, resume), started);
+  // A concurrent call must not label an unvalidated receipt clean or stale.
+  const first = execute(tool, resume);
+  const busy = await execute(tool, resume);
+  assert.equal(busy.state, 'rejected');
+  assert.equal(busy.status, undefined);
+  assert.deepEqual(await first, started);
 
   const model = host.model;
   host.model = () => 'other/model';

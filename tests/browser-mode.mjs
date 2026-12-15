@@ -50,6 +50,18 @@ async function fixture(t, { slash = true } = {}) {
   };
 }
 
+test('expect cannot turn a skipped click or unsuccessful fill into success', async t => {
+  const browser = await fixture(t);
+  for (const [action,status] of [['click','already-attempted'],['fill','unverified']]) {
+    let reads = 0;
+    browser.setHandler(async request => request.op === 'observe'
+      ? {items: ++reads === 1 ? [] : [{name:'Done'}]} : {status});
+    const result = await browser.tools.get('browser_act').execute({action,ref:'demo',expect:'Done'});
+    assert.equal(JSON.parse(result.content).status,status);
+    assert.equal(reads,1);
+  }
+});
+
 test('default advice prefers an explicit old workflow; external mode leaves every legacy tool intact', async (t) => {
   const browser = await fixture(t);
   const another = await fixture(t);

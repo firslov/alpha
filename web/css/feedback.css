@@ -19,7 +19,7 @@
 .permission-card {
   margin: var(--space-2) 0;
   border: 0;
-  border-left: 2px solid var(--warning);
+  border-left: 2px solid var(--accent-dim);
   border-radius: 0;
   background: transparent;
   box-shadow: none;
@@ -29,7 +29,7 @@
 }
 .permission-card:hover {
   border-color: var(--border-mid);
-  border-left-color: var(--warning);
+  border-left-color: var(--accent-dim);
   box-shadow: none;
 }
 
@@ -52,7 +52,11 @@
   padding: var(--space-2) var(--space-3);
   font-weight: 500;
 }
-.permission-icon { color: var(--warning); }
+.permission-icon { color: var(--accent-dim); }
+.permission-card.countdown-urgent:not(.decided) .permission-icon { color:var(--error); }
+.permission-card .approval-debug dl { margin:4px 0; row-gap:4px; grid-template-columns:minmax(5em,auto) minmax(0,1fr); }
+.approval-debug details { font-size:var(--fs-sm); color:var(--text-dim); overflow-wrap:anywhere; }
+.approval-debug summary { cursor:pointer; }
 
 /* Operation kind is quiet metadata, without another enclosing badge. */
 .permission-kind-badge {
@@ -135,15 +139,15 @@
   border-color: var(--error-border);
   color: var(--error);
 }
-.permission-btn.approve {
-  background: var(--success-bg);
-  border-color: var(--success-border);
-  color: var(--success);
+.permission-card .permission-btn.approve {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-dim) 32%, transparent);
+  color: var(--accent-dim);
 }
-.permission-btn.approve:hover {
-  background: color-mix(in srgb, var(--success) 14%, transparent);
-  border-color: color-mix(in srgb, var(--success) 40%, transparent);
-  color: var(--success);
+.permission-card .permission-btn.approve:hover {
+  background: color-mix(in srgb, var(--accent-dim) 15%, transparent);
+  border-color: var(--accent-dim);
+  color: var(--accent-dim);
 }
 .permission-btn.approve-all {
   background: transparent;
@@ -189,7 +193,7 @@
 
 /* Theme overrides — must match the [data-theme] specificity of live.css */
 [data-theme="dark"] .permission-card { background: transparent; }
-[data-theme="dark"] .permission-btn.approve { background: var(--success-bg); }
+[data-theme="dark"] .permission-btn.approve { background: var(--accent-soft); }
 [data-theme="dark"] .permission-btn.approve-all { background: transparent; }
 
 /* ══ Todo progress card ═════════════════════════════════════════════ */

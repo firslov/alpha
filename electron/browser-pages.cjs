@@ -182,6 +182,7 @@ function createBrowserPages({
       hasLoadedPage: false,
       viewport: 'initial',
       refs: new Map(),
+      consumed: new Set(),
       daily: new Map(),
       command: async (method, args) => contents.debugger.sendCommand(method, args),
     };
@@ -366,7 +367,7 @@ function createBrowserPages({
       async run(request, signal) {
         if (!request || typeof request !== 'object') throw Error('Invalid browser request.');
         const { op, ref, url, value, daily, references, sourcePath, editor } = request;
-        const req = { op, ref, url, value, daily, references, sourcePath, editor };
+        const req = { op, ref, url, value, daily, references, sourcePath, editor, key: request.key, expect: request.expect };
         if (req.op === 'close') {
           owner.close();
           return { closed: true };
@@ -402,7 +403,7 @@ function createBrowserPages({
           if (p?.manual) throw Error('Manual control is active. Return control in the browser pane.');
           const url = req.op === 'open' ? publicURL(req.url) : null;
           if (!url && !p) throw Error('Open a browser page first.');
-          if (!url && !['observe', 'click', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
+          if (!url && !['observe', 'click', 'key', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
           operations.set(id, owner);
           used = true;
           if (p) setCollapsed(p, false);
@@ -507,7 +508,9 @@ function createBrowserPages({
             throw Error('Specify either text or sourcePath, not both.');
           const source = (req.op === 'write' && req.sourcePath !== undefined) || req.op === 'upload'
             ? readSource(cwd, req.sourcePath, req.op === 'write') : null;
-          const value = writing ? (source ? source.text : req.value) : '';
+          const navigation = req.op === 'key';
+          if (navigation && (!['Escape','ArrowUp','ArrowDown'].includes(req.key) || req.daily !== undefined || req.value !== undefined || req.expect !== undefined)) throw Error('Unsupported menu navigation.');
+          const value = navigation ? req.key : writing ? (source ? source.text : req.value) : '';
           if (typeof value !== 'string' || value.length > (req.op === 'fill' ? 1000 : MAX_TEXT) || (writing && value.includes('\0')) || (req.op === 'write' && Buffer.byteLength(value, 'utf8') > MAX_TEXT))
             throw Error('Field value exceeds the allowed length.');
           if (req.daily && req.op !== 'click') throw Error('Recurring grants are only supported for ordinary clicks.');
@@ -515,6 +518,14 @@ function createBrowserPages({
           const action = req.op === 'download' ? 'click' : req.op === 'write' && req.editor === true ? 'editor' : req.op;
           const daily = req.daily === true;
           let download;
+          // Virtualized lists can reuse a still-connected button for a different row.
+          // Compare the live AX context before showing the approval and again after it.
+          const validateContext = async () => {
+            if (!p.refs.get(req.ref)?.context) return;
+            await snapshot(p, check, active);
+            if (!p.refs.has(req.ref)) throw Error('Control changed. Observe again.');
+          };
+          await validateContext();
           const target = await resolveTarget(p, req.ref, check, active, daily);
           try {
             const info = await target.call(action, value, null);
@@ -541,6 +552,8 @@ function createBrowserPages({
               const fields = [
                 ['URL', p.contents.getURL()],
                 ['控件 / Control', target.entry.name || target.entry.role],
+                ...(target.entry.context ? [['区域 / Context', target.entry.context]] : []),
+                ...(navigation ? [['菜单按键 / Menu key', value]] : []),
                 ...info.fields,
               ];
               if (info.checked != null) fields.push(['当前勾选 / Checked', String(info.checked)]);
@@ -582,10 +595,34 @@ function createBrowserPages({
                 expires: automatic ? 0 : grant ? previousGrant.expires : at.getTime() + 7 * 86400000,
               });
             };
+            const expected = { identity: info.identity, daily };
+            // Probe only. Never retry a dispatch or consume a daily grant during settling.
+            if (action === 'click') {
+              let previous;
+              for (let attempt = 0; attempt < 5; attempt++) {
+                if (attempt) await new Promise(resolve => setTimeout(resolve, 60));
+                check();
+                const probe = await target.call(action, value, { ...expected, probe: true });
+                check();
+                if (probe.changed || (probe.blocked && !probe.covered))
+                  throw Error(probe.blocked || 'Control changed. Observe again.');
+                if (previous && probe.geometry?.every((v, i) => Math.abs(v - previous[i]) <= 0.5)) {
+                  expected.geometry = probe.geometry;
+                  break;
+                }
+                previous = probe.geometry;
+              }
+              if (!expected.geometry) throw Error(previous ? 'Control is moving. Observe again.' : 'Control is covered. Use manual control.');
+            }
+            await validateContext();
+            check();
+            const before = new Set(p.refs.keys());
             p.refs.delete(req.ref);
+            p.consumed.add(req.ref);
+            if (p.consumed.size > 128) p.consumed.delete(p.consumed.values().next().value);
             let result;
             try {
-              result = await target.call(action, value, { identity: info.identity, daily }, () => {
+              result = await target.call(action, value, expected, () => {
                 reserve();
                 if (req.op === 'download') download = downloadGrant({ page: p, cwd, signal: active,
                   confirmReceived: async (file, signal) => (await confirm(
@@ -619,6 +656,25 @@ function createBrowserPages({
             }
             if (download) return await download.promise;
             if (writing) return { status: result?.verified ? 'verified' : 'unverified', characters: result?.actualValue?.length, sha256: typeof result?.actualValue === 'string' ? hash(result.actualValue) : undefined, sourceSha256: source?.sha256, adapter: result?.adapter || 'text-field', message: 'Read-back verifies the editor value, not server-side saving. Submit separately.' };
+            if (navigation || req.op === 'click') {
+              try {
+                check();
+                const after = await snapshot(p, check, AbortSignal.any([active, AbortSignal.timeout(700)]));
+                const changes = after.items.filter(row => {
+                  if (!row.ref) return false;
+                  if (navigation && row.focused) return true;
+                  if (before.has(row.ref)) return false;
+                  const next = p.refs.get(row.ref);
+                  // Consuming a ref is not a UI change.
+                  if (next.node === target.entry.node && next.state === target.entry.state &&
+                      next.checked === target.entry.checked && next.name === target.entry.name &&
+                      next.context === target.entry.context && next.role === target.entry.role && next.url === target.entry.url) return false;
+                  return row.role.startsWith('menuitem') || /menu|dialog|listbox/.test(row.context || '') ||
+                    row.expanded !== undefined || row.selected !== undefined || row.checked !== undefined;
+                }).sort((a, b) => Number(!!b.focused) - Number(!!a.focused));
+                if (changes.length) return { status: 'performed', changes: changes.slice(0, 8), truncated: changes.length > 8 || after.truncated };
+              } catch { /* A failed observation never replays an action. */ }
+            }
             return { status: 'performed' };
           } finally {
             download?.cancel();

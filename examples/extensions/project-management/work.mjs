@@ -127,6 +127,7 @@ export function normalizePlan(args, members, allowLocal = false, projectRoot, al
     const step = {
       ...(material === undefined ? {} : { autoReviewMaterial: material }),
       id: key(s.id),
+      ...(s.title === undefined ? {} : { title: text(s.title, 60, 'title') }),
       ...(local ? { executor: localExecutor(s.executor, allowPacket) } : { member: s.member }),
       ...(s.mode ? { mode: s.mode } : {}),
       ...(s.requiresWrite ? { requiresWrite: true } : {}),
@@ -728,7 +729,9 @@ export function workflow(ctx) {
     const s = r.statuses?.find((s) => s.id === taskId);
     if (!s || s.sourceId !== c.owner || s.recipientId !== member)
       throw Error("回执与协调者或成员不匹配");
-    return { status: s, result: r.results?.find((v) => v.id === taskId) };
+    const result = r.results?.find((v) => v.id === taskId &&
+      v.sourceId === s.sourceId && v.recipientId === s.recipientId && v.revision === s.revision);
+    return { status: s, result };
   }
   return async function execute(action, args, signal, expectedScope) {
     const c = await context(signal, action === 'result');
@@ -1292,7 +1295,7 @@ export function workflow(ctx) {
         const requestKey = !canVerifyDispatch ? undefined : !reviewOnly && isStructured(s.criteria) && handlers.includes('ashub:collaboration:assignment') ? reportKey(scope[2],id) : id;
         const compact = args.compact === true;
         s.attempts.push({ id, message, dispatchPhase: 'prepared', ...(requestKey ? { requestKey } : {}),
-          ...(compact ? { compact, reviewOnly } : {}), ...(artifactSelection ? { artifactSelection } : {}) });
+          reviewOnly, ...(compact ? { compact } : {}), ...(artifactSelection ? { artifactSelection } : {}) });
         save(conn, scope, p);
         if (compact) return { attempt: id };
         briefs.set(briefKey(requestKey, message), {
@@ -1383,10 +1386,11 @@ export function workflow(ctx) {
     }
     if (action === "link") {
       const taskId = args.taskId === undefined ? undefined : text(args.taskId, 160, "taskId");
-      if (attempt.taskId) {
-        if (taskId && attempt.taskId !== taskId) throw Error("派发尝试已绑定其他回执");
-        return { taskId: attempt.taskId };
-      }
+      const linkedResult = boundId => {
+        if (taskId && boundId !== taskId) throw Error("派发尝试已绑定其他回执");
+        return { taskId: boundId };
+      };
+      if (attempt.taskId) return linkedResult(attempt.taskId);
       if (!canVerifyDispatch) throw Error("宿主暂不支持验证派发回执，请升级后补登记");
       if (!taskId && !attempt.requestKey) throw Error("旧派发需要提供原始 taskId");
       const receipt = await lookupReceipt(attempt, taskId, signal);
@@ -1395,13 +1399,14 @@ export function workflow(ctx) {
       if (current.owner !== c.owner || current.project !== c.project || !current.members.has(step.member))
         throw Error("项目归属已变化");
       if (!receipt) {
-        // A concurrent dispatch may have started while looking up the receipt.
-        if (preparedOnly(attempt)) {
-          const live = load(storage(), scope);
-          assertPlanGeneration(live, plan.generation);
-          const last = latest(getStep(live, step.id));
-          if (last?.id === attempt.id && preparedOnly(last)) return preparedResult(last);
-        }
+        // A concurrent dispatch may have started or bound a receipt during either await.
+        const live = load(storage(), scope);
+        assertPlanGeneration(live, plan.generation);
+        const liveStep = getStep(live, step.id), last = latest(liveStep);
+        if (last?.id !== attempt.id || liveStep.member !== step.member)
+          throw Error("派发尝试已变化，请查看当前记录");
+        if (last.taskId) return linkedResult(last.taskId);
+        if (preparedOnly(last)) return preparedResult(last);
         return { state: "receipt_pending", note: "未查到已受理回执，请核对原始发送；未自动重发。" };
       }
       return bindReceipt(scope, step, attempt, receipt, taskId);

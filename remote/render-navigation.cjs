@@ -12,7 +12,7 @@ const progressView=(list='current',page=0)=>{
  const ended=list==='ended', current=emptyCurrent?0:1, endedCount=emptyCurrent?25:2;
  return {refresh:false,actions:[ended?browse(structuredProgress?'打开未结束的记录':`返回当前（${current}）`,'current'):
    browse(structuredProgress?'打开工作流历史':`已结束（${endedCount}）`,'ended'),
-   ...(ended&&emptyCurrent?[page?browse('上一页',list,0):browse('下一页',list,1)]:[]),browse('刷新',list,page)],
+   ...(ended&&emptyCurrent?[page?browse('上一页',list,0):{...browse('下一页',list,1),values:{list,page:'1',cursor:'older'},confirm:'ignored'}]:[]),browse('刷新',list,page)],
   ...(structuredProgress?{progressPage:{current,ended:endedCount,...(!ended&&!current?{empty:'empty'}:{})}}:{}),
   note:structuredProgress?'这段文案不提供机器字段':ended?`已结束 · ${endedCount} 项`:`当前计划 · ${current} 项${current?'':' · 暂无记录'}`,
   rows:ended?(page?[{title:tailTitle,status:'已完成 · 连续 2 轮达标',actions:[]}]:[
@@ -130,6 +130,7 @@ const server=http.createServer((req,res)=>{
   await workflow.getByRole('button',{name:'已结束（25）'}).click();
   await workflow.getByRole('button',{name:'下一页',exact:true}).focus();await page.keyboard.press('Enter');
   await workflow.getByRole('heading',{name:tailTitle}).waitFor();
+  assert.deepEqual(resourceCalls.filter(a=>a.body).at(-1).body,{action:'browse',values:{list:'ended',page:'1',cursor:'older'}});
   assert.equal(await workflow.locator('.workflow-page').textContent(),'第 2 页');
   assert.equal(await chosen.getAttribute('aria-label'),'已结束（25）');
   assert.equal(await chosen.evaluate(e=>document.activeElement===e),true,'disabled next-page control returns focus to the selected list');
@@ -219,6 +220,13 @@ const server=http.createServer((req,res)=>{
   catalog=catalog.filter(s=>s.instanceId!=='leader');await page.reload();await page.waitForSelector('[data-group-id="alpha"]');
   assert.equal(await page.evaluate(()=>session),'');assert.equal(await page.evaluate(()=>testStreams.length),0);
   assert.equal(await page.evaluate(()=>navigation.recent.includes('leader')),false);
+  // Legacy lists: membership order, not display order, determines the working directory.
+  assert.deepEqual(await page.evaluate(()=>{
+    sessions=[{instanceId:'other',cwd:'/b'},{instanceId:'base',cwd:'/a'},{instanceId:'explicit',cwd:'/b',projectExternal:false}];
+    groups=[{id:'alpha',name:'Legacy',sessionIds:['missing','base','other','explicit']}];
+    navigation={last:'',recent:[],expanded:['alpha'],collapsed:[]};renderSessions();
+    return Array.from(document.querySelectorAll('#sessions .session-entry'),e=>e.dataset.sessionId);
+  }),['other']);
   // Long grouped lists use one touch scroller, including keyboard/landscape sizes.
   await page.evaluate(()=>{
    sessions=Array.from({length:80},(_,i)=>({instanceId:'member'+i,title:'项目成员 '+i+' · 较长的中文对话名称',projectId:'alpha'}));
@@ -250,7 +258,10 @@ const server=http.createServer((req,res)=>{
     },theme);
     await page.locator('#new-chat').focus();
     // On macOS WebKit, Option+Tab includes buttons in tab navigation.
-    await page.keyboard.press(process.platform==='darwin'&&process.env.NAV_ENGINE!=='chromium'?'Alt+Tab':'Tab');
+    const tabKey=process.platform==='darwin'&&process.env.NAV_ENGINE!=='chromium'?'Alt+Tab':'Tab';
+    await page.keyboard.press(tabKey);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'session-search-toggle');
+    await page.keyboard.press(tabKey);
     assert.equal(await page.evaluate(()=>document.activeElement.dataset.navKey||document.activeElement.id),'group:alpha','Tab reaches the project heading');
     const geometry=await projectToggle.evaluate(toggle=>{
      const status=toggle.nextElementSibling;

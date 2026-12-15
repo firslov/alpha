@@ -3,8 +3,9 @@ import type { CollaborationTasks } from '../collaboration.js';
 import { dispatchId } from './conversation-service.js';
 
 type State = 'waiting' | 'ready' | 'running' | 'queued' | 'review' | 'accepted' | 'revise' | 'blocked' | 'failed' | 'unknown';
-type Step = { id: string; member: string | null; dependsOn: string[]; state: State; attempts: number; taskIds: string[] };
-type Plan = { work: string; owner: string; round?: number; maxRounds?: number; steps: Step[] };
+type Step = { id: string; title?: string; member: string | null; dependsOn: string[]; state: State; attempts: number; taskIds: string[] };
+type Plan = { work: string; owner: string; round?: number; maxRounds?: number; steps: Step[];
+  phase?: string; timeline?: { round: number; outcome: string; reason: string }[] };
 const key = (v: unknown): v is string => typeof v === 'string' && /^[\w-]{1,64}$/.test(v);
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const roundNumber = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
@@ -56,6 +57,14 @@ export function projectGraph(projectId: string, ids: readonly string[], collabor
       const round = raw.iteration.round, max = raw.spec?.iteration?.maxRounds;
       if (!roundNumber(round)) throw Error();
       plan.round = round;
+      const history = raw.iteration.history;
+      if (Array.isArray(history)) {
+        const timeline = history.slice(-100).flatMap(r =>
+          record(r) && roundNumber(r.round) && r.round <= round && typeof r.outcome === 'string' &&
+          ['met','progress','stalled'].includes(r.outcome) ? [{ round: r.round, outcome: r.outcome,
+            reason: typeof r.reason === 'string' ? r.reason.slice(0, 420) : '' }] : []);
+        if (timeline.length) plan.timeline = timeline;
+      }
       if (roundNumber(max) && max >= round) plan.maxRounds = max;
       else result.partial = true;
     }
@@ -69,6 +78,7 @@ export function projectGraph(projectId: string, ids: readonly string[], collabor
       const local = s.member == null && (s.executor?.kind === 'python' || s.executor?.kind === 'subagent');
       const member = members.has(s.member) ? s.member : null;
       const step: Step = { id: s.id, member, dependsOn: deps, attempts: attempts.length, taskIds: [], state: 'unknown' };
+      if (typeof s.title === 'string' && s.title.trim() && s.title.length <= 60) step.title = s.title.trim();
       if (local || member) {
         if (!attempts.length) step.state = 'ready';
         for (const a of attempts) {
@@ -91,6 +101,8 @@ export function projectGraph(projectId: string, ids: readonly string[], collabor
       if (blocked) step.state = 'blocked';
       else if (step.dependsOn.some(id => byId.get(id)?.state !== 'accepted')) step.state = 'waiting';
     }
+    const phase = raw.closure?.state ?? raw.iteration?.state;
+    if (['completed','limited','stalled','stopped','superseded'].includes(phase)) plan.phase = phase;
     return plan;
   }
 

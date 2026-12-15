@@ -92,7 +92,7 @@ export class HostOperations {
 export class ExplicitApprovals {
   private pending = new Map<string, (allowed: boolean, extended?: boolean) => void>();
   constructor(private emit: (name: string, payload: unknown) => void, private timeoutMs = 300_000) {}
-  request(preview: ApprovalPreview, signal?: AbortSignal, desktop?: { application: string; remember(): void }): Promise<boolean> {
+  request(preview: ApprovalPreview, signal?: AbortSignal, desktop?: { application: string; remember(): void }, debugResume?: () => void): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
     const requestId = randomUUID(), expiresAt = Date.now() + this.timeoutMs;
     return new Promise(resolve => {
@@ -100,6 +100,7 @@ export class ExplicitApprovals {
         if (!this.pending.delete(requestId)) return;
         clearTimeout(timer); signal?.removeEventListener('abort', abort);
         allowed = allowed && Date.now() < expiresAt && !signal?.aborted;
+        if (allowed && extended && debugResume && !desktop) debugResume();
         if (allowed && extended && desktop) {
           // Persist before authorizing the first operation. An unsuccessful save
           // must not silently become a one-time approval.
@@ -114,7 +115,7 @@ export class ExplicitApprovals {
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) { abort(); return; }
       this.emit('permission:request', { ...preview, kind: 'operation', requestId, expiresAt, durationMs: this.timeoutMs, explicit: true,
-        ...(desktop ? { desktopApplication: desktop.application } : {}) });
+        ...(desktop ? { desktopApplication: desktop.application } : {}), debugResume: !!debugResume });
     });
   }
   decide(id: string, outcome: string, extended?: boolean): boolean {

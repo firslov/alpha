@@ -1043,7 +1043,7 @@ export const handlers = {
         `</div>` +
       `</div>`;
 
-    if ((p?.kind === 'file-write' && p.manualOnly === true) || (p?.explicit && !p.desktopApplication) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
+    if ((p?.kind === 'file-write' && p.manualOnly === true) || (p?.explicit && !p.desktopApplication && p.debugResume !== true) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
     if (p?.requiresDesktop && p.acpExtendedOption !== undefined) card.querySelector('.approve')?.remove();
     if (Array.isArray(p?.items)) appendApprovalPreview(card.querySelector('.permission-main'), p.items);
 

@@ -108,7 +108,10 @@ export class ProjectStore {
         if (!Array.isArray(p.pinnedSessionIds) || !p.pinnedSessionIds.every((id: unknown) => typeof id === "string") ||
             new Set(p.pinnedSessionIds).size !== p.pinnedSessionIds.length) throw new Error("Invalid project pins");
         // Older clients update membership without removing pins for departed members.
-        p.pinnedSessionIds = p.pinnedSessionIds.filter((id: string) => p.sessionIds.includes(id));
+        if (p.pinnedSessionIds.length > 0) {
+          const projectMembers = new Set(p.sessionIds);
+          p.pinnedSessionIds = p.pinnedSessionIds.filter((id: string) => projectMembers.has(id));
+        }
       }
       ids.add(p.id);
       for (const id of p.sessionIds) {
@@ -236,11 +239,19 @@ export class ProjectStore {
     if (b.action === "members" || b.action === "edit" || b.action === "create") {
       const add = b.add ?? [], remove = b.remove ?? [];
       if (!Array.isArray(add) || !Array.isArray(remove) || !add.every(id => typeof id === "string" && canAdd(id)) || !remove.every(id => typeof id === "string")) throw new Error("Some conversations are no longer available");
-      const moved = new Set(add), removed = new Set(remove);
-      for (const group of projects) group.sessionIds = group.sessionIds.filter(id => !moved.has(id) && (group !== p || !removed.has(id)));
-      p!.sessionIds.push(...moved);
-      for (const group of projects) {
-        if (group.pinnedSessionIds) group.pinnedSessionIds = group.pinnedSessionIds.filter(id => group.sessionIds.includes(id));
+      if (add.length || remove.length) {
+        const moved = new Set(add), removed = new Set(remove);
+        for (const group of projects) {
+          if (group !== p && !moved.size) continue;
+          const before = group.sessionIds.length;
+          group.sessionIds = group.sessionIds.filter(id => !moved.has(id) && (group !== p || !removed.has(id)));
+          // readProjects validated the pins; only departing members can invalidate them.
+          if (group.sessionIds.length !== before && group.pinnedSessionIds?.length) {
+            group.pinnedSessionIds = group.pinnedSessionIds.filter(id =>
+              group === p ? moved.has(id) || !removed.has(id) : !moved.has(id));
+          }
+        }
+        p!.sessionIds.push(...moved);
       }
     }
     this.commitProjects(projects, coverage, gaps);

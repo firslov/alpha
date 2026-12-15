@@ -3332,7 +3332,7 @@ test('mobile sidebar reselect keeps the ready stream, reader position and curren
   r.fetch(() => { receiptChecks++; return new Promise(() => {}); });
   const pending = r.run('pendingSend'), attachment = r.$('attachments').children[0];
   messages.scrollTop = 137; r.$('query').value = 'Draft surviving the selection';
-  await r.run('sessionRow(sessions[0]).onclick()');
+  await r.run('sessionRow(navigationIndex(), sessions[0]).onclick()');
   assert.equal(r.$('menu').focused, true);
   assert.equal(r.$('menu')['aria-expanded'], 'false');
   assert.equal(r.streams.length, 1, 'no second EventSource');
@@ -3360,8 +3360,8 @@ test('mobile sidebar matches IDs, and stale rows cannot select across devices', 
   const r = syncFixture();
   r.emit('hub:replay-done');
   r.run("sessions.push({instanceId:'bbbbbb',title:'Review'})");
-  const stale = r.run('sessionRow(sessions[0])'), g = r.run('generation');
-  await r.run('sessionRow(sessions[1]).onclick()');
+  const stale = r.run('sessionRow(navigationIndex(), sessions[0])'), g = r.run('generation');
+  await r.run('sessionRow(navigationIndex(), sessions[1]).onclick()');
   assert.equal(r.run('session'), 'bbbbbb');
   assert.equal(r.run('generation'), g + 1);
   assert.equal(r.streams.length, 2);
@@ -3371,7 +3371,7 @@ test('mobile sidebar matches IDs, and stale rows cannot select across devices', 
   await stale.onclick();
   assert.equal(r.run('session'), '');
   assert.equal(r.streams.length, 2);
-  await r.run('sessionRow(sessions[0]).onclick()');
+  await r.run('sessionRow(navigationIndex(), sessions[0]).onclick()');
   assert.equal(r.streams.length, 3);
   assert.match(new URL(r.streams[2].url).pathname, /\/devices\/other\/events$/);
   assert.equal(new URL(r.streams[2].url).searchParams.get('session'), 'aaaaaa');
@@ -3387,7 +3387,7 @@ for (const state of ['syncing', 'error', 'closing', 'offline', 'hidden', 'progra
     if (state === 'hidden') r.context.document.hidden = true;
     const g = r.run('generation');
     if (state === 'programmatic') await r.run('openSession(session)');
-    else await r.run('sessionRow(sessions[0]).onclick()');
+    else await r.run('sessionRow(navigationIndex(), sessions[0]).onclick()');
     assert.equal(r.run('generation'), g + 1);
     assert.equal(r.streams.length, state === 'offline' || state === 'hidden' ? 1 : 2);
     assert.equal(old.closed, true);
