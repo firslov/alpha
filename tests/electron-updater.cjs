@@ -38,7 +38,7 @@ app.whenReady().then(async()=>{
  });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
  stage='loading fixture';
- win=new BrowserWindow({show:false,webPreferences:{offscreen:process.platform==='win32',backgroundThrottling:false,contextIsolation:true,nodeIntegration:false}});
+ win=new BrowserWindow({show:false,webPreferences:{offscreen:process.platform!=='darwin',backgroundThrottling:false,contextIsolation:true,nodeIntegration:false}});
  const run=code=>win.webContents.executeJavaScript(code);
  await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
  assert(await run('window.ready'),'real updater initialized');

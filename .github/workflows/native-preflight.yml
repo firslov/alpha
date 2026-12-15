@@ -46,9 +46,9 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo chown root:root node_modules/electron/dist/chrome-sandbox
             sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
-            prefix=(xvfb-run -a)
+            prefix=(dbus-run-session -- xvfb-run -a)
           fi
-          "${prefix[@]}" npm run test:updater:ui 2>&1 | tee "$RUNNER_TEMP/ui.log" || { tail -n 20 "$RUNNER_TEMP/ui.log" "$RUNNER_TEMP/updater-failure.txt" | awk '{print "::error::" substr($0,1,360)}'; exit 1; }
+          "${prefix[@]}" npm run test:updater:ui 2>&1 | tee "$RUNNER_TEMP/ui.log" || { tail -n 8 "$RUNNER_TEMP/updater-failure.txt" "$RUNNER_TEMP/ui.log" | awk '{print "::error::" substr($0,1,360)}'; exit 1; }
       - if: always() && runner.os == 'Linux'
         run: npx --no-install electron-builder --linux AppImage --x64 --publish never
       - if: always() && runner.os == 'macOS'
