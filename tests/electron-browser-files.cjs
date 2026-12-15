@@ -202,11 +202,16 @@ app.whenReady().then(async () => {
     assert.equal(fs.readFileSync(result.path,'utf8'),'date,return\n2026-01-01,0.05\n');
     await reopen();
     const abort=new AbortController();
-    const waitRef=await ref('Wait');
-    await js(`document.addEventListener('click',()=>{window.waitClicked=true},{once:true,capture:true});void 0`);
-    const waiting=call('browser_download',{ref:waitRef},abort.signal);
-    for(let i=0;i<300 && !await js('window.waitClicked===true');i++)await sleep(10);
-    assert(await js('window.waitClicked===true'),'wait click must precede cancellation');
+    async function pendingDownload(signal){
+      const waitRef=await ref('Wait');
+      await js(`window.waitClicked=false;document.addEventListener('click',()=>{window.waitClicked=true},{once:true,capture:true});void 0`);
+      const pending=call('browser_download',{ref:waitRef},signal);
+      pending.catch(()=>{}); // The caller checks the interruption outcome below.
+      for(let i=0;i<300 && !await js('window.waitClicked===true');i++)await sleep(10);
+      assert(await js('window.waitClicked===true'),'wait click must precede interruption');
+      return {pending};
+    }
+    const {pending:waiting}=await pendingDownload(abort.signal);
     abort.abort();
     await assert.rejects(waiting,/cancelled/);
     result=await call('browser_write',{ref:await ref('Strategy'),text:'after cancellation'});
@@ -219,8 +224,7 @@ app.whenReady().then(async () => {
     service.mount(win,id,{x:0,y:0,width:880,height:740});
     guest=win.contentView.children[0].webContents;
     await assert.rejects(call('browser_write',{ref:stale,text:'stale'}),/Expired/);
-    const oldDocument=call('browser_download',{ref:await ref('Wait')}).then(value=>({value}),error=>({error}));
-    await sleep(80);
+    const oldDocument=(await pendingDownload()).pending.then(value=>({value}),error=>({error}));
     await guest.loadURL(origin+'/replacement');
     await js("document.querySelector('#download').click()");
     const replaced=await oldDocument;
@@ -243,8 +247,8 @@ app.whenReady().then(async () => {
       if(interruption==='manual')service.control(id,'resume');
       decision=async()=>true;await reopen();
     }
-    const stopped=call('browser_download',{ref:await ref('Wait')});
-    await sleep(80);controller.abort();
+    const {pending:stopped}=await pendingDownload();
+    controller.abort();
     await assert.rejects(stopped,/cancelled/);
     assert.equal(service.status(id),null,'plugin disable closes page and revokes download');
     console.log('PASS browser files: approved long source, editor adapters/readback, stale/changed/denied writes, upload snapshot, long form submission, real blob download, cancellation, scope and manual control');
