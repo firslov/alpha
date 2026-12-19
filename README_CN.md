@@ -7,7 +7,7 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.0 源码](https://github.com/firslov/alpha/tree/v0.1.0)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.1 源码](https://github.com/firslov/alpha/tree/v0.1.1)
 
 **0.1.0 更新**：支持选择 Google Antigravity 模型、在远控端分享回复长图，以及在个人助手中按需查看个人档案。[更新日志](CHANGELOG.md)
 

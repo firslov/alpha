@@ -174,20 +174,23 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
     });
     await t.test('provider-reported prompt usage informs the next request; explicit threshold remains in effect',async st=>{
       const {requestBudget}=await import('../dist/history/compaction-strategy.js');
-      const run=await openShort(st,8192,shortHistory(8192,2),false);
+      // Leave room for platform-specific tool and system prompt overhead.
+      // Keep both turns, with shorter evidence, and prove both sides of the boundary.
+      const contextWindow=8192;
+      const run=await openShort(st,contextWindow,shortHistory(6144,2),false);
       const settings=run.short.core.handlers.call('config:settings');
       settings.setSessionOverlay({autoCompact:false,autoCompactThreshold:0.9});
       assert.equal(run.short.core.handlers.call('agent:get-compaction-state').autoCompactThreshold,0.9);
       let first=true;
       handle=(data,res)=>{
         if(!data.tools)return summarize(data,res);
-        const estimate=requestBudget({messages:data.messages,tools:data.tools,contextWindow:8192,maxTokens:data.max_tokens}).estimate;
+        const estimate=requestBudget({messages:data.messages,tools:data.tools,contextWindow,maxTokens:data.max_tokens}).estimate;
         respond(res,'Fixture usage reply',first?Math.ceil(estimate*1.7):estimate);first=false;
       };
       const start=requests.length;await run.short.submit('Fixture calibration source');
       assert.equal(requests.length-start,1);
       settings.setSessionOverlay({autoCompact:true});
-      const request=requests[start],base=requestBudget({messages:request.messages,tools:request.tools,contextWindow:8192,maxTokens:request.max_tokens,thresholdRatio:0.9});
+      const request=requests[start],base=requestBudget({messages:request.messages,tools:request.tools,contextWindow,maxTokens:request.max_tokens,thresholdRatio:0.9});
       assert(base.threshold-base.estimate>100,'uncalibrated request should be below the configured high water');
       assert(base.estimate*1.7>base.threshold,'reported usage should cross the high water');
       await run.short.submit('Fixture calibration follow-up');

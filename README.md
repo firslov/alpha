@@ -7,7 +7,7 @@ Desktop and mobile start in Ivory or Graphite based on your system appearance. U
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.0 source](https://github.com/firslov/alpha/tree/v0.1.0)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.1 source](https://github.com/firslov/alpha/tree/v0.1.1)
 
 **New in 0.1.0:** Choose Google Antigravity models, share mobile replies as images, and ask the personal assistant for an on-demand profile. [Release notes](CHANGELOG.md)
 
