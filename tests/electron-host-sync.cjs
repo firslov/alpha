@@ -344,10 +344,15 @@ app.whenReady().then(async () => {
       store.updateSession(ids[1],{title:'Background title update'});await frame();
       const preserved=strip.scrollLeft===0&&document.activeElement===input;
       m.activeSessionId.value=ids[0];await frame();
-      return {active,selected,preserved,short:measure(),page:[scrollX,scrollY]};
+      // The active tab reveal is itself scheduled on an animation frame.
+      const current=strip.querySelector('.session-tab.active');
+      if(current?.dataset.sessionId!==ids[0])throw Error('QA tab was not activated');
+      const transitions=strip.getAnimations({subtree:true}).filter(a=>a instanceof CSSTransition);
+      await Promise.allSettled(transitions.map(a=>a.finished));await frame();
+      return {active,selected,preserved,short:measure(),title:current.querySelector('.session-tab-label').textContent,left:strip.scrollLeft,page:[scrollX,scrollY]};
     })()`);
     assert(tabLayout.active >= 48 && tabLayout.selected === 'true' && tabLayout.preserved, JSON.stringify(tabLayout));
-    assert(tabLayout.short > 0 && tabLayout.short < 48, 'short tab titles keep their natural width');
+    assert(tabLayout.title === 'QA' && tabLayout.short > 0 && tabLayout.short < 48, 'short tab titles keep their natural width: '+JSON.stringify(tabLayout));
     assert.deepEqual(tabLayout.page, [0, 0]);
     console.log('PASS overflowed tab reveal, short title and background focus/scroll', JSON.stringify(tabLayout));
   } finally {
