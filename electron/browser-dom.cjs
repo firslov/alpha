@@ -262,12 +262,12 @@ function checkedState(node) {
 }
 // CDP cannot cancel an individual command. Race only the read, not the
 // snapshot or its caller: a late reply must never publish refs or dispatch.
-function readAX(page, signal, method, args) {
+function readAX(page, signal, method, args, timeoutMs = 1000) {
   signal.throwIfAborted();
   let abort, timer;
   return new Promise((resolve, reject) => {
     abort = () => reject(signal.reason);
-    timer = setTimeout(() => reject(Object.assign(Error('Accessibility observation timed out.'), { code: 'BROWSER_AX_TIMEOUT' })), 1000);
+    timer = setTimeout(() => reject(Object.assign(Error('Accessibility observation timed out.'), { code: 'BROWSER_AX_TIMEOUT' })), timeoutMs);
     signal.addEventListener('abort', abort, { once: true });
     page.command(method, args).then(resolve, reject);
   }).finally(() => {
@@ -276,8 +276,8 @@ function readAX(page, signal, method, args) {
   });
 }
 
-async function snapshot(page, check, signal, references = true) {
-  const { nodes } = await readAX(page, signal, 'Accessibility.getFullAXTree');
+async function snapshot(page, check, signal, references = true, treeTimeoutMs) {
+  const { nodes } = await readAX(page, signal, 'Accessibility.getFullAXTree', undefined, treeTimeoutMs);
   check();
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const items = [],

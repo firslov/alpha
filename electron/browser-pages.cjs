@@ -492,7 +492,7 @@ function createBrowserPages({
           if (req.op === 'open' || req.op === 'observe') {
             const references = req.references !== false;
             try {
-              return await snapshot(p, check, active, references);
+              return await snapshot(p, check, active, references, req.op === 'open' ? 2000 : undefined);
             } catch (error) {
               if (req.op !== 'observe' || !references || error.code !== 'BROWSER_AX_TIMEOUT') throw error;
               // Retry only an explicit read on the same page. The first read
