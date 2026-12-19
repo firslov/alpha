@@ -155,6 +155,9 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
+    # Explicit status checks prevent intentionally skipped CI ancestors from
+    # suppressing packaging after the tag gate has accepted verified evidence.
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.tag.outputs.commit != '' }}
     needs: tag
     strategy:
       fail-fast: false
@@ -216,7 +219,7 @@ jobs:
           retention-days: 14
 
   release:
-    if: inputs.publish_to_cos
+    if: ${{ !cancelled() && inputs.publish_to_cos && needs.tag.result == 'success' && needs.build.result == 'success' }}
     needs: [build, tag]
     permissions:
       contents: read

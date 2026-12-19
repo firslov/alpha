@@ -2,6 +2,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {evidence} = require('../scripts/release-ci.cjs');
 
+test('skipped CI ancestors cannot suppress packaging or bypass direct dependencies', () => {
+  const {jobs} = require('js-yaml').load(require('node:fs').readFileSync(
+    require('node:path').join(__dirname,'../.github/workflows/release.yml'),'utf8'));
+  assert.equal(jobs.build.needs, 'tag');
+  assert.deepEqual(jobs.release.needs, ['build','tag']);
+  assert.equal(jobs.build.if, "${{ !cancelled() && needs.tag.result == 'success' && needs.tag.outputs.commit != '' }}");
+  assert.equal(jobs.release.if, "${{ !cancelled() && inputs.publish_to_cos && needs.tag.result == 'success' && needs.build.result == 'success' }}");
+});
+
 test('only a first release with complete fresh push evidence may reuse CI', async () => {
   const repo='owner/repo', sha='a'.repeat(40), now=Date.now();
   const groups=[['core','desktop-ui'],['kernel (ubuntu-latest)','kernel (macos-latest)','kernel (windows-latest)'],['windows']];
