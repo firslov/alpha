@@ -92,9 +92,11 @@ app.whenReady().then(async () => {
     })()`));
 
     win.setContentSize(390, 850);
-    await wait('innerWidth === 390');
+    // A new innerWidth can be visible before the overlay media-query listener runs.
+    await wait("innerWidth === 390 && document.querySelector('.app').classList.contains('sidebar-collapsed')");
+    await js("document.getElementById('sidebar-toggle').click()");
+    await wait("!document.querySelector('.app').classList.contains('sidebar-collapsed')");
     await js(`(() => {
-      if (document.querySelector('.app').classList.contains('sidebar-collapsed')) document.getElementById('sidebar-toggle').click();
       const originalFetch = window.fetch;
       window.restoreCreationFetch = () => { window.fetch = originalFetch; };
       window.fetch = (url, options) => {

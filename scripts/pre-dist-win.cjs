@@ -15,7 +15,8 @@ try {
   const archive=JSON.parse(output)[0].filename;
   if(archive!==path.basename(archive))throw Error('Invalid npm archive name');
   const extract=fs.mkdtempSync(path.join(temp,'extract-'));
-  execFileSync('tar',['-xzf',path.join(temp,archive),'-C',extract]);
+  // GNU tar interprets a drive letter in the archive path as a remote host.
+  execFileSync('tar',['-xzf',archive,'-C',path.basename(extract)],{cwd:temp});
   if(!fs.existsSync(path.join(extract,'package','bin','rg.exe')))throw Error('Missing Windows ripgrep binary');
   fs.mkdirSync(dest,{recursive:true});fs.cpSync(path.join(extract,'package'),dest,{recursive:true});
   console.log('[pre-dist-win] '+spec+' ready');

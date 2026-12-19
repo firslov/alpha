@@ -1,6 +1,6 @@
 {
   "name": "alpha",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "alpha: spawn and supervise headless agent-sh ACP sessions, expose them through a web UI on a single port.",
   "type": "module",
   "main": "electron/main.cjs",
@@ -63,7 +63,7 @@
     "test:files:ui": "electron tests/electron-file-preview.cjs",
     "test:steering": "npm run build && node --test tests/regression-steering.cjs tests/steering.mjs && node tests/http-steering.cjs && node tests/http-queue-actions.cjs",
     "test:steering:ui": "electron tests/electron-steering.cjs && electron tests/electron-queue-actions.cjs",
-    "test:compaction": "npm run build && node --test tests/compaction.mjs tests/compaction-kernel.mjs tests/tool-cancel-settlement.mjs tests/conversation-transcript.mjs tests/http-replay-flow.cjs",
+    "test:compaction": "npm run build && node --test --test-reporter=spec tests/compaction.mjs tests/compaction-kernel.mjs tests/tool-cancel-settlement.mjs tests/conversation-transcript.mjs tests/http-replay-flow.cjs",
     "test:chat-history:ui": "electron tests/electron-chat-history.cjs && electron tests/electron-compaction.cjs",
     "test:scheduled-tasks": "npm run build && npm run test:scheduled-tasks:built",
     "test:scheduled-tasks:built": "node --test tests/extension-messages.cjs tests/plugin-interactions.cjs tests/plugin-session-resource.mjs examples/extensions/scheduled-tasks/tests/*.mjs tests/http-plugin-resources.cjs",
