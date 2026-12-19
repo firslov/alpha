@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 
 export interface ProviderBalanceDependencies {
   codexLogin?: () => { access: string; accountId: string } | null;
+  localQuota?: (provider: string, signal: AbortSignal) => Promise<ProviderBalance>;
   resolveApiKey(provider: string): { key?: string | null };
   resolveProvider(provider: string): { baseURL?: string } | null | undefined;
   fetch?: typeof globalThis.fetch;
@@ -129,15 +130,35 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     try { return await task; } finally { if (reading?.task === task) reading = undefined; }
   }
 
+  // The integration owns CLI authentication. Deduplicate concurrent requests
+  // across tabs and devices, but never persist the snapshot or cache errors.
+  let local: { generation: number; task: Promise<ProviderBalance>; until: number } | undefined;
+  function readLocal(signal: AbortSignal, force: boolean) {
+    if (local?.generation === generation && (local.until === Infinity || (!force && local.until > now()))) return local.task;
+    const entry = { generation, until: Infinity, task: cancellable(() => dependencies.localQuota!('antigravity', signal), signal)
+      .then(data => {
+        const rows = Array.isArray(data.windows) ? data.windows : [];
+        const until = Math.min(now() + 300_000, ...rows.map(w => w.resetAt ?? Infinity));
+        entry.until = data.is_available && Number.isFinite(until) ? until : 0;
+        return data;
+      }).catch(() => { entry.until = 0; return { is_available: false, error: 'unavailable' }; }) };
+    local = entry;
+    return entry.task;
+  }
+
   async function query(provider: string, force = false): Promise<ProviderBalance> {
     if (closed) throw new Error("Provider balance service is closed");
     if (!provider) throw new Error("missing provider");
     ++pending;
-    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10_000)]);
+    // Leave room for CLI startup and proxy resolution within the remote
+    // access channel's 20s deadline; network-only providers keep their 10s.
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(provider === 'antigravity' ? 18_000 : 10_000)]);
     try {
       while (true) {
         const currentGeneration = generation;
-        const body = provider === 'codex' ? await readQuota(signal, force) : await fetchBalance(provider, signal);
+        const body = provider === 'codex' ? await readQuota(signal, force)
+          : provider === 'antigravity' && dependencies.localQuota ? await readLocal(signal, force)
+          : await fetchBalance(provider, signal);
         // Cached results also cross an async boundary before reaching callers.
         if (signal.aborted) return unavailable(signal.reason);
         if (currentGeneration !== generation) continue;

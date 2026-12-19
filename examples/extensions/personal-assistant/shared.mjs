@@ -1,5 +1,5 @@
 import { retrieve } from './retrieval.mjs';
-import { themeRecall } from './context.mjs';
+import { themeCoversMemory, themeRecall } from './context.mjs';
 import { completeHistory, eligibleOriginal, exactOriginals, originalGuard } from './history-retrieval.mjs';
 import { sensitiveHistory } from './forgotten-history.mjs';
 import { exactLookup, lookupCoverage, matchingKeys, memoryKeyText } from './precision.mjs';
@@ -198,7 +198,8 @@ export class Assistant {
     let theme=null;
     try { theme=themeRecall(this,session,query); } catch { /* Pilot failure must not break memory search. */ }
     const exact=lookup.keys.length&&!theme;
-    const rows=retrieve(this,session,query,limit,false,false,exact?{keys:lookup.keys}:{}).map(publicMemory);
+    const options=theme ? {accept:row=>!themeCoversMemory(theme,row)} : exact ? {keys:lookup.keys} : {};
+    const rows=retrieve(this,session,query,limit,false,false,options).map(publicMemory);
     const items=theme ? [theme,...rows].slice(0,limit) : rows;
     return {items,...(exact?lookupCoverage(lookup,items,row=>matchingKeys(lookup.keys,memoryKeyText(row))):{})};
   }

@@ -7,9 +7,9 @@ Desktop and mobile start in Ivory or Graphite based on your system appearance. U
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.0.6 source](https://github.com/firslov/alpha/tree/v0.0.6)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.0 source](https://github.com/firslov/alpha/tree/v0.1.0)
 
-**New in 0.0.6:** Review workflow results by round, optionally approve one resume of the same debug run within 10 minutes, and navigate long conversation lists more efficiently on mobile. [Release notes](CHANGELOG.md)
+**New in 0.1.0:** Choose Google Antigravity models, share mobile replies as images, and ask the personal assistant for an on-demand profile. [Release notes](CHANGELOG.md)
 
 **Codex quota:** Enable Provider balance and click the Codex quota beside the model to see remaining usage, reset times and credits when available. On mobile, connect to an updated desktop and tap the quota above the composer. This release also improves project grouping, long mobile titles and sticky task lists.
 
@@ -44,11 +44,19 @@ For the desktop app, run `npm run electron:dev` instead of `npm start`. It build
 
 ## Work with agents
 
-1. Configure a provider with your own API credentials or use supported Codex sign-in. Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
+1. Configure an API provider, use Codex sign-in, or select [Antigravity](#antigravity-experimental). Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
 2. Ask the agent to inspect a file. Follow streaming replies, expand tool calls, preview files and review approval requests. Queue follow-ups or steer an active turn. Search or reopen previous conversations to resume work.
 3. For parallel work, group conversations in a project. Give members distinct tasks and review their deliveries. Use [custom subagents](docs/custom-subagents.md) for reusable roles within a session.
 
 Extensions can add scheduled tasks, voice input, browser automation and personal memory. Availability depends on installation, configuration and platform permissions. Review the [installation guide](docs/plugin-installation.md) before enabling third-party code.
+
+### Antigravity (experimental)
+
+Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Enable **Google Antigravity** in Plugins and choose an account model and thinking level from the ordinary conversation's model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members and subagent presets can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. The separate Google chat and text-only project reviewer are **not** this provider.
+
+alpha sends the current conversation, including relevant history, images and tool results, to the CLI. It exposes the tools available to this agent via a per-turn MCP server. Calls through that server use alpha's normal permissions and workflow limits. The CLI starts in a temporary directory with its sandbox enabled, but it is still an external agent: its native tools are not guaranteed to be disabled. Use only with a trusted CLI. If your CLI cannot connect to session MCP servers, alpha reports the error instead of silently switching providers.
+
+Both eager and lazy MCP tools are supported. Enable Provider balance to see the remaining quota and reset time on desktop and compatible mobile clients via `agy usage --json` (CLI 1.5.22+). This makes no model request. Refresh after switching Google accounts. Collaboration usage includes cache reads in input and reasoning in output; missing historical details are not treated as zero.
 
 ### Mobile access
 

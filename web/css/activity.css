@@ -182,3 +182,8 @@
 
 .execution-activity-time { color: var(--text-faint); font-size: var(--fs-xs); font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 2px; }
 .execution-activity-time[hidden] { display: none; }
+
+/* A replayed call and its journal fields share one history entry. */
+.history-activity > .execution-activity { margin-block: 0 .4rem; }
+.history-original-title { cursor: pointer; padding-block: .3rem; color: var(--text-muted); font-size: var(--fs-xs); }
+.history-original .history-activity-name { display: none; }

@@ -112,6 +112,7 @@ app.whenReady().then(async () => {
       { provider:'other', model:longId, ...counts(20,2,null) },
       { provider:'codex', model:'gpt', ...counts(30,3,0) },
       { provider:null, model:null, ...counts(0,0,0) },
+      { provider:'antigravity', model:'auto', ...counts(22511,439,8815), reasoning:381, cacheWrite:5 },
     ];
     models[1].cachedMin = 6;
     await js(`fixture.models=${JSON.stringify(models)};
@@ -132,6 +133,8 @@ app.whenReady().then(async () => {
     assert.match(await js(`${card(0)}.innerText`), /缓存命中率: 40%[\s\S]*USD）: 未知/);
     assert.match(await js(`${card(2)}.innerText`), /订阅.*未获取/);
     assert.equal(await js(`${card(2)}.querySelectorAll('input').length`), 0);
+    assert.match(await js(`${card(4)}.innerText`), /输出中含思考 381[\s\S]*写入缓存 5[\s\S]*订阅.*未获取/);
+    assert.equal(await js(`${card(4)}.querySelectorAll('input').length`), 0);
     assert.equal(await js(`${card(0)}.querySelector('.usage-settings').open`), false);
     await js(`${card(0)}.querySelector('summary').click()`);
     assert.ok(await fits());

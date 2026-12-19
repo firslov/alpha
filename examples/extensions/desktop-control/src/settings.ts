@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { updateSettingsFile } from './settings-store.js';
 export const ARC_REVISION = '6b353039111c08c2c64c5229083606941e364eaf';
-export interface DesktopSettings { enabled: boolean; allowedApps: string[]; captureBackend?: 'legacy' | 'screencapturekit' }
+export interface DesktopSettings { enabled: boolean; allowedApps: string[]; captureBackend?: 'legacy' | 'screencapturekit'; planner?:string }
 interface DesktopState { version: 1; revision: string; config: DesktopSettings; grants: string[] }
 export const isBundleId = (id: unknown): id is string => typeof id === 'string' && id.length <= 200 && /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(id);
 const isAppList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 100 && v.every(isBundleId);
@@ -12,8 +12,10 @@ export function validateSettings(value: unknown): DesktopSettings {
   const c = value as DesktopSettings;
   if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.enabled !== 'boolean'
     || !isAppList(c.allowedApps) || (c.captureBackend !== undefined && !['legacy', 'screencapturekit'].includes(c.captureBackend))
-    || Object.keys(c).some(k => !['enabled', 'allowedApps', 'captureBackend'].includes(k))) throw Error('Invalid desktop-control settings');
-  return { enabled: c.enabled, allowedApps: [...new Set(c.allowedApps)], ...(c.captureBackend === undefined ? {} : { captureBackend: c.captureBackend }) };
+    || (c.planner !== undefined && (typeof c.planner !== 'string' || !/^[\w.-][\w./:+-]{0,199}$/.test(c.planner) || c.planner.includes('://')))
+    || Object.keys(c).some(k => !['enabled', 'allowedApps', 'captureBackend', 'planner'].includes(k))) throw Error('Invalid desktop-control settings');
+  return { enabled: c.enabled, allowedApps: [...new Set(c.allowedApps)], ...(c.captureBackend === undefined ? {} : { captureBackend: c.captureBackend }),
+    ...(c.planner ? {planner:c.planner} : {}) };
 }
 function state(value: Record<string, unknown>): DesktopState {
   if (!Object.keys(value).length) return { version:1, revision:'initial', config:defaults(), grants:[] };

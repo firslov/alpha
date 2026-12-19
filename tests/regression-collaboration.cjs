@@ -2,6 +2,25 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {env, Bridge, fs, path, req, Res} = require('./harness.cjs');
 const tick = () => new Promise(resolve => setImmediate(resolve));
+test('unrelated task completions do not rescan a waiting batch', async t => {
+  const e = env();
+  t.after(() => fs.rmSync(e.dir,{recursive:true,force:true}));
+  const {CollaborationTasks} = e.load('src/collaboration.ts');
+  const tasks = new CollaborationTasks(path.join(e.dir,'tasks'));
+  const watched = Array.from({length:16},(_,i)=>({id:tasks.create('owner',`peer${i}`,'read','read').id}));
+  let scans=0, reads=0;
+  const status=tasks.status.bind(tasks);
+  tasks.status=id=>{reads++;return status(id)};
+  const wait=tasks.waitMany(watched,1000,undefined,()=>scans++);
+  scans=reads=0;
+  for(let i=0;i<12;i++) tasks.finish(tasks.create('other',`worker${i}`,'read','read').id,'completed');
+  const unrelated={scans,reads};
+  tasks.finish(watched[0].id,'failed');
+  const result=await wait;
+  assert.equal(result.results[0].id,watched[0].id);
+  assert.deepEqual(unrelated,{scans:0,reads:0});
+});
+
 async function setup(t) {
   const e = env();
   const {CollaborationTasks} = e.load('src/collaboration.ts');
@@ -572,7 +591,9 @@ test('a batch wait reads membership once per synchronous check and refreshes on 
  const waiting=f.access.waitTasks(snapshot.cursors,120000);
  assert.equal(reads,2,'check before and after subscribing');
  f.tasks.start(unrelated.id);
- assert.equal(reads,3,'an unrelated event still revalidates the whole batch');
+ assert.equal(reads,2,'unrelated starts do not wake the batch');
+ f.tasks.start(outgoing.id);
+ assert.equal(reads,3,'a watched start still revalidates membership');
  f.tasks.finish(incoming.id,'failed','fixture');
  const wave=await waiting;
  assert.equal(reads,5,'check on completion and again after the await');

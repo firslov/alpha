@@ -124,7 +124,13 @@ export class RequestMonitor {
     this.show("retrying");
     return true;
   }
+  private timers = new Set<(id: string, phase: RequestPhase, ms: number) => void>();
+  onTiming(fn: (id: string, phase: RequestPhase, ms: number) => void): () => void {
+    this.timers.add(fn);
+    return () => { this.timers.delete(fn); };
+  }
   observe(event: RequestDiagnostic): void {
+    for (const fn of this.timers) fn(event.requestId, event.phase, event.elapsedMs);
     if (event.phase === "request") {
       // Retain an old request's attempt until its asynchronous cancel settles.
       // Bound bookkeeping even if an abandoned response is never consumed.

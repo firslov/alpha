@@ -28,6 +28,48 @@ test('isolated worktrees keep the source dirty files intact and use a different 
  await assert.rejects(createIsolatedWorkspace(dir,outputs));
 });
 
+test('explicit candidate is scoped to the nested project, versioned, and leaves source index untouched',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'alpha-worktree-candidate-'));
+ t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const repo=path.join(dir,'repo'), project=path.join(repo,'sub'), outputs=path.join(dir,'checkouts');
+ await fs.mkdir(project,{recursive:true});
+ const git=(...args)=>execFileSync('git',['-C',repo,...args],{encoding:'utf8'}).trim();
+ git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+ const write=(name,text)=>fs.writeFile(path.join(project,name),text);
+ await write('tracked.txt','head');await write('deleted','old');await write('other','base');await write('.gitignore','secrets\n');
+ git('add','.');git('commit','-qm','base');
+ await write('tracked.txt','staged');git('add','.');await write('tracked.txt','edited');
+ await write('other','not-selected');await write('secrets','ignored');await write('.env','ignored');
+ await fs.unlink(path.join(project,'deleted'));await fs.mkdir(path.join(project,'new'));
+ await write('new/示例 file.txt','new');
+ const create=paths=>createIsolatedWorkspace(project,outputs,paths);
+ for(const names of [['../other'],['secrets'],['.env'],['.git/config'],['new'],['missing'],['tracked.txt','tracked.txt'],['*'],['a\\b']])
+   await assert.rejects(create(names));
+ if(process.platform!=='win32') {
+   await fs.symlink(dir,path.join(project,'link'));
+   await assert.rejects(create(['link/repo/sub/other']));
+ }
+ const paths=['tracked.txt','new/示例 file.txt','deleted'];
+ const before=git('status','--porcelain');
+ const candidate=await create(paths);
+ assert.equal(await fs.readFile(path.join(candidate.cwd,'tracked.txt'),'utf8'),'edited');
+ assert.equal(await fs.readFile(path.join(candidate.cwd,'other'),'utf8'),'base');
+ assert.equal(await fs.readFile(path.join(candidate.cwd,'new/示例 file.txt'),'utf8'),'new');
+ await assert.rejects(fs.stat(path.join(candidate.cwd,'deleted')));
+ assert.equal(git('status','--porcelain'),before);
+ assert.equal(git('show',':sub/tracked.txt'),'staged');
+ assert.equal((await create([...paths].reverse())).candidate.digest,candidate.candidate.digest);
+ await write('tracked.txt','changed');
+ assert.notEqual((await create(paths)).candidate.digest,candidate.candidate.digest);
+ // A sparse/skip-worktree absence is not a deletion, unlike a staged removal.
+ git('update-index','--skip-worktree','sub/other');
+ await fs.unlink(path.join(project,'other'));
+ assert.equal(git('status','--porcelain','--','sub/other'),'');
+ await assert.rejects(create(['other']),/not a deletion|not checked out/i);
+ git('add','-u','--','sub/deleted');
+ assert.equal((await create(['deleted'])).candidate.files[0].sha256,null);
+});
+
 test('a committed symlink must not select a working directory outside the isolated checkout',async t=>{
  if(process.platform==='win32') return t.skip('POSIX symlink fixture');
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'ashub-worktree-link-'));

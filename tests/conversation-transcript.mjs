@@ -67,6 +67,34 @@ test('matching starts at the durable user ID and keeps a not-yet-journaled respo
   assert.equal(replay.seal, false);
 });
 
+test('desktop replay anchors diagnostics to verified saved rows, not matching prose or an unconfirmed suffix', async t => {
+  const {store}=fixture(t);
+  const [first,a,b,second,c]=await store.appendMessages([user('q'),reply('same'),reply('final'),user('q'),reply('same')]);
+  const query=entryId=>event('agent:query',{entryId});
+  const tool=event('agent:tool-started',{name:'edit_file',toolCallId:'same-call'});
+  const done=event('agent:processing-done');
+  const replay=frames=>desktopHistory(frames,nameOf,store.getTranscript());
+  const anchors=out=>out.frames.filter(f=>nameOf(f)==='hub:compaction-gap')
+    .map(f=>JSON.parse(f.split('data: ')[1]).payload.replyId).filter(Boolean);
+  const tail=segment('unconfirmed');
+  const out=replay([query(first),tool,segment('sa'),segment('me'),tool,segment('final'),done,
+    query(second),tool,segment('same'),tail,done,query(undefined),tool,segment('same'),done]);
+  assert.deepEqual(anchors(out),[a,b,c]);
+  assert.deepEqual(prose(out),[tail,segment('same')]);
+  assert.deepEqual(anchors(replay([query(first),tool,segment('same'),segment('changed'),done])),[]);
+  assert.deepEqual(anchors(replay([tool,event('agent:response-segment',{entryId:b,text:'final'}),done])),[b]);
+  // The native kernel can send response-done before the hub flushes the
+  // final segment. The query is just outside the bounded tool-only window.
+  const cut=replay([query(second),...Array(320).fill(tool),event('agent:response-done',{response:'same'}),segment('same'),done]);
+  assert(cut.metadata.limited);
+  assert.deepEqual(anchors(cut),[c]);
+  assert.deepEqual(prose(cut),[]);
+  const onlyFinal=event('agent:response-done',{response:'same'});
+  assert.deepEqual(anchors(replay([query(second),tool,onlyFinal,done])),[c]);
+  assert.deepEqual(anchors(replay([query(first),tool,onlyFinal,done])),[], 'partial final is not the stored turn');
+  assert.deepEqual(anchors(replay([query(undefined),tool,onlyFinal,done])),[], 'text alone cannot prove ownership');
+});
+
 test('a tool-only replay cut does not duplicate an already-saved reply or swallow an unfinished tail', async t => {
   const { store } = fixture(t);
   const [question, answer] = await store.appendMessages([user('repeat'), reply('saved prefix')]);

@@ -14,7 +14,9 @@ function acp(){const calls=[],child=new EventEmitter();child.stdout=new EventEmi
 const watchdog=setTimeout(()=>{console.error('AUDIT TIMEOUT');process.exit(1)},30000);
 (async()=>{
 await check('T01 malformed ACP options are cancelled without timer exceptions',async()=>{
- const {e,A,calls}=acp(),b=new A({extra:{command:'fake'}});await b.ready();b.onChunk(JSON.stringify({jsonrpc:'2.0',id:'bad',method:'session/request_permission',params:{options:[{optionId:'x',name:'x',kind:123}]}})+'\n');let error;try{[...e.timers.values()].find(t=>t.ms===30000).fn()}catch(e){error=e.message}assert(!error,'permission timeout threw');assert(calls.at(-1).result?.outcome?.outcome==='cancelled','malformed permission was not cancelled');return{uncaughtTimerException:error};
+ const {e,A,calls}=acp(),b=new A({extra:{command:'fake'}});await b.ready();b.onChunk(JSON.stringify({jsonrpc:'2.0',id:'bad',method:'session/request_permission',params:{options:[{optionId:'x',name:'x',kind:123}]}})+'\n');assert(![...e.timers.values()].some(t=>t.ms===30000),'invalid options must not start an approval timer');assert(calls.at(-1).result?.outcome?.outcome==='cancelled','malformed permission was not cancelled');
+ b.onChunk(JSON.stringify({jsonrpc:'2.0',id:'valid',method:'session/request_permission',params:{options:[{optionId:'once',name:'Allow',kind:'allow_once'}]}})+'\n');
+ const timer=[...e.timers.values()].find(t=>t.ms===30000);assert(timer,'valid permission timer missing');timer.fn();assert(calls.at(-1).id==='valid'&&calls.at(-1).result?.outcome?.outcome==='cancelled','unanswered permission not cancelled');
 });
 await check('T02 failed leaf commit rolls back kernel and capture',async()=>{
  let fail=false;const real=require('fs');const {e,h,s}=await create({modules:{'node:fs':{...real,appendFileSync:(file,...args)=>{if(fail&&String(file).endsWith('.jsonl'))throw Error('ENOSPC leaf commit');return real.appendFileSync(file,...args)}}}});s.bridge.messages=[{role:'user',content:'one'},{role:'assistant',content:'two'},{role:'user',content:'three'}];await s.capture.flush();const first=s.store.buildBranchWithIds().entryIds[1];fail=true;const r=new Res();await h.rewindToTurn(req({entryId:first}),r,s);fail=false;assert(r.statusCode===500&&s.bridge.messages.length===3&&s.store.buildMessages().length===3,'failed rewind left split history');s.bridge.messages.push({role:'user',content:'new branch'});await s.capture.flush();assert(s.store.buildMessages().map(m=>m.content).join('|')===s.bridge.messages.map(m=>m.content).join('|'),'next append diverged');return{status:r.statusCode,liveMessages:s.bridge.messages.map(m=>m.content),diskBranch:s.store.buildMessages().map(m=>m.content)};
@@ -180,6 +182,28 @@ function restoreFixture(){
  const stats=()=>({peak,resourceFailures,metadataReads,bodyReads:[...bodyReads]});
  return {e,directory,write,enumerated,stats};
 }
+await check('restore keeps explicit dynamic and custom providers despite a static model collision',async()=>{
+ const f=restoreFixture(),providers={
+  openrouter:{models:['default-only'],modelsExplicit:false},
+  custom:{models:['other'],modelsExplicit:true},
+  deepseek:{models:['shared'],modelsExplicit:true},
+ };
+ f.e.settings.getProviderNames=()=>Object.keys(providers);
+ f.e.settings.resolveProvider=id=>providers[id]??null;
+ f.e.auth.listAllProviders=()=>Object.keys(providers).map(id=>({id,custom:id==='custom'}));
+ f.write('aaaa01',{provider:'openrouter',model:'shared'});
+ f.write('aaaa02',{provider:'custom',model:'shared'});
+ f.write('aaaa03',{provider:'removed',model:'shared'});
+ f.write('aaaa04',{provider:'openrouter',model:'dynamic-shared'});
+ f.write('aaaa05',{provider:'custom',model:'dynamic-shared'});
+ f.write('aaaa06',{model:'dynamic-shared'});
+ const {loadPersistedSessions}=f.e.load('src/hub.ts','export const restoreAudit={loadPersistedSessions};').restoreAudit;
+ const restored=new Map((await loadPersistedSessions()).map(s=>[s.id,s.provider]));
+ assert(restored.get('aaaa01')==='openrouter','dynamic provider replaced by static match');
+ assert(restored.get('aaaa02')==='custom','custom endpoint replaced by static match');
+ assert(restored.get('aaaa03')==='deepseek','stale provider correction lost');
+ assert(restored.has('aaaa06')&&!restored.get('aaaa06'),'restore guessed between conflicting dynamic providers');
+});
 await check('startup restores all 48 valid sessions under an eight-read budget and creates no bridges',async()=>{
  const f=restoreFixture();for(let i=0;i<48;i++)f.write((0x100000+i).toString(16),{title:`Fixture ${i}`,lastModified:i+1});
  const {startHub}=f.e.load('src/hub.ts','export const restoreAudit={startHub};').restoreAudit;

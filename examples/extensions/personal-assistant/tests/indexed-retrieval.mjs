@@ -24,6 +24,15 @@ test('index updates, forget and migration preserve search and exact identifiers'
  // Restore fixture connection for teardown.
  store.db=new DatabaseSync(path.join(dir,'memory.sqlite'));
 });
+test('multi-lane recall loads overlapping candidates once and honors changes on the next read',t=>{
+ const store=create(t), row=add(store,'饮食','晚餐花生过敏'), a=assistant(store);
+ const lanes=[['晚餐'],['过敏'],['routefood']];
+ assert.deepEqual(ids(store.recallUnion(lanes)),[row.id]);
+ store.activeMemories=()=>{throw Error('unexpected full scan')};
+ assert.deepEqual(ids(retrieve(a,{},'晚餐过敏',8,true,true)),[row.id]);
+ store.forget(row.id,row.revision);
+ assert.deepEqual(store.recallUnion(lanes),[]);
+});
 test('concept routing, project boundary, style and irrelevant input match legacy behavior',t=>{
  const store=create(t),age=add(store,'个人资料','我今年42岁'),food=add(store,'饮食限制','花生过敏'),foreign=add(store,'项目乙配置','项目乙的菜单采用蓝色','project:q'),style=add(store,'回复偏好','请用中文简洁回答','personal','preference');
  const a=assistant(store),session={projectId:'p'};

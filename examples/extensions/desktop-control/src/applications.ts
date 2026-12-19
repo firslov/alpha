@@ -70,6 +70,7 @@ export async function pickApplication(signal: AbortSignal) {
   return bundle;
 }
 
+const systemFinder = '/System/Library/CoreServices/Finder.app';
 const defaultRoots = [path.join(os.homedir(), 'Applications'), '/Applications', '/System/Applications', '/System/Cryptexes/App/System/Applications', '/System/Library/CoreServices/Applications'];
 
 export async function installedApplications(signal: AbortSignal, roots = defaultRoots, picked: string[] = []): Promise<ApplicationChoice[]> {
@@ -110,7 +111,7 @@ export async function installedApplications(signal: AbortSignal, roots = default
       }
     }
   }
-  const candidates = [...picked.slice(0, 64), ...groups.flatMap(group => [...group.bundles, ...group.nested]).filter(candidate => selected.has(candidate))];
+  const candidates = [...(roots === defaultRoots ? [systemFinder] : []), ...picked.slice(0, 64), ...groups.flatMap(group => [...group.bundles, ...group.nested]).filter(candidate => selected.has(candidate))];
   const entries: Array<ApplicationChoice | undefined> = [];
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, async () => {
@@ -119,14 +120,18 @@ export async function installedApplications(signal: AbortSignal, roots = default
       try {
         const bundle = await realpath(candidate);
         if (!/\.app$/i.test(bundle) || !(await lstat(bundle)).isDirectory()) continue;
-        if (!picked.includes(bundle) && !trusted.some(root => root && bundle.startsWith(root + path.sep))) continue;
+        const finder = bundle === systemFinder;
+        if (!finder && !picked.includes(bundle) && !trusted.some(root => root && bundle.startsWith(root + path.sep))) continue;
         const plist = path.join(bundle, 'Contents', 'Info.plist');
         // Do not follow candidate metadata redirected out of the bundle.
         const info = await lstat(plist);
         if (!info.isFile() || info.size > maxPlist || await realpath(plist) !== path.join(await realpath(bundle), 'Contents', 'Info.plist')) continue;
         const metadata = await readMetadata(plist, deadline);
         const value: unknown = metadata?.CFBundleIdentifier;
-        if (!isBundleId(value) || (metadata.CFBundlePackageType !== undefined && metadata.CFBundlePackageType !== 'APPL')) continue;
+        if (!isBundleId(value)) continue;
+        if (finder || value === 'com.apple.finder') {
+          if (!finder || value !== 'com.apple.finder' || !['FNDR','APPL'].includes(metadata.CFBundlePackageType)) continue;
+        } else if (metadata.CFBundlePackageType !== undefined && metadata.CFBundlePackageType !== 'APPL') continue;
         const label = clean(metadata.CFBundleDisplayName) || clean(path.basename(bundle, path.extname(bundle))) || clean(metadata.CFBundleName) || value;
         entries[index] = { value, label, detail: label === value ? undefined : value };
       } catch { /* A broken, removed or inaccessible bundle is not an option. */ }

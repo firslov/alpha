@@ -4,6 +4,7 @@ import { createUserBox } from './actions.js';
 import { extractMath, renderMathIn } from './math.js';
 import { artifactLink } from './links.js';
 import { addReplyCopyBtn } from './stream/reply.js';
+import { embedActivity } from './stream/activity.js';
 
 const cursor = value => typeof value === 'string' && value ? value : null;
 const element = (tag, className) => Object.assign(document.createElement(tag), { className });
@@ -17,6 +18,8 @@ export class ConversationHistory {
     this.boundary = cursor(boundary);
     this.initialBefore = this.before = cursor(before);
     this.ids = new Set();
+    this.replayActivity = new Map();
+    this.restoreOriginals = [];
     this.requests = new AbortController();
     this.activityReads = new AbortController();
     this.root = element('section', 'conversation-history');
@@ -49,7 +52,57 @@ export class ConversationHistory {
     return globalThis.AsHubConversationPresentation?.historyActivity(info, {
       read: key => this.get('detail', key, AbortSignal.any([this.activityReads.signal, AbortSignal.timeout(12000)])),
       change: fn => this.mutate(fn), language: lang.value,
+      onRecords: (card, items) => this.pairOriginals(card, items),
     });
+  }
+
+  attachActivity(id, box) {
+    if (!/^[a-f0-9]{8}$/.test(id)) return;
+    const article = this.messages.querySelector(`.history-assistant[data-history-id="${id}"]`);
+    if (!article && !this.before) return;
+    let boxes = this.replayActivity.get(id);
+    if (!boxes) this.replayActivity.set(id, boxes = []);
+    boxes.push(box);
+    if (article) this.mountActivity(article, box);
+    // The linked reply may be on an older page. Keep diagnostics readable
+    // above the visible window until that page arrives.
+    else this.messages.before(box);
+  }
+
+  mountActivity(article, box) {
+    const card = article.querySelector('.history-activity');
+    if (!card) article.querySelector('.conversation-history-prose').before(box);
+    else {
+      embedActivity(box);
+      const list = card.querySelector('.history-activity-list');
+      list.before(box);
+      if (list.childElementCount) this.pairOriginals(card, [...list.children]);
+    }
+  }
+
+  // A saved result can have a richer replay renderer (a diff, child or
+  // failure). Offer its raw fields on that call instead of listing it twice.
+  // Match only inside this reply, never globally by a provider's call ID.
+  pairOriginals(card, items) {
+    const calls = new Map();
+    for (const row of card.querySelectorAll('.activity-call > .tool-row[data-call-id], .subagent-block[data-call-id]')) {
+      const id = row.dataset.callId;
+      calls.set(id, calls.has(id) ? null : row);
+    }
+    for (const item of items) {
+      const row = calls.get(item.dataset.callId);
+      if (!row || (row.dataset.toolName && row.dataset.toolName !== item.dataset.toolName)) continue;
+      const owner = row.closest('.activity-call') ?? row;
+      if (owner.querySelector(':scope > .history-original')) continue;
+      const original = element('details', 'history-original');
+      const title = element('summary', 'history-original-title');
+      title.textContent = lang.value === 'zh' ? '原始输入与结果' : 'Original input and result';
+      const slot = document.createComment('original');
+      item.replaceWith(slot);
+      original.append(title, item);
+      owner.append(original);
+      this.restoreOriginals.push(() => slot.replaceWith(item));
+    }
   }
 
   updateTail(info) {
@@ -98,6 +151,11 @@ export class ConversationHistory {
   }
 
   resume(metadata) {
+    // Keep the saved, possibly expanded page. Only the bounded diagnostic
+    // stream is replaced on reconnect.
+    for (const restore of this.restoreOriginals.splice(0)) restore();
+    for (const boxes of this.replayActivity.values()) for (const box of boxes) box.remove();
+    this.replayActivity.clear();
     this.activityReads.abort();
     this.activityReads = new AbortController();
     const before = cursor(metadata.before);
@@ -270,6 +328,7 @@ export class ConversationHistory {
         footer.append(button, status);
         article.insertBefore(footer, article.querySelector('.conversation-history-time'));
       }
+      if (!user) for (const box of this.replayActivity.get(message.id) ?? []) this.mountActivity(article, box);
       batch.append(article);
     }
     if (prepend) target.prepend(batch);

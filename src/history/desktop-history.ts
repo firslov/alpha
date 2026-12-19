@@ -71,7 +71,8 @@ function activityPage(index: TranscriptIndex, token: string) {
       const { text, end } = chunk(raw, 0, TOOL_PREVIEW);
       return { text, more: end < raw.length ? sign(index, `${id}.${kind}.${end}`) : null };
     };
-    records.push({ id, name: chunk(record.name, 0, 128).text, ts: record.timestamp,
+    const callId = index.toolLink(id)?.callId;
+    records.push({ id, ...(callId && callId.length <= 256 ? { callId } : {}), name: chunk(record.name, 0, 128).text, ts: record.timestamp,
       input: preview(record.input, 'a'), output: preview(record.output, 'o'), imagesOmitted: record.imagesOmitted });
     id = record.before ?? '';
   }
@@ -157,11 +158,13 @@ function compactionBoundary({frame, name}: {frame: string; name: string}) {
   const text = name === 'agent:response-segment' ? payload?.text : payload?.response;
   return typeof text === 'string' && text.trim().length > 0;
 }
-function compactionGap(frame: string) {
-  // Keep ordering/cursor identity without replaying prose already in the
-  // transcript or creating false starts/terminals for the reconstructed UI.
+function compactionGap(frame: string, replyId?: string) {
+  // Keep the original boundary and cursor without replaying saved prose.
+  // A verified assistant ID lets the desktop attach preceding diagnostics to
+  // that exact row, even when identical replies occur in different turns.
   const meta = data(frame)?.meta;
-  return `${frame.slice(0, frame.indexOf('\ndata: '))}\ndata: ${JSON.stringify({meta: {...meta, name: 'hub:compaction-gap'}, payload: {}})}\n\n`;
+  const payload = replyId ? { replyId } : { query: meta?.name === 'agent:query' };
+  return `${frame.slice(0, frame.indexOf('\ndata: '))}\ndata: ${JSON.stringify({meta: {...meta, name: 'hub:compaction-gap'}, payload})}\n\n`;
 }
 const ownsTerminal = new Set(['agent:processing-done', 'agent:cancelled', 'agent:error']);
 type ReplayItem = { frame: string; name: string };
@@ -254,15 +257,17 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     const p = data(item.frame)?.payload;
     if (typeof p?.queryId === 'string' && typeof p.entryId === 'string') tags.set(p.queryId, p.entryId);
   }
-  const expected = new Map<string, string>();
+  const expected = new Map<string, { text: string; rows: { id: string; text: string }[] }>();
   const indexed = [];
   for (let id = index.latest, i = 0; id && i < MAX_FRAMES + FIRST_PAGE_MESSAGES; i++, id = index.before(id)) indexed.push(id);
-  let reply: string[] = [];
+  const replies = new Map<ReplayItem, string>();
+  let reply: { id: string; text: string }[] = [];
   for (const id of indexed) {
     const row = index.textEntry(id);
     if (!row) continue;
-    if (row.role === 'assistant') { reply.push(row.text); continue; }
-    expected.set(id, reply.reverse().join(''));
+    if (row.role === 'assistant') { reply.push(row); continue; }
+    const rows = reply.reverse();
+    expected.set(id, { text: rows.map(r => r.text).join(''), rows });
     reply = [];
   }
   // A branch rebuild can replay tools from turns older than the first UI
@@ -283,14 +288,29 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     // whole segments; a similar answer in another turn never qualifies.
     const stored = userId && expected.get(userId);
     if (stored) {
-      let offset = 0;
+      // A non-streaming replay can have only the completion. Never use it
+      // to override a conflicting segment, or to guess between saved rows.
+      const onlyFinal = !segments.length && final.length === 1 && stored.rows.length === 1 && final[0];
+      if (onlyFinal && data(onlyFinal.frame)?.payload?.response === stored.text) {
+        replies.set(onlyFinal, stored.rows[0]!.id);
+        covered.add(onlyFinal);
+      }
+      let offset = 0, row = 0, rowStart = 0;
       for (const [i, segment] of segments.entries()) {
         const text = data(segment.frame)?.payload?.text;
-        if (typeof text !== 'string' || !stored.startsWith(text, offset)) break;
+        if (typeof text !== 'string' || !stored.text.startsWith(text, offset)) break;
+        // SSE may split one answer across reconnects. Anchor at the start of
+        // each saved row; only publish these IDs if the whole prefix matches.
+        if (offset === rowStart && text.length && stored.rows[row] && !replies.has(segment)) {
+          replies.set(segment, stored.rows[row].id);
+        }
         offset += text.length;
-        if (offset === stored.length) {
-          for (const row of segments.slice(0, i + 1)) covered.add(row);
-          for (const row of final) if (data(row.frame)?.payload?.response === stored) covered.add(row);
+        while (stored.rows[row] && rowStart + stored.rows[row].text.length <= offset) {
+          rowStart += stored.rows[row++].text.length;
+        }
+        if (offset === stored.text.length) {
+          for (const part of segments.slice(0, i + 1)) covered.add(part);
+          for (const part of final) if (data(part.frame)?.payload?.response === stored.text) covered.add(part);
           break;
         }
       }
@@ -306,18 +326,21 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
       userId = p?.entryId ?? tags.get(p?.queryId);
       if (userId && index.textEntry(userId)?.role === 'user') covered.add(item);
       else userId = undefined;
-    } else if (item.name === 'agent:response-segment') {
+    } else if (item.name === 'agent:response-segment' || item.name === 'agent:response-done') {
       if (mayContinueCutTurn) {
         userId = ownerBeforeCut(tags);
         mayContinueCutTurn = false;
       }
+      // Completion may precede the hub's last segment. Both belong to the
+      // same verified turn and share the same prefix check.
+      if (item.name === 'agent:response-done') { final.push(item); continue; }
       const p = data(item.frame)?.payload;
       const row = typeof p?.entryId === 'string' && index.textEntry(p.entryId);
-      if (row && row.role === 'assistant') covered.add(item);
+      if (row && row.role === 'assistant') {
+        covered.add(item);
+        if (indexed.includes(row.id)) replies.set(item, row.id);
+      }
       segments.push(item);
-    } else if (item.name === 'agent:response-done') {
-      mayContinueCutTurn = false;
-      final.push(item);
     } else if (ownsTerminal.has(item.name) || item.name === 'hub:branch-switched') {
       mayContinueCutTurn = false;
       // A stop closes the turn before its cleanup processing-done arrives.
@@ -334,7 +357,7 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     if (!covered.has(item)) return [item];
     // Preserve a hidden boundary for the grouping reducer, not a false turn
     // or reply. Original text and controls come from the durable row.
-    return compactionBoundary(item) ? [{frame: compactionGap(item.frame), name:'hub:compaction-gap'}] : [];
+    return compactionBoundary(item) ? [{frame: compactionGap(item.frame, replies.get(item)), name:'hub:compaction-gap'}] : [];
   });
 }
 type PositionedItem = ReplayItem & { index: number };

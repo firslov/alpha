@@ -54,13 +54,13 @@ import { ImageResources } from "./image-resources.js";
  */
 import { ProjectStore } from "./projects.js";
 import { CUSTOM_SUBAGENT_TOOLS, CustomSubagentError, CustomSubagentStore, customWriteTargetAllowed, prepareCustomWriteGrant } from "./custom-subagents.js";
-import { isExternalConversationKind, isRetiredSessionKind, type ConversationAccess } from "./bridges/types.js";
+import { isExternalConversationKind, isRetiredSessionKind, ModelSwitchBusyError, type ConversationAccess } from "./bridges/types.js";
 import { SharedConversations, type ArchivedMessage, type ResolveArchiveCwd } from './extensions/shared-conversations.js';
 import { DeviceMigrationConflict, legacyMobileFeature, loadLegacyMobile, migrateDeviceInterconnect } from './remote/migration.js';
 import type { MobileAccessExtension } from "./remote/extension.js";
 import type { RemoteSecretStore } from "./remote/connector.js";
 import { DEEPSEEK_MODELS } from "./providers/deepseek.js";
-import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, optionalProvider, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, INTEGRATION_GENERATIONS, type DesktopIntegrations, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
+import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, localModelsRefreshAt, localProvider, optionalProvider, refreshLocalModels, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, INTEGRATION_GENERATIONS, type DesktopIntegrations, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
 import { codexCatalogVersion, codexStatus } from "./providers/codex.js";
 import * as http from "node:http";
 import { settingsValidationError } from "./config-validation.js";
@@ -817,11 +817,15 @@ async function loadPersistedSessions(): Promise<PersistedSession[]> {
     const results = discovered.filter((s): s is PersistedSession => s !== null);
 
     // Fallback for dynamic-catalog models that never appear in any static `models` list.
-    const observed = new Map<string, string>();
-    for (const s of results) {
-      if (s.model && s.provider) observed.set(s.model, s.provider);
+    const observed = new Map<string, string | null>();
+    for (const {model, provider} of results) {
+      if (!model || !provider) continue;
+      // Conflicting observations stay ambiguous regardless of metadata order.
+      const prior = observed.get(model);
+      observed.set(model, prior === undefined || prior === provider ? provider : null);
     }
 
+    let customProviders: Set<string> | undefined;
     for (const s of results) {
       if (!s.model) continue;
       const staticMatch = inferProviderForModel(s.model);
@@ -833,6 +837,13 @@ async function loadPersistedSessions(): Promise<PersistedSession[]> {
           console.log(`[hub] backfilled provider="${inferred}" for session ${s.id} (model=${s.model})`);
         }
       } else if (allowsProvider(s.provider) && !optionalProvider(s.provider) && staticMatch && staticMatch !== s.provider && !providerHasModel(s.provider, s.model)) {
+        // A static miss cannot disprove a dynamic catalog or authorize switching a custom endpoint.
+        const saved = resolveProvider(s.provider);
+        if (saved) {
+          if (!saved.modelsExplicit) continue;
+          customProviders ??= new Set(listAllProviders().filter(p => p.custom).map(p => p.id));
+          if (customProviders.has(s.provider)) continue;
+        }
         console.log(`[hub] corrected stale provider for session ${s.id}: "${s.provider}" → "${staticMatch}" (model=${s.model})`);
         s.provider = staticMatch;
       }
@@ -996,7 +1007,9 @@ function backendUnavailable(target: { kind: SessionKind; provider?: string; mode
     return undefined;
   }
   const provider = target.provider ?? reservedProvider(target.model);
-  if (provider && !allowsProvider(provider)) return `Model provider "${provider}" is unavailable. Enable its integration and restart alpha.`;
+  if (provider && !allowsProvider(provider)) return localProvider(provider) && opts.desktopIntegrations
+    ? `Model provider "${provider}" is unavailable. Enable its built-in component in Plugins.`
+    : `Model provider "${provider}" is unavailable. Enable its integration and restart alpha.`;
   return undefined;
 }
 
@@ -1076,6 +1089,12 @@ export function startHub(opts: HubOpts): {
     projectTaskAuthorized: kind => opts.projectSessionBackends?.some(b => b.kind === kind && b.taskProfile === 'inline-review') === true });
   const sessions = sessionService.sessions;
   const desktopBackendChanged = (kind: SessionKind) => {
+    invalidateBalanceCache(sessions);
+    invalidateModelProviders();
+    invalidateServerModelCache();
+    for (const session of sessions.values()) if (session.kind === 'agent' && !session._closing && !session._closed) {
+      void Promise.resolve(session.bridge?.reloadProviders?.()).catch(() => { /* A closing session may have released its registry. */ });
+    }
     const current = desktopIntegrations?.backends.find(b => b.kind === kind);
     const replace = <T extends { kind: SessionKind }>(entries: T[], next?: T) => {
       const i = entries.findIndex(b => b.kind === kind);
@@ -1083,7 +1102,9 @@ export function startHub(opts: HubOpts): {
     };
     replace(conversationBackends, current);
     replace(registeredWorkers, current?.project && { ...current.project, kind });
-    for (const s of sessions.values()) if (s.kind === kind && !s._closing && !s._closed) {
+    for (const s of sessions.values()) {
+      if (s._closing || s._closed) continue;
+      if (s.kind !== kind && !(s.kind === 'agent' && localProvider(s.provider ?? reservedProvider(s.model)))) continue;
       s.backendUnavailable = backendUnavailable(s, opts);
       pushFrame(s, 'hub:capabilities', sseFrame({ source: s.id, ts: Date.now(), name: 'hub:capabilities' }, {
         readOnlyContext: !!s.backendUnavailable || !s.bridge || !!s.bridge.readOnlyContext,
@@ -1143,7 +1164,7 @@ export function startHub(opts: HubOpts): {
   // Establish a durable lower bound before future conversation messages arrive.
   try { projects.observeNameHistory(); }
   catch { console.warn('[hub] Could not initialize project name history.'); }
-  const featureServices = createFeatureServices(hostEvents, lifecycle.signal);
+  const featureServices = createFeatureServices(hostEvents, lifecycle.signal, desktopIntegrations);
   featureServicesBySessions.set(sessions, featureServices);
   opts.collaboration = new CollaborationTasks(path.join(SESSIONS_DIR, "collaboration"));
   opts.conversationAccess = id => conversationAccess(id, sessions, projects, opts.collaboration, opts.projectSessionBackends);
@@ -1998,9 +2019,9 @@ export function startHub(opts: HubOpts): {
 // their own service instances below, never a process-wide feature cache.
 const featureServicesBySessions = new WeakMap<Map<string, Session>, FeatureServices>();
 let compatibilityFeatures: FeatureServices | undefined;
-function createFeatureServices(events?: HostEvents, signal?: AbortSignal): FeatureServices {
+function createFeatureServices(events?: HostEvents, signal?: AbortSignal, desktop?: DesktopIntegrations): FeatureServices {
   return {
-    balance: createProviderBalanceService({ codexLogin, resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider) }),
+    balance: createProviderBalanceService({ codexLogin, localQuota: desktop?.readQuota, resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider) }),
     skills: createSkillsMarketplaceService({ settingsPath, getSettings: () => getSettings(), readBody: req => readBodyWithSignal(req, readBody, signal), invalidateGlobalSkillsCache,
       onChanged: () => events?.publish('extensions', 'skills-marketplace') }),
   };
@@ -2032,7 +2053,7 @@ function scheduleOpenRouterRefresh(sessions: Map<string, Session>): void {
     for (const s of sessions.values()) {
       if (s.kind !== "agent" || !s.bridge?.getModels) continue;
       try {
-        const { models } = await s.bridge.getModels();
+        const { models } = await s.bridge.getModels({ cachedLocal: true });
         if (generation !== _serverModelGeneration) return;
         const orModels = models.filter((m) => m.provider === "openrouter");
         if (orModels.length <= 1) continue;
@@ -2054,14 +2075,18 @@ async function getModels(
   sessions: Map<string, Session>,
 ): Promise<void> {
   const raw = req.url!.split("/api/models")[1] ?? "";
+  const single = raw.startsWith("/") ? raw.slice(1).split("?")[0] : "";
+  // The picker can paint cached models immediately, then fetch the CLI list
+  // separately. An explicit provider query always waits for its own catalog.
+  if (single || req.headers?.prefer !== 'respond-async') await refreshLocalModels(single, raw.endsWith('?refresh=1'));
   const status = codexCatalogVersion();
   const integrationRevision = integrationAvailabilityRevision();
   if (status !== _codexModelStatus || integrationRevision !== _modelIntegrationRevision) {
     _codexModelStatus = status;
     _modelIntegrationRevision = integrationRevision;
+    invalidateModelProviders();
     invalidateServerModelCache();
   }
-  const single = raw.startsWith("/") ? raw.slice(1).split("?")[0] : "";
   const generation = _serverModelGeneration;
 
   // Serve from server-side cache if fresh and this is the full list request.
@@ -2069,7 +2094,7 @@ async function getModels(
   // served from the full-list cache.
   if (!single && _serverModelCache && Date.now() - _serverModelCache.ts < SERVER_MODEL_CACHE_TTL) {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(_serverModelCache));
+    res.end(JSON.stringify({ ..._serverModelCache, localModelsRefreshAt: localModelsRefreshAt() }));
     return;
   }
 
@@ -2084,9 +2109,11 @@ async function getModels(
     for (const s of sessions.values()) {
       if (s.kind !== "agent" || !s.bridge || !s.bridge.getModels) continue;
       try {
-        const { models } = await s.bridge.getModels();
+        const { models } = await s.bridge.getModels({ cachedLocal: true });
         for (const { model, provider, modalities, thinkingLevels } of models) {
-          if (!provider || !model || !allowsProvider(provider)) continue;
+          // Local catalogs are shared across sessions; a kernel can still have
+          // the previous snapshot until its next local command.
+          if (!provider || !model || localProvider(provider) || !allowsProvider(provider)) continue;
           let entry = bridgeModels.get(provider);
           if (!entry) {
             entry = { defaultModel: model, models: new Set() };
@@ -2113,8 +2140,14 @@ async function getModels(
         byName.set(id, bridged);
         continue;
       }
+      const plugin = optionalProvider(id);
+      if (plugin?.transport === 'acp') {
+        for (const model of plugin.models) modelModalities.set(`${id}:${model.id}`, model.modalities);
+        byName.set(id, { defaultModel: plugin.defaultModel, models: new Set(plugin.models.map(m => m.id)) });
+        continue;
+      }
       const resolved = resolveProvider(id);
-      const defaults = optionalProvider(id)?.models ?? (id === 'deepseek' ? DEEPSEEK_MODELS : []);
+      const defaults = plugin?.models ?? (id === 'deepseek' ? DEEPSEEK_MODELS : []);
       const models = resolved?.modelsExplicit && resolved.models.length
         ? resolved.models
         : defaults.length ? defaults.map(m => m.id) : resolved?.models ?? [];
@@ -2160,6 +2193,7 @@ async function getModels(
     const providers = [...byName].map(([name, entry]) => ({
       name,
       defaultModel: entry.defaultModel,
+      ...(optionalProvider(name)?.unavailable ? { unavailable: true } : {}),
       models: [...entry.models].map((id) => ({
 	        id,
 	        modalities: modelModalities.get(`${name}:${id}`),
@@ -2167,7 +2201,7 @@ async function getModels(
 	      })),
     }));
     res.writeHead(200, { "Content-Type": "application/json" });
-    const body = { providers };
+    const body = { providers, localModelsRefreshAt: localModelsRefreshAt() };
     // Only cache when OpenRouter entries are complete (>1 model) or absent,
     // otherwise the incomplete result would block the async refresh.
     const orProv = (body.providers as Array<{ name: string; models: Array<unknown> }>).find((p) => p.name === "openrouter");
@@ -4278,7 +4312,7 @@ async function execCommand(
   session._commandsRunning = (session._commandsRunning ?? 0) + 1;
   try { await session.bridge.execCommand(name, args); } catch (err) {
     pushFrame(session, "ui:error", sseFrame(meta("ui:error"), { message: String(err) }), { transient: true });
-    res.writeHead(500); res.end(`command failed: ${String(err)}`); return;
+    res.writeHead(err instanceof ModelSwitchBusyError ? 409 : 500); res.end(`command failed: ${String(err)}`); return;
   } finally { session._commandsRunning = (session._commandsRunning ?? 1) - 1; }
   saveSessionMetaDebounced(session);
   res.writeHead(200, { "Content-Type": "application/json" });
@@ -4461,7 +4495,7 @@ async function setModelEndpoint(req: http.IncomingMessage, res: http.ServerRespo
 
   const target = provider ? `${model}@${provider}` : model;
   try { await session.bridge.execCommand("/model", target); }
-  catch (err) { res.writeHead(500); res.end(`model switch failed: ${String(err)}`); return; }
+  catch (err) { res.writeHead(err instanceof ModelSwitchBusyError ? 409 : 500); res.end(`model switch failed: ${String(err)}`); return; }
 
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true, model, provider }));

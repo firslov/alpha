@@ -16,6 +16,7 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 /** Scoped public bridge: every consumer shares the existing service and queue. */
 export function registerDesktopBridge(ctx: any, service: DesktopService): void {
   const lifetime = new AbortController();
+  let turn = new AbortController();
   const clients = new Set<{ close(): Promise<void>; interrupt(): void }>();
   const guard = () => {
     if (lifetime.signal.aborted) throw Error('Desktop plugin is closed');
@@ -23,7 +24,9 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
     service.requireActiveApplication();
   };
   for (const event of ['agent:processing-done', 'agent:cancel-request', 'agent:error']) ctx.bus.on(event, () => {
+    const previous = turn; turn = new AbortController();
     for (const client of clients) client.interrupt();
+    previous.abort();
   });
   ctx.onDispose(() => { lifetime.abort(); for (const client of clients) void client.close(); clients.clear(); });
   // advise is tracked by PluginRuntime, whereas a bare define would outlive disposal.
@@ -32,7 +35,7 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
     return Object.freeze({
       protocol: 1,
       // Capture once per compound operation, including time outside a desktop lease.
-      get cancellationSignal() { guard(); return AbortSignal.any([lifetime.signal, service.cancellationSignal]); },
+      get cancellationSignal() { guard(); return AbortSignal.any([lifetime.signal, turn.signal, service.cancellationSignal]); },
       async status() { guard(); return service.status(true); },
       python() { guard(); if (!service.runtime.installed) throw Error('Run /desktop install first'); return service.runtime.python; },
       connect({ bundleId, lifetime: consumerSignal }: { bundleId: string; lifetime: AbortSignal }) {
@@ -42,78 +45,82 @@ export function registerDesktopBridge(ctx: any, service: DesktopService): void {
         let running = false, active: AbortController | undefined;
         const check = () => { guard(); if (closed.signal.aborted || consumerSignal.aborted) throw Error('Desktop consumer closed'); };
         const client = {
-          async windows(signal: AbortSignal) { check(); return service.windows(bundleId, AbortSignal.any([signal, lifetime.signal, consumerSignal, closed.signal, service.cancellationSignal])); },
+          async windows(signal: AbortSignal) { check(); return service.windows(bundleId, AbortSignal.any([signal, lifetime.signal, turn.signal, consumerSignal, closed.signal, service.cancellationSignal])); },
           interrupt() { active?.abort(); void service.finish(owner); },
           async close() { closed.abort(); consumerSignal.removeEventListener('abort', close); clients.delete(client); await service.finish(owner); },
-          async withWindow<T>(options: { windowId: number; goal: string; signal: AbortSignal }, fn: (port: any) => Promise<T>): Promise<T> {
+          async withWindow<T>({ windowId, goal, signal: requested }: { windowId: number; goal: string; signal: AbortSignal }, fn: (port: any) => Promise<T>): Promise<T> {
             check(); if (running) throw Error('Desktop consumer already has a task');
-            if (typeof options.goal !== 'string' || !options.goal.trim() || options.goal.length > 500) throw Error('Invalid desktop goal');
+            if (typeof goal !== 'string' || !goal.trim() || goal.length > 500) throw Error('Invalid desktop goal');
             running = true; const operation = active = new AbortController();
             let lease: Awaited<ReturnType<DesktopService['acquireLease']>> | undefined;
             let failure: { error: unknown } | undefined;
             const timings = { windowDiscoveryMs: 0, approvalMs: 0, acquisitionMs: 0, observeMs: 0, screenshotMs: 0, inputMs: 0, captures: 0, reusedObservations: 0 };
             try {
-              if (!(options.signal instanceof AbortSignal)) throw Error('Desktop operation requires an AbortSignal');
+              if (!(requested instanceof AbortSignal)) throw Error('Desktop operation requires an AbortSignal');
               const syncing = service.syncSettings();
-              const requestSignal = AbortSignal.any([options.signal, operation.signal, lifetime.signal, consumerSignal, closed.signal, service.cancellationSignal]);
+              const requestSignal = AbortSignal.any([requested, operation.signal, lifetime.signal, turn.signal, consumerSignal, closed.signal, service.cancellationSignal]);
               await syncing;
               requestSignal.throwIfAborted();
               let started = performance.now();
               const available = await service.windows(bundleId, requestSignal);
               requestSignal.throwIfAborted();
               timings.windowDiscoveryMs = performance.now() - started;
-              const window = available.windows.find((w: any) => w.window_id === options.windowId);
+              const window = available.windows.find((w: any) => w.window_id === windowId);
               if (!window) throw Error('Select an existing window');
               started = performance.now();
               const permission: any = await abortable(ctx.bus.emitPipeAsync('permission:request', {
                 signal: requestSignal, kind: `desktop-control:${bundleId}`, title: `Desktop control · ${bundleId}`,
-                description: `${describeDesktopWindow(window)}\n${options.goal}\nRead and operate this window. Local screenshots may be analyzed and relevant text returned to the model.`,
-                metadata: { application: bundleId, windowId: options.windowId },
+                description: `${describeDesktopWindow(window)}\n${goal}\nRead and operate this window. Local screenshots may be analyzed and relevant text returned to the model.`,
+                metadata: { application: bundleId, windowId },
               }), requestSignal);
               timings.approvalMs = performance.now() - started;
               requestSignal.throwIfAborted(); if (permission?.decision?.outcome !== 'approved') throw Error('Desktop control was not approved');
               started = performance.now();
-              lease = await service.acquireLease(owner, bundleId, options.windowId, requestSignal);
+              lease = await service.acquireLease(owner, bundleId, windowId, requestSignal);
               const signal = AbortSignal.any([requestSignal, lease.signal]);
               signal.throwIfAborted();
-              const call = async (name: Parameters<DesktopService['call']>[1], args: Record<string, unknown>) => {
+              const call = async (name: Parameters<DesktopService['call']>[1], args: Record<string, unknown>, admission?: Parameters<DesktopService['call']>[4]) => {
                 check(); signal.throwIfAborted();
-                return service.call(owner, name, args, signal);
+                return service.call(owner, name, args, signal, admission);
               };
               timings.acquisitionMs = performance.now() - started;
               // Reuse only the immediately preceding, same-task observation, once.
               // Every capture still requests a new screenshot; driver stale-state checks remain in place.
               let observed: { snapshot: string; at: number } | undefined;
               const remember = (state: any) => {
-                observed = state?.window_id === options.windowId && typeof state.snapshot === 'string'
+                observed = state?.window_id === windowId && typeof state.snapshot === 'string'
                   ? { snapshot: state.snapshot, at: performance.now() } : undefined;
               };
               remember(lease.observation);
-              let frame: { id: string; snapshot: string; at: number } | undefined;
+              let frame: { id: string; snapshot: string; deadline: number } | undefined;
               const port = {
-                windowId: options.windowId, signal, timings,
+                windowId, signal, timings,
                 async capture() {
                   const cached = observed; observed = undefined; frame = undefined;
                   let state: any;
                   if (cached && performance.now() - cached.at <= 250) { state = cached; timings.reusedObservations++; }
                   else { const start = performance.now(); state = dataOf(await call('observe', {})); timings.observeMs += performance.now() - start; }
                   const start = performance.now();
-                  const result = await call('screenshot', { snapshot: state.snapshot });
+                  let at=start, capturedAt=Date.now();
+                  const result = await call('screenshot', { snapshot: state.snapshot }, {onDispatch:()=>{
+                    at=performance.now(); capturedAt=Date.now();
+                  }});
                   timings.screenshotMs += performance.now() - start; timings.captures++;
                   const geometry = dataOf(result).screenshot;
                   const image = result.content.find(c => c.type === 'image' && c.mimeType === 'image/png');
                   if (!image?.data) throw Error('Driver returned no PNG');
-                  frame = { id: randomUUID(), snapshot: state.snapshot, at: Date.now() };
-                  return { frameRef: frame.id, width: geometry.width, height: geometry.height, scale: geometry.scale, png: image.data, capturedAt: frame.at };
+                  if (performance.now()-at > 5000) throw Error('Screenshot expired during capture. Capture a fresh frame before input');
+                  frame = { id: randomUUID(), snapshot: state.snapshot, deadline: at+5000 };
+                  return { frameRef: frame.id, width: geometry.width, height: geometry.height, scale: geometry.scale, scaleY: geometry.scaleY ?? geometry.scale, png: image.data, capturedAt };
                 },
                 async input(input: any) {
                   check(); signal.throwIfAborted();
-                  if (!frame || frame.id !== input.frameRef || Date.now() - frame.at > 5000) throw Error('Capture a fresh frame before input');
-                  const snapshot = frame.snapshot; frame = undefined;
+                  if (!frame || frame.id !== input.frameRef || performance.now() > frame.deadline) throw Error('Capture a fresh frame before input');
+                  const {snapshot, deadline} = frame; frame = undefined;
                   observed = undefined;
                   const operate = async (name: Parameters<DesktopService['call']>[1], args: Record<string, unknown>) => {
                     const start = performance.now();
-                    try { const data = dataOf(await call(name, args)); remember(data.fresh); return data; }
+                    try { const data = dataOf(await call(name, args, {deadline})); remember(data.fresh); return data; }
                     finally { timings.inputMs += performance.now() - start; }
                   };
                   if (input.operation === 'click') {

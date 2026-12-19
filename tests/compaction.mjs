@@ -484,8 +484,19 @@ test('fallback and excerpts never create lone surrogates',()=>{
 test('summary transport uses current client without tools, enforces completion and forwards cancellation',async()=>{
   const parent=new AbortController();let options;
   const client={async stream(opts){options=opts;return (async function*(){yield {choices:[{delta:{content:'{}'},finish_reason:'stop'}]}})()}};
+  const trailer = chunk => ({async stream(){return (async function*(){yield {choices:[{delta:{content:'ok'},finish_reason:'stop'}]};yield chunk;})();}});
+  await assert.rejects(generateSummary(trailer({choices:[{delta:{content:'late'}}]}),[],parent.signal),/Unexpected text stream/);
+  assert.equal(await generateSummary(trailer({choices:[],usage:{prompt_tokens:1,completion_tokens:1}}),[],parent.signal),'ok');
   assert.equal(await generateSummary(client,[{role:'user',content:'data'}],parent.signal,{model:'current',params:{reasoning_effort:'low'},headers:{'session-id':'summary'}}),'{}');
   assert.equal(options.model,'current');assert.equal(options.tools,undefined);assert.equal(options.max_tokens,8192);assert.equal(options.headers['session-id'],'summary');
+  const deltas=[];
+  await generateSummary(client,[],parent.signal,{onDelta:text=>deltas.push(text)});
+  assert.deepEqual(deltas,['{}']);
+  let drained=0;
+  const truncated={async stream(){return (async function*(){yield {choices:[{delta:{content:'DOWN\n'},finish_reason:'length'}]};drained++;yield {choices:[],usage:{prompt_tokens:30,completion_tokens:5}};})()}};
+  await assert.rejects(generateSummary(truncated,[],parent.signal,{onDelta:text=>deltas.push(text)}),e=>e.reason==='token-limit');
+  assert.equal(drained,1,'the usage trailer reaches the metered client even after truncation');
+  assert.deepEqual(deltas,['{}']);
   const hanging={stream:opts=>{options=opts;return new Promise(()=>{})}};
   await assert.rejects(generateSummary(hanging,[],parent.signal,{timeoutMs:15}),/deadline/);assert(options.signal.aborted);
   const cancel=new AbortController(),request=generateSummary(hanging,[],cancel.signal);cancel.abort();await assert.rejects(request);assert(options.signal.aborted);

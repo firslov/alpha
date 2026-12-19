@@ -8,7 +8,7 @@ if (process.platform !== 'darwin' || Number(os.release().split('.')[0]) < 23 || 
 }
 const source = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
-if (args.length && (args.length !== 2 || args[0] !== '--home')) throw Error('Usage: node scripts/install.mjs [--home <agent-sh home>]');
+if (args.length && (args.length !== 2 || args[0] !== '--home' || !args[1].trim())) throw Error('Usage: node scripts/install.mjs [--home <agent-sh home>]');
 const home = path.resolve(args[1] || process.env.AGENT_SH_HOME || path.join(os.homedir(), '.agent-sh'));
 const root = path.join(home, 'extensions');
 const target = path.join(root, 'ashub-desktop-control');

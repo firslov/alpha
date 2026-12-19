@@ -170,6 +170,54 @@ test('model profiles expose native levels, forced thinking, and no invented ladd
   for (const m of [model('unknown'), model('gpt-5','private-provider'), {...model('gpt-5'),reasoning:false}]) assert.equal(p(m),null);
 });
 
+test('subscription choices survive a missing or reduced catalog without leaking global effort into Auto', () => {
+  const e = env();
+  const { SessionThinking } = e.load('src/providers/reasoning.ts');
+  const { optionalProvider } = e.load('src/integrations.ts');
+  const provider = optionalProvider('antigravity');
+  const thinking = new SessionThinking();
+  const { thinkingChoices } = ui().e.load('web/js/thinking-control.js');
+  const auto = model('antigravity-auto','antigravity');
+  const family = model('antigravity/test-model','antigravity');
+  const request = { reasoning_effort: 'medium' };
+  thinking.apply(request,auto,'medium');
+  assert.deepEqual(request,{});
+  const entry = { id:family.id, reasoningLevels:['low','xhigh'] };
+  provider.models.push(entry);
+  thinking.set(family,'xhigh');
+  for (const remaining of [['low'], []]) {
+    entry.reasoningLevels = remaining;
+    const state = thinking.state(family);
+    assert.deepEqual(plain(state.levels),remaining);
+    assert.equal(state.level,'xhigh');
+    assert.equal(state.supported,true,'user must be able to clear the saved choice');
+    assert.deepEqual(plain(thinkingChoices({thinkingSupported:state.supported,thinkingLevels:state.levels})), ['default',...remaining]);
+    thinking.apply(request,family,'medium');
+    assert.deepEqual(request,{reasoning_effort:'xhigh'});
+    assert.throws(()=>thinking.set(family,'xhigh'),/Unsupported/);
+  }
+  thinking.set(family,'default');
+  thinking.apply(request,family,'medium');
+  assert.deepEqual(request,{});
+  assert.equal(thinking.state(family).supported,false);
+});
+
+test('subscription subagent levels follow the target model independently of the parent', () => {
+  const u = ui();
+  u.doc.getElementById('subagent-panel').hidden = true;
+  u.modules['./sse.js'] = { setModelCache() {} };
+  const { makeReasoningSelect } = u.e.load('web/js/subagent-panel.js', 'export { makeReasoningSelect };');
+  Object.assign(u.active.peek().agentInfo,{provider:'antigravity',thinkingLevels:[]});
+  const choice = makeReasoningSelect('explore','xhigh');
+  assert.equal(choice.disabled,true);
+  choice.setModelLevels(['low','high']);
+  assert.equal(choice.disabled,false);
+  assert.equal(choice.value,'off');
+  assert(!choice.innerHTML.includes('value="xhigh"'));
+  choice.setModelLevels(['low','medium','high','xhigh']);
+  assert.equal(choice.value,'xhigh');
+});
+
 function declaredThinkingFixture(modules = {}) {
   const e = env({ globals: { structuredClone }, modules });
   const config = { providers: { fixture: {
@@ -377,6 +425,7 @@ test('model picker remains actionable before the first model is known and respec
   }};
   const catalog = new Map();
   const refresh = vm.runInNewContext('('+chip.initializer.getText(source)+')', {
+    displayModel: env().load('web/js/reasoning.js').displayModel,
     syncQuota:s=>assert.equal(s,session), t:key=>key, getSession:id=>catalog.get(id), toggleModelDropdown:s=>{opened=s;}
   });
   refresh(session);
@@ -387,6 +436,9 @@ test('model picker remains actionable before the first model is known and respec
   session.agentInfo = {model:'deepseek-flash',provider:'deepseek'};
   refresh(session);
   assert.equal(session.modelEl.textContent,'deepseek-flash@deepseek');
+  session.agentInfo = { model:'antigravity/gemini-4-hydrogen', provider:'antigravity' };
+  refresh(session);
+  assert.equal(session.modelEl.textContent, 'Gemini 4 Hydrogen@antigravity');
   session.kind = 'antigravity';
   opened = null;
   refresh(session);

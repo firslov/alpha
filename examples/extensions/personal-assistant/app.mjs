@@ -110,7 +110,7 @@ export class AssistantPanel {
     }
     const running=this.store.profile().enabled&&this.a.learning.access(sid);
     return {actions:running?[action('chat','开始聊天')]:[action('authorize','开启记忆并开始聊天'),action('chat','暂不开启，先聊聊')],
-      note:running?'准备好了。从今天的想法聊起，或告诉我一点关于你的事':'最后一步：允许助手在后台整理这段对话。重要信息会自动记住，需要时再回忆，不必逐条确认',rows:[]};
+      note:running?'准备好了。聊聊你的偏好，随时问「你对我了解多少？」查看档案，直接在对话中纠正或要求忘记。':'最后一步：允许助手在后台整理这段对话。重要信息会自动记住，需要时再回忆，不必逐条确认',rows:[]};
   }
   async prepareWelcome(id,values={}) {
     if(id==='retry')return {execute:()=>this.welcome()};

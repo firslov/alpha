@@ -1053,9 +1053,17 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 #messages .reply th { background: var(--code); font-weight: 600; }
 #messages .reply > :first-child { margin-top: 0; }
 #messages .reply > :last-child { margin-bottom: 0; }
-.reply-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; user-select:none; }
-.reply-actions .text-button { min-height:36px; padding:4px 8px; color:var(--muted); font-size:13px; }
-.reply-actions .text-button:hover { color:var(--accent); }
+.reply-actions { display:flex; gap:2px; margin:4px 0 0 -9px; user-select:none; }
+.reply-actions .text-button { appearance:none; -webkit-appearance:none; box-shadow:none; display:flex; align-items:center; justify-content:center; gap:0; width:38px; min-height:40px; padding:0; border:0; border-radius:10px; background:transparent; color:var(--muted); font-size:0; }
+.reply-actions .text-button::before { content:''; width:18px; height:18px; background:currentColor; -webkit-mask:var(--glyph) center/contain no-repeat; mask:var(--glyph) center/contain no-repeat; }
+.reply-actions .reply-quote { --glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M10 6H3v7h4q0 3-3 5h3q3-2 3-6ZM21 6h-7v7h4q0 3-3 5h3q3-2 3-6Z'/%3E%3C/svg%3E"); }
+.reply-actions .reply-copy { --glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.7' stroke-linejoin='round' fill='none'%3E%3Crect x='8' y='8' width='13' height='13' rx='3'/%3E%3Cpath d='M16 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v9a2 2 0 0 0 2 2h1'/%3E%3C/svg%3E"); }
+.reply-actions .reply-share-button { --glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M12 14V2m-4 4 4-4 4 4M7 10H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-1'/%3E%3C/svg%3E"); }
+.reply-actions .reply-copy[data-result=ok] { color:var(--accent); --glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m4 12 5 5L20 6' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.reply-actions .reply-copy[data-result=error] { width:auto; font-size:12px; padding:0 5px; }
+.reply-actions .reply-copy[data-result=error]::before { display:none; }
+.reply-actions .text-button:active { background:var(--soft); color:var(--accent); }
+@media(hover:hover){ .reply-actions .text-button:hover:not(:disabled) { background:var(--soft); color:var(--accent); } }
 
 #messages .detail { font-size: 13px; line-height: 1.6; }
 #messages .detail summary { border-radius: 5px; overflow-wrap: anywhere; }

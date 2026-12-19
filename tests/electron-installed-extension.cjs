@@ -150,17 +150,27 @@ app.whenReady().then(async () => {
       await wait(`document.querySelector('${card} .plugin-panel-open:not([hidden])')`);
       assert(await js(`document.querySelector('${card} .feature-toggle').closest('[hidden]') !== null`),'no duplicate feature switch');
       assert.equal(await js(`!!document.querySelector('${card} .plugin-config-editor')`),false,'private settings have no JSON editor');
+      const auto=`document.getElementById('plugin-approval-toggle-${desktop.id}')`;
+      assert.match(await js(`document.getElementById(${auto}.getAttribute('aria-describedby')).textContent`),/发送和删除|sending and deleting/);
+      for (const enabled of [true,false]) {
+        await js(`${auto}.click()`);
+        await wait(`${auto}?.getAttribute('aria-checked')==='${enabled}' && !${auto}.disabled`);
+        assert.equal(JSON.parse(fs.readFileSync(settingsFile,'utf8'))['ashub.plugins.autoApprove'].includes(desktop.id),enabled);
+      }
       const shots=process.env.ASHUB_PLUGIN_TEST_SCREENSHOTS;
       if (shots) {
         win.setContentSize(1140, 900);
         await wait('innerWidth===1140');
-        await js(`document.querySelector('${card} .plugin-config').scrollIntoView({block:'center'})`);
+        await js(`${auto}.scrollIntoView({block:'center',behavior:'instant'}); new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))`);
         await fs.promises.writeFile(path.join(shots,'plugin-editor.png'),(await win.webContents.capturePage()).toPNG());
       }
       await js(`document.querySelector('${card} .plugin-panel-open').click()`);
       await wait(`document.querySelector('${desktopPanel}:not([hidden]) .resource-choice-toggle')`);
       assert.equal(await js(`document.querySelector('${desktopPanel} .extension-resource-form').querySelectorAll('select').length`),1,'only screenshot backend is a select');
       assert.equal(await js(`document.querySelector('${desktopPanel} .extension-resource-advanced').open`),false);
+      const planner=`document.querySelector('${desktopPanel} .extension-resource-advanced input[type=text]')`;
+      assert.equal(await js(`${planner}.value`),'');
+      await js(`{const e=${planner};e.closest('details').open=true;e.value='current';e.dispatchEvent(new Event('input',{bubbles:true}))}`);
       await js(`{const toggle=document.querySelector('.resource-choice-toggle');toggle.focus();toggle.click()}`);
       await wait(`document.activeElement?.matches('.resource-choice-search')`);
       const search = text => js(`{const e=document.querySelector('.resource-choice-search');e.value=${JSON.stringify(text)};e.dispatchEvent(new Event('input',{bubbles:true}))}`);
@@ -187,12 +197,21 @@ app.whenReady().then(async () => {
       await js(`document.querySelector('.extension-resource-confirm .p-btn-primary').click()`);
       await wait(`document.querySelector('.resource-choice-list')?.textContent.includes('文本编辑器')`);
       assert.equal(await stored(),editorId);
+      assert.equal((await call(resource)).view.form.fields.find(f=>f.id==='planner').value,'current');
+      await js(`${planner}.closest('details').open=true`);
       await js(`document.querySelector('.resource-choice-toggle').click()`);
       for (const width of [390, 320]) {
         win.setContentSize(width,850); await wait(`innerWidth===${width}`);
         assert(await js(`{const p=document.querySelector('${desktopPanel}');p.scrollWidth<=p.clientWidth+1}`),'desktop app picker does not overflow at '+width);
       }
-      if (shots) await fs.promises.writeFile(path.join(shots,'desktop-picker-320.png'),(await win.webContents.capturePage()).toPNG());
+      if (shots) {
+        // Resizing can start shell transitions on the next frame. Capture the
+        // settled panel, not the outgoing sidebar underneath it.
+        await js(`new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))`);
+        await wait(`!document.getAnimations().some(a=>a.playState==='running' && Number.isFinite(a.effect?.getComputedTiming().endTime))`);
+        await js(`${planner}.scrollIntoView({block:'center',behavior:'instant'}); new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))`);
+        await fs.promises.writeFile(path.join(shots,'desktop-picker-320.png'),(await win.webContents.capturePage()).toPNG());
+      }
       const updatePolicy = async (allowedApps) => {
         const form = (await call(resource)).view.form;
         const post = body => call(resource,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

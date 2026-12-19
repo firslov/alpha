@@ -553,6 +553,8 @@
   white-space: normal;
 }
 .model-antigravity span, .model-antigravity small { display: block; }
+.model-recommended small { display: block; white-space: normal; font-family: var(--font-sans); }
+.model-recommended small,
 .model-antigravity small { margin-top: 2px; color: var(--text-muted); font-size: var(--fs-xs); }
 
 .model-option.selected,

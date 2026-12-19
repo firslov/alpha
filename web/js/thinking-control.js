@@ -1,7 +1,7 @@
 import { t } from "./i18n.js";
 
 export const thinkingLabel = level => ({ default: t("model.thinking.default"), off: t("model.thinking.off"), none: t("model.thinking.off"), on: t("model.thinking.on") })[level] || level;
-export const thinkingChoices = info => Array.isArray(info?.thinkingLevels) && info.thinkingLevels.length
+export const thinkingChoices = info => Array.isArray(info?.thinkingLevels) && (info.thinkingLevels.length || info.thinkingSupported)
   ? ["default", ...info.thinkingLevels] : [];
 
 const isCurrentRequest = (session, seq, identity) => seq === session._thinkingRequestSeq

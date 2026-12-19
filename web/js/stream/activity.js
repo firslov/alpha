@@ -144,7 +144,8 @@ function mergeAdjacent(record) {
   const eligible = r => r && !r.merged && r.finished === "done" && r.box.dataset.state === "settled";
   if (!eligible(record) || !Number.isInteger(record.turnId) || record.turnId < 0) return;
   const merge = (left, right) => {
-    if (!eligible(left) || !eligible(right) || left.state !== right.state || left.turnId !== right.turnId) return false;
+    if (!eligible(left) || !eligible(right) || left.state !== right.state || left.turnId !== right.turnId ||
+        left.replyId !== right.replyId) return false;
     const active = document.activeElement;
     const restore = right.box.contains(active) ? (active === right.head ? left.head : active === right.more ? left.more : active) : null;
     setDisclosure(left, !left.body.hidden || !right.body.hidden);
@@ -286,10 +287,37 @@ export function prepareActivityNode(session, node, target) {
   return newBox;
 }
 
-export function activityEvent(session, name) {
+// The journal disclosure owns the single toggle. Keep the original body,
+// row listeners and preview so late completions can still update them.
+export function embedActivity(box) {
+  const record = records.get(box);
+  if (!record) return;
+  record.head.remove();
+  setDisclosure(record, true);
+  refresh(record);
+}
+
+export function activityEvent(session, name, payload) {
   const state = sessions.get(session);
   if (!state) return;
   const lifecycle = turnLifecycle(name);
+  if (name === 'hub:compaction-gap' && (payload?.query || payload?.replyId)) {
+    // Saved prose was already mounted. Treat its gap like the original
+    // message, never letting a later tool join the preceding reply's group.
+    if (session.toolGroup) session.toolGroup.current = null;
+    state.current = null;
+    for (const record of state.turn) {
+      if (record.boundary) continue;
+      record.boundary = true;
+      record.replyId = payload.replyId;
+      record.sealed = true;
+      if (record.replyId) session.conversationHistory?.attachActivity(record.replyId, record.box);
+      refresh(record);
+    }
+  } else if (name === 'agent:query' || name === 'agent:response-segment') {
+    // Unmatched text owns its own preceding work, not the next saved row.
+    for (const record of state.turn) record.boundary = true;
+  }
   if (lifecycle?.started || name === 'hub:replay-done') {
     for (const record of state.turn) {
       if (record.refreshTimer != null) refresh(record);

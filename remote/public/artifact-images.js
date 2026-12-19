@@ -71,14 +71,32 @@
           finally { await reader.cancel().catch(()=>{}); }
           if (!valid()) return;
           const payload = new Blob(parts);
-          const mime = imageMime(new Uint8Array(await payload.slice(0,12).arrayBuffer()));
+          const svg = /\.svg$/i.test(url.searchParams.get('path') || '');
+          const mime = svg ? 'image/svg+xml' : imageMime(new Uint8Array(await payload.slice(0,12).arrayBuffer()));
           if (!valid()) return;
           const blob = URL.createObjectURL(new Blob(parts,{type:mime})); state.blob = blob;
           const img = new Image(); img.alt = caption; img.decoding = 'async'; img.src = blob; await img.decode();
           if (!valid()) return;
           if(img.naturalWidth > 16384 || img.naturalHeight > 16384 || img.naturalWidth * img.naturalHeight > 32000000) throw Error('Too large');
+          if (svg) {
+            // Decode only as an image. Expose a static PNG, not a navigable SVG blob.
+            const canvas = document.createElement('canvas');
+            try {
+              const scale = Math.min(1, 4096 / Math.max(img.naturalWidth,img.naturalHeight));
+              canvas.width = Math.max(1,Math.round(img.naturalWidth*scale));
+              canvas.height = Math.max(1,Math.round(img.naturalHeight*scale));
+              canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+              const png = await new Promise(resolve => canvas.toBlob(resolve,'image/png'));
+              if (!valid()) return;
+              if (!png) throw Error('Image conversion failed');
+              URL.revokeObjectURL(blob);
+              img.src = state.blob = URL.createObjectURL(png);
+              await img.decode();
+              if (!valid()) return;
+            } finally { canvas.width = canvas.height = 0; }
+          }
           button.replaceChildren(img); button.disabled = false; state.ready = true;
-          button.onclick = event => { event.preventDefault(); event.stopPropagation(); if(valid()) open(url.href, `image.${mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1]}`, valid); };
+          button.onclick = event => { event.preventDefault(); event.stopPropagation(); if(valid()) open(url.href, `image.${svg ? 'svg' : mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1]}`, valid); };
         } catch {
           if(state.blob) { URL.revokeObjectURL(state.blob); state.blob = null; }
           if(valid()) { button.disabled = false; button.textContent = zh ? '图片暂不可用 · 点击重试' : 'Image unavailable · Retry'; button.onclick = event => { event.preventDefault(); event.stopPropagation(); state.start(); }; }

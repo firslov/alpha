@@ -47,7 +47,11 @@ export async function leaseService(file: string, factory = () => new DesktopServ
     if (released) return; released = true;
     if (--owned.refs !== 0) return;
     entries.delete(key); owned.stopWatching();
-    const done = owned.service.close(); closing.set(key, done);
-    try { await done; } finally { if (closing.get(key) === done) closing.delete(key); }
+    // close() synchronously aborts consumers. Their listeners can immediately
+    // request another lease: publish the barrier before delivering the abort.
+    let unlock!: () => void;
+    const done = new Promise<void>(resolve => { unlock = resolve; });
+    closing.set(key, done);
+    try { await owned.service.close(); } finally { closing.delete(key); unlock(); }
   } };
 }

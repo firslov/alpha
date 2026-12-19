@@ -43,6 +43,17 @@ for(const cause of ['stop','timeout']) test(`${cause} aborts the live callback a
 });
 test('bridge shares the existing desktop task queue and releases ownership',async t=>{const f=fixture(t);const owner=Symbol();await f.service.acquire(owner,'com.test.App',2);let entered=false;const work=f.client.withWindow(options(),async p=>{entered=true;return p.windowId;});await new Promise(r=>setImmediate(r));assert(!entered);await f.service.finish(owner);assert.equal(await work,2);assert.equal((await f.service.status()).busy,false);});
 test('bridge requires permission and denies unknown windows',async t=>{const f=fixture(t,()=>({decision:{outcome:'denied'}}));await assert.rejects(f.client.withWindow(options(),async()=>{}),/approved/);assert(!f.calls.includes('observe'));await assert.rejects(f.client.withWindow({...options(),windowId:99},async()=>{}),/existing/);});
+test('bridge pins the approved request even if the caller reuses its options',async t=>{
+ const request=options();
+ const f=fixture(t,payload=>{
+  assert.equal(payload.metadata.windowId,2);assert.match(payload.description,/\nTest\n/);
+  request.windowId=3;
+  return {decision:{outcome:'approved'}};
+ });
+ const result=f.client.withWindow(request,async port=>port.windowId);
+ request.goal='another goal';
+ assert.equal(await result,2);
+});
 test('bridge approval identifies the selected window before invoking the consumer',async t=>{
  let approval;
  const f=fixture(t,payload=>{
@@ -63,6 +74,29 @@ test('closing consumer cancels pending permission without affecting another owne
 test('config revoke cancels an active public operation and its later input',async t=>{const f=fixture(t);await f.client.withWindow(options(),async p=>{const frame=await p.capture();await f.service.stop();await assert.rejects(p.input({frameRef:frame.frameRef,operation:'click',x:1,y:1}));}).then(()=>assert.fail('should cancel'),()=>{});assert(!f.calls.includes('click_at'));});
 
 
+test('slow post-capture bounds verification cannot restart the bridge frame deadline',async t=>{
+ let now=0;t.mock.method(performance,'now',()=>now);
+ const f=fixture(t);await f.client.withWindow(options(),async port=>{
+  const size=f.service.windowSize.bind(f.service);
+  t.mock.method(f.service,'windowSize',async(...args)=>{
+   if(f.calls.at(-1)==='screenshot')now+=4200;
+   return size(...args);
+  });
+  const {frameRef}=await port.capture();assert.equal(now,4200);now+=900;
+  await assert.rejects(port.input({frameRef,operation:'click',x:1,y:1}),/fresh|screenshot/i);
+  assert(!f.calls.includes('click_at'));
+ });
+});
+test('bridge checks the original capture deadline after queue and window checks',async t=>{
+ let now=0;t.mock.method(performance,'now',()=>now);
+ const f=fixture(t);await f.client.withWindow(options(),async port=>{
+  const {frameRef}=await port.capture();now=4900;
+  const size=f.service.windowSize.bind(f.service);
+  t.mock.method(f.service,'windowSize',async(...args)=>{now+=200;return size(...args);});
+  await assert.rejects(port.input({frameRef,operation:'click',x:1,y:1}),/fresh|screenshot/i);
+  assert(!f.calls.includes('click_at'));
+ });
+});
 test('bridge reuses initial and settled observations but captures a new image each time',async t=>{
  const f=fixture(t);
  await f.client.withWindow(options(),async p=>{
@@ -82,6 +116,18 @@ test('an expired observation is refreshed and cannot skip a target validation',a
 test('cancelled task cannot use the cached acquisition observation',async t=>{
  const f=fixture(t);await assert.rejects(f.client.withWindow(options(),async p=>{f.client.interrupt();await p.capture();}));
  assert(!f.calls.includes('screenshot'));
+});
+
+test('host cancellation covers bridge discovery and gaps between window leases, not the next operation',async t=>{
+ const f=fixture(t),signal=f.bridge.cancellationSignal;
+ await f.client.withWindow({...options(),signal},async()=>{});
+ const discovery=f.client.windows(options().signal);
+ f.events.get('agent:cancel-request')();
+ await assert.rejects(discovery);assert(signal.aborted);
+ const count=f.calls.length;
+ await assert.rejects(f.client.withWindow({...options(),signal},async()=>assert.fail('old operation resumed')));
+ assert.equal(f.calls.length,count);
+ assert.equal(await f.client.withWindow({...options(),signal:f.bridge.cancellationSignal},async()=>42),42);
 });
 
 test('compound-operation cancellation survives released leases and resets only for a new operation',async t=>{

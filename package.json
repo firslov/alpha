@@ -1,6 +1,6 @@
 {
   "name": "alpha",
-  "version": "0.0.6",
+  "version": "0.1.0",
   "description": "alpha: spawn and supervise headless agent-sh ACP sessions, expose them through a web UI on a single port.",
   "type": "module",
   "main": "electron/main.cjs",
@@ -93,7 +93,7 @@
     "proper-lockfile": "4.1.2",
     "semver": "7.8.5",
     "tsx": "^4.22.4",
-    "undici": "6.26.0",
+    "undici": "7.30.5",
     "yauzl": "3.4.0"
   },
   "devDependencies": {

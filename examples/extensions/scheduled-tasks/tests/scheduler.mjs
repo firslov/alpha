@@ -24,6 +24,21 @@ const input = { title: 'Review', targetId: 'a', message: 'Review {{scheduled_dat
 const at = v => Date.parse(v);
 const invoke = 'ashub:resource:invoke';
 
+test('resume rejects duplicate deliveries before and after confirmation', t => {
+    const { s } = fixture(t);
+    s.prepare('save', input).execute('first');
+    const job = s.state.jobs[0];
+    s.prepare('pause', { id: job.id, revision: job.revision }).execute();
+    const paused = { id: job.id, revision: job.revision };
+    const resume = s.prepare('resume', paused);
+    s.prepare('save', input).execute('second');
+    assert.throws(() => resume.execute('replacement'), /已有相同/);
+    assert.throws(() => s.prepare('resume', paused), /已有相同/);
+    assert.equal(job.enabled, false);
+    assert.equal(job.revision, paused.revision);
+    assert.equal(s.state.jobs[1].grantId, 'second');
+});
+
 test('session edits recheck duplicate deliveries after confirmation and preserve original grant', t => {
     const { s } = fixture(t);
     s.prepare('save', input).execute('first');
@@ -208,6 +223,21 @@ test('expired confirmation cannot revoke a still-valid previous schedule', t => 
     assert.throws(() => p.execute('new'), /过去/);
     assert.deepEqual(f.revoked, []);
 });
+test('manual submit failure preserves schedule', t => {
+    const f = fixture(t), j = f.create(), next = j.nextAt;
+    const submit = f.services.messages.submit;
+    f.services.messages.submit = () => { throw Error('denied'); };
+    f.s.prepare('run', { id: j.id, revision: j.revision }).execute('manual');
+    assert.equal(j.runs[0].state, 'failed');
+    assert.match(j.runs[0].error, /denied/);
+    assert.equal(j.enabled, true);
+    assert.equal(j.nextAt, next);
+    f.services.messages.submit = submit;
+    f.time(next);
+    f.s.tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].grantId, 'approved');
+});
 test('manual run is separately approved, leaves schedule intact and rejects overlap', t => {
     const f = fixture(t), j = f.create(), next = j.nextAt;
     const p = f.s.prepare('run', { id: j.id, revision: j.revision });
@@ -230,6 +260,27 @@ test('catchup close to the next slot skips the rate-limited slot without disabli
     assert.equal(j.enabled, true);
     assert.equal(j.runs[0].state, 'throttled');
 });
+test('missing active receipt after restart isolates the affected schedule without replay', t => {
+    const f = fixture(t), j = f.create();
+    f.s.prepare('save', { ...input, time: '09:01' }).execute('second');
+    f.time(at('2026-11-01T01:00:00Z'));
+    f.s.tick();
+    assert.equal(f.calls.length, 1);
+    f.receipts.clear();
+    f.services.messages.status = () => { throw Error('Delivery unavailable'); };
+    const loaded = new Scheduler(f.services, { file: f.file, now: f.now });
+    loaded.tick(true);
+    f.time(at('2026-11-01T01:01:00Z'));
+    loaded.tick();
+    assert.equal(loaded.fault, null);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].grantId, 'second');
+    const saved = new Scheduler(f.services, { file: f.file, now: f.now }).state.jobs.find(x => x.id === j.id);
+    assert.equal(saved.enabled, false);
+    assert.equal(saved.runs[0].state, 'interrupted');
+    assert.match(saved.error, /回执/);
+});
+
 test('crash between durable intent and receipt recording reconciles by stable delivery key', t => {
     const f = fixture(t), j = f.create();
     const key = 'recover';

@@ -61,6 +61,10 @@ export function reasoningProfile(model: ReasoningModel): ReasoningProfile | null
   }
   const registered = optionalProvider(shape);
   if (registered?.reasoningFormat) {
+    if (registered.transport === 'acp') {
+      const levels = registered.models.find(entry => entry.id === model.id)?.reasoningLevels;
+      return levels?.length ? make([...levels]) : null;
+    }
     const capabilities = provider?.modelCapabilities?.get(model.id);
     if (capabilities?.reasoning === false) return null;
     const levels = model.reasoningLevels ?? capabilities?.reasoningLevels ?? provider?.reasoningLevels
@@ -128,6 +132,12 @@ export class SessionThinking {
   state(model: ReasoningModel, legacy = "off"): ThinkingState {
     const profile = reasoningProfile(model), levels = profile?.levels ?? [];
     let saved = this.selections.get(this.key(model));
+    if (optionalProvider(model.provider)?.transport === 'acp') {
+      // Discovery is advisory. Revalidate a saved request against the next ACP
+      // session, not a possibly empty/stale catalog. Keep Default actionable.
+      const level = saved ?? 'default';
+      return { model: model.id, provider: model.provider, level, levels, supported: levels.length > 0 || level !== 'default' };
+    }
     const codex = (getSettings() as unknown as Record<string, any>)["codex-provider"];
     if (saved === "ultra" && model.provider === (codex?.providerId || "codex") && levels.includes("max")) {
       // Repair persisted selections from the old client-mode/backend mismatch.
@@ -149,11 +159,20 @@ export class SessionThinking {
   }
   set(model: ReasoningModel, level: string) {
     const profile = reasoningProfile(model);
-    if (!profile || (level !== "default" && !profile.levels.includes(level))) throw new Error(`Unsupported thinking level for ${model.id}: ${level}`);
+    const clear = level === 'default' && optionalProvider(model.provider)?.transport === 'acp' && this.selections.has(this.key(model));
+    if (!clear && (!profile || (level !== "default" && !profile.levels.includes(level)))) throw new Error(`Unsupported thinking level for ${model.id}: ${level}`);
     this.selections.set(this.key(model), level);
     if (this.selections.size > 128) this.selections.delete(this.selections.keys().next().value!);
   }
   apply(request: Record<string, unknown>, model: ReasoningModel, legacy: string) {
+    if (optionalProvider(model.provider)?.transport === 'acp') {
+      // Never inherit a kernel-wide effort, including on Auto or when discovery
+      // was unavailable. The CLI confirms any explicit variant before prompting.
+      const level = this.selections.get(this.key(model));
+      delete request.reasoning_effort; delete request.reasoning; delete request.thinking;
+      if (level && level !== 'default') request.reasoning_effort = level;
+      return;
+    }
     const profile = reasoningProfile(model);
     if (!profile) return;
     const params = nativeReasoningParams(profile, this.state(model, legacy).level);

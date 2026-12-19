@@ -10,7 +10,7 @@ import { findQueued, attachQueueEdit, updateQueuedBox } from "./queued-messages.
 import { loadThinking, saveThinking, thinkingChoices, thinkingLabel } from "./thinking-control.js";
 import { refreshActivity } from "./stream/activity.js";
 import { readSwarmOutcome } from "./stream/swarm-result.js";
-import { reasoningLabel } from "./reasoning.js";
+import { displayModel, reasoningLabel } from "./reasoning.js";
 import { escape, stripAnsi, mdToHtml, highlightWithin, renderMathIn, blockToText, fmtNum } from "./utils.js";
 import { setBusy } from "./state.js";
 import { effect } from "../vendor/signals-core.js";
@@ -212,7 +212,7 @@ export const renderInstanceLabel = () => {
   if (!instanceLabel) return;
   const ai = activeSession.peek()?.agentInfo;
   const showThink = ai?.thinkingSupported && ai?.thinkingLevel && ai.thinkingLevel !== "off" && ai.thinkingLevel !== "default";
-  const inner = [ai?.model, showThink ? (Array.isArray(ai.thinkingLevels) ? thinkingLabel(ai.thinkingLevel) : reasoningLabel(ai.thinkingLevel, ai.provider)) : ""].filter(Boolean).join(" • ");
+  const inner = [displayModel(ai?.model, ai?.provider), showThink ? (Array.isArray(ai.thinkingLevels) ? thinkingLabel(ai.thinkingLevel) : reasoningLabel(ai.thinkingLevel, ai.provider)) : ""].filter(Boolean).join(" • ");
   const tag = inner ? `[${inner}]` : "";
   instanceLabel.textContent = [ai?.name, tag].filter(Boolean).join(" ");
 };
@@ -1543,7 +1543,7 @@ const refreshModelChip = (session) => {
   }
   const ai = session.agentInfo;
   const showThink = ai?.thinkingSupported && ai?.thinkingLevel && ai.thinkingLevel !== "off" && ai.thinkingLevel !== "default";
-  const modelLabel = ai?.model && ai?.provider ? `${ai.model}@${ai.provider}` : ai?.model;
+  const modelLabel = ai?.model && ai?.provider ? `${displayModel(ai.model, ai.provider)}@${ai.provider}` : ai?.model;
   const modelText = [modelLabel, showThink ? `[${(Array.isArray(ai.thinkingLevels) ? thinkingLabel(ai.thinkingLevel) : reasoningLabel(ai.thinkingLevel, ai.provider))}]` : ""].filter(Boolean).join(" ");
 
   // Combined model + balance
@@ -1601,6 +1601,8 @@ const getModelCapabilities = () => {
 
 // Check if the given model+provider supports image input.
 export const modelSupportsImages = (model, provider) => {
+  // Existing auto sessions still accept images, but are not in the public catalog.
+  if (provider === 'antigravity' && model === 'antigravity-auto') return true;
   const caps = getModelCapabilities();
   if (!caps) return false;
   return caps.get(`${provider}:${model}`)?.includes("image") ?? false;
@@ -1661,10 +1663,10 @@ const updateBackendVisibility = (dropdown, session) => {
     if (restoreFocus) search?.focus({preventScroll:true});
   }
   const empty = dropdown.querySelector(".model-search-empty");
-  const visibleModel = dropdown.querySelector(".model-group:not([hidden]) .model-option:not([hidden])");
+  const visibleModel = dropdown.querySelector(".model-group:not([hidden]) :is(.model-option:not([hidden]), .model-antigravity-retry)");
   // Disabled models are still results; a backend refresh may still return a match.
   if (empty) {
-    const message = visibleModel || visibleBackend || _switchBackendRead ? "" : t("search.models.empty");
+    const message = visibleModel || visibleBackend || _switchBackendRead || integrationCatalogRead ? "" : t("search.models.empty");
     if (empty.textContent !== message) empty.textContent = message;
   }
 };
@@ -1683,6 +1685,7 @@ const renderSwitchBackends = (dropdown, session, backends) => {
     const label = document.createElement('span');
     label.textContent = backend.label;
     const hint = document.createElement('small');
+    if (backend.kind === 'antigravity') hint.dataset.i18n = 'antigravity.model.hint';
     hint.textContent = backend.kind === 'antigravity' ? t('antigravity.model.hint') : backend.providerLabel;
     button.append(label, hint);
     return button;
@@ -1691,13 +1694,42 @@ const renderSwitchBackends = (dropdown, session, backends) => {
   if (focused) dropdown.querySelector('.model-search-input')?.focus({preventScroll:true});
 };
 
+let integrationCatalogRead = null;
+const reloadIntegrationCatalog = async (generation, retry) => {
+  try {
+    const response = await fetch(retry ? '/api/models?refresh=1' : '/api/models', {cache:'no-store'});
+    if (response.ok && setModelCache(await response.json(), generation)) return;
+  } catch { /* Keep the previous catalog and allow another retry. */ }
+  if (generation === _modelCacheGeneration) toast(t('model.list.failed'), {type:'error'});
+};
+
+const refreshPickerCatalog = (generation, retry = false) => {
+  const read = integrationCatalogRead = reloadIntegrationCatalog(generation, retry);
+  read.then(() => {
+    if (integrationCatalogRead !== read) return;
+    integrationCatalogRead = null;
+    if (generation !== _modelCacheGeneration || !_dropdownOwner || _sharedDropdown.hidden) return;
+    renderAgentAntigravity(_sharedDropdown, _allModelsCache);
+    updateModelDropdownSelection(_sharedDropdown, _dropdownOwner);
+    _sharedDropdown.querySelector('.model-search-input').dispatchEvent(new Event('input'));
+    if (_dropdownOwner.agentInfo.provider === 'antigravity' && !_dropdownOwner._modelSelectionPending) {
+      void refreshThinkingDropdown(_dropdownOwner);
+    }
+  });
+};
+
 const refreshPickerBackends = async event => {
   if (event.detail?.domains && !event.detail.domains.includes('extensions')) return;
+  const generation = invalidateModelCache();
+  document.dispatchEvent(new CustomEvent('ash:models-changed'));
+  integrationCatalogRead = null;
+  if (_pendingModelMenu || _dropdownOwner) refreshPickerCatalog(generation);
   if (_pendingModelMenu) { _pendingModelMenu.refreshBackends?.(); return; }
   const session = _dropdownOwner, dropdown = _sharedDropdown;
   if (!session || dropdown.hidden || session.kind !== 'agent') return;
   _switchBackendRead?.abort();
   const read = _switchBackendRead = new AbortController();
+  renderAgentAntigravity(dropdown, null);
   renderSwitchBackends(dropdown, session, new Map()); // invalidate stale actions immediately
   const backends = await loadSwitchBackends(read.signal);
   if (_switchBackendRead !== read || read.signal.aborted || _dropdownOwner !== session || dropdown.hidden) return;
@@ -1777,6 +1809,10 @@ const getSharedDropdown = () => {
     if (!session || session.backendUnavailable || session._modelSelectionPending || session._thinkingPending) return;
     const backend = ev.target.closest(".model-backend:not([hidden])");
     if (backend) { void openBackend(session, backend.dataset.backend); return; }
+    if (ev.target.closest('.model-antigravity-retry')) {
+      if (!integrationCatalogRead) refreshPickerCatalog(_modelCacheGeneration, true);
+      return;
+    }
     if (ev.target.closest(".model-thinking-retry")) { void refreshThinkingDropdown(session); return; }
     const effort = ev.target.closest(".model-thinking-option");
     if (effort) {
@@ -1827,6 +1863,27 @@ effect(() => {
   if (owner && owner.id !== sid) hideModelDropdown();
 });
 
+const renderAgentAntigravity = (dropdown, catalog) => {
+  const slot = dropdown.querySelector('.model-recommended');
+  const provider = catalog?.providers.find(p => p.name === 'antigravity');
+  const focused = slot.contains(document.activeElement);
+  const models = (provider?.models ?? []).filter(m => m.id !== 'antigravity-auto');
+  // Promote only a verified CLI family; selection still reflects the active chat.
+  const current = models.findIndex(m => m.id === provider.defaultModel);
+  if (current > 0) models.unshift(...models.splice(current, 1));
+  const content = provider?.unavailable
+    ? `<button type="button" class="model-thinking-retry model-antigravity-retry" data-i18n="antigravity.models.retry">${escapeAttr(t('antigravity.models.retry'))}</button>`
+    : models.map((m, index) =>
+        `<button type="button" class="model-option" data-provider="antigravity" data-model="${escapeAttr(m.id)}">` +
+          escapeAttr(displayModel(m.id, provider.name)) +
+          (m.id === provider.defaultModel ? ` <small data-i18n="antigravity.models.current">${escapeAttr(t('antigravity.models.current'))}</small>` : '') +
+          (index === 0 ? `<small data-i18n="antigravity.provider.hint">${escapeAttr(t('antigravity.provider.hint'))}</small>` : '') +
+        `</button>`).join('');
+  slot.innerHTML = content ? `<div class="model-group" data-provider="antigravity">` +
+    `<div class="model-group-head">Google Antigravity</div>${content}</div>` : '';
+  if (focused) dropdown.querySelector('.model-search-input').focus({preventScroll:true});
+};
+
 // Full DOM build — runs once per _allModelsCache version, not per open.
 const buildModelDropdown = (dropdown, catalog) => {
   const providers = catalog.providers || [];
@@ -1838,8 +1895,9 @@ const buildModelDropdown = (dropdown, catalog) => {
       `</div>` +
     `</div>` +
     `<div class="model-dropdown-list">` +
+      `<div class="model-recommended"></div>` +
       `<div class="model-backends"></div>` +
-      providers.map((p) => {
+      providers.filter(p => p.name !== 'antigravity').map((p) => {
         const models = p.models || [];
         if (!models.length) return "";
         return `<div class="model-group" data-provider="${escapeAttr(p.name)}">` +
@@ -1852,14 +1910,18 @@ const buildModelDropdown = (dropdown, catalog) => {
       `<p class="model-search-empty" role="status"></p>` +
     `</div><div class="model-thinking"></div>`;
 
+  renderAgentAntigravity(dropdown, catalog);
   const searchInput = dropdown.querySelector(".model-search-input");
   searchInput.addEventListener("input", () => {
     const q = searchInput.value.toLowerCase().trim();
     dropdown.querySelectorAll(".model-group").forEach((group) => {
-      const providerMatch = group.dataset.provider.toLowerCase().includes(q);
-      let visible = false;
+      const providerMatch = group.dataset.provider === 'antigravity'
+        ? 'google antigravity agy 谷歌 alpha'.includes(q)
+        : group.dataset.provider.toLowerCase().includes(q);
+      let visible = providerMatch && !!group.querySelector('.model-antigravity-retry');
       group.querySelectorAll(".model-option").forEach((opt) => {
-        const match = providerMatch || opt.dataset.model.toLowerCase().includes(q);
+        const match = providerMatch || opt.dataset.model.toLowerCase().includes(q)
+          || (group.dataset.provider === 'antigravity' && displayModel(opt.dataset.model, 'antigravity').toLowerCase().includes(q));
         opt.hidden = !match;
         if (match) visible = true;
       });
@@ -1887,14 +1949,21 @@ const updateModelDropdownSelection = (dropdown, session) => {
     } else if (!isCurrent && badge) {
       badge.remove();
     }
+    const locked = !!session.state?.isProcessing && (currentProvider === 'antigravity' || group.dataset.provider === 'antigravity');
     group.querySelectorAll(".model-option").forEach((opt) => {
-      opt.disabled = !!session._modelSelectionPending;
+      opt.disabled = !!session._modelSelectionPending || locked;
+      if (locked) opt.title = t('model.switch.busy');
+      else opt.removeAttribute('title');
       const selected = isCurrent && opt.dataset.model === currentModel;
       opt.classList.toggle("selected", selected);
       opt.setAttribute("aria-pressed", String(selected));
     });
   });
 };
+
+document.addEventListener('ash:busy-change', () => {
+  if (_dropdownOwner && !_sharedDropdown.hidden) updateModelDropdownSelection(_sharedDropdown, _dropdownOwner);
+});
 
 const renderThinkingDropdown = (session, state = "ready") => {
   if (_dropdownOwner !== session || !_sharedDropdown) return;
@@ -1988,7 +2057,7 @@ const toggleModelDropdown = async (session) => {
             const generation = _modelCacheGeneration;
             let data;
             try {
-              const r = await fetch("/api/models", {signal:controller.signal});
+              const r = await fetch("/api/models", {signal:controller.signal, headers: {Prefer: 'respond-async'}});
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
               data = await r.json();
             } catch (error) {
@@ -2028,7 +2097,7 @@ const toggleModelDropdown = async (session) => {
   if (activeSession.peek() !== session || !session.modelEl?.isConnected || session.backendUnavailable) return;
 
   const catalog = _allModelsCache ?? emptyModelCatalog;
-  if (!catalog.providers.some(provider => provider.models.length) && !(backends.size && canSwitchBackend(session))) return;
+  if (!catalog.providers.some(provider => provider.models.length || provider.name === 'antigravity') && !(backends.size && canSwitchBackend(session))) return;
 
   if (_dropdownBuiltFor !== catalog) buildModelDropdown(dropdown, catalog);
   // Reset the previous query before updating visibility for the new session.
@@ -2060,6 +2129,7 @@ const toggleModelDropdown = async (session) => {
   _stopBackendVisibility = effect(() => updateBackendVisibility(dropdown, session));
   searchInput?.focus({preventScroll:true});
   void refreshThinkingDropdown(session);
+  if (catalog.localModelsRefreshAt <= Date.now() && !integrationCatalogRead) refreshPickerCatalog(_modelCacheGeneration);
 
   // resync() (rewind, session-view refresh) rebuilds the shell and swaps
   // the chip node without changing activeSessionId, so the effect above
@@ -2088,7 +2158,8 @@ const selectModel = (session, modelId, provider) => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model: modelId, provider: provider || undefined }),
   }).then(res => {
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error(res.status === 409 && (provider === 'antigravity' || session.agentInfo.provider === 'antigravity')
+      ? t('model.switch.busy') : `HTTP ${res.status}`);
     if (seq !== session._modelRequestSeq) return;
     // The backend's agent:info owns confirmed capabilities. Avoid clearing
     // them if it already announced this model before the HTTP response.

@@ -216,6 +216,8 @@ test('one existing background call classifies all decision candidates and recall
  assert.equal(settled.decisionReview.version,2);
  assert.equal(settled.evidence[0].sourceId,f.id);
  assert.deepEqual(themeRecall(f.a,f.target,'本项目的决策脉络').statements.map(row=>row.text),[cases[0][0]]);
+ assert.deepEqual(themeRecall(f.a,f.target,'查看本项目笔记'),themeRecall(f.a,f.target,'本项目的决策脉络'));
+ assert.equal(themeRecall(f.a,f.target,'查看本项目笔记的原文'),null);
  assert.equal(f.api.status(f.grant).calls,1);
  assert.equal(f.calls(),1);
  assert.equal(db.activeMemories().length,4);

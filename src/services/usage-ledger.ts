@@ -11,6 +11,7 @@ export type Entry = {
   kind: 'main' | 'subagent' | 'workflow' | 'start' | 'notice';
   child?: string; reason?: Reason;
   input?: number; output?: number; cached?: number; incomplete?: boolean;
+  reasoning?: number; cacheWrite?: number; reasoningMin?: number; cacheWriteMin?: number;
   model?: Model; binding?: { projectId: string; taskId: string };
 };
 type Batch = Map<string, Entry>;
@@ -41,6 +42,8 @@ function collect(batch: Batch, id: string, frame: string, occurrences: Map<strin
       if (!count(p.prompt_tokens) || !count(p.completion_tokens)) return notice('invalid');
       entry.input = p.prompt_tokens;
       entry.output = p.completion_tokens;
+      if (count(p.reasoning_tokens) && p.reasoning_tokens <= p.completion_tokens) entry.reasoning = p.reasoning_tokens;
+      if (count(p.cache_write_tokens) && p.cache_write_tokens <= p.prompt_tokens) entry.cacheWrite = p.cache_write_tokens;
       const cache = p.cache_reported === false ? null : p.prompt_cache_hit_tokens ?? p.cached_prompt_tokens;
       if (count(cache)) entry.cached = cache;
       else if (cache != null) entry.reason = 'invalid';
@@ -58,6 +61,10 @@ function collect(batch: Batch, id: string, frame: string, occurrences: Map<strin
         else {
           entry.input = u.input;
           entry.output = u.output;
+          if (count(u.reasoning) && u.reasoning <= u.output) entry.reasoning = u.reasoning;
+          else if (count(u.reasoningMin) && u.reasoningMin <= u.output) entry.reasoningMin = u.reasoningMin;
+          if (count(u.cacheWrite) && u.cacheWrite <= u.input) entry.cacheWrite = u.cacheWrite;
+          else if (count(u.cacheWriteMin) && u.cacheWriteMin <= u.input) entry.cacheWriteMin = u.cacheWriteMin;
           if (count(u.cached)) entry.cached = u.cached;
           else if (u.cached != null) entry.reason = 'invalid';
           entry.incomplete = !(p.cacheReported === true || (p.cacheReported == null && u.requests === 1 && u.cached > 0));
@@ -68,7 +75,10 @@ function collect(batch: Batch, id: string, frame: string, occurrences: Map<strin
     // Some legacy exports reuse a constant SSE id across different samples.
     const sse = frame.match(/^id: *([^\r\n]+)/m)?.[1];
     const stable = label(meta.eventId) ?? (label(meta.id) && !meta.id.startsWith('hub:') ? meta.id : undefined);
-    const fingerprint = digest(JSON.stringify([name, meta.ts, entry]));
+    // Supplemental breakdowns were absent from older projections. Keep the
+    // original identity on replay rather than charging the same sample twice.
+    const { reasoning, cacheWrite, reasoningMin, cacheWriteMin, ...identity } = entry;
+    const fingerprint = digest(JSON.stringify([name, meta.ts, identity]));
     let key: string;
     if (stable) key = digest(JSON.stringify([name, stable]));
     else if (sse) key = digest(JSON.stringify([sse, fingerprint]));

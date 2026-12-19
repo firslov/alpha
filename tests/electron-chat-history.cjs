@@ -5,7 +5,7 @@ const e=env();process.env.AGENT_SH_HOME=e.dir;app.setPath('userData',path.join(e
 app.on('window-all-closed',()=>{});
 let win,hub;const timer=setTimeout(()=>{console.error('Transcript UI timeout');app.exit(1);},30000);
 app.whenReady().then(async()=>{try{
- const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame,routeEvent};').verify;
+ const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame,routeEvent,flushSegment};').verify;
  hub=h.startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)});
  if(!hub.server.listening)await once(hub.server,'listening');const base='http://127.0.0.1:'+hub.server.address().port;
  const {instanceId:id}=await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir,kind:'agent'})})).json();
@@ -295,6 +295,67 @@ app.whenReady().then(async()=>{try{
    await js(`document.querySelector('#archive-close').click()`);
    await wait(`document.querySelector('#archive-panel').hidden`);
  }
+ // Same prose and provider call IDs in different turns must not join a different reply.
+ const {instanceId:orderId}=await post('/sessions',{cwd:e.dir,kind:'agent'});
+ const orderSession=h.owners.get(orderId), orderView=`document.querySelector('session-view[session-id="${orderId}"]')`;
+ await js(`import('/js/session-manager.js').then(m=>{m.setSessionKind('${orderId}','agent');m.openTab('${orderId}')})`);
+ await wait(`${orderView}?._replayWireDone && !${orderView}.state.replaying`);
+ const fire=(name,payload={})=>h.routeEvent(orderSession,{name,payload});
+ const answers=[];
+ for(const n of [117,3]) {
+   const calls=Array.from({length:n},(_,i)=>({id:'local-'+i,type:'function',function:{name:i===n-1?'review':i===n-2?'edit_file':'read_file',arguments:'{}'}}));
+   const stored=await orderSession.store.appendMessages([{role:'user',content:'相同提问'}, {role:'assistant',tool_calls:calls},
+     ...calls.map(call=>({role:'tool',tool_call_id:call.id,content:'原始结果 '+n+' '+call.id})),{role:'assistant',content:'相同回复'}]);
+   answers.push(stored.at(-1));
+   fire('agent:query',{query:'相同提问',entryId:stored[0]});fire('agent:processing-start');
+   for (const [i,call] of calls.entries()) {
+     const name=call.function.name;
+     fire('agent:tool-started',{name,kind:'execute',toolCallId:call.id,rawInput:{}});
+     const body=name==='edit_file'?{kind:'diff',filePath:`change-${n}.txt`,diff:'-old\n+new'}:{kind:'lines',lines:[`detail-${n}-${i}`]};
+     fire('agent:tool-completed',{name,kind:'execute',toolCallId:call.id,exitCode:i===0?1:0,rawOutput:`原始结果 ${n} ${call.id}\n`,resultDisplay:{body}});
+   }
+   fire('agent:response-chunk',{blocks:[{type:'text',text:'相同回复'}]});
+   fire('agent:response-done',{response:'相同回复'});h.flushSegment(orderSession);fire('agent:processing-done');
+ }
+ await wait(`${orderView}.streamEl.querySelectorAll('.agent-reply .reply-copy-btn').length===2`);
+ const topOrder=`[...${orderView}.streamEl.querySelectorAll('.execution-activity-head,.history-activity-title,.agent-reply')].map(n=>n.matches('.agent-reply')?'reply':'activity')`;
+ const expectedOrder=['activity','reply','activity','reply'];
+ assert.deepEqual(await js(topOrder),expectedOrder,'live order');
+ const replayOrder=async()=>{
+   const token=await js(`${orderView}._replayInsertToken`);await reconnect();
+   await wait(`${orderView}._replayInsertToken>${token} && ${orderView}._replayWireDone && !${orderView}.state.replaying && ${orderView}.streamEl.querySelectorAll('.history-assistant').length===2`);
+   assert.deepEqual(await js(topOrder),expectedOrder,'only one activity before each saved reply, none after');
+ };
+ await replayOrder();
+ for (const [j,n] of [117,3].entries()) {
+   const row=`${orderView}.streamEl.querySelector('[data-history-id="${answers[j]}"]')`;
+   assert(await js(`(()=>{const r=${row},h=r.querySelector('.history-activity-title');return h.textContent.includes('${n}') && h.getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top})()`));
+   await js(`${row}.querySelector('.history-activity-title').click()`);
+   await wait(`${row}.textContent.includes('原始结果 ${n} local-${n-1}')`);
+   assert(await js(`${row}.querySelector('.diff-path')?.textContent.includes('change-${n}.txt') && ${row}.querySelector('.subagent-result')?.textContent.includes('detail-${n}-${n-1}')`),'rich records stay in their own turn');
+   assert.equal(await js(`${row}.querySelectorAll('.tool-row.err').length`),1);
+   assert.equal(await js(`${row}.querySelectorAll('.history-activity-list > .history-activity-item').length`),0,'no duplicate calls underneath the rich details');
+   const diff=`${row}.querySelector('.diff-path').closest('.activity-call')`;
+   await js(`${diff}.querySelector('.history-original-title').click()`);
+   assert(await js(`[...${diff}.querySelectorAll('pre')].some(p=>p.getBoundingClientRect().height>0 && p.textContent==='原始结果 ${n} local-${n-2}')`),'the matching original remains readable');
+ }
+ for (const width of [440,1100]) {
+   win.setContentSize(width,780);await wait(`innerWidth===${width}`);
+   assert(await js(`[...${orderView}.streamEl.querySelectorAll('.history-assistant')].every(r=>r.clientWidth>0 && r.scrollWidth<=r.clientWidth+1 && r.querySelector('.history-activity').getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top+1)`),`expanded records fit above replies at ${width}px`);
+ }
+ await replayOrder();
+ assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.diff-path').length`),2,'reconnect does not duplicate loaded details');
+ assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.history-original').length`),15,'reused history preserves both loaded pages');
+ // Advance the journal but keep the older diagnostic frames. They must not
+ // attach to later answers, or merge while waiting for the earlier page.
+ const later=await orderSession.store.appendMessages(Array.from({length:24},(_,i)=>({role:i%2?'assistant':'user',content:`later ${i}`})));
+ await reconnect();
+ await wait(`${orderView}.streamEl.querySelector('[data-history-id="${later.at(-1)}"]') && !${orderView}.state.replaying`);
+ assert.deepEqual((await js(topOrder)).slice(0,3),['activity','activity','reply']);
+ await js(`${orderView}.streamEl.querySelector('.conversation-history-button').click()`);
+ await wait(`!!${orderView}.streamEl.querySelector('[data-history-id="${answers[0]}"] .diff-path')`);
+ assert.deepEqual(await js(topOrder),[...expectedOrder,...Array(12).fill('reply')]);
+ console.log('PASS saved tool activity before replies: 117 calls, failure, diff, child, reused IDs, repeated reconnect, 440/1100px and older pages');
  console.log('PASS desktop history: bounded transcript, paging/focus, queue, stop and rewind, inert resources, math, code literals, session-owned result links, recall and late submit focus');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

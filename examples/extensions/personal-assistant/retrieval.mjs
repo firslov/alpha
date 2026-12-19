@@ -15,6 +15,11 @@ export function queryPlan(query) {
   if(identity) expanded.push('姓名','名字','称呼','name');
   return {value,terms:words(value),expanded,contexts:applicability(value),profile:/(?:对我的了解|了解我|关于我|我的背景|know about me|(?:用户|主人).*(?:背景|习惯|偏好))/.test(value)};
 }
+// Only a whole profile request can widen a dedicated query to all personal
+// facts. A substring like “关于我们的项目” is not a request for a biography.
+export function profileIntent(query) {
+  return /^(?:请(?:你)?|帮我)?(?:总结一下|总结|看看|查看|展示|列出|说说|介绍一下)?(?:我的(?:个人)?档案|我的(?:个人)?背景|我的个人画像|你对我的了解(?:有哪些|有多少)?|你对我了解(?:多少|哪些|有多少|些什么)|你了解我(?:多少|哪些|吗)?|你知道关于我的哪些事|what do you know about me|my profile)[吗呢?？。.!！]*$/iu.test(query.trim());
+}
 export const defaultStyle = indexStyle;
 // Every matched candidate is scored before authorization; only a bounded
 // window of the best candidates is prefetched and validated at a time.
@@ -22,6 +27,8 @@ export const recallWindow = 24;
 export function retrieve(assistant, session, query, limit=8, automatic=false, fts, options={}) {
   const plan=queryPlan(query), valid=assistant.learning.validator(), projects=assistant.snapshot().projects;
   const exact=options.keys ?? [...new Set(identifiers(plan.value))], strict=!!options.keys?.length, ranked=[];
+  const portrait=assistant.dedicated && !strict && profileIntent(query);
+  if(assistant.dedicated && (automatic || portrait)) plan.profile=portrait;
   let rows;
   // unicode61 drops standalone underscores which the existing word matcher keeps.
   if(options.legacy || plan.terms.some(term=>/^_+$/u.test(term)) || typeof assistant.store.recallCandidates !== 'function') rows=assistant.store.activeMemories();
@@ -34,14 +41,16 @@ export function retrieve(assistant, session, query, limit=8, automatic=false, ft
       if(routing.length)lanes.push(routing);
     } else if(automatic) lanes.push(['routestyle']);
     try {
-      const candidates=new Map();
-      // Active memories are limited to 1000. Read the complete matching set,
-      // not just the highest BM25 page, and deduplicate across query lanes.
-      for(const lane of lanes) for(const row of assistant.store.recallCandidates(lane,1000,0)) candidates.set(row.id,row);
-      rows=[...candidates.values()];
+      if (lanes.length>1 && assistant.store.recallUnion) rows=assistant.store.recallUnion(lanes);
+      else {
+        const candidates=new Map();
+        for(const lane of lanes) for(const row of assistant.store.recallCandidates(lane,1000,0)) candidates.set(row.id,row);
+        rows=[...candidates.values()];
+      }
     } catch { rows=assistant.store.activeMemories(); }
   }
   for(const row of rows) {
+    if(portrait && (row.scope!=='personal' || row.source.context?.subject!=='user' || !['fact','preference','principle'].includes(row.kind))) continue;
     if(options.accept && !options.accept(row)) continue;
     const c=row.source.context ?? {}, body=memoryKeyText(row);
     const full=norm(body+' '+[...(row.source.aliases ?? []),...(row.source.scenarios ?? [])].join(' '));
@@ -69,6 +78,33 @@ export function retrieve(assistant, session, query, limit=8, automatic=false, ft
     } catch { /* Ranking bonus is optional. */ }
   }
   ranked.sort((a,b)=>b.matchedKeys.length-a.matchedKeys.length || b.score-a.score || b.observed-a.observed || a.row.id.localeCompare(b.row.id));
+  // A portrait is a projection, not another saved summary. Interleave the
+  // ranked categories so that e.g. four hobbies don't hide every preference.
+  // Also diversify a single, directly named task when the first page is
+  // entirely one kind. Never promote a different subject, scope or topic.
+  const group=portrait ? ranked : [];
+  if(!portrait && automatic && !exact.length && !options.accept && ranked.length>4 &&
+     ranked.slice(0,4).every(item=>item.row.kind===ranked[0].row.kind)) {
+    const title=norm(ranked[0].row.title);
+    let n=0;
+    while(n<title.length && plan.value.includes(title.slice(0,n+1)))n++;
+    const task=title.slice(0,n).trim();
+    if(task.length>=4)for(const item of ranked.slice(0,recallWindow)) {
+      const {row}=item;
+      if(row.scope!=='personal' || row.source.context?.subject!=='user' || row.source.context.projectId ||
+         !norm(row.title).startsWith(task) || !norm(row.content).includes(task))break;
+      group.push(item);
+    }
+  }
+  if(group.length) {
+    const counts=new Map();
+    for(const item of group){
+      item.ordinal=counts.get(item.row.kind)??0;
+      counts.set(item.row.kind,item.ordinal+1);
+    }
+    group.sort((a,b)=>a.ordinal-b.ordinal);
+    if(!portrait)ranked.splice(0,group.length,...group);
+  }
   const chosen=[],seen=new Set(),covered=new Set(),window=options.window===12?12:recallWindow;
   let styles=0;
   function* candidates() {

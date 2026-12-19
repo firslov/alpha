@@ -78,7 +78,8 @@ function fixture(t) {
             messageDigest: createHash("sha256").update(task.message ?? "").digest("hex") };
         }
         assert.equal(name, "ashub:collaboration:wait");
-        await beforeWait?.(p);
+        const override = await beforeWait?.(p);
+        if (override?.statuses) return override;
         const statuses = p.targets.map(({ id }) => {
           const { delivery, ...status } = tasks.get(id) ?? {};
           return { id, ...status };
@@ -168,6 +169,23 @@ async function resultAttempt(f, work, result, reason='核对了报告中规定�
     delivery:{summary:'self-report, not the conclusion',artifacts:[],unresolved:[]}});
   return {...base,attempt,taskId,decision:'accepted',reason,taskRevision:3,result};
 }
+
+test('handoff reads only the scoped ledger with reviewed versions, never the raw report',async t=>{
+  const f=fixture(t),work='handoff-1',view='handoff';
+  const review=await resultAttempt(f,work,{key:'verified',version:'sha256-A',evidence:'report#42'});
+  const open=await f.run('status',{work,view});
+  assert.equal(open.steps[0].state,'dispatched');
+  assert.equal(open.steps[0].conclusion,undefined);
+  await f.run('review',review);
+  const closed=await f.open().run('status',{work,view});
+  assert.equal(closed.steps[0].conclusion,review.reason);
+  assert.equal(closed.steps[0].taskRevision,3);
+  assert.equal(closed.steps[0].result.version,'sha256-A');
+  assert.equal(closed.steps[0].state,'accepted');
+  assert.equal(closed.steps[0].output,undefined);
+  assert.doesNotMatch(JSON.stringify(closed),/self-report/);
+  await assert.rejects(f.run('status',{work,view,step:'a'}));
+});
 
 test('reviewed result: strategy versions, explicit current, restart and exact retry do not promote an older decision',async t=>{
   const f=fixture(t), key='best-strategy', a={key,version:'rules-A@data-Q3',evidence:'decisions/A.json#interval',replaces:null};
@@ -617,7 +635,16 @@ test('rework resets consecutive confirmations across reopen; an unverified revie
   const revise={...next,decision:'revise',checks,roundResult:undefined,reason:'Repeat verification'};
   const reset=await f.run('review',revise);
   assert.equal(reset.streak,0);assert.equal(reset.round,2);
-  f.close();const reopened=f.open();
+  f.close();
+  // Older ledgers stored the previous streak until the next write.
+  const db=new DatabaseSync(path.join(f.dir,'work.sqlite'));
+  try {
+    const plan=JSON.parse(db.prepare('SELECT data FROM work WHERE name=?').get(work).data);
+    plan.iteration.streak=1;
+    db.prepare('UPDATE work SET data=? WHERE name=?').run(JSON.stringify(plan),work);
+  } finally { db.close(); }
+  const reopened=f.open();
+  assert.equal((await reopened.run('status',{work,view:'handoff'})).streak,0);
   assert.deepEqual(await reopened.run('review',revise),reset);
   assert.equal((await reopened.run('status',{work})).iteration.streak,0);
   const retry=await iterativeDelivery(f,reopened,spec,2,{outcome:'met'},next.taskId);
@@ -1485,6 +1512,12 @@ test('evidence does not borrow oversized material or a removed member’s delive
   const first=await f.run('status',input);
   assert.deepEqual(first.evidence.map(r=>r.materialState),['provided','detail_needed']);
   assert.equal(first.evidence[1].material,undefined);
+  const paged=f.open({beforeWait:({targets})=>{
+    if(targets.length!==2) return;
+    const statuses=targets.map(({id})=>{const {delivery,...status}=f.tasks.get(id);return {id,...status};});
+    return {statuses,results:[{...statuses[1],delivery:f.tasks.get(b.taskId).delivery}],hasMore:true};
+  }});
+  assert.deepEqual((await paged.run('status',input)).evidence.map(r=>r.materialState),['provided','detail_needed']);
   assert.equal((await f.run('status',{work,step:'b'})).host.result.delivery.artifacts.length,8);
   let grouped=0;
   const r=f.open({beforeWait:({targets})=>{

@@ -333,6 +333,11 @@ test('empty project can create a first conversation and optionally request an is
  s.fail(); content.lastChild.dispatchEvent({type:'click'});await tick();
  assert.deepEqual(s.calls.at(-1).body,{projectId:'empty',cwd:'/repo',isolated:true});
  assert.equal(dialog.open,true);assert.equal(inputs[2].disabled,false);assert.equal(inputs[2].checked,true);
+ const files=content.querySelectorAll('textarea').at(-1);assert.equal(files.hidden,false);
+ files.value='src/index.ts\n\nnew file.txt';s.fail();content.lastChild.dispatchEvent({type:'click'});await tick();
+ assert.deepEqual(s.calls.at(-1).body.candidatePaths,['src/index.ts','new file.txt']);
+ inputs[2].checked=false;inputs[2].dispatchEvent({type:'change'});assert.equal(files.hidden,true);
+ s.fail();content.lastChild.dispatchEvent({type:'click'});await tick();assert.equal(s.calls.at(-1).body.candidatePaths,undefined);
 });
 test('project creation blocks duplicate submits and Escape while request is pending',async()=>{
  let finish;

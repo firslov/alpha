@@ -1,0 +1,75 @@
+dialog.reply-share{
+  position:fixed;inset:0;margin:0;padding:0;border:0;border-radius:0;
+  width:100%;max-width:none;height:100dvh;max-height:none;overflow:hidden;
+  background:var(--surface);color:var(--text);font-size:14px;
+  --rs-left:max(16px,env(safe-area-inset-left));
+  --rs-right:max(16px,env(safe-area-inset-right));
+}
+.reply-share[open]{
+  display:grid;grid-template-columns:minmax(0,1fr) min(36vw,360px);
+  grid-template-rows:auto minmax(0,1fr) auto;
+  grid-template-areas:'head head' 'stage panel' 'tools panel';
+}
+.reply-share header{
+  grid-area:head;margin:0;border-bottom:1px solid var(--line);
+  padding:calc(10px + env(safe-area-inset-top)) var(--rs-right) 10px var(--rs-left);
+}
+.reply-share h2{font-size:16px;font-weight:550}
+.reply-share .icon-button{font-size:24px;color:var(--muted);border-radius:50%}
+.rs-stage{
+  grid-area:stage;overflow:auto;overscroll-behavior:contain;padding:24px var(--rs-left);
+  background:var(--panel);
+}
+.rs-stage:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.rs-stage img{display:block;margin:auto;max-width:none;height:auto;border-radius:6px;box-shadow:var(--shadow-popup)}
+.rs-state{display:grid;justify-items:center;align-content:center;gap:12px;min-height:100%;color:var(--muted);text-align:center}
+.rs-state button{background:var(--surface)}
+.rs-state:has(button[hidden])::before{
+  content:'';width:22px;height:22px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);
+  animation:rs-spin .85s linear infinite;
+}
+@keyframes rs-spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.rs-state::before{animation:none!important}}
+.rs-tools,.rs-pages,.rs-zoom,.rs-options,.rs-options label{display:flex;align-items:center}
+.rs-tools{
+  grid-area:tools;justify-content:space-between;border-top:1px solid var(--line);background:var(--bg);
+  padding:6px 12px calc(6px + env(safe-area-inset-bottom)) var(--rs-left);font-variant-numeric:tabular-nums;
+}
+.rs-tools button{min-width:38px;height:40px;border:none;padding:0 5px;font-size:20px;line-height:1}
+.rs-pages button{font-size:26px}
+.rs-pages span,.rs-zoom button:nth-child(2){font-size:13px;min-width:52px;text-align:center}
+.rs-panel{
+  grid-area:panel;overflow:auto;overscroll-behavior:contain;border-left:1px solid var(--line);
+  padding:24px var(--rs-right) calc(20px + env(safe-area-inset-bottom)) 20px;
+}
+.rs-themes,.rs-actions{display:grid;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:8px}
+.rs-themes button,.rs-actions button{min-height:44px;padding:8px 3px;font-size:13px}
+.rs-themes{background:var(--soft);padding:3px;gap:2px;border-radius:12px}
+.rs-themes button{display:flex;align-items:center;justify-content:center;gap:6px;border:0;background:transparent;color:var(--muted);border-radius:9px;min-height:38px}
+.rs-themes button::before{content:'';width:16px;height:16px;border-radius:50%;background:#f4f2ec;box-shadow:inset 0 0 0 1px #34363026,0 0 0 1px var(--line)}
+.rs-themes [value=graphite]::before{background:#272824}
+.rs-themes [value=white]::before{background:#fff}
+.rs-themes [aria-pressed=true]{background:var(--surface);color:var(--text);box-shadow:0 1px 3px #0001}
+.rs-options{margin:6px 0}
+.rs-options label{gap:8px}
+.rs-options label{margin:0;min-height:44px;cursor:pointer}
+.rs-options input{width:17px;height:17px;margin:0;padding:0;accent-color:var(--accent);cursor:pointer}
+.rs-panel p{font-size:12px;line-height:1.6;margin:0 0 16px}
+.rs-panel .rs-notice{color:var(--accent)}
+.rs-notice:empty{display:none}
+@media(hover:hover){
+  .reply-share button:not(.primary):not(:disabled):hover{background:var(--soft)}
+  .reply-share .primary:not(:disabled):hover{background:var(--accent-hover)}
+}
+@media(max-width:760px) and (orientation:portrait),(max-width:560px){
+  .reply-share[open]{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto auto;grid-template-areas:'head' 'stage' 'tools' 'panel'}
+  .reply-share header{padding-block:calc(4px + env(safe-area-inset-top)) 4px}
+  .rs-stage{padding:16px}
+  .rs-tools{padding:2px 10px;border-bottom:1px solid var(--line)}
+  .rs-panel{max-height:46dvh;border:0;padding:12px var(--rs-right) calc(12px + env(safe-area-inset-bottom)) var(--rs-left)}
+  .rs-options{margin:2px 0;border:0}
+  .rs-panel p{margin-bottom:10px}
+}
+@media(min-width:561px) and (orientation:landscape){
+  .reply-share[open]{grid-template-columns:minmax(0,1fr) clamp(270px,36vw,360px)}
+}

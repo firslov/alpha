@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 export interface McpResult { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; structuredContent?: any; isError?: boolean }
-export interface DriverClient { call(name: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<McpResult>; close(): Promise<void> }
+export interface DriverClient { readonly disconnected?: AbortSignal; call(name: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<McpResult>; close(): Promise<void> }
 const cancelled = () => Object.assign(Error('Desktop operation cancelled. An action already sent may have completed; observe before retrying.'), { name: 'AbortError' });
 /** Small bounded MCP stdio client. No shell, TCP listener, or model-selected command. */
 export class StdioDriver implements DriverClient {
@@ -10,6 +10,8 @@ export class StdioDriver implements DriverClient {
   private ready: Promise<void>;
   private buffer = '';
   private stopped = false;
+  private readonly disconnect = new AbortController();
+  readonly disconnected = this.disconnect.signal;
   private ended = false;
   private closing?: Promise<void>;
   constructor(command: string, args: string[], private timeoutMs = 30_000) {
@@ -22,7 +24,12 @@ export class StdioDriver implements DriverClient {
     this.process.stdin.on('error', () => this.fail(Error('Desktop driver input closed')));
     this.process.on('error', () => this.fail(Error('Could not start desktop component; check /desktop status and reinstall the component if needed')));
     this.process.on('close', () => { this.ended = true; });
-    this.process.on('exit', () => this.fail(Error('Desktop driver exited; observe again before retrying any action')));
+    this.process.on('exit', () => {
+      // The driver is gone. A child inheriting one of its pipes must not
+      // hold 'close' (and the next window lease) open indefinitely.
+      this.process.stdout.destroy(); this.process.stderr.destroy();
+      this.fail(Error('Desktop driver exited; observe again before retrying any action'));
+    });
     this.ready = this.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ashub-desktop-control', version: '1.0.0' } })
       .then(r => { if (!r?.capabilities?.tools) throw Error('Driver does not expose MCP tools'); this.notify('notifications/initialized', {}); })
       .catch(async e => { void this.close(); throw e; });
@@ -91,6 +98,7 @@ export class StdioDriver implements DriverClient {
     this.stopped = true;
     for (const p of this.pending.values()) { p.cleanup(); p.reject(error); }
     this.pending.clear();
+    this.disconnect.abort();
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;

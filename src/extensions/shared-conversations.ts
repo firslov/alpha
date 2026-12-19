@@ -219,14 +219,15 @@ export class SharedConversations {
             const match = /^\/([a-f0-9]{4,32})(\/.*)$/.exec(p);
             if (!match) throw fail('Unsupported conversation route');
             await session(match[1]);
-            if (match[2] === '/codex-quota' && method === 'GET') {
+            if ((match[2] === '/codex-quota' || match[2] === '/antigravity-quota') && method === 'GET') {
+                const provider = match[2] === '/codex-quota' ? 'codex' : 'antigravity';
                 const check = async () => {
                     const info = await json(`/${match[1]}/thinking`) as { provider?: string };
                     await session(match[1]); current();
-                    if (info.provider !== 'codex') throw fail('当前对话不是 Codex');
+                    if (info.provider !== provider) throw fail('当前对话提供商不匹配');
                 };
                 await check();
-                const value = await json('/api/balance?provider=codex' + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
+                const value = await json(`/api/balance?provider=${provider}` + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
                 await check();
                 return value;
             }

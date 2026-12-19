@@ -160,10 +160,14 @@ for (const finish of ['archive','delete','shutdown']) await check('ACP delivery 
  if(finish==='delete')assert(!fs.existsSync(replay),'late delivery recreated deleted history');
 });
 for (const finish of ['archive','shutdown']) await check('late ACP approval during final history flush is settled before '+finish,async()=>{
- const {e,A}=acp(),h=hub(e),ss=new Map();
+ const {e,A,calls}=acp(),h=hub(e),ss=new Map();
  const s=await h.createSession(ss,{makeBridge:o=>new A({...o,extra:{command:'fake'}})},e.dir);
- let requestId,injected=false;
- s.bridge.onEvent(ev=>{if(ev.name==='permission:request')requestId=ev.payload.requestId;});
+ let requestId,injected=false,prompts=0;
+ s.bridge.onEvent(ev=>{if(ev.name==='permission:request'){requestId=ev.payload.requestId;prompts++;}});
+ // A visible prompt must settle in history. A new request after cancellation
+ // must be cancelled on the wire without ever becoming a visible prompt.
+ s.bridge.handleRequest({id:'early',method:'session/request_permission',params:{options:[{optionId:'yes',kind:'allow_once',name:'Once'}]}});
+ assert(requestId&&prompts===1,'approval was not visible before cancellation');
  const seal=s.store.seal.bind(s.store);
  s.store.seal=async()=>{
   if(!injected){
@@ -175,8 +179,10 @@ for (const finish of ['archive','shutdown']) await check('late ACP approval duri
  if(finish==='archive')await h.archiveSession(req({id:s.id}),new Res(),ss);
  else await h.shutdownHub(undefined,ss);
  const replay=path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl');
+ const late=calls.filter(m=>m.id==='late');
+ assert(injected&&prompts===1&&late.length===1&&late[0].result.outcome.outcome==='cancelled','late approval was not cancelled before prompting');
  const frames=fs.readFileSync(replay,'utf8').split('\n').filter(row=>row.startsWith('data: ')).map(row=>JSON.parse(row.slice(6))).filter(f=>f.payload?.requestId===requestId);
- assert(frames.length===2&&frames[0].meta.name==='permission:request'&&frames[1].meta.name==='permission:resolved'&&frames[1].payload.outcome==='denied','saved history retains an unresolved late approval');
+ assert(frames.length===2&&frames[0].meta.name==='permission:request'&&frames[1].meta.name==='permission:resolved'&&frames[1].payload.outcome==='denied','saved history retains an unresolved approval');
  assert(s.pendingPermissions.size===0,'closed session still has pending approval');
  const before=fs.readFileSync(replay,'utf8');
  s.bridge.close();await tick();

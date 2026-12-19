@@ -1,15 +1,14 @@
 import fs from 'node:fs';
+import { desktopBackend, unsupportedDesktop } from './platform.js';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile, type ExecFileOptions } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ARC_REVISION } from './settings.js';
 
-const exec = promisify(execFile);
 const lockTimeout = 15 * 60_000;
-const checkVersion = 'import sys; assert sys.version_info >= (3, 12)';
+const checkVersion = 'import sys; sys.version_info >= (3, 12) or sys.exit("Python 3.12+ required; found " + sys.version.split()[0])';
 const checkModules = 'import arc_cua, Cocoa, Quartz, ApplicationServices, Vision';
 const cancelled = 'Installation cancelled';
 
@@ -28,31 +27,74 @@ interface RuntimeHealth extends RuntimeState {
 
 function detail(error: unknown): string {
   const failure = error as { stderr?: string; message?: string } | undefined;
-  return String(failure?.stderr || failure?.message || error).trim().split(/\r?\n/).slice(-4).join(' | ').slice(-1200);
+  const lines = String(failure?.stderr || failure?.message || error).trim().split(/\r?\n/).filter(line => line.trim());
+  // Preserve the actual Python failure even when a traceback or a native stack follows it.
+  const cause = lines.find(line => /^(?:\w*Error|\w*Exception|ERROR):\s/.test(line));
+  const tail = lines.slice(-4);
+  if (cause && !tail.includes(cause)) tail.unshift(cause);
+  return tail.join(' | ').replace(/(https?:\/\/)[^\s/]+@/gi, '$1[redacted]@').slice(0, 1200);
+}
+
+function resolvePython(candidate: string): string {
+  if (candidate.includes(path.sep)) return fs.realpathSync(candidate);
+  // Resolve bare overrides/fallbacks through PATH, not the working directory.
+  for (const dir of (process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter)) {
+    const entry = path.resolve(dir, candidate);
+    try {
+      fs.accessSync(entry, fs.constants.X_OK);
+      if (fs.statSync(entry).isFile()) return fs.realpathSync(entry);
+    } catch { /* try the next PATH entry */ }
+  }
+  throw Error('Not found on PATH');
 }
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
-async function execute(command: string, args: string[], options: ExecFileOptions): Promise<void> {
-  const pending = exec(command, args, options);
-  const child = pending.child;
-  try { await pending; }
-  finally {
-    // Abort rejects execFile before the child exits. Wait before removing its staging directory.
-    if (child.pid && child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
-        timer.unref();
-        child.once('close', () => { clearTimeout(timer); resolve(); });
-      });
-    }
+// ensurepip and pip can run their own workers. A cancelled private staging
+// job must stop as a unit before its directory can be removed or replaced.
+async function execute(command: string, args: string[], options: {
+  signal: AbortSignal; timeout: number; env?: NodeJS.ProcessEnv; maxBuffer?: number;
+}): Promise<void> {
+  const {signal, timeout, env, maxBuffer=1024*1024} = options;
+  signal.throwIfAborted();
+  const grouped = process.platform !== 'win32';
+  const child = spawn(command, args, {env, detached:grouped, stdio:['ignore','ignore','pipe']});
+  const chunks: Buffer[] = [];
+  let bytes=0, failure: Error | undefined;
+  const stop = (error:Error) => {
+    if (failure) return;
+    failure=error;
+    if (!child.pid) return;
+    try {
+      if (grouped) process.kill(-child.pid,'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch { child.kill('SIGKILL'); }
+  };
+  const abort = () => stop(Error(cancelled));
+  const timer = setTimeout(()=>stop(Error('Desktop component command timed out')),timeout);
+  signal.addEventListener('abort',abort,{once:true});
+  try {
+    child.stderr.on('data',(chunk:Buffer)=>{
+      bytes+=chunk.length;
+      if (bytes>maxBuffer) stop(Error('Desktop component diagnostics too large'));
+      else chunks.push(chunk);
+    });
+    const code = await new Promise<number|null>(resolve=>{
+      child.on('error',e=>{failure??=e;});
+      child.stderr.on('error',stop);
+      child.once('close',resolve);
+    });
+    if (failure) throw failure;
+    if (code!==0) throw Object.assign(Error(`Desktop component command failed (${code})`),{stderr:Buffer.concat(chunks).toString()});
+  } finally {
+    clearTimeout(timer); signal.removeEventListener('abort',abort);
   }
 }
 
 export class DesktopRuntime {
-  private installing?: Promise<void>;
+  private installing?: Promise<boolean>;
   private installController?: AbortController;
   private closing?: Promise<void>;
   private closed = false;
@@ -107,7 +149,13 @@ export class DesktopRuntime {
     try {
       const owner = fs.readFileSync(ownerFile, 'utf8');
       const pid = Number(owner.split(':')[0]);
-      if (!Number.isSafeInteger(pid) || pid <= 0) return;
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+        // A crash between creation and writing the PID leaves an empty owner.
+        // Never reclaim a fresh or changed owner, even in an old lock directory.
+        if (Date.now() - Math.max(fs.statSync(lock).mtimeMs, fs.statSync(ownerFile).mtimeMs) > lockTimeout &&
+            fs.readFileSync(ownerFile, 'utf8') === owner) fs.rmSync(lock, { recursive: true, force: true });
+        return;
+      }
       try { process.kill(pid, 0); }
       catch (error) {
         if (errorCode(error) === 'ESRCH' && fs.readFileSync(ownerFile, 'utf8') === owner) {
@@ -150,7 +198,7 @@ export class DesktopRuntime {
 
   async health(): Promise<RuntimeHealth> {
     if (this.closed) return this.unhealthy(cancelled);
-    if (this.platform !== 'darwin') return this.unhealthy('Desktop control currently supports macOS only');
+    if (!desktopBackend(this.platform)) return this.unhealthy(unsupportedDesktop);
     if (!this.installed && !fs.existsSync(this.directory + '.lock')) return this.unhealthy('Desktop runtime is not installed');
     const controller = new AbortController();
     const task = this.withLock(controller.signal, () => this.checkHealth(controller.signal))
@@ -162,12 +210,15 @@ export class DesktopRuntime {
 
   install(force = false): void {
     if (this.closed) throw Error('Desktop component installer is closed');
-    if (this.platform !== 'darwin') throw Error('Desktop control currently supports macOS only');
+    if (!desktopBackend(this.platform)) throw Error(unsupportedDesktop);
     if (this.installing || (this.installed && !force)) return;
     this.error = ''; this.cleanupWarning = '';
     const controller = this.installController = new AbortController();
     this.installing = this.prepare(controller.signal)
-      .catch(error => { if (!controller.signal.aborted) this.error = error instanceof Error ? error.message : String(error); })
+      .catch(error => {
+        if (!controller.signal.aborted) this.error = error instanceof Error ? error.message : String(error);
+        return false;
+      })
       .finally(() => { this.installing = undefined; this.installController = undefined; });
   }
 
@@ -178,7 +229,8 @@ export class DesktopRuntime {
       if (this.closed) return current;
     }
     this.install(true);
-    await this.waitForInstall();
+    // Successful commit includes the final-location import under the lock.
+    if (await this.installing && !this.closed && this.installed) return { ...this.state, healthy:true, healthError:'' };
     const result = await this.health();
     if (result.healthy) { this.error = ''; return { ...result, installError: '' }; }
     return result;
@@ -218,7 +270,7 @@ export class DesktopRuntime {
     } catch (error) { this.cleanupWarning = `Cannot inspect runtime directory: ${detail(error)}`; }
   }
 
-  private async prepare(signal: AbortSignal): Promise<void> {
+  private pythonCandidates() {
     // Discover versioned executables independently of the host so the plugin
     // works from a ZIP as well as from the bundled application.
     const home = os.homedir(), discovered: string[] = [];
@@ -246,32 +298,65 @@ export class DesktopRuntime {
     }
     // Keep legacy command lookup for non-absolute PATH entries.
     if (this.pythonSearch?.commandFallback !== false) choices.push('python3.12', 'python3');
-    let python = '';
-    const failures: string[] = [];
-    for (const candidate of new Set(choices)) {
+    return new Set(choices);
+  }
+
+  private async createEnvironment(signal: AbortSignal) {
+    const tried = new Set<string>();
+    const probes: string[] = [], failures: string[] = [];
+    fs.mkdirSync(path.dirname(this.directory), { recursive: true, mode: 0o700 });
+    for (const candidate of this.pythonCandidates()) {
       if (!candidate) continue;
       signal.throwIfAborted();
+      let python: string;
       try {
-        await execute(candidate, ['-I', '-B', '-c', checkVersion], { timeout: 5000, signal });
-        python = candidate;
-        break;
-      } catch (error) { failures.push(`${candidate}: ${detail(error)}`); }
-    }
-    if (!python) throw Error(`Python 3.12+ is required. Install Python, then retry. ${failures.slice(0, 3).join('; ')}`.trim());
+        // A uv launcher in ~/.local/bin can leave --copies pointing to the
+        // wrong stdlib. Resolve only the base executable, never the staged one.
+        python = resolvePython(candidate);
+        if (tried.has(python)) continue;
+        tried.add(python);
+        await execute(python, ['-I', '-B', '-c', checkVersion], { timeout: 5000, signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (probes.length < 3) probes.push(`${candidate}: ${detail(error)}`);
+        continue;
+      }
 
-    const stage = this.directory + '.install-' + randomUUID();
-    fs.mkdirSync(path.dirname(stage), { recursive: true, mode: 0o700 });
-    try {
-      try {
-        await execute(python, ['-I', '-B', '-m', 'venv', '--copies', stage], { signal, timeout: 60_000, maxBuffer: 1024 * 1024 });
-      } catch (error) { throw Error(`Cannot create an isolated Python environment; check venv/ensurepip support. ${detail(error)}`); }
+      const stage = this.directory + '.install-' + randomUUID();
       const executable = path.join(stage, 'bin', 'python3');
+      let step = 'venv';
       try {
-        await execute(executable, ['-I', '-B', '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', `arc-cua[macos] @ https://github.com/shhivv/arc-cua/archive/${ARC_REVISION}.tar.gz`], { signal, timeout: 600_000, maxBuffer: 2 * 1024 * 1024 });
-      } catch (error) { throw Error(`Desktop component download or pip installation failed; check network/proxy access and Python compatibility. ${detail(error)}`); }
+        // Run the bootstrap directly: venv otherwise swallows its Python stderr.
+        await execute(python, ['-I', '-B', '-m', 'venv', '--copies', '--without-pip', stage], { signal, timeout: 60_000 });
+        step = 'ensurepip';
+        await execute(executable, ['-I', '-B', '-m', 'ensurepip', '--upgrade', '--default-pip'], { signal, timeout: 60_000 });
+        return { stage, executable, python };
+      } catch (error) {
+        this.removeRuntimeContent(stage, 'Runtime staging content could not be removed');
+        signal.throwIfAborted();
+        failures.push(`${python} [${step}]: ${detail(error)}`);
+      }
+    }
+    if (!failures.length) throw Error(`Python 3.12+ is required. Install Python, then retry. ${probes.join('; ')}`.trim());
+    throw Error(`Cannot create an isolated Python environment. ${failures.slice(0, 3).join('; ')}`);
+  }
+
+  private async prepare(signal: AbortSignal): Promise<boolean> {
+    // Only local bootstrap failures are reversible candidates for fallback.
+    // A download, module check or commit must not trigger another installation.
+    const { stage, executable, python } = await this.createEnvironment(signal);
+    try {
+      signal.throwIfAborted();
+      try {
+        // Python -I does not isolate pip's install destination. Keep network
+        // environment settings, but never install outside the staged venv.
+        const env: NodeJS.ProcessEnv = { ...process.env, PIP_CONFIG_FILE: os.devNull };
+        for (const key of ['PIP_TARGET','PIP_PREFIX','PIP_ROOT','PIP_USER','PIP_PYTHON']) delete env[key];
+        await execute(executable, ['-I', '-B', '-m', 'pip', 'install', '--require-virtualenv', '--disable-pip-version-check', '--no-input', `arc-cua[macos] @ https://github.com/shhivv/arc-cua/archive/${ARC_REVISION}.tar.gz`], { signal, env, timeout: 600_000, maxBuffer: 2 * 1024 * 1024 });
+      } catch (error) { throw Error(`Desktop component download or pip installation failed. ${python} [pip]: ${detail(error)}`); }
       try {
         await execute(executable, ['-I', '-B', '-c', `${checkVersion}; ${checkModules}`], { timeout: 30_000, signal });
-      } catch (error) { throw Error(`Desktop component validation failed while importing runtime modules. ${detail(error)}`); }
+      } catch (error) { throw Error(`Desktop component validation failed. ${python} [import]: ${detail(error)}`); }
       signal.throwIfAborted();
       fs.writeFileSync(path.join(stage, '.complete'), ARC_REVISION, { mode: 0o600 });
 
@@ -281,14 +366,23 @@ export class DesktopRuntime {
         const backup = this.directory + '.backup-' + randomUUID();
         const replacing = fs.existsSync(this.directory);
         if (replacing) fs.renameSync(this.directory, backup);
-        try { fs.renameSync(stage, this.directory); }
-        catch (error) {
+        let moved=false;
+        try {
+          fs.renameSync(stage, this.directory); moved=true;
+          // A virtual environment can import correctly in staging and fail
+          // after relocation. Keep the prior runtime until both checks pass.
+          const verified=await this.checkHealth(signal);
+          if (!verified.healthy) throw Error(verified.healthError);
+          signal.throwIfAborted();
+        } catch (error) {
+          if (moved) fs.renameSync(this.directory, stage);
           if (replacing && !fs.existsSync(this.directory)) fs.renameSync(backup, this.directory);
           throw error;
         }
         if (replacing) this.removeRuntimeContent(backup, 'Runtime replaced, but an old backup could not be removed');
         this.cleanupStale();
       });
+      return true;
     } finally {
       this.removeRuntimeContent(stage, 'Runtime staging content could not be removed');
     }

@@ -67,6 +67,21 @@ test('host scopes local API, blocks administration and persistent approvals, fil
  const pending=channel.request('/aaaa/thinking');const rejected=assert.rejects(pending);while(!release)await new Promise(r=>setTimeout(r,5));service.revoke(id);await rejected;release();await assert.rejects(channel.request('/sessions'));assert.equal(new SharedConversations(path.join(dir,'grants.json')).bind('plugin',owner.signal).scope(id),null);
 });
 
+test('shared account quota is scoped to an ordinary session and its current provider before and after the query', async t=>{
+ const dir=fixture(t),owner=new AbortController();let provider='antigravity',change=false,reads=0;
+ const server=http.createServer((req,res)=>{
+  if(req.url==='/sessions')return res.end(JSON.stringify([{instanceId:'aaaa',kind:'agent',cwd:dir}]));
+  if(req.url==='/aaaa/thinking')return res.end(JSON.stringify({provider}));
+  assert.equal(req.url,'/api/balance?provider=antigravity&refresh=1');reads++;if(change)provider='codex';res.end('{"is_available":true}');
+ });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>{owner.abort();server.closeAllConnections();server.close()});
+ const access=new SharedConversations(path.join(dir,'grants.json'),'host-private');access.start(server.address().port);
+ const id=access.approve('plugin',access.prepare('plugin',{roots:[dir]}));const channel=access.bind('plugin',owner.signal).open(id);
+ const read=()=>channel.request('/aaaa/antigravity-quota?refresh=1');
+ await assert.rejects(channel.request('/aaaa/codex-quota'));await assert.rejects(channel.request('/bbbb/antigravity-quota'));
+ assert.equal(reads,0);assert.equal((await read()).is_available,true);
+ change=true;await assert.rejects(read());await assert.rejects(read());assert.equal(reads,2);
+});
+
 test('shared SSE reads through partial and filtered chunks until replay completes', {timeout:5000}, async t => {
  const dir=fixture(t), owner=new AbortController();
  const frame=(source,name,text)=>'data: '+JSON.stringify({meta:{source,name},payload:{text}})+'\n\n';

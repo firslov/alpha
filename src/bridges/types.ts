@@ -24,6 +24,8 @@ export const isRetiredSessionKind = (kind: unknown) => kind === 'terminal' || ki
 export const isExternalConversationKind = (kind: unknown): boolean =>
   typeof kind === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(kind) && kind !== 'agent' && !isRetiredSessionKind(kind);
 
+export class ModelSwitchBusyError extends Error {}
+
 export interface BackgroundModelSelection { provider: string; model: string }
 export interface BackgroundModelEndpoint { identity: string; origin: string }
 
@@ -229,7 +231,7 @@ export interface Bridge {
   /** Mutate the context. May throw if backend doesn't support it. */
   compact(strategy: ContextStrategy): Promise<{ before: number; after: number; evictedCount: number } | null>;
 
-  getModels?(): Promise<{
+  getModels?(options?: { cachedLocal?: boolean }): Promise<{
     models: Array<{ model: string; provider: string; modalities?: string[]; thinkingLevels?: string[] }>;
     active: { model: string; provider: string } | null;
   }>;

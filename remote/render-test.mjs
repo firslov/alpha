@@ -86,6 +86,71 @@ function setup({pwa = false, legacySidebar = false, mobile = false} = {}) {
   const send = (name, payload = {}) => { context.input = { meta: { name }, payload }; run('frame(input)'); };
   return { $, context, run, send, timers, intervals, stored, listeners, fetch: fn => { fetcher = fn; }, replies: () => $('messages').children.filter(e => e.className === 'message reply').map(e => e.innerHTML) };
 }
+function shareApp() {
+  const r = setup(), opened = [];
+  const messages = r.$('messages');
+  const create = r.context.document.createElement;
+  r.context.document.createElement = tag => {
+    const node = create(tag);
+    node.closest = selector => selector === '#messages' && messages.contains(node) ? messages : null;
+    node.classList.add = name => node.classList.toggle(name, true);
+    return node;
+  };
+  assert.equal(typeof r.context.window.openReplyShare, 'function');
+  r.context.window.openReplyShare = (article, question, valid) => opened.push({article, question, valid});
+  r.run("user='alice'; device='desktop'; devices=[{id:device, online:true}]; session='abcdef'");
+  const start = (query, text) => {
+    r.send('agent:query', {query}); r.send('agent:processing-start');
+    r.send('agent:response-segment', {text});
+    return messages.children.at(-1);
+  };
+  return {...r, opened, start};
+}
+const shareButton = article => article.querySelector('.reply-actions')?.querySelector('.reply-share-button');
+
+test('reply sharing requires a successful terminal, without removing quote or copy', () => {
+  for (const terminal of ['agent:cancelled', 'agent:error']) {
+    const r = shareApp(), partial = r.start('first', 'partial');
+    r.send(terminal); r.send('agent:processing-done');
+    assert.deepEqual(partial.querySelector('.reply-actions').children.map(b => b.textContent), ['引用','复制原文']);
+    const answer = r.start('second', 'answer');
+    r.send('agent:response-done'); assert.ok(!shareButton(answer));
+    r.send('agent:processing-done'); shareButton(answer).onclick();
+    assert.equal(r.opened[0].question, 'second');
+  }
+});
+
+test('idle replay closes a missing terminal and does not lend its question to later replies', () => {
+  const r = shareApp(), old = r.start('old', 'history');
+  r.send('hub:replay-done', {activity:false});
+  shareButton(old).onclick();
+  assert.equal(r.opened[0].question, 'old');
+  r.send('agent:processing-start'); r.send('agent:response-segment', {text:'new'});
+  r.send('agent:processing-done');
+  shareButton(r.$('messages').children.at(-1)).onclick();
+  assert.equal(r.opened[1].question, '');
+  assert.notEqual(r.opened[1].article, old);
+});
+
+test('unbind invalidates an open share and stale buttons even if device refresh fails', async () => {
+  const r = shareApp(), article = r.start('question', 'answer');
+  r.send('agent:processing-done');
+  const share = shareButton(article); share.onclick();
+  const {valid} = r.opened[0]; assert.ok(valid());
+  let removed = false;
+  r.fetch(async (_, init) => {
+    if (init.method === 'DELETE') { removed = true; return ok({ok:true}); }
+    if (removed) throw Error('offline');
+    return ok([{id:'desktop', name:'Computer', online:true}]);
+  });
+  await r.$('account').onclick();
+  const body = r.$('modal-body');
+  await body.querySelector('.device-card').children.at(-1).onclick();
+  await body.children.at(-1).onclick();
+  assert.ok(removed); assert.equal(valid(), false);
+  share.onclick(); assert.equal(r.opened.length, 1);
+});
+
 test('page script order loads shared presentation rules before the app consumes them', () => {
   const r = setup();
   assert.equal(r.context.AsHubConversationPresentation.toolActivityKey({ name: 'read_file' }), 'activity.reading');
@@ -1026,6 +1091,53 @@ test('Codex quota follows the active session and suppresses late replies', async
   r.send('agent:info',{model:'gpt-5',provider:'codex'});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(r.$('codex-quota').textContent,'7d 0%');
+  r.run('clearQuota()');
+});
+test('quota expires before the mobile retry floor and rejects late or replayed snapshots', async () => {
+  const r = thinkingFixture(), host = 1700000000000;
+  let now = host+3600000;
+  r.context.Date = class extends Date { static now(){return now;} };
+  r.context.setTimeout = (fn,ms)=>({fn,ms});
+  const timer = ()=>r.run('quotaView.timer');
+  const chip = r.$('codex-quota');
+  const data = {is_available:true,updatedAt:host-90000,servedAt:host,windows:[{seconds:604800,remaining:42,resetAt:host+2000}]};
+  r.action(async()=>({...data,servedAt:now-3600000}));
+  r.run('capabilities.codexQuota=true');
+  r.send('agent:info',{model:'gpt-5',provider:'codex'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(chip.textContent,'7d 42%');assert.equal(timer().ms,2000);
+  now+=2000;timer().fn();
+  assert.equal(chip.textContent,'额度 —');assert.equal(r.calls.length,1);assert.equal(timer().ms,13000);
+  now+=13000;timer().fn();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.calls.length,2);assert.equal(chip.textContent,'额度 —');assert(timer().ms>=15000);
+  const pending = deferred();r.action(()=>pending.promise);
+  const request = r.run('readQuota(quotaView,true)');
+  now+=300000;pending.resolve({...data,updatedAt:host+15000,windows:[{seconds:604800,remaining:88}]});
+  await request;
+  assert.equal(chip.textContent,'额度 —');assert(timer().ms>=15000);
+  r.run('clearQuota()');
+});
+test('Antigravity quota requires its own capability and ignores refresh after switching to Codex', async () => {
+  const r = thinkingFixture();
+  r.run('capabilities.codexQuota=true');
+  r.send('agent:info',{model:'gemini',provider:'antigravity'});
+  assert.equal(r.calls.length,0);
+  const data = remaining => ({is_available:true,windows:[{seconds:604800,remaining,resetAt:null}],credits:null});
+  r.action(async()=>data(76.5));
+  r.run('capabilities.antigravityQuota=true;syncQuota()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.calls.at(-1).op,'antigravity-quota');
+  assert.equal(r.$('codex-quota').textContent,'7d 76.5%');
+  const pending = deferred(); r.action(()=>pending.promise);
+  r.run('void readQuota(quotaView,true)');
+  assert.equal(r.calls.at(-1).args.refresh,true);
+  r.action(async()=>data(9));
+  r.send('agent:info',{model:'gpt-5',provider:'codex'});
+  assert.equal(r.calls.at(-1).op,'codex-quota');
+  pending.resolve(data(88));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.$('codex-quota').textContent,'7d 9%');
   r.run('clearQuota()');
 });
 function thinkingFixture() {

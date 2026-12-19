@@ -52,6 +52,15 @@ await check('09 ACP initialize uses integer protocol version',async()=>{const {A
 await check('10,35 ACP permissions use standard identifiers and outcomes',async()=>{
  const {AcpBridge,calls}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();for(const decision of ['approved','denied']){let publicId;b.once('event',e=>publicId=e.payload.requestId);b.handleRequest({id:90,method:'session/request_permission',params:{toolCall:{title:'write'},options:[{optionId:'yes',name:'Allow',kind:'allow_once'},{optionId:'no',name:'Reject',kind:'reject_once'}]}});b.decidePermission(publicId,decision);const sent=calls.at(-1);assert(sent.result.outcome.outcome==='selected'&&sent.result.outcome.optionId===(decision==='approved'?'yes':'no'),'invalid ACP decision');}
 });
+await check('ACP cancellation and mismatched sessions cannot open late approvals',async()=>{
+ const {AcpBridge,calls}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();
+ const request=(sessionId,options=[{optionId:'ok',name:'Allow',kind:'allow_once'}])=>b.handleRequest({id:92,method:'session/request_permission',params:{sessionId,options}});
+ let prompts=0;b.on('event',e=>{if(e.name==='permission:request'){prompts++;b.decidePermission(e.payload.requestId,'approved');}});
+ request('different');assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','mismatched ACP session prompted');
+ request('remote-id',['allow_once','allow_always'].map(kind=>({optionId:'same',name:'Allow',kind})));assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','ambiguous options prompted');
+ b.cancel();request('remote-id');assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','late grant after cancellation');
+ b.close();
+});
 await check('ACP remote approvals require a provable one-time option; denying never creates a persistent rule',async()=>{
  const {AcpBridge,calls}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();
  const make=(options)=>{let request;b.once('event',e=>request=e.payload);b.handleRequest({id:91,method:'session/request_permission',params:{options}});return request;};

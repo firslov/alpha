@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { withPluginIdentity } from './plugin-approvals.js';
+import { canAutoApprovePlugin, withPluginIdentity } from './plugin-approvals.js';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ensureTsSupport } from 'agent-sh/extension-loader';
@@ -8,6 +8,10 @@ import { pluginDataDirectory } from './extensions/data-directory.js';
 import { pluginCatalog, readPluginSettings, type PluginStatus } from './plugins.js';
 type Context = ReturnType<AgentShellCore['extensionContext']>;
 type Tool = Parameters<NonNullable<Context['agent']>['registerTool']>[0];
+// Optional, per-tool planner. No client, endpoint, credentials, chat history or
+// executable tools cross the host boundary.
+export type DesktopPlanner = (selection:string, lifetime:AbortSignal, instruction:string) =>
+  (context:string, signal:AbortSignal, delta:(text:string)=>void) => Promise<void>;
 export type RequestDesktopApproval = (request: {
   application: string; description: string; signal: AbortSignal; remember(): void;
 }) => Promise<boolean>;
@@ -302,6 +306,20 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
   if (ctx.agent) {
     const agent: any = scoped.agent = { ...ctx.agent };
     const managed = preparePluginRegistrations(ctx);
+    // Optional operating tips only. Permissions and safety constraints stay
+    // in registerInstruction. Never consume tips during token estimation.
+    if (typeof ctx.agent.registerContextProducer === 'function') {
+      agent.registerToolGuide = guard((names: string[], text: string) => {
+        const triggers = new Set(names);
+        let pending = false;
+        const clear = () => { pending = false; };
+        bus.on('conversation:message-appended', (event: {role:string; toolName?:string; isError?:boolean}) => {
+          if (event.role === 'tool' && !event.isError && event.toolName && triggers.has(event.toolName)) pending = true;
+        });
+        for (const event of ['agent:query','agent:cancel-request','agent:reset-session','agent:processing-done','agent:append-user-message','llm:request']) bus.on(event, clear);
+        agent.registerContextProducer('tool-guide', () => pending ? text : null);
+      });
+    }
     agent.providers = { ...ctx.agent.providers, configure: guard((id, options) => {
       remember(prepareProviderConfigurations(ctx)(id, options));
     }) };
@@ -349,7 +367,7 @@ export class PluginRuntime {
     private defineOwned?: ScopedDefine,
     private imageResources?: import("./image-resources.js").ImageResourceAccess,
     private pluginConversation?: (pluginId: string, entryKeys: readonly string[]) => boolean,
-    private requestDesktopApproval?: RequestDesktopApproval) {}
+    private requestDesktopApproval?: RequestDesktopApproval, private desktopPlanner?: DesktopPlanner) {}
   async load(ctx: Context): Promise<string[]> {
     let entries, settings: Record<string, any>;
     try { entries = pluginCatalog(this.file).filter(p => p.enabled); settings = readPluginSettings(this.file); }
@@ -396,6 +414,18 @@ export class PluginRuntime {
             scope.ctx.agent!.registerTool(tool);
             this.desktopTools.add(tool.execute);
           },
+          ...(this.desktopPlanner ? {openPlanner: (selection:string, instruction:string) => {
+            const check = () => {
+              lifetime.signal.throwIfAborted();
+              if (state.state !== 'loaded' || !pluginCatalog(this.file).some(p => p.id === plugin.id && p.enabled && p.sessionEnabled && !p.compatibilityError))
+                throw Error('Desktop planner is unavailable');
+            };
+            check();
+            const run = this.desktopPlanner!(selection,lifetime.signal,instruction);
+            return (...args:Parameters<typeof run>) => { check(); return run(...args); };
+          }} : {}),
+          // Bind to this installed copy, not a bundle ID, tool name or model argument.
+          canAutoApprove: () => !lifetime.signal.aborted && state.state === 'loaded' && canAutoApprovePlugin(this.file, plugin.id),
           approve: (request: Parameters<RequestDesktopApproval>[0]) => this.requestDesktopApproval!({
             ...request, signal: AbortSignal.any([request.signal, lifetime.signal]),
           }),

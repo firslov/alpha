@@ -75,4 +75,11 @@ class Bridge extends EventEmitter {
 }
 async function check(id,fn){try{const detail=await fn();results.push({id,passed:true,detail});console.log("PASS",id);}catch(e){results.push({id,passed:false,error:e.stack});console.log('FAIL',id,e.stack);process.exitCode=1;}}
 function assert(v,m){if(!v)throw Error(m);}
-module.exports={env,Res,req,Bridge,check,assert,results,root,base,ts,vm,fs,path};
+// Real startup binds the transport before activating a backend. Lifecycle
+// fixtures need a per-core client, but must never start a model request.
+function initHandlers() {
+ const unexpected=()=>{throw Error('Initialization must not invoke the model')};
+ const client={stream:unexpected,complete:unexpected};
+ return {define(){},advise(){},call:key=>key==='llm:get-client'?client:undefined};
+}
+module.exports={env,Res,req,Bridge,check,assert,results,root,base,ts,vm,fs,path,initHandlers};

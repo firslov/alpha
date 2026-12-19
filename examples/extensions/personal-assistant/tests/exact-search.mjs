@@ -9,6 +9,20 @@ import { Assistant, start } from '../shared.mjs';
 import activate from '../session.mjs';
 import { recall, recallBudget, selectRecall, withMemory } from '../context.mjs';
 import { exactLookup } from '../precision.mjs';
+import { recentOriginals } from '../history-retrieval.mjs';
+
+test('oversize pastes cannot starve earlier short originals or reload their first page',()=>{
+  const starts=[];
+  const api={status:()=>({includedIds:['a']}),latestUser:()=> '12',entry:(_,id,key,offset)=>{
+    if(!offset)starts.push(key);
+    const body=key==='1'?'记得我的临时编号 HX-231': '文'.repeat(13000);
+    const text=body.slice(offset,offset+4000),nextOffset=offset+text.length;
+    return {id:key,previousId:+key>1?String(+key-1):null,role:'user',text,offset,nextOffset,more:nextOffset<body.length};
+  }};
+  const assistant={dedicated:true,conversationId:()=> 'a',learning:{config:()=>({enabled:true,grantId:'g'})},services:{background:api},store:{state:()=>undefined,profile:()=>({assistantId:'a'})}};
+  assert.deepEqual(recentOriginals(assistant,'a','编号是什么').map(r=>r.id),['1']);
+  assert.equal(starts.length,12);
+});
 
 function fixture(t) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'assistant-exact-'));
@@ -53,6 +67,50 @@ function fixture(t) {
   return {id,a,api,grant,history,tool,historyTool,add,remember,setLive,setCaptured:(...ids)=>{capturedIds=ids;}};
 }
 const statuses = result => result.lookup.map(({key,status})=>[key,status]);
+
+test('dedicated portrait groups live personal evidence without copying raw history or leaking into unrelated tasks', async t=>{
+  const f=fixture(t), query='你对我了解多少？';
+  const profile=()=>JSON.parse(recall(f.a,f.id,query));
+  const {row}=await f.remember('我的职业是建筑师。','职业');
+  for(const [kind,content] of [['principle','打印论文必须匿名'],['preference','我喜欢山地旅行']]) {
+    const id=await f.add(content);
+    f.a.remember(f.id,{kind,content,title:content,topic:`fixture-${id}`,subject:'user',quote:content});
+  }
+  await f.add('关于我，这是假设的未确认档案。');
+  const result=profile();
+  assert.match(result.view,/个人档案/);
+  assert.deepEqual(result.items.map(x=>x.kind).sort(),['fact','preference','principle']);
+  assert.deepEqual(f.a.search(f.id,'我的个人档案').map(x=>x.id).sort(),result.items.map(x=>x.id).sort());
+  assert(!recall(f.a,f.id,'关于我们的项目，介绍快速排序')?.includes('建筑师'));
+  assert(!recall(f.a,f.id,'我的个人档案 QA-568 具体编号')?.includes('建筑师'));
+  f.a.store.forget(row.id,row.revision);
+  assert(!JSON.stringify(profile()).includes('建筑师'));
+});
+
+test('task diversity keeps a directly relevant rule but never promotes an unrelated rule',async t=>{
+  const f=fixture(t);
+  for(const [topic,rule] of [['打印论文','匿名'],['安排出行','无障碍'],['导出报表','脱敏'],['备份照片','加密']]) {
+    const content=topic+'必须'+rule;
+    const source=await f.add(content);
+    const saved=f.a.remember(f.id,{kind:'principle',content,title:topic+'要求',topic:`fixture-${source}`,subject:'user',quote:content});
+    for(const color of ['红色','朱红','鲜红','大红'])await f.remember(topic+'使用'+color,topic+'方案'+color);
+    const {items}=JSON.parse(recall(f.a,f.id,topic+'使用什么方案'));
+    assert(items.some(r=>r.id===saved.id));
+    assert(items.every(r=>r.content.includes(topic)));
+    assert(items.length<=4 && items.reduce((sum,r)=>sum+JSON.stringify(r).length,0)<=2400);
+  }
+});
+
+test('a corrected fact updates the portrait and suppresses the old original without deleting history',async t=>{
+  const f=fixture(t), {row,source}=await f.remember('我目前住在西湖区。','现住地');
+  const content='更正，我目前住在滨江区。';
+  await f.add(content);
+  f.a.remember(f.id,{title:'现住地',content,kind:'fact',subject:'user',topic:`fixture-${source}`,quote:content,
+    memoryId:row.id,revision:row.revision,relation:'revise'});
+  assert.match(recall(f.a,f.id,'查看我的个人档案'),/滨江区/);
+  assert(!recall(f.a,f.id,'西湖区的现住地')?.includes('西湖区'));
+  assert((await f.tool('history_search',{query:'西湖区'})).some(item=>item.id===source));
+});
 
 test('precise queries never silently fall back to a near identifier in either search',async t=>{
   const f=fixture(t);

@@ -196,6 +196,10 @@ package identity for `ctx.call('ashub:execute', ...)`, and browser services bind
 the same identity when created. This setting covers that plugin's supported
 host mutations, including conversation deletion and webpage actions. Existing
 validation, cancellation, receipts and page checks still apply.
+Desktop Control 0.4.2+ checks `ctx.services.desktopControl.canAutoApprove()` before requesting a window or single-input decision in a conversation. Only the host-bound desktop service exposes this live check. A positive result never persists an app grant, changes the allowlist or extends to bridge consumers. Older hosts without the check retain the manual path.
+
+Desktop Control 0.5.0 can use the optional host-bound `ctx.services.desktopControl.openPlanner(selection, instruction)` for Quick Find. It returns a tool-free `(context, signal, onDelta) => Promise<void>` client for up to three short requests on a listed text model of the foreground provider (`current` or an exact ID). It does not grant desktop access, pass the main history or expose credentials. The plugin checks the task and setting, constructs the bounded label context and validates streamed scroll commands locally. Without the hook or an explicit model setting, lookup is local only. The independent `desktop-control:bridge:v1` contract is unchanged.
+
 Host previews with `manualOnly: true` always require an explicit decision and cannot use per-plugin automatic consent. This is used for confirmation of an actual received browser file whose triggering action cannot be verified. Pending manual requests retain their existing approval and expiry.
 
 Uninstalling an installed plugin removes its registration, session tools and automatic approval. Settings and plugin data are retained. Discovered packages are moved to `plugin-install/backups` under the agent home; explicitly configured external sources are unregistered in place. Installed dependents must be removed first.

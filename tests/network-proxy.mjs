@@ -61,6 +61,27 @@ test('environment proxy routes Node fetch while preserving loopback access', asy
   }
 });
 
+test('native fetch sends HTTPS via the configured proxy without falling back on rejection', async () => {
+  const targets = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    targets.push(req.url);
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+  });
+  const port = await listen(proxy);
+  const dispatcher = createEnvironmentProxy({ HTTPS_PROXY: `http://127.0.0.1:${port}` });
+  const previous = getGlobalDispatcher();
+  try {
+    setGlobalDispatcher(dispatcher);
+    await assert.rejects(fetch('https://provider.invalid/responses', { signal: AbortSignal.timeout(3000) }));
+    assert.deepEqual(targets, ['provider.invalid:443']);
+  } finally {
+    setGlobalDispatcher(previous);
+    await dispatcher.destroy();
+    await new Promise(resolve => proxy.close(resolve));
+  }
+});
+
 test('unset proxy leaves the default transport untouched', () => {
   assert.equal(createEnvironmentProxy({}), undefined);
   assert.equal(createEnvironmentProxy({ ALL_PROXY: 'socks5://127.0.0.1:1' }), undefined);

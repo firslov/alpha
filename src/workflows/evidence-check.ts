@@ -1,5 +1,46 @@
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { PYTHON_INPUT_LIMIT, PYTHON_SOURCE_LIMIT, workflowKeys, workflowRecord, workflowText } from './python-runner.js';
+
+const fileVersion = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+
+// Shared by Debug and Python workflows. Callers validate relative paths first.
+// Capture by descriptor, then check it still denotes the same project entry.
+export function captureBytes(root: string, relative: string, limit: number, min: number) {
+  function statPath() {
+    const parts = relative.split('/');
+    let absolute = root, stat!: fs.BigIntStats;
+    for (const [index, part] of parts.entries()) {
+      absolute = path.join(absolute, part);
+      stat = fs.lstatSync(absolute, { bigint: true });
+      if (!(index === parts.length - 1 ? stat.isFile() && stat.nlink === 1n : stat.isDirectory()))
+        throw Error('Expected a regular project file without links.');
+    }
+    if (fs.realpathSync(absolute) !== absolute || stat.size < BigInt(min) || stat.size > BigInt(limit))
+      throw Error('Invalid or oversized project file.');
+    return { absolute, version: fileVersion(stat), size: Number(stat.size) };
+  }
+  const before = statPath();
+  const fd = fs.openSync(before.absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  let source: Buffer;
+  try {
+    const match = () => {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || fileVersion(stat) !== before.version) throw Error('Project script changed.');
+    };
+    match();
+    source = Buffer.alloc(before.size);
+    for (let offset = 0; offset < source.length;) {
+      const length = fs.readSync(fd, source, offset, source.length - offset, offset);
+      if (length === 0) throw Error('Project script changed.');
+      offset += length;
+    }
+    match();
+    if (statPath().version !== before.version) throw Error('Project script changed.');
+  } finally { fs.closeSync(fd); }
+  return { source, hash: createHash('sha256').update(source).digest('hex'), version: before.version };
+}
 
 export const EVIDENCE_PRESET = 'evidence-check-v1';
 const hex = '^[0-9a-f]{64}$';
@@ -40,7 +81,7 @@ export function prepareEvidenceWorkflow(args: Record<string, unknown>) {
   return { ref, input, ids: [...ids] };
 }
 export function loadEvidenceWorkflow(): Buffer {
-  const source = readFileSync(new URL('./evidence-check.py', import.meta.url));
+  const source = fs.readFileSync(new URL('./evidence-check.py', import.meta.url));
   if (!source.length || source.length > PYTHON_SOURCE_LIMIT) throw Error('Invalid bundled evidence checker.');
   return source;
 }

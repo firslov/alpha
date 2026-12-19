@@ -64,6 +64,7 @@ function finishSync() {
 }
 
 let liveSegment = false, authGeneration = 0, authSubmitting = false, pendingSend = null, deviceRequest = 0;
+let turnQuestion = '';
 let reply = null, activity = false, details = null, images = [], sending = false, streamReady = false, renderTimer;
 let activityEventTime = null;
 const permissions = new Map();
@@ -275,7 +276,7 @@ function closeSource({retainWait = false} = {}) {
   renderConnectionStatus();
 }
 function signOut() {
-  archiveHistory?.close(); queueEditRecoveries.clear();
+  archiveHistory?.close(); queueEditRecoveries.clear(); unboundShareDevices.clear();
   composerMedia?.cancel(); saveDraft(); pendingChecks.clear(); authGeneration++; generation++; globalThis.AsHubFilePreview?.close(); menu(false); closeSource(); clearInterval(poll); poll = null;
   user = ''; device = ''; session = ''; devices = []; sessions = []; groups = []; capabilities = {}; capabilitiesDevice = ''; catalogRequest++; taskView++; images = []; sending = false; pendingSend = null;
   resetPluginEntries(); renderPluginEntries();
@@ -1495,7 +1496,7 @@ function resetMessages({ preserveHistory = false } = {}) {
   followingBottom = !historyReplayAnchor; readerScrolling = false; lastScrollTop = 0;
   if (batchingFrames) batchNear = followingBottom;
   if (modelPicker) { modelPicker = null; taskView++; $('modal').close(); }
-  clearTimeout(renderTimer); renderTimer = null; reply = null; liveSegment = false; details = null; todo = null;
+  clearTimeout(renderTimer); renderTimer = null; reply = null; turnQuestion = ''; liveSegment = false; details = null; todo = null;
   permissions.clear(); permissionRecords.clear(); phases.clear(); toolSteps.clear(); agentSteps.clear(); diagnosticOwners.clear(); subagentLaunchOwners.clear(); turnOutcome = ''; modelInfo = {}; modelRevision++; usage = null; streamPaused = false;
   globalThis.AsHubConversationPresentation.resetCompactions($('messages'));
   clearQuota();
@@ -1613,7 +1614,7 @@ function settlePhases(outcome = '') {
 function setActivity(value) {
   activity = value; requestPhase = ''; replayRequestPhase = null; responseStreaming = false;
   if (value) streamPaused = false;
-  if (!value) settlePhases(turnOutcome);
+  if (!value) { turnQuestion = ''; settlePhases(turnOutcome); }
   refreshProgress(); controls();
 }
 // Only an explicit reading gesture cancels following. WebKit may dispatch
@@ -1826,16 +1827,19 @@ function renderReply() {
   scroll(near);
 }
 function chunk(text) { if (!text) return; requestPhase = ''; replayRequestPhase = null; responseStreaming = true; if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails(); refreshProgress(); if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); } reply.text += text; if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100); }
-function finishReply() {
+// A render boundary (tool, command, interruption) need not be a completed answer.
+function finishReply(complete = false) {
   clearTimeout(renderTimer); renderTimer = null; renderReply();
-  if (reply?.text.trim()) addReplyActions(reply.el, reply.text);
+  if (reply?.text.trim()) addReplyActions(reply.el, reply.text, undefined, complete ? turnQuestion : null);
   reply = null;
 }
-function addReplyActions(article, text, owner = article.closest?.('#messages')) {
+// Paged history has no reliable turn binding; never inherit the live question.
+function addReplyActions(article, text, owner = article.closest?.('#messages'), question = '') {
   // Paged rows are built off-DOM; only the active transcript opts in.
   if (owner !== $('messages')) return;
   const actions = el('div', undefined, 'reply-actions');
-  const quote = el('button', '引用', 'text-button'), copy = el('button', '复制原文', 'text-button');
+  const quote = el('button', '引用', 'text-button'), copy = el('button', '复制原文', 'text-button reply-copy');
+  copy.title = '复制原文';
   quote.type = copy.type = 'button';
   quote.title = '引用回复原文到草稿';
   quote.classList.add('reply-quote');
@@ -1854,12 +1858,23 @@ function addReplyActions(article, text, owner = article.closest?.('#messages')) 
   let reset;
   copy.onclick = async () => {
     clearTimeout(reset); copy.disabled = true;
-    try { await navigator.clipboard.writeText(text); copy.textContent = '已复制'; }
-    catch { copy.textContent = '复制失败，请重试'; }
+    try { await navigator.clipboard.writeText(text); copy.title = copy.textContent = '已复制'; copy.dataset.result = 'ok'; }
+    catch { copy.title = copy.textContent = '复制失败，请重试'; copy.dataset.result = 'error'; }
     copy.disabled = false;
-    reset = setTimeout(() => { copy.textContent = '复制原文'; }, 2200);
+    reset = setTimeout(() => { copy.title = copy.textContent = '复制原文'; delete copy.dataset.result; }, 2200);
   };
-  actions.append(quote, copy); article.append(actions);
+  actions.append(quote, copy);
+  if (question !== null && typeof window.openReplyShare === 'function') {
+    const account = user, auth = authGeneration, did = device, sid = session, g = generation;
+    const valid = () => account === user && auth === authGeneration && did === device && sid === session && g === generation &&
+      !unboundShareDevices.has(did) && devices.some(d => d.id === did) &&
+      article.isConnected && owner === $('messages') && owner.contains(article) && article.contains(actions);
+    const share = el('button', '分享', 'text-button reply-share-button');
+    share.type = 'button'; share.title = '分享长图';
+    share.onclick = () => { if (valid()) window.openReplyShare(article, question, valid); };
+    actions.append(share);
+  }
+  article.append(actions);
 }
 // Presentation only: lifecycle and late-event ownership remain in diagnostic().
 const diagnosticPreviewLimit = 4;
@@ -2195,18 +2210,18 @@ function quotaPeriod(seconds, short) {
   return `${seconds/n}${short ? unit : ' ' + name}`;
 }
 function paintQuota(view) {
-  const chip = $('codex-quota'), data = view.data;
+  const chip = $('codex-quota'), data = Date.now() < view.expires ? view.data : null;
   const rows = data?.windows || [];
   const credits = data?.credits === 'unlimited' ? '不限' : data?.credits;
   chip.hidden = false;
   chip.textContent = rows.map(w => `${quotaPeriod(w.seconds,true)} ${w.remaining}%`).join(' · ') ||
     (credits != null ? `${credits} Credits` : view.busy ? '额度 …' : '额度 —');
-  chip.setAttribute('aria-label', `Codex 剩余额度 ${chip.textContent}，查看详情`);
+  chip.setAttribute('aria-label', `${view.label} 剩余额度 ${chip.textContent}，查看详情`);
   chip.classList.toggle('low', rows.some(w => w.remaining <= 10));
   const panel = view.panel;
   if (!panel?.isConnected) return;
   panel.replaceChildren();
-  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : '请在电脑上确认 Codex 已登录，并在「插件」中开启「余额查询」，再点下方刷新。','picker-note'));
+  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : `请在电脑上确认 ${view.label} 已登录，并在「插件」中开启「余额查询」，再点下方刷新。`,'picker-note'));
   for (const w of rows) {
     const section = el('section'), line = el('div',quotaPeriod(w.seconds,false));
     line.append(el('strong',`${w.remaining}%`));
@@ -2225,31 +2240,51 @@ function paintQuota(view) {
   footer.append(el('small',data?.updatedAt ? new Date(data.updatedAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})+' 更新' : ''),refresh);
   panel.append(footer);
 }
+function quotaProvider() {
+  if (modelInfo.provider === 'codex' && capabilities.codexQuota === true) return 'codex';
+  if (modelInfo.provider === 'antigravity' && capabilities.antigravityQuota === true) return 'antigravity';
+}
 async function readQuota(view, refresh = false) {
-  const current = () => view === quotaView && view.g === generation && view.sid === session && view.did === device && modelInfo.provider === 'codex';
+  const current = () => view === quotaView && view.g === generation && view.sid === session && view.did === device && view.provider === quotaProvider();
   if (!current() || view.busy) return;
   clearTimeout(view.timer); view.busy = true; view.data = null; paintQuota(view);
+  const started = Date.now();
   try {
-    const data = await rpc('codex-quota',{session:view.sid,refresh},view.did);
-    if (current() && data?.is_available && Array.isArray(data.windows)) view.data = data;
+    const data = await rpc(`${view.provider}-quota`,{session:view.sid,refresh},view.did);
+    if (current() && data?.is_available && Array.isArray(data.windows)) {
+      // Host timestamps need not match the phone clock. Don't renew a replayed snapshot.
+      const hostTime = Math.max(data.updatedAt ?? 0, data.servedAt ?? 0);
+      if (hostTime) view.offset = Math.min(view.offset ?? Infinity, started-hostTime);
+      const offset = view.offset ?? 0;
+      view.expires = Math.min((data.updatedAt ?? started-offset)+300000,
+        ...data.windows.map(w => w.resetAt ?? Infinity)) + offset;
+      if (view.expires > Date.now()) view.data = data;
+    }
   } catch { /* Offline and older hosts must not interrupt the conversation. */ }
   if (!current()) return;
   view.busy = false; paintQuota(view);
-  const next = Math.min(Date.now()+300000, (view.data?.updatedAt || Date.now())+300000,
-    ...(view.data?.windows || []).map(w => w.resetAt || Infinity));
-  view.timer = setTimeout(()=>{ if (!document.hidden) readQuota(view); }, Math.max(15000,next-Date.now()+200));
+  const retry = () => { if (!document.hidden) void readQuota(view); };
+  const delay = view.data ? Math.max(0,view.expires-Date.now()) : 300000;
+  view.timer = setTimeout(()=>{
+    if (!current()) return;
+    view.data = null; paintQuota(view);
+    // Throttle requests, not expiry of the chip and open panel.
+    if (delay < 15000) view.timer = setTimeout(retry,15000-delay);
+    else retry();
+  },delay);
 }
 function syncQuota() {
-  if (!capabilities.codexQuota || !session || !device || modelInfo.provider !== 'codex') return clearQuota();
-  if (quotaView?.g === generation && quotaView.sid === session && quotaView.did === device) return;
+  const provider = quotaProvider();
+  if (!provider || !session || !device) return clearQuota();
+  if (quotaView?.g === generation && quotaView.sid === session && quotaView.did === device && quotaView.provider === provider) return;
   clearQuota();
-  quotaView = {g:generation,sid:session,did:device};
+  quotaView = {g:generation,sid:session,did:device,provider,label:provider === 'codex' ? 'Codex' : 'Antigravity'};
   void readQuota(quotaView);
 }
 $('codex-quota').onclick = () => {
   if (!quotaView) return;
   quotaView.panel = el('div',undefined,'quota-panel');
-  modal('Codex 剩余额度',[quotaView.panel],()=>$('codex-quota').focus());
+  modal(`${quotaView.label} 剩余额度`,[quotaView.panel],()=>$('codex-quota').focus());
   paintQuota(quotaView);
 };
 document.addEventListener('visibilitychange',()=>{ if (!document.hidden && quotaView) void readQuota(quotaView); });
@@ -2320,6 +2355,12 @@ function frame(data) {
     // running. Older servers omit activity; keep the reconstructed state then.
     const phase = replayRequestPhase;
     replayRequestPhase = null;
+    // An idle replay may omit processing-done. Seal the tail before clearing
+    // its question, even when processing-start was missing as well.
+    if (p.activity === false) {
+      finishReply(!turnOutcome);
+      turnQuestion = '';
+    }
     if (typeof p.activity === 'boolean' && p.activity !== activity) setActivity(p.activity);
     if (activity && phase !== null) applyRequestPhase(phase);
     finishHistoryReplay();
@@ -2330,6 +2371,8 @@ function frame(data) {
   if (name === 'agent:query') {
     if (streamReady) scheduleQueue();
     finishReply();
+    // Bind only ordinary queries. Commands and steering make attribution ambiguous.
+    turnQuestion = !p.command && !p.steering && typeof p.query === 'string' ? p.query : '';
     // Desktop slash commands are visible stream boundaries, not new model
     // turns. Keep pending tools, the plan and live-segment deduplication.
     if (p.command === true) sealDetails();
@@ -2356,7 +2399,7 @@ function frame(data) {
   }
   else if (name === 'agent:processing-done' || name === 'agent:cancelled') {
     const stopped = name === 'agent:cancelled' && reply?.text.trim() ? reply.el : null;
-    finishReply();
+    finishReply(lifecycle.outcome === 'done');
     // Only the partial reply being closed owns this label, not earlier prose
     // or the next response. Append after the final Markdown render.
     if (stopped) stopped.append(el('span', '已停止', 'reply-stopped'));
@@ -2857,7 +2900,7 @@ $('sharing-help').onclick = () => modal('对话共享范围', [
   el('p', '这里只显示当前电脑已授权项目目录中的对话，不限制对话数量。'),
   el('p', '缺少对话时，请在桌面端「设备互联 → 允许其他设备访问本机 → 设置共享目录」添加该对话的工作目录，再确认授权。目录已移动或删除的对话，请先在桌面恢复或调整工作目录。归档对话需先在桌面恢复。')
 ]);
-const pendingUnbinds = new Set();
+const pendingUnbinds = new Set(), unboundShareDevices = new Set();
 function deviceCard({id, name, status, label}, restore) {
   const card = el('div', undefined, 'device-card'), info = el('div', undefined, 'device-info');
   info.append(el('div', name), el('small', status));
@@ -2871,6 +2914,8 @@ function deviceCard({id, name, status, label}, restore) {
       try {
         await api(`devices/${id}`, {}, 'DELETE');
         if (epoch !== authGeneration) return;
+        // DELETE is authoritative even if the following catalog read fails.
+        unboundShareDevices.add(id);
         if (active(confirm)) $('modal').close();
         await refreshDevices();
       } finally { pendingUnbinds.delete(key); }

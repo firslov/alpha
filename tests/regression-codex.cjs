@@ -55,7 +55,8 @@ test('model catalog merges runtime-only providers across sessions and invalidate
   const sessions=new Map([['one',{kind:'agent',bridge:{getModels:async()=>({models:[{model:'first',provider:'custom'}]})}}],['two',{kind:'agent',bridge:{getModels:async()=>({models:second})}}]]);
   const get=async(url='/api/models')=>{const r=new Res();await h.getModels({url},r,sessions);return r;};
   const initial=(await get()).json().providers;
-  assert.deepEqual(initial.map(p=>p.name),['custom','codex','gemini']);
+  assert.deepEqual(initial.map(p=>p.name),['custom','codex','antigravity','gemini']);
+  assert.deepEqual(initial.find(p=>p.name==='antigravity').models,[]);
   assert.equal(initial.find(p=>p.name==='custom').models[0].id,'first');
   assert.equal(initial.find(p=>p.name==='codex').models[0].id,'chat-model');
   assert(initial.find(p=>p.name==='gemini').models.length > 0, 'Gemini is available in the cold catalog');
@@ -67,7 +68,8 @@ test('model catalog merges runtime-only providers across sessions and invalidate
   const session={id:'two',kind:'agent',segmentSeq:0,replay:[],sseClients:new Set(),_replayBuf:[],eventCount:0};
   h.routeEvent(session,{name:'agent:providers:changed',payload:{}});
   const refreshed=(await get()).json().providers;
-  assert.deepEqual(refreshed.map(p=>p.name),['custom','gemini']);
+  assert.deepEqual(refreshed.map(p=>p.name),['custom','antigravity','gemini']);
+  assert.deepEqual(refreshed.find(p=>p.name==='antigravity'),initial.find(p=>p.name==='antigravity'));
   assert.equal(refreshed.find(p=>p.name==='custom').models[0].id,'first');
   assert.deepEqual(refreshed.find(p=>p.name==='gemini'),initial.find(p=>p.name==='gemini'));
 });
@@ -238,8 +240,9 @@ function delayedCodexBridge() {
   const emitted=[];
   Object.assign(b,{
     closed:false,initPromise:Promise.resolve(),backendRegistered:true,queryQueue:[],queuedIds:[],
+    modelLifetime:new AbortController(),
     codexHost:{sync(){started();return pending;},close(){}},
-    _subagents:new Map(),subagentControllers:new Set(),resourceCalls:new AbortController(),backgroundControllers:new Set(),specifiedBackgroundControllers:new Set(),compactionControllers:new Set(),pendingPermissions:new Map(),permissionSessionApproved:new Set(),shellExchanges:[],
+    _subagents:new Map(),swarmFeeds:new Map(),subagentControllers:new Set(),resourceCalls:new AbortController(),backgroundControllers:new Set(),specifiedBackgroundControllers:new Set(),compactionControllers:new Set(),pendingPermissions:new Map(),permissionSessionApproved:new Set(),shellExchanges:[],
     core:{kill(){},handlers:{call(){return []; }},bus:{emit(name){
       emitted.push(name);
       if(name==='agent:submit') {
@@ -256,6 +259,7 @@ for (const operation of ['submit','model']) test(`closing while Codex synchroniz
   // Attach both handlers before releasing the asynchronous operation.
   const outcome=Promise.resolve(pending).then(()=>({ok:true}),error=>({error}));
   await syncing;b.close();release();
+  assert.equal(b.modelLifetime.signal.aborted,true,'closed bridge released local model transport');
   const result=await outcome;
   assert.equal(emitted.length,0,'closed bridge dispatched an operation after provider synchronization');
   assert.match(String(result.error),/closed|backend not ready/);

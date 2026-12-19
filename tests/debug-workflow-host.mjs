@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
@@ -15,6 +16,9 @@ const input = { action: 'start', goal: 'Check synthetic functionality', scopes: 
 const finding = { path: 'src/demo.js', summary: 'fixture issue', evidence: 'fixture mismatch' };
 const execute = async (tool, args = input, signal) => JSON.parse((await tool.execute(args, undefined, signal && { signal })).content);
 const clean = { status: 'clean', rounds: 1 };
+const sha = text => createHash('sha256').update(text).digest('hex');
+const success = (...ids) => ({ passed:true, summary:'Synthetic independent test result',
+  receipt:{ exitCode:0, cases:new Map(ids.map(id=>[id,{state:'pass'}])) } });
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-workflow-host-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -28,7 +32,7 @@ function fixture(t) {
       projects: [{ id: 'project-fixture', cwd: root, sessionIds: ['session-fixture'] }] }),
     approve: async preview => { verdicts.push(preview); return true; },
     runChild: async () => JSON.stringify({ findings: [finding] }),
-    test: async () => ({ passed: true, summary: 'Synthetic independent test result' }),
+    test: async () => success('fixture'),
   };
   return { host, root, verdicts };
 }
@@ -130,9 +134,9 @@ test('real runner and host launch four verifiers for sixteen decisions, then fix
   };
   host.test = async (_root, approved) => {
     assert(!fixing);
-    assert.equal(fixes.length, 8);
+    assert.equal(fixes.length, tests.length ? 8 : 0);
     tests.push([...approved]);
-    return { passed: true, summary: 'Synthetic regression tests passed' };
+    return success('fixture');
   };
   const { tool } = createDebugWorkflowTool(host);
   const result = await execute(tool, { ...input, scopes: files });
@@ -143,7 +147,8 @@ test('real runner and host launch four verifiers for sixteen decisions, then fix
   assert.deepEqual(fixes, files.flatMap(file => [0, 2].map(i => `Independent check: ${file} Issue ${i}`)));
   assert.deepEqual(scans.slice(0, 4).sort(), files);
   assert.deepEqual(scans.slice(4).sort(), files);
-  assert.deepEqual(tests, [input.tests, input.tests]);
+  assert.deepEqual(tests, [input.tests, input.tests, input.tests]); // one baseline, two round checks
+  assert.equal(result.testEvidence.observations[0].stage, 'baseline');
 });
 
 for (const [label, corrupt] of [
@@ -255,8 +260,13 @@ test('only approved files reach stage tools, and clean status requires the host 
   };
   host.test = async () => ({ passed: false, summary: 'No test passed' });
   const { tool } = createDebugWorkflowTool(host, runner);
-  assert.deepEqual((await execute(tool)).lastTest, { passed: false, summary: 'No test passed' });
-  host.test = async () => ({ passed: true, summary: 'One approved synthetic test passed' });
+  const missing=await execute(tool);
+  assert.deepEqual(missing.lastTest, { passed: false, summary: 'No test passed' });
+  assert.deepEqual(missing.needsManualReview,['test']);
+  assert.match((await execute(tool,{action:'resume',runId:missing.runId})).reason,/manual/);
+  host.test = async () => ({ passed: true, summary: 'Unsubstantiated pass' });
+  assert.equal((await execute(tool)).state,'unresolved');
+  host.test = async () => success('fixture');
   const outcome = await execute(tool);
   assert.equal(outcome.state, 'clean');
   assert.equal((await execute(tool, { action: 'status', runId: outcome.runId })).state, 'clean');
@@ -374,6 +384,33 @@ test('a passing test cannot certify bytes that changed while it was running', as
   assert.match(out.reason,/changed/);
 });
 
+test('clean receipts expire on in-place edits to a file scope or an inspected file; in-flight edits cannot pass', async t=>{
+  for (const mode of ['scope','inspected','during']) {
+    const {host,root}=fixture(t);
+    const change=()=>fs.writeFileSync(path.join(root,finding.path),'export const example = false;\n');
+    host.runChild=async(_,stage,signal)=>{
+      if (mode==='inspected') await stage.guard('read_file',{path:finding.path},signal);
+      return {findings:[]};
+    };
+    host.test=async()=>{if(mode==='during') change();return success('fixture');};
+    const {tool}=createDebugWorkflowTool(host,async({scopes},hooks,options)=>{
+      await checkpoint(hooks,options,'scan',{scope:scopes[0]});
+      await checkpoint(hooks,options,'test',{});
+      return clean;
+    });
+    const outcome=await execute(tool,{...input,scopes:mode==='inspected'?['src']:[finding.path]});
+    if (mode==='during') {
+      assert.equal(outcome.state,'interrupted');
+      assert.deepEqual(outcome.needsManualReview,['test']);
+    } else {
+      assert.equal(outcome.state,'clean');
+      assert.equal(outcome.testEvidence.observations.length,1);
+      change();
+      for(const action of ['status','resume']) assert.equal((await execute(tool,{action,runId:outcome.runId})).state,'stale');
+    }
+  }
+});
+
 test('invalid whitespace, excess scope count and linked test paths fail before approval', async t => {
   const { host, root, verdicts } = fixture(t);
   const { tool } = createDebugWorkflowTool(host, async () => { throw Error('must not start'); });
@@ -385,10 +422,139 @@ test('invalid whitespace, excess scope count and linked test paths fail before a
   assert.deepEqual(verdicts, []);
 });
 
+test('external test comparison is pinned, data-only and never an acceptance decision', async t => {
+  const {host,root,verdicts}=fixture(t);
+  let launches=0;
+  host.preflight=host.test=host.runChild=async()=>{launches++; throw Error('unexpected launch');};
+  const {tool}=createDebugWorkflowTool(host, async()=>{launches++; throw Error('no script allowed');});
+  const packetPath='tests/results.json', file=path.join(root,packetPath);
+  const args = pair => {
+    const text=typeof pair === 'string' ? pair : JSON.stringify(pair);
+    fs.writeFileSync(file,text);
+    return {action:'compare',packet:{path:packetPath,sha256:sha(text)}};
+  };
+  const fail=id=>[id,'fail',sha('reason')];
+  const sample=(version,rows)=>[version,sha('suite'),sha('environment+inputs'),1,rows];
+  const a=sample('v1',[fail('a'),fail('b'),fail('private case'),['c','pass'],['lost','pass']]);
+  const b=sample('v2',[['a','pass'],['b','fail',sha('other')],fail('private case'),fail('c'),['new','skip']]);
+  const input=args([a,b]);
+  const outcome=await execute(tool,input);
+  assert.equal(outcome.state,'compared');
+  assert.equal(outcome.acceptance,'not_evaluated');
+  assert.equal(outcome.baseline.fail,outcome.candidate.fail);
+  for (const key of ['missing','added','newFailure','changedFailure','recurringFailure','nowPassing','unverified']) assert.equal(outcome.delta[key],1,key);
+  assert.equal(verdicts[0].manualOnly,true);
+  assert.equal(verdicts[0].scope,'once');
+  assert.doesNotMatch(JSON.stringify([outcome,verdicts]),/private case/);
+  const allOld=await execute(tool,args([a,a]));
+  assert.equal(allOld.delta.recurringFailure,3);
+  assert.equal(allOld.acceptance,'not_evaluated');
+  assert.deepEqual(allOld.blockers,['nonzero_exit','failed']);
+  assert.deepEqual(outcome.blockers,['nonzero_exit','failed','incomplete','missing']);
+  const otherInputs=await execute(tool,args([a,['v3',sha('suite'),sha('different input'),0,[['a','pass']]]]));
+  assert.equal(otherInputs.comparable,false);
+  assert.equal(otherInputs.sameSuite,true);
+  assert.equal(otherInputs.delta,undefined);
+  const other=await execute(tool,args([a,['v3',sha('new suite'),...b.slice(2)]]));
+  assert.equal(other.state,'incomparable');
+  assert.equal(other.delta,undefined);
+  assert.equal((await execute(tool,args([a,sample('v3',[fail('x'),fail('x')])]))).state,'rejected');
+  const passing=sample('v3',[['a','pass']]);
+  const underflow=JSON.stringify([a,passing]).replace(',1,[["a","pass"]]',',1e-400,[["a","pass"]]');
+  assert.equal((await execute(tool,args(underflow))).state,'rejected');
+  assert.equal((await execute(tool,args([a,sample('v3',[['x','fail']])]))).state,'rejected');
+  assert.match((await execute(tool,input)).reason,/SHA-256/);
+  assert.equal((await execute(tool,{...input,goal:'mix'})).state,'rejected');
+  fs.unlinkSync(file);
+  host.approve=async()=>false;
+  assert.equal((await execute(tool,input)).state,'denied','no file read before approval');
+  assert.equal(launches,0);
+});
+
+test('lost cases cannot be replaced by an equal count, and status never reruns tests', async t=>{
+  const {host}=fixture(t);
+  let calls=0;
+  host.test=async()=>++calls===1 ? success('A','B') : success('A','C');
+  host.runChild=async()=>({fixed:true,summary:'fixture'});
+  const {tool}=createDebugWorkflowTool(host,async(_,hooks,options)=>{
+    await checkpoint(hooks,options,'fix',{finding});
+    await checkpoint(hooks,options,'test',{});
+    return clean;
+  });
+  const outcome=await execute(tool);
+  assert.equal(outcome.state,'unresolved');
+  assert.equal(outcome.lastTest.passed,false);
+  const {delta}=outcome.testEvidence.observations[1];
+  assert.equal(delta.missing,1);
+  assert.equal(delta.added,1);
+  assert.deepEqual((await execute(tool,{action:'status'})).testEvidence,outcome.testEvidence);
+  assert.equal(calls,2);
+});
+
+test('an interrupted scan cannot be reused against a later source revision before the first test', async t=>{
+  const {host,root,verdicts}=fixture(t);
+  let visits=0;
+  host.runChild=async (_,stage,signal)=>{
+    await stage.guard('read_file',{path:finding.path},signal);
+    return {findings:[]};
+  };
+  const {tool}=createDebugWorkflowTool(host,async (_,hooks,options)=>{
+    if (!visits++) { await checkpoint(hooks,options,'scan',{scope:'src'}); throw Error('interrupted'); }
+    await checkpoint(hooks,options,'test',{});
+    return clean;
+  });
+  const stopped=await execute(tool);
+  assert.equal(stopped.state,'interrupted');
+  fs.appendFileSync(path.join(root,finding.path),'// new revision');
+  const attempt=await execute(tool,{action:'resume',runId:stopped.runId});
+  assert.match(attempt.reason,/source changed/i);
+  assert.equal(visits,1);
+  assert.equal(verdicts.length,1);
+});
+
+test('a failed suite contradicting a successful summary is not a pass', async ()=>{
+  const {nodeTestResult}=await import(new URL('test-evidence.js',modules));
+  const file=input.tests[0];
+  const lines=[[file,1,'suite',sha('suite'),'fail',sha('setup')],[file,2,'test',sha('test'),'pass'],
+    [true,{tests:1,suites:1,passed:1,failed:0,skipped:0,cancelled:0,todo:0}]];
+  assert.equal(nodeTestResult(Buffer.from(lines.map(line=>JSON.stringify(line)).join('\n')),0,[file]).passed,false);
+});
+
+test('an interrupted baseline blocks repairs, replay and unapproved work', async t=>{
+  const {host}=fixture(t);
+  let calls=0, fixes=0;
+  host.test=async()=>{calls++;throw Error('interrupted baseline');};
+  host.runChild=async()=>{fixes++; return {fixed:true,summary:'fixture'};};
+  const {tool}=createDebugWorkflowTool(host,async(_,hooks,options)=>{
+    await checkpoint(hooks,options,'fix',{finding});
+    return clean;
+  });
+  const outcome=await execute(tool);
+  assert.equal(outcome.state,'interrupted');
+  assert.deepEqual(outcome.needsManualReview,['baseline']);
+  assert.match((await execute(tool,{action:'resume',runId:outcome.runId})).reason,/manual/);
+  assert.deepEqual([calls,fixes],[1,0]);
+});
+
 test('restricted Node CLI requires an actual passing test', { skip: process.platform !== 'darwin' || !!process.versions.electron }, async t => {
   const { root } = fixture(t);
   const run = () => runRestrictedDebugTests(root, input.tests, new AbortController().signal);
-  assert.deepEqual(await run(), { passed: true, summary: '1 approved Node test(s) passed.' });
+  const passed = await run();
+  assert.equal(passed.passed,true);
+  assert.equal(passed.summary,'1 approved Node test(s) passed.');
+  assert.equal(passed.receipt.cases.size,1);
+  const file = path.join(root,input.tests[0]);
+  const prefix = `import test from 'node:test'; test('works',()=>console.log('non-receipt stdout')); `;
+  for (const call of ["test.skip('incomplete',()=>{})", "test.todo('later')", "test.describe.skip('suite',()=>{})"]) {
+    fs.writeFileSync(file,prefix+call);
+    const incomplete = await run();
+    assert.equal(incomplete.passed,false,call);
+    assert.match(incomplete.summary,/skip|todo/,call);
+  }
+  fs.writeFileSync(file,prefix+`test.describe('nest',()=>test('ok',()=>{}))`);
+  assert.equal((await run()).passed,true);
+  fs.writeFileSync(path.join(root,'tests/empty.mjs'),'// no tests');
+  assert.equal((await runRestrictedDebugTests(root,[...input.tests,'tests/empty.mjs'],new AbortController().signal)).passed,false);
   fs.writeFileSync(path.join(root, input.tests[0]), "import test from 'node:test';\ntest.skip('nothing ran', () => {});\n");
   assert.equal((await run()).passed, false);
   fs.writeFileSync(path.join(root, input.tests[0]), "import test from 'node:test';\ntest('failure', () => { throw Error('synthetic'); });\n");

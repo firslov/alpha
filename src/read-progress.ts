@@ -1,0 +1,94 @@
+import { createHash } from 'node:crypto';
+
+// Per consumed query, independent of model sessions and checkpoint boundaries.
+// Compare actual receipts, never suppress a read on the basis of its path.
+const reads = new Set(['read_file', 'read_files', 'ls', 'glob', 'grep']);
+// Only short, directed questions qualify. Never infer a budget for a broad
+// review, an implementation request, quoted material or a delegated task.
+function focusedQuestion(query: string) {
+  const q = query.trim();
+  return q.length <= 240 && /^(?:请)?(?:分析|判断|解释|为什么|为何|能否|是否|why\b|explain\b|analy[sz]e\b)/i.test(q)
+    && /是否|能否|为何|为什么|原因|兼容|[?？]|\b(why|whether|compatibility)\b/i.test(q)
+    && !/[\n`]|全面|完整|逐|所有|全部|深入|详细|每个|遍历|调研|修|改|实现功能|开发|增加|优化|执行|测试|验证|写|部署|提交|迭代|并行|协作|成员|工作流|\b(all|each|every|deep|full|comprehensive|fix|change|update|test|implement|write|run|add|build|deploy)\b/i.test(q);
+}
+export class ReadProgress {
+  private focused: boolean;
+  private evidence = 0;
+  private rounds = 0;
+  private pendingRead = false;
+  private followups = 0;
+  constructor(query = '') { this.focused = focusedQuestion(query); }
+  opening(batch: boolean) {
+    if (!this.focused) return '';
+    return 'Answer this focused question from representative evidence, not a repository inventory. Locate the entry point and decisive constraints. ' +
+      (batch ? 'Use read_files for independent source excerpts. ' : 'Group independent reads in one response. ') +
+      'Give a provisional finding early, check only gaps that could change it, then answer.';
+  }
+  private recent = new Map<string, string>();
+  private repeats = 0;
+  private duplicate = false;
+  private warned = false;
+  private consecutive = 0;
+  private stalled = 0;
+  record(name: string, args: Record<string, unknown> | undefined, content: string, error: boolean) {
+    this.duplicate = false;
+    if (!reads.has(name) || !args || error || typeof content !== 'string') {
+      if (!reads.has(name)) this.focused = false;
+      this.recent.clear();
+      this.repeats = this.consecutive = this.stalled = 0;
+      this.warned = false;
+      return;
+    }
+    // Batch property order and explicit defaults do not change a range.
+    // Preserve file order and verify the actual response, never cache access.
+    const identity = name === 'read_files' && Array.isArray(args.files)
+      ? args.files.map(f => [f?.path, f?.offset ?? 1, f?.limit ?? 60])
+      : Object.entries(args).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+    const key = createHash('sha256').update(JSON.stringify([name, identity])).digest('hex');
+    const prior = this.recent.get(key);
+    const result = prior && name === 'read_file' && content.startsWith('File unchanged since last read.')
+      ? prior : createHash('sha256').update(content).digest('hex');
+    this.recent.delete(key);
+    this.recent.set(key, result);
+    if (this.recent.size > 64) this.recent.delete(this.recent.keys().next().value!);
+    if (!this.pendingRead) {
+      if (this.checkpoint) this.followups++;
+      this.rounds++;
+      this.pendingRead = true;
+    }
+    this.consecutive++;
+    if (prior === result) {
+      this.duplicate = true;
+      this.repeats++;
+      if (this.warned) this.stalled++;
+    } else {
+      if ((name === 'read_file' || name === 'read_files' || (name === 'grep' && args.output_mode === 'content')) && !content.startsWith('File unchanged')) {
+        this.evidence += Math.min(8000, content.length);
+      }
+      this.stalled = 0;
+      this.repeats = Math.max(0, this.repeats - 1);
+    }
+  }
+  private get checkpoint() { return this.focused && this.rounds >= 8 && this.evidence >= 24000; }
+  get finish() { return this.stalled >= 8 || (this.focused && this.followups >= 5); }
+  get hint() {
+    if (this.finish && this.stalled < 8) return 'Tools are paused. Deliver the analysis now with concrete sources, limitations and unanswered parts. Do not claim exhaustive coverage.';
+    if (this.finish) return 'Repeated identical reads continued after a warning. Tools are paused. Answer now from available evidence; distinguish verified findings from gaps and incomplete work.';
+    if (this.repeats >= 3) return 'Repeated identical reads this turn. Do not restart exploration after compaction. Summarize findings now; only investigate a specific remaining gap with a different query.';
+    if (this.duplicate && this.repeats === 1 && this.pendingRead && !this.checkpoint) return 'Same read and result this turn. Reuse the evidence if available. If truncated, request only missing ranges; recheck when freshness or verification requires it.';
+    if (this.checkpoint) return `State your preliminary finding now, then answer. Only check a specific missing fact that might reverse it (${5 - this.followups} follow-up rounds left).`;
+    if (this.focused && this.rounds === 4) return 'State the strongest finding so far and what remains uncertain before reading more.';
+    if (this.consecutive >= 12) return 'Give a brief progress update. Reuse evidence, batch independent reads and finish when sufficient.';
+    return '';
+  }
+  sent() {
+    const notify = this.pendingRead && this.focused;
+    this.pendingRead = false;
+    if (this.repeats >= 3) this.warned = true;
+    if (this.consecutive >= 12) this.consecutive = 0;
+    if (!notify) return;
+    if (this.finish) return '已暂停继续读取，正在根据已有材料整理结论和未核实项。';
+    if (this.checkpoint && !this.followups) return '已进入补充核对阶段，仅检查可能影响结论的缺口。';
+    if (this.rounds === 4) return '已完成 4 轮只读查询，正在核对关键依据。';
+  }
+}

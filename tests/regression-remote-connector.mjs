@@ -229,24 +229,38 @@ test('artifact chunks reject updates, traversal, unshared owners and escaped sym
   await assert.rejects(connector.execute('artifact', { ...args, offset: 0 }), e => e.status === 400);
 });
 
-test('remote quota only returns selected Codex fields and rechecks sharing', async t => {
+test('remote quota pins the provider, filters fields and rechecks sharing', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'alpha-remote-quota-'));
   const connector=new RemoteConnector({gateway:'http://127.0.0.1/mobile/',dataDir:dir});
   connector.config={deviceId:'test',deviceToken:'test',username:'test',roots:[fs.realpathSync(dir)]};
   t.after(()=>{connector.close();fs.rmSync(dir,{recursive:true,force:true});});
-  let shared=true, revoke=false, provider='deepseek';
+  let shared=true, revoke=false, provider='deepseek', switchProvider=false;
+  let expected='/api/balance?provider=codex&refresh=1';
   connector.local=async route=>{
     if(route==='/sessions')return shared?[{instanceId:'abcdef',kind:'agent',cwd:dir}]:[];
     if(route==='/abcdef/thinking')return {provider};
-    assert.equal(route,'/api/balance?provider=codex&refresh=1');
+    assert.equal(route,expected);
+    if(switchProvider) provider='codex';
     if(revoke) shared=false;
-    return {is_available:true,private:'omit',windows:[{remaining:76,seconds:604800,private:'omit'}]};
+    if(route.includes('antigravity')) return {is_available:true,credits:'123',private:'omit',windows:[{remaining:76.5,seconds:604800,private:'omit'},{remaining:101,seconds:60}]};
+    return {is_available:true,private:'omit',updatedAt:Date.now()-10000,windows:[{remaining:76,seconds:604800,private:'omit'}]};
   };
   const read=()=>connector.execute('codex-quota',{session:'abcdef',refresh:true});
   await assert.rejects(read,e=>e.status===403);
   provider='codex';
-  assert.deepEqual((await read()).windows,[{remaining:76,seconds:604800,resetAt:null}]);
-  revoke=true;
+  const cached=await read();assert(cached.servedAt-cached.updatedAt>=10000);
+  assert.deepEqual(cached.windows,[{remaining:76,seconds:604800,resetAt:null}]);
+  const agy=(args={})=>connector.execute('antigravity-quota',{session:'abcdef',...args});
+  assert.equal((await connector.execute('capabilities',{})).antigravityQuota,true);
+  await assert.rejects(agy(),e=>e.status===403);
+  provider='antigravity';
+  await assert.rejects(agy({provider:'codex'}),/额度参数无效/);
+  await assert.rejects(agy({refresh:'1'}),/额度参数无效/);
+  expected='/api/balance?provider=antigravity';
+  assert.deepEqual(await agy(),{is_available:true,credits:null,updatedAt:null,windows:[{remaining:76.5,seconds:604800,resetAt:null}]});
+  expected+='&refresh=1'; switchProvider=true;
+  await assert.rejects(agy({refresh:true}),e=>e.status===403);
+  expected='/api/balance?provider=codex&refresh=1'; revoke=true;
   await assert.rejects(read,e=>e.status===403);
 });
 test('remote thinking reads stay available while running but writes require idle shared sessions and identity', async t => {

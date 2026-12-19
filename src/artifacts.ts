@@ -38,9 +38,13 @@ export async function serveArtifact(req: IncomingMessage, res: ServerResponse, c
     const expected = new URL(req.url || '/', 'http://localhost').searchParams.get('version');
     if (expected !== null && expected !== version) { res.writeHead(409); res.end('File changed'); return; }
     const name = encodeURIComponent(path.basename(candidate)).replace(/['()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+    // Only an image subresource needs the SVG decoder. Navigation, fetch and
+    // clients without Fetch Metadata must retain attachment semantics.
+    const svg = req.headers['sec-fetch-dest'] === 'image' && path.extname(candidate).toLowerCase() === '.svg';
     res.writeHead(200, {
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="download"; filename*=UTF-8''${name}`,
+      "Content-Type": svg ? "image/svg+xml" : "application/octet-stream",
+      "Content-Disposition": `${svg ? 'inline' : 'attachment'}; filename="download"; filename*=UTF-8''${name}`,
+      "Vary": "Sec-Fetch-Dest",
       "Content-Length": stat.size,
       "X-Artifact-Version": version,
       "Cache-Control": "no-store",

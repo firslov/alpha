@@ -1,7 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {env}=require('./harness.cjs');
-const {El}=require('./ui-harness.cjs');
+const {El,ui}=require('./ui-harness.cjs');
 function fixture(fetch=async()=>new Response('unchanged')) {
  const e=env({globals:{fetch,Request,Headers,Response,TextDecoder,TransformStream,ReadableStream}});
  return {e,mod:e.load('src/providers/codex-usage.ts')};
@@ -119,6 +119,53 @@ test('usage display distinguishes unreported, zero and positive cache counts',()
  assert(session.usageEl.innerHTML.includes('usage.cache.unknown'));assert(!session.usageEl.innerHTML.includes('0.0%'));
  session.state.lastUsage={prompt_tokens:10,cache_reported:true,prompt_cache_hit_tokens:0,prompt_cache_miss_tokens:10};renderUsage(session);
  assert(session.usageEl.innerHTML.includes('0.0%'));assert(!session.usageEl.innerHTML.includes('usage.cache.unknown'));
+});
+
+test('desktop quotas share requests by provider and ignore late results after switching or invalidation',async()=>{
+ const {e,doc}=ui(),pending=[],changes=[];
+ let now=1700000000000,delay;
+ e.context.Date=class extends Date {static now(){return now;}};
+ e.context.setTimeout=(_fn,ms)=>{delay=ms;};
+ doc.documentElement.lang='en';
+ doc.addEventListener('codex-quota-change',event=>changes.push(event.type));
+ e.context.fetch=(url,{signal})=>new Promise(resolve=>pending.push({url,signal,
+  reply:(remaining,updatedAt=now,resetAt=null)=>resolve({ok:true,json:()=>({is_available:true,updatedAt,credits:null,windows:[{seconds:604800,remaining,resetAt}]})})
+ }));
+ const {syncQuota,cachedQuotaWindows,invalidateQuota}=e.load('web/js/extensions/codex-quota.js');
+ function chat(provider,kind='agent'){
+  const session={kind,agentInfo:{provider},modelEl:new El()};
+  const picker={parentElement:{querySelector:()=>session.button?.isConnected?session.button:null},after(button,panel){
+   session.button=button;button.nextElementSibling=panel;button.getClientRects=()=>[{}];panel.matches=()=>false;
+  }};
+  session.modelEl.closest=()=>picker;syncQuota(session);return session;
+ }
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ assert.equal(chat('antigravity','antigravity').button,undefined);
+ const a=chat('codex'),b=chat('antigravity'),c=chat('codex');
+ assert.deepEqual(pending.map(p=>p.url),['/api/balance?provider=codex','/api/balance?provider=antigravity']);
+ pending[1].reply(76.5);await tick();
+ assert.equal(cachedQuotaWindows(),'');assert.equal(cachedQuotaWindows('antigravity'),'7d 76.5%');
+ const old=a.button;a.agentInfo.provider='antigravity';syncQuota(a);
+ assert(old.removed&&old.nextElementSibling.removed);assert.match(a.button.title,/Antigravity/);
+ pending[0].reply(8);await tick();
+ assert.equal(a.button.textContent,'7d 76.5%');assert.equal(b.button.textContent,a.button.textContent);
+ assert.equal(c.button.textContent,'7d 8%');assert.equal(cachedQuotaWindows(),'7d 8%');
+ b.button.popoverTargetElement.children[1].children[1].onclick();
+ assert.equal(pending[2].url,'/api/balance?provider=antigravity&refresh=1');
+ const refresh=b.button.popoverTargetElement.children[1].children[1];
+ const updated=now;now+=300000;
+ assert.equal(a.button.textContent,'Quota …');assert.equal(cachedQuotaWindows('antigravity'),'');
+ pending[2].reply(99,updated);await tick();
+ assert.equal(b.button.textContent,'Quota —');assert.equal(delay,60000);
+ refresh.onclick();pending[3].reply(32,now,now+500);await tick();
+ assert.equal(a.button.textContent,'7d 32%');assert.equal(delay,500);
+ refresh.onclick();now+=500;
+ assert.equal(b.button.textContent,'Quota …');
+ pending[4].reply(32,now-500,now);await tick();
+ assert.equal(a.button.textContent,'Quota —');assert.equal(delay,60000);
+ refresh.onclick();
+ invalidateQuota();assert(pending[5].signal.aborted);pending[5].reply(99);await tick();
+ assert.equal(cachedQuotaWindows('antigravity'),'');assert.equal(cachedQuotaWindows(),'');assert(changes.length>0);
 });
 
 test('request diagnostics measure UTF-8 JSON bytes and phases without inspecting content',async()=>{

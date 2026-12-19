@@ -99,7 +99,11 @@ class AntigravityWorkerBridge extends AcpBridge {
     const abort = () => this.cancel();
     turn.signal.addEventListener("abort", abort, { once: true });
     try {
-      await this.ready();
+      // Startup belongs to the shared worker, but a cancelled task must not
+      // wait for proxy resolution or the ACP handshake. finally aborts scope.
+      await Promise.race([this.ready(), new Promise<never>((_, reject) => {
+        scope.signal.addEventListener('abort', () => reject(scope.signal.reason), { once: true });
+      })]);
       scope.signal.throwIfAborted();
       const { id, message } = turn.read();
       const validate = () => {
@@ -151,20 +155,26 @@ class AntigravityWorkerBridge extends AcpBridge {
   }
 }
 
-export function createAntigravityBridge(opts: BridgeOpts, resolveProxy?: ResolveProxy): AcpBridge & Partial<Pick<AntigravityWorkerBridge, "submitTask">> {
+export function antigravityOptions(isolated: boolean, resolveProxy?: ResolveProxy, direct = false): AcpBridgeExtra {
   const runtime = new RuntimeEnvironment();
   const command = runtime.resolveCommand("agy");
   if (!command) throw new Error("Antigravity CLI (agy) is missing. Install it and run agy acp --login.");
   const inherited = runtime.commandEnvironment();
   // Workers need normal OS/login/proxy settings, not the host's other API keys,
   // alpha access token, Node preload options, or agent-sh home override.
-  const env = opts.projectWorker ? Object.fromEntries(Object.entries(inherited).filter(([key]) =>
+  const env = isolated ? Object.fromEntries(Object.entries(inherited).filter(([key]) =>
     /^(PATH|HOME|USER|LOGNAME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|SYSTEMROOT|WINDIR|COMSPEC|PROGRAMFILES(\(X86\))?|PATHEXT|TEMP|TMP|TMPDIR|LANG|LANGUAGE|LC_[A-Z_]+|TZ|XDG_(CONFIG|DATA|CACHE|STATE)_HOME|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|SSL_CERT_FILE|SSL_CERT_DIR)$/i.test(key)
   )) : inherited;
   for (const key of ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS"]) {
     delete env[key];
   }
-  const extra: AcpBridgeExtra = {
+  if (direct) {
+    for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
+    env.NO_PROXY = '*';
+    resolveProxy = undefined;
+  }
+  const proxyResolver = resolveProxy;
+  return {
     command, args: ["acp"], env,
     promptFormat: "text",
     emitCancelledEvent: true,
@@ -172,13 +182,17 @@ export function createAntigravityBridge(opts: BridgeOpts, resolveProxy?: Resolve
     formatRpcError: error => error.code === -32000 && /auth|sign.in|log.in/i.test(error.message)
       ? "Sign in to Antigravity with your Google account in Terminal using agy acp --login, then try again."
       : error.message,
-    prepareEnv: resolveProxy && !env.HTTPS_PROXY && !env.https_proxy ? async signal => {
+    prepareEnv: proxyResolver && !env.HTTPS_PROXY && !env.https_proxy ? async signal => {
       // The CLI is a subprocess and needs Chromium's current route in its own environment.
-      const proxy = antigravityProxyUrl(await resolveSystemProxy(resolveProxy, signal) ?? "");
+      const proxy = antigravityProxyUrl(await resolveSystemProxy(proxyResolver, signal) ?? "");
       if (proxy) env.HTTPS_PROXY = proxy;
       return env;
     } : undefined,
   };
+}
+
+export function createAntigravityBridge(opts: BridgeOpts, resolveProxy?: ResolveProxy): AcpBridge & Partial<Pick<AntigravityWorkerBridge, "submitTask">> {
+  const extra = antigravityOptions(!!opts.projectWorker, resolveProxy);
   const acpOpts: BridgeOpts = {
     cwd: opts.cwd,
     isRestored: opts.isRestored,

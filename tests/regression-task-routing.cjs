@@ -5,6 +5,143 @@ const path = require('node:path');
 const { env } = require('./harness.cjs');
 const { load } = env();
 const example = '进行全面完整的debug，一旦发现问题并确认，则进行修正；修正后进行迭代检查，直到连续两轮不再发现问题为止；迭代修复过程充分利用对话、subagent并行。';
+test('named receipt reminders wait for evidence and consume only a visible, sent hint', () => {
+  const { ToolReceipts } = load('src/tool-receipts.ts');
+  const turn = new ToolReceipts('只调用一次 read_files');
+  const visible = new Set(['read_files']);
+  assert.equal(turn.hint(visible), '');
+  assert.match(turn.missing(), /read_files/);
+  turn.record('read_file', undefined, false);
+  const hint = turn.hint(visible);
+  assert.match(hint, /read_files.*授权.*失败不重试/);
+  assert.equal(turn.hint(new Set()), '');
+  turn.sent();
+  assert.equal(turn.hint(visible), hint);
+  turn.sent();
+  turn.record('ls', {}, false);
+  assert.equal(turn.hint(visible), '');
+  assert.match(turn.missing(), /read_files/);
+  turn.record('read_files', undefined, true);
+  assert.equal(turn.missing(), '');
+});
+
+test('a named todo completion needs a matching single update, without echoing its title', () => {
+  const { ToolReceipts } = load('src/tool-receipts.ts');
+  const visible = new Set(['todolist', 'read_files']);
+  const query = '再用一次 todolist 将唯一任务“读取”标记 done';
+  const turn = new ToolReceipts(query);
+  const done = { title: '读取', status: 'done' };
+  for (const args of [{}, {todos:[{...done,status:'in_progress'}]}, {todos:[{...done,title:'其他'}]}, {todos:[done,done]}]) {
+    turn.record('todolist', args, false);
+    assert.match(turn.hint(visible), /todolist/);
+    assert.doesNotMatch(turn.hint(visible) + turn.missing(), /读取/);
+  }
+  turn.record('todolist', {todos:[done]}, false);
+  assert.equal(turn.hint(visible) + turn.missing(), '');
+  for (const [expected, title] of [['读取', ' 读取\t'], [' 读取 ', '读取']]) {
+    const padded = new ToolReceipts(query.replace('读取', expected));
+    assert.match(padded.missing(), /todolist/);
+    padded.record('todolist', {todos:[{...done, title}]}, false);
+    assert.equal(padded.hint(visible) + padded.missing(), '');
+  }
+  assert.equal(new ToolReceipts(query.replace('读取', '  ')).missing(), '');
+  const failed = new ToolReceipts(`只调用一次 read_files，${query}`);
+  failed.record('todolist', undefined, true);
+  assert.match(failed.hint(visible), /read_files/);
+  assert.doesNotMatch(failed.hint(visible) + failed.missing(), /todolist/);
+  failed.record('read_files', {}, false);
+  assert.equal(failed.missing(), '');
+});
+
+test('check remaining independent obligations without nudging a failed tool', () => {
+  const { ToolReceipts } = load('src/tool-receipts.ts');
+  const pair = new ToolReceipts('用 read_file 读取 a.ts，再用 read_file 读取 b.ts');
+  pair.record('read_file',{path:'a.ts'},true);
+  assert.match(pair.missing(),/read_file/);
+  assert.equal(pair.hint(new Set(['read_file'])), '');
+  const flow = new ToolReceipts('只调用一次 read_files 同时读取 x 和 y。再用一次 todolist 将唯一任务“核对”标记 done。只输出 JSON 数组。');
+  flow.record('read_files',{},false);
+  assert.match(flow.hint(new Set(['todolist'])),/todolist/);
+  assert.equal(new ToolReceipts('用 read_file 读取 README.md 前先征得我的同意').missing(),'');
+});
+
+test('mentions, questions, quotations, conditions and code are not receipt requests', () => {
+  const { ToolReceipts } = load('src/tool-receipts.ts');
+  for (const query of ['不要调用 read_files', '为什么不调用 read_files？', '只调用一次 read_files 可以吗',
+    '“只调用一次 read_files”', '如果只调用一次 read_files', '调用 read_files，假设成功',
+    '调用 read_files()','```\n只调用一次 read_files\n```', '调用 read_files_backup',
+    '请分析 todolist', '调用 read_files' + ' '.repeat(250) + '一次']) {
+    const turn = new ToolReceipts(query);
+    turn.record('ls', {}, false);
+    assert.equal(turn.hint(new Set(['read_files','todolist'])) + turn.missing(), '', query);
+  }
+});
+
+test('focused questions converge by evidence and rounds, not number of files', () => {
+  const { ReadProgress } = load('src/read-progress.ts');
+  const question = '请分析本项目的“桌面控制”插件的实现，判断是否有功能设计缺陷，是否可以很好的适应windows';
+  const p = new ReadProgress(question);
+  assert.match(p.opening(true), /read_files/);
+  const updates=[];
+  for(let round=0;round<13;round++) {
+    assert.equal(p.finish,false);
+    for(let i=0;i<3;i++) p.record('read_file',{path:`${round}-${i}`},'x'.repeat(3000),false);
+    if(round===7) assert.match(p.hint,/preliminary/);
+    updates.push(p.sent());
+  }
+  assert.equal(p.finish,true);
+  assert.equal(updates.filter(Boolean).length,3);
+  for(const query of ['请分析原因并修复', '请分析所有模块是否兼容', '执行完整审查', 'Why is this broken? Fix it.']) {
+    const work = new ReadProgress(query);
+    for(let i=0;i<100;i++) { work.record('read_file',{path:String(i)},'x'.repeat(5000),false); work.sent(); }
+    assert.equal(work.finish,false);
+  }
+  const sparse = new ReadProgress(question);
+  for(let i=0;i<30;i++) { sparse.record('ls',{path:String(i)},'files',false); sparse.sent(); }
+  assert.equal(sparse.finish,false);
+});
+
+test('batch evidence uses actual content, ordered ranges and explicit defaults, not paths alone', () => {
+  const { ReadProgress } = load('src/read-progress.ts');
+  const p = new ReadProgress();
+  const files = [{path:'a'},{path:'b'}];
+  const record = (ranges, text) => p.record('read_files',{files:ranges},text,false);
+  record(files,'one'); p.sent();
+  record([{limit:60,path:'a',offset:1},{path:'b'}],'one');
+  assert.match(p.hint,/Reuse the evidence/); p.sent();
+  record(files,'two'); assert.equal(p.hint,''); p.sent();
+  record([...files].reverse(),'two'); assert.equal(p.hint,'');
+  p.record('edit_file',{},'ok',false);
+  record(files,'two'); assert.equal(p.hint,'');
+});
+
+test('batch reads validate before dispatch, preserve order, cap excerpts and propagate cancellation', async () => {
+  const { readFiles } = load('src/read-files.ts');
+  const control = new AbortController();
+  const seen=[];
+  const tool=readFiles(async ({path},signal)=>{
+    assert.equal(signal,control.signal);
+    seen.push(path);
+    if(path==='a') await new Promise(resolve=>setImmediate(resolve));
+    return {content:path.repeat(6000),isError:path==='b'};
+  });
+  const run=files=>tool.execute({files},undefined,{signal:control.signal});
+  assert((await run([{path:'a'},{path:'b',limit:121}])).isError);
+  assert((await run([{path:'a',offest:2},{path:'b'}])).isError);
+  assert((await tool.execute({files:[{path:'a'},{path:'b'}],limit:2},undefined,{signal:control.signal})).isError);
+  assert.equal(seen.length,0);
+  const pending=run([{path:'a'},{path:'b'}]);
+  assert.deepEqual(seen,['a','b']);
+  const result=await pending;
+  assert(result.isError);
+  const values=JSON.parse(result.content);
+  assert.deepEqual(values.map(v=>[v.path,v.ok]),[['a',true],['b',false]]);
+  assert.match(values[0].text,/truncated/);
+  control.abort();
+  await assert.rejects(run([{path:'a'},{path:'b'}]),{name:'AbortError'});
+  assert.equal(seen.length,2);
+});
+
 const project = ['project_work_plan', 'project_work_dispatch', 'project_work_review'];
 const all = ['todolist', 'workflow_debug', 'workflow_python', ...project];
 function route(text, tools = all) {
@@ -203,6 +340,26 @@ test('only the active user request gets a hint, with the exact visible tools and
   t.after(() => bridge.close());
   await bridge.ready();
   const bus = bridge.core.bus;
+  await t.test('todo queries are explicit; malformed replacements never mutate the list', async () => {
+    const tool = bridge.extCtx.agent.getTools().find(t => t.name === 'todolist');
+    assert.equal(tool.input_schema.additionalProperties, false);
+    assert.equal(tool.input_schema.properties.todos.items.additionalProperties, false);
+    const changes=[];
+    const observe = e => changes.push(e.todos);
+    bus.on('agent:todo', observe);
+    try {
+      const valid = {todos:[{title:'keep',status:'done'}]};
+      assert.equal((await tool.execute(valid)).isError,false);
+      for (const args of [null,[],{items:[{content:'wrong',status:'done'}]}, {...valid,items:[]},
+        {todos:[{title:'first'},{title:'oops',state:'done'}]}, {todos:[{title:'null',status:null}]}]) {
+        assert.equal((await tool.execute(args)).isError,true);
+      }
+      assert.match((await tool.execute({})).content,/keep/);
+      assert.equal(changes.length,1);
+      assert.equal((await tool.execute({todos:[]})).isError,false);
+      assert.deepEqual(changes.at(-1),[]);
+    } finally { bus.off('agent:todo',observe); }
+  });
   const hints = body => body.messages.filter(m => JSON.stringify(m.content).includes('本轮组织建议'));
   const run = async text => {
     const before = requests.length;

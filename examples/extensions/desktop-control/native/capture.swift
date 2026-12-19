@@ -33,11 +33,16 @@ func usable(_ image: CGImage) -> Bool {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
         let p = buffer.bindMemory(to: UInt8.self)
-        var lo: UInt8 = 255; var hi: UInt8 = 0
-        for i in stride(from: 0, to: p.count, by: 4) where p[i+3] > 8 {
-            lo = min(lo, p[i], p[i+1], p[i+2]); hi = max(hi, p[i], p[i+1], p[i+2])
+        // Compare like channels across pixels. A solid blue surface has
+        // high contrast between R and B, but no spatial variation at all.
+        for channel in 0..<3 {
+            var lo: UInt8 = 255; var hi: UInt8 = 0
+            for i in stride(from: 0, to: p.count, by: 4) where p[i+3] > 8 {
+                lo = min(lo, p[i+channel]); hi = max(hi, p[i+channel])
+                if Int(hi) - Int(lo) > 4 { return true }
+            }
         }
-        return hi > 4 && Int(hi) - Int(lo) > 4
+        return false
     }
 }
 final class FrameSink: NSObject, SCStreamOutput, @unchecked Sendable {
@@ -68,10 +73,42 @@ func streamFrame(filter: SCContentFilter, configuration: SCStreamConfiguration) 
         try fail("empty_capture", "ScreenCaptureKit returned no nonblank frame, including after a same-window stream refresh. Check that WeChat is visibly rendering; its cause cannot be determined from this capture alone.")
     } catch { try? await stream.stopCapture(); throw error }
 }
+// Inspect a crop of the already authorized PNG. This mode has no screen or
+// window input and does not request Screen Recording permission.
+func inspectPNG(_ args: [String]) throws {
+    let dims = args.dropFirst(2).compactMap { Int($0) }
+    guard args.count == 7, dims.count == 5, dims.allSatisfy({ (0...16384).contains($0) }) else {
+        try fail("bad_region", "Invalid region")
+    }
+    let (x, y, w, h, zoom) = (dims[0], dims[1], dims[2], dims[3], dims[4])
+    let bytes = FileHandle.standardInput.readDataToEndOfFile()
+    guard (1...4).contains(zoom), w > 0, h > 0, max(w,h) * zoom <= 1568,
+          bytes.count <= 16 * 1024 * 1024, let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+          CGImageSourceGetType(source) as String? == UTType.png.identifier,
+          let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String:Any],
+          let width = info[kCGImagePropertyPixelWidth as String] as? Int,
+          let height = info[kCGImagePropertyPixelHeight as String] as? Int,
+          width <= 16384, height <= 16384, width * height <= 16_777_216, x + w <= width, y + h <= height,
+          let full = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let part = full.cropping(to: CGRect(x:x, y:y, width:w, height:h)),
+          let ctx = CGContext(data:nil, width:w * zoom, height:h * zoom, bitsPerComponent:8, bytesPerRow:0,
+                              space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { try fail("bad_region", "Invalid PNG or crop") }
+    ctx.interpolationQuality = .none
+    ctx.draw(part, in:CGRect(x:0, y:0, width:w * zoom, height:h * zoom))
+    let out = NSMutableData()
+    guard let image = ctx.makeImage(), let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+        try fail("encode_failed", "Could not encode crop")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { try fail("encode_failed", "Could not encode crop") }
+    FileHandle.standardOutput.write(out as Data)
+}
 @main struct Capture {
     static func main() async {
         do {
             let args = CommandLine.arguments
+            if args.dropFirst().first == "--inspect" { try inspectPNG(args); return }
             guard args.count == 3, let pid = Int32(args[1]), pid > 0, let id = UInt32(args[2]), id > 0 else {
                 try fail("invalid_target", "Expected a positive process ID and window ID.")
             }
@@ -129,7 +166,7 @@ func streamFrame(filter: SCContentFilter, configuration: SCStreamConfiguration) 
             CGImageDestinationAddImage(destination, image, nil)
             guard CGImageDestinationFinalize(destination) else { try fail("encode_failed", "Could not encode the captured window.") }
             emit(["png": (data as Data).base64EncodedString(), "screenshot": ["window_id": id, "pid": pid, "width": image.width, "height": image.height,
-                  "scale": Double(image.width) / before.width, "backend": backend]])
+                  "scale": Double(image.width) / before.width, "scaleY": Double(image.height) / before.height, "backend": backend]])
         } catch let error as CaptureFailure {
             emit(["error": error.code, "message": error.message]); exit(1)
         } catch {

@@ -9,7 +9,7 @@ const tokenCount = (value: unknown) =>
  * eventual decision to commit or discard the assistant message. */
 export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum: number | undefined,
   signal: AbortSignal | undefined, open: () => Promise<AsyncIterable<T>>,
-  onBudgetStop: (error: SubagentBudgetError) => void): AsyncGenerator<T> {
+  onBudgetStop: (error: SubagentBudgetError) => void, onFirstChunk?: () => void): AsyncGenerator<T> {
   signal?.throwIfAborted();
   const limit = maximum === undefined ? 65_536 : maximum;
   let settle: () => void;
@@ -23,24 +23,39 @@ export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum:
   }
   try {
     usage.recordClientAttempt();
-    for await (const chunk of await open()) {
+    const stream = await open();
+    if (signal?.aborted) {
+      // Never request the first chunk after a cancelled transport open.
+      try { await stream[Symbol.asyncIterator]().return?.(); }
+      finally { signal.throwIfAborted(); }
+    }
+    for await (const chunk of stream) {
       signal?.throwIfAborted();
       const raw = (chunk as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown;
-        prompt_tokens_details?: { cached_tokens?: unknown } } } | null)?.usage;
+        prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+        completion_tokens_details?: { reasoning_tokens?: unknown } } } | null)?.usage;
       if (raw) {
         const input = tokenCount(raw.prompt_tokens);
         const output = tokenCount(raw.completion_tokens);
         // Match the kernel subagent endpoint's OpenAI-shaped cache decoder;
         // don't infer cache hits from provider-specific fields.
         const cached = tokenCount(raw.prompt_tokens_details?.cached_tokens);
-        if (input !== undefined || output !== undefined || cached !== undefined) {
+        const cacheWrite = tokenCount(raw.prompt_tokens_details?.cache_write_tokens);
+        const reasoning = tokenCount(raw.completion_tokens_details?.reasoning_tokens);
+        if (input !== undefined || output !== undefined || cached !== undefined ||
+          cacheWrite !== undefined || reasoning !== undefined) {
           reported ??= {};
           if (input !== undefined) reported.prompt_tokens = input;
           if (output !== undefined) reported.completion_tokens = Math.max(reported.completion_tokens ?? 0, output);
           if (cached !== undefined) reported.cached_tokens = cached;
+          if (cacheWrite !== undefined) reported.cache_write_tokens = cacheWrite;
+          if (reasoning !== undefined) reported.reasoning_tokens = reasoning;
         }
       }
+      onFirstChunk?.();
+      onFirstChunk = undefined;
       yield chunk;
     }
+    signal?.throwIfAborted();
   } finally { settle(); }
 }

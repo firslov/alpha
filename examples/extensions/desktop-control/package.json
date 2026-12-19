@@ -1,6 +1,6 @@
 {
   "name": "ashub-desktop-control",
-  "version": "0.3.8",
+  "version": "0.9.20",
   "private": true,
   "description": "Optional macOS desktop control extension for alpha and agent-sh",
   "type": "module",

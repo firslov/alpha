@@ -102,7 +102,7 @@ export const loadProviderCatalog = async ({ force = false } = {}) => {
   configModelRefresh?.classList.add("loading");
   const pending = (async () => {
     try {
-      const r = await fetch("/api/models");
+      const r = await fetch("/api/models", { headers: { Prefer: 'respond-async' } });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
       if (generation !== providerCatalogGeneration) return loadProviderCatalog();
@@ -111,7 +111,8 @@ export const loadProviderCatalog = async ({ force = false } = {}) => {
         p.models.every(m => typeof m?.id === "string"))) {
         throw new Error("Invalid provider catalog");
       }
-      providerCatalog = data;
+      // This catalog feeds only API-key forms, not the agent model picker.
+      providerCatalog = { ...data, providers: data.providers.filter(p => p.name !== 'antigravity') };
       return providerCatalog;
     } catch (err) {
       if (generation !== providerCatalogGeneration) return loadProviderCatalog();
@@ -172,7 +173,7 @@ const providerDraft = () => {
 };
 
 const buildConfig = (providerId = configProvider.value) => {
-  if (!providerId) return null;
+  if (!providerId || providerId === 'antigravity') return null;
   const apiKey = _revealedApiKey && configApikey.value === _revealedApiKey
     ? _maskedApiKey : configApikey.value.trim();
   const base = JSON.parse(originalConfig || "{}");
@@ -540,13 +541,13 @@ let doSave = async (jsonStr, revision = "") => {
       if (attempts++ > 12) {
         // Final fetch to pick up current state
         try {
-          const r = await fetch("/api/models");
+          const r = await fetch("/api/models", { headers: { Prefer: 'respond-async' } });
           if (r.ok) setModelCache(await r.json(), generation);
         } catch { /* ignore */ }
         return;
       }
       try {
-        const r = await fetch("/api/models");
+        const r = await fetch("/api/models", { headers: { Prefer: 'respond-async' } });
         if (!r.ok) return;
         const data = await r.json();
         if (generation !== getModelCacheGeneration()) return;
@@ -572,6 +573,7 @@ let doSave = async (jsonStr, revision = "") => {
 // the current server config (GET then merged PUT), leaving other fields —
 // and other providers' settings — untouched.
 export const saveProviderApiKey = async (providerId, apiKey) => {
+  if (!providerId || providerId === 'antigravity') return false;
   let existing, revision;
   try {
     const r = await fetch("/api/config");

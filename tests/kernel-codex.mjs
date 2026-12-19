@@ -64,7 +64,7 @@ const upstream = http.createServer(async (req, res) => {
   for (const ev of [
     {type:'response.output_text.delta',delta:'CODEX_PROXY_OK'},
     {type:'response.completed',response:{status:'completed',usage:{input_tokens:10,output_tokens:3,
-      ...(cachedTokens === undefined ? {} : {input_tokens_details:{cached_tokens:cachedTokens}}),
+      ...(cachedTokens === undefined ? {} : {input_tokens_details:{cached_tokens:cachedTokens,cache_write_tokens:1},output_tokens_details:{reasoning_tokens:2}}),
       diagnostic_secret:'must never be retained'}}},
   ]) res.write(`data: ${JSON.stringify(ev)}\n\n`);
   res.end();
@@ -145,6 +145,8 @@ try {
   assert.equal(usageFrames.at(-1).prompt_cache_hit_tokens,5);
   assert.equal(usageFrames.at(-1).cache_reported,true);
   assert.equal(usageFrames.at(-1).codex_usage.input_tokens_details.cached_tokens,5);
+  assert.equal(usageFrames.at(-1).reasoning_tokens,2);
+  assert.equal(usageFrames.at(-1).cache_write_tokens,1);
   assert(!JSON.stringify(usageFrames).includes('must never be retained'));
   cachedTokens=0;await b.submit('Explicit zero cache');
   assert.equal(usageFrames.at(-1).cache_reported,true);

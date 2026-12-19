@@ -321,7 +321,7 @@
     return `data:${mime};base64,${chunks.join('')}`;
   }
 
-  function historyActivity(info, { read, change, language = 'zh', stale = () => {} }) {
+  function historyActivity(info, { read, change, language = 'zh', stale = () => {}, onRecords }) {
     if (typeof info?.cursor !== 'string' || !Number.isSafeInteger(info.count) || info.count < 1) return null;
     const zh = language !== 'en';
     const make = (tag, cls, text = '') => Object.assign(document.createElement(tag), { className: cls, textContent: text });
@@ -374,13 +374,19 @@
         const batch = document.createDocumentFragment();
         for (const record of page.records) {
           const item = make('div', 'history-activity-item');
+          if (onRecords && record.callId) {
+            item.dataset.callId = record.callId;
+            item.dataset.toolName = record.name;
+          }
           item.append(make('div', 'history-activity-name', record.name ? toolDisplayName({ name: record.name }, language) : label('Tool', '工具')));
           field(item, label('Arguments', '参数'), record.input);
           field(item, label('Result', '结果'), record.output);
           if (record.imagesOmitted) item.append(make('div', 'history-activity-label', label('Image output not shown', '此处不加载工具图片')));
           batch.append(item);
         }
+        const items = onRecords && Array.from(batch.children);
         list.prepend(batch); loaded = true; next = page.more;
+        if (items) onRecords(root, items);
         go.textContent = label('Load older tool records', '读取更早的处理记录');
         if (!next) hide(go);
       });

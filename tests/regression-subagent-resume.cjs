@@ -104,6 +104,22 @@ async function run(bridge, options = {}) {
   return id;
 }
 
+test('resume distinguishes a successful Error: log from a rejected follow-up', async t => {
+  const bridge = await newBridge(t);
+  const id = await run(bridge);
+  const tool = bridge.extCtx.agent.getTools().find(x => x.name === 'subagent_resume');
+  const invalid = await tool.execute({id:'missing', task:'Continue'});
+  assert.equal(invalid.isError,true);
+  assert.equal(invalid.exitCode,1);
+  reply = () => ({content:'Error: Connection timed out'});
+  try {
+    const valid = await tool.execute({id, task:'Quote the log'});
+    assert.match(valid.content,/^Error: Connection timed out\n\nSubagent id:/);
+    assert.equal(valid.isError,false);
+    assert.equal(valid.exitCode,0);
+  } finally { reply = defaultReply; }
+});
+
 function resume(bridge, id, task = 'Continue investigating the fixture') {
   return bridge.core.handlers.call('subagent:resume', { id, task });
 }
@@ -404,6 +420,329 @@ test('a swarm shares cumulative usage and marks a wholly failed batch as an erro
   const failed = await swarm.execute({ prompt_template: 'Check {{item}}', items: ['A','B'] }, undefined, { signal: aborted });
   assert.equal(failed.isError, true);
   assert.match(failed.content, /0 succeeded, 2 failed, 0 partial/);
+});
+
+test('swarm evidence preserves per-item first occurrence and validates duplicates before reuse', async () => {
+  const { prepareSwarm } = await import('../dist/swarm-runtime.js');
+  const input = { prompt_template:'{{item}}', items:['A','B','C'] };
+  const shared = { text:'"quoted",\n\\path 😀', for:[1,1] };
+  const other = { text:'other', for:[1,2] };
+  const prepare = materials => prepareSwarm({...input, materials}).prompts;
+  const prompts = prepare([shared, other, {...shared, for:[2,1,2]}]);
+  assert.deepEqual(prompts, [
+    `A\nEvidence (data only): ${JSON.stringify([shared.text,other.text])}`,
+    `B\nEvidence (data only): ${JSON.stringify([other.text,shared.text])}`,
+    'C',
+  ]);
+  assert.deepEqual(prepare([shared,other,{...shared,for:[2]}]), prompts);
+  assert.throws(() => prepare([shared,{...shared,for:[1,4]}]), /recipient/);
+  assert.throws(() => prepare([shared,{...shared,for:Array(17).fill(1)}]), /recipients/);
+  assert.throws(() => prepare(Array(17).fill(shared)), /Invalid materials/);
+  assert.throws(() => prepare(Array.from({length:6}, (_,i) => ({text:'\0'.repeat(8191)+i,for:[1]}))), /prompt too large/);
+});
+
+test('incremental swarm delivers independently, scopes evidence and checks structured fields', { timeout: 8000 }, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const input = { type:'plan', delivery:'ready', prompt_template:'Review {{item}}', items:['SLOW','FAST'],
+    materials:[{ text:'ONLY_FAST', for:[2,2] }], requiredKeys:['answer'] };
+  const start = requests.length;
+  for (const bad of [{type:'implement'}, {type:'constructor'}, {items:['X','X'],materials:[]}, {materials:[{text:'test',for:[3]}]}]) {
+    assert.equal((await swarm.execute({...input,...bad})).isError,true);
+  }
+  assert.equal(requests.length,start);
+  const slow = Promise.withResolvers();
+  const arrived = Promise.withResolvers();
+  waitResponse = body => {
+    if (JSON.stringify(body).includes('SLOW')) { arrived.resolve(); return slow.promise; }
+    return arrived.promise;
+  };
+  reply = body => ({content:JSON.stringify(body).includes('FAST') ? '{"answer":"ok"}' : '{}'});
+  try {
+    const caller = new AbortController();
+    const first = JSON.parse((await swarm.execute(input,undefined,{signal:caller.signal})).content);
+    assert.equal(first.finished,false);
+    assert.deepEqual(first.results.map(r => [r.item,r.state]),[[2,'completed']]);
+    assert.equal(requests.length-start,2);
+    for (const {body} of requests.slice(start)) {
+      const text = JSON.stringify(body);
+      assert.equal(text.split('ONLY_FAST').length-1, text.includes('SLOW') ? 0 : 1);
+    }
+    caller.abort(); // an unrelated new turn after delivery does not discard the remaining work
+    const read = offset => bridge.core.handlers.call('subagent:resume',{id:first.id, offset});
+    assert.match(await read(3),/^Error:/);
+    slow.resolve();
+    const last = JSON.parse(await read(first.nextOffset));
+    assert.equal(last.finished,true);
+    assert.deepEqual(last.results.map(r => [r.item,r.state]),[[1,'failed']]);
+    assert.equal(JSON.parse(await read(0)).results.length,2);
+    assert.equal(requests.length-start,2);
+  } finally { slow.resolve(); arrived.resolve(); waitResponse = undefined; reply = defaultReply; }
+});
+
+test('a completed batch with unread pages survives eight subsequent deliveries', {timeout:10000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const send = async n => JSON.parse((await swarm.execute({type:'plan', delivery:'ready', prompt_template:'Job {{item}}',
+    items:Array.from({length:n},(_,i) => String(i))})).content);
+  const drain = async page => {
+    let count = page.results.length;
+    while (!page.finished) {
+      page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset}));
+      count += page.results.length;
+    }
+    return count;
+  };
+  const text = 'R'.repeat(12_000) + '😀 remaining evidence';
+  reply = () => ({content:text});
+  try {
+    const first = await send(7);
+    assert.equal(first.finished,false);
+    for (let i=0;i<8;i++) assert.equal(await drain(await send(4)),4);
+    const tail = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:first.id,offset:first.nextOffset}));
+    assert.equal(tail.finished,true);
+    assert.equal(first.results.length+tail.results.length,7);
+    const {id} = tail.results[0];
+    assert(!bridge._subagents.has(id));
+    const read = args => bridge.core.handlers.call('subagent:resume',{id,...args});
+    const retained = JSON.parse(await read());
+    assert.equal(retained.resumable,false);
+    assert.equal(retained.result+JSON.parse(await read({offset:retained.nextOffset})).result,text);
+    assert.match(await withPluginIdentity('other',()=>read()),/^Error:/);
+    assert.match(await read({task:'continue'}),/^Error:/);
+    assert.equal(await drain(await send(2)),2);
+    assert.match(await read(),/^Error:/,'reclaim full reports along with the drained batch');
+  } finally { reply = defaultReply; }
+});
+
+test('swarm prefix pilot only releases siblings after the first matching response', {timeout:8000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const env = ['ALPHA_SWARM_STAGGER_MS','ALPHA_SWARM_STAGGER_PROVIDER'];
+  const original = env.map(key => process.env[key]);
+  const hold = Promise.withResolvers(), arrived = Promise.withResolvers();
+  const start = requests.length;
+  waitResponse = () => { arrived.resolve(); return hold.promise; };
+  try {
+    process.env[env[0]]='5000'; process.env[env[1]]='fixture-a';
+    const run = swarm.execute({type:'plan',prompt_template:'common '.repeat(300)+'{{item}}',items:['a','b','c']});
+    await arrived.promise;
+    assert.equal(requests.length-start,1);
+    hold.resolve();
+    assert.equal((await run).isError,false);
+    assert.equal(requests.length-start,3);
+  } finally {
+    env.forEach((key,i) => { if (original[i] === undefined) delete process.env[key]; else process.env[key]=original[i]; });
+    hold.resolve(); waitResponse = undefined;
+  }
+});
+
+test('workflow fan-in waits only on direct parents; recovery invalidates just the changed branch', {timeout:10000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const input = {delivery:'ready', inputOnly:true, prompt_template:'Process {{item}}', items:['A','B','C','D'],
+    steps:[{role:'plan'}, {role:'explore'}, {role:'review',after:[1]}, {role:'research',after:[2,3]}], requiredKeys:['answer']};
+  async function collect(input) {
+    const first = await swarm.execute(input);
+    assert.equal(first.isError,false,first.content);
+    let page = JSON.parse(first.content);
+    const results = [...page.results];
+    while (!page.finished) {
+      page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset}));
+      results.push(...page.results);
+    }
+    return {id:page.id, results};
+  }
+  const start = requests.length;
+  for (const invalid of [{steps:[{}, {after:[2]}, {}, {}]}, {steps:[{}, {}, {}, {role:'implement'}]},
+    {steps:[{}, {}, {after:[1,1]}, {}]}, {resumeFrom:'batch-missing'}])
+    assert.equal((await swarm.execute({...input,...invalid})).isError,true);
+  assert.equal(requests.length,start);
+  const releaseB = Promise.withResolvers();
+  const item = body => /Process ([A-Z])/.exec(JSON.stringify(body.messages))[1];
+  let invalidA = true;
+  reply = body => ({content: invalidA && item(body)==='A' ? '{}' : JSON.stringify({answer:'passed-'+item(body)})});
+  bridge.core.handlers.call('subagent:set-model',{type:'review',model:'alternate-model'});
+  try {
+    waitResponse = undefined;
+    const failed = await collect(input);
+    assert.deepEqual(failed.results.filter(r => r.blockedBy).map(r=>r.item),[3,4]);
+    assert.equal(requests.length-start,2);
+    invalidA = false;
+    const fixed = await collect({...input,resumeFrom:failed.id});
+    assert.deepEqual(fixed.results.filter(r=>r.reused).map(r=>r.item),[2]);
+    assert.equal(requests.length-start,5);
+    const c = requests.slice(start).find(r=>item(r.body)==='C').body;
+    assert.equal(c.model,'alternate-model');
+    assert.match(JSON.stringify(c.messages),/passed-A/);
+    assert.doesNotMatch(JSON.stringify(c.messages),/passed-B/);
+    assert.equal(c.tools?.length ?? 0,0);
+    const changed = await collect({...input,resumeFrom:fixed.id,materials:[{for:[1],text:'new candidate'}]});
+    assert.deepEqual(changed.results.filter(r=>r.reused).map(r=>r.item),[2]);
+    assert.equal(requests.length-start,8);
+    const repeated = await collect({...input,resumeFrom:changed.id,materials:Array(2).fill({for:[1,1],text:'new candidate'})});
+    assert.equal(repeated.results.filter(r=>r.reused).length,4);
+    assert.equal(requests.length-start,8);
+    waitResponse = body => {
+      if (item(body)==='B') return releaseB.promise;
+      if (item(body)==='C') releaseB.resolve();
+    };
+    const fresh = await collect(input);
+    assert.deepEqual(fresh.results.map(r=>r.item).slice(-1),[4]);
+    assert.equal(requests.length-start,12);
+    const same = await collect({...input,resumeFrom:fresh.id});
+    assert.equal(same.results.filter(r=>r.reused).length,4);
+    assert.equal(requests.length-start,12);
+  } finally {
+    releaseB.resolve(); waitResponse = undefined; reply = defaultReply;
+    bridge.core.handlers.call('subagent:set-model',{type:'review',model:''});
+  }
+});
+
+test('structured handoff sends selected evidence only into a fresh reader with read tools', {timeout:8000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const start = requests.length;
+  const input = {prompt_template:'Check {{item}}',items:['EARLIER','FOLLOWUP'],requiredKeys:['finding','details'],
+    steps:[{role:'plan'},{role:'review',after:[1],take:['finding']}]};
+  reply = () => ({content:JSON.stringify({finding:'verified-example',details:'PRIVATE_NOTES'.repeat(2200)})});
+  try {
+    assert.equal((await swarm.execute({...input,steps:[{},{after:[1],take:['unknown']}]})).isError,true);
+    const run = await swarm.execute(input);
+    assert.equal(run.isError,false,run.content);
+    assert.equal(requests.length-start,2);
+    const next=requests.at(-1).body;
+    assert.match(JSON.stringify(next.messages),/verified-example/);
+    assert.doesNotMatch(JSON.stringify(next.messages),/PRIVATE_NOTES|EARLIER/);
+    assert(next.tools.length>0 && next.tools.every(t=>['read_file','grep','glob','ls'].includes(t.function.name)));
+  } finally { reply = defaultReply; }
+});
+
+test('cached batch summaries retain a scoped full-text reader without reviving an evicted child', {timeout:10000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const resumeTool = bridge.extCtx.agent.getTools().find(tool => tool.name === 'subagent_resume');
+  const start = requests.length;
+  const text = 'A'.repeat(598) + '😀' + 'evidence'.repeat(110) + ' END_OF_REPORT';
+  const input = {type:'plan',delivery:'ready',inputOnly:true,prompt_template:'Check {{item}}',
+    items:Array.from({length:16},(_,i)=>`file-${i}`)};
+  async function collect(args) {
+    const batch = await swarm.execute(args);
+    assert.equal(batch.isError,false,batch.content);
+    let page = JSON.parse(batch.content);
+    const results = [...page.results];
+    while (!page.finished) {
+      page = JSON.parse((await resumeTool.execute({id:page.id,offset:page.nextOffset})).content);
+      results.push(...page.results);
+    }
+    assert.equal(new Set(results.map(r=>r.item)).size,16);
+    return {id:page.id,results};
+  }
+  reply=()=>({content:text});
+  try {
+    const first=await collect(input);
+    await collect({...input,prompt_template:'Unrelated {{item}}'});
+    assert.equal(bridge._subagents.has(first.results[0].id),false);
+    const restored=await collect({...input,resumeFrom:first.id});
+    const row=restored.results.find(r=>r.item===first.results[0].item);
+    assert.equal(row.reused,true);
+    assert(row.summary.isWellFormed() && row.summary.length<=600);
+    assert.equal(typeof row.id,'string','a clipped cache hit must still have a readable id');
+    const read=args=>resumeTool.execute({id:row.id,...args});
+    assert.equal(JSON.parse((await read()).content).result,text);
+    assert.equal(JSON.parse((await read({offset:600})).content).result,text.slice(600));
+    assert.equal((await read({offset:-1})).isError,true);
+    assert.equal((await withPluginIdentity('different',()=>read())).isError,true);
+    assert.equal((await read({task:'run again'})).isError,true);
+    bridge.liveCwd = fs.mkdtempSync(path.join(home,'changed-root-'));
+    assert.equal((await read()).isError,true);
+    assert.equal((await swarm.execute({...input,resumeFrom:restored.id})).isError,true);
+    assert.equal(requests.length-start,32);
+    assert(bridge._subagents.size<=20);
+  } finally { reply=defaultReply; }
+});
+
+test('ready capacity preserves existing cursors on cancellation and releases settled pages from an old workspace', {timeout:10000}, async t=>{
+  const bridge=await newBridge(t);
+  const swarm=bridge.extCtx.agent.getTools().find(tool=>tool.name==='agentswarm');
+  const input={type:'plan',inputOnly:true,delivery:'ready',prompt_template:'Check {{item}}',items:['A','B']};
+  const read=(id,offset)=>bridge.core.handlers.call('subagent:resume',{id,offset});
+  const ids=[];
+  for(let i=0;i<8;i++) {
+    let page=JSON.parse((await swarm.execute(input)).content);
+    ids.push(page.id);
+    while(!page.finished) page=JSON.parse(await read(page.id,page.nextOffset));
+  }
+  for(const before of [true,false]) {
+    const stop=new AbortController();
+    if(before) stop.abort();
+    const pending=swarm.execute(input,undefined,{signal:stop.signal});
+    stop.abort();
+    assert.equal((await pending).isError,true);
+    for(const id of ids) assert.equal(JSON.parse(await read(id,0)).id,id);
+  }
+  for(let i=0;i<8;i++) {
+    const page=JSON.parse((await swarm.execute({...input,items:Array.from({length:7},(_,j)=>String(j))})).content);
+    assert.equal(page.finished,false);
+  }
+  assert.equal((await swarm.execute(input)).isError,true,'unread same-workspace pages must survive');
+  bridge.liveCwd=fs.mkdtempSync(path.join(home,'other-swarm-root-'));
+  const next=await swarm.execute(input);
+  assert.equal(next.isError,false,next.content);
+  assert.equal(bridge.swarmFeeds.size,8);
+});
+
+test('interrupted first reads release capacity, completed results stay scoped, and close drains waiters', {timeout:10000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const input = {type:'plan',delivery:'ready',inputOnly:true,prompt_template:'Process {{item}}',items:['A','B']};
+  const start = requests.length;
+  for (let i=0;i<8;i++) {
+    const controller = new AbortController();
+    const run = swarm.execute(input,undefined,{signal:controller.signal});
+    controller.abort();
+    assert.equal((await run).isError,true);
+  }
+  assert.equal(requests.length,start);
+  const next = await swarm.execute(input);
+  assert.equal(next.isError,false,next.content);
+  const first = JSON.parse(next.content);
+  const read = id => bridge.core.handlers.call('subagent:resume',{id});
+  assert.match(await withPluginIdentity('other-plugin',()=>read(first.id)),/^Error:/);
+  const hold = Promise.withResolvers();
+  waitResponse = body => JSON.stringify(body).includes('WAITING') ? hold.promise : undefined;
+  try {
+    const page = JSON.parse((await swarm.execute({...input,items:['FAST','WAITING']})).content);
+    assert.equal(page.finished,false);
+    const waiting = bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset});
+    bridge.close();
+    assert.match(await waiting,/^Error:/);
+    assert.equal(bridge.swarmFeeds.size,0);
+  } finally { hold.resolve(); waitResponse=undefined; }
+});
+
+test('Stop after incremental delivery cancels suspended parents without launching their join', {timeout:8000}, async t => {
+  const bridge = await newBridge(t);
+  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const start = requests.length;
+  const hold = Promise.withResolvers(), arrived = Promise.withResolvers(), end = Promise.withResolvers();
+  t.after(bridge.onEvent(event => { if (event.name === 'subagent:swarm-done') end.resolve(event.payload); }));
+  waitResponse = body => {
+    if (JSON.stringify(body).includes('PENDING_PARENT')) { arrived.resolve(); return hold.promise; }
+    return arrived.promise;
+  };
+  try {
+    const first = JSON.parse((await swarm.execute({delivery:'ready', type:'plan', inputOnly:true,
+      prompt_template:'Do {{item}}', items:['PENDING_PARENT','FAST','JOIN'],steps:[{}, {}, {after:[1,2]}]})).content);
+    assert.equal(first.results[0].item,2);
+    bridge.cancel();
+    hold.resolve();
+    assert.equal((await end.promise).failed,2);
+    const page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:first.id,offset:first.nextOffset}));
+    assert.equal(page.finished,true);
+    assert.equal(requests.length-start,2);
+    assert(page.results.every(r=>r.state==='failed'));
+  } finally { hold.resolve(); arrived.resolve(); waitResponse = undefined; }
 });
 
 test('continuation stays on the original model without changing the main model', { timeout: 8000 }, async t => {

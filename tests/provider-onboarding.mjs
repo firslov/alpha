@@ -40,6 +40,10 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
     await early.submit('hi');
     assert.equal(requests.at(-1)?.auth,'Bearer fixture-key');
     assert.equal(requests.at(-1)?.body.model,'deepseek-flash');
+    if (process.env.ASHUB_TEST_EXCLUDED !== '1') {
+      assert(!(await early.getModels()).models.some(m => m.provider === 'antigravity' && m.model === 'antigravity-auto'),
+        'adding an API key cannot advertise the restore-only CLI alias');
+    }
   });
   await t.test('new conversation skips empty Ollama when saved default has no key',async()=>{
     const cold=await open();
@@ -71,6 +75,14 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
     assert.equal(requests.at(-1)?.auth,'Bearer fixture-key');
     assert.equal(requests.at(-1)?.body.model,'deepseek-v4-pro');
 
+    if (process.env.ASHUB_TEST_EXCLUDED !== '1') {
+      settings.defaultProvider = 'antigravity';
+      await save(); await reloadSettings();
+      const prior = await open({isRestored:true, model:'deepseek-v4-pro'});
+      assert.equal(prior.core.handlers.call('agent:get-model')?.provider,'deepseek',
+        'a global CLI default must not capture model-only history from another provider');
+      settings.defaultProvider = 'other';
+    }
     settings.providers.other.models.push('deepseek-v4-pro');
     await save(); await reloadSettings();
     const ambiguous = await open({isRestored:true, model:'deepseek-v4-pro'});

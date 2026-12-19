@@ -256,6 +256,7 @@ function pluginApprovalControl(plugin) {
   const hint = node('p', 'plugins-note', t('plugins.futureConsent'));
   const permissions = plugin.manifest?.permissions || [];
   if (plugin.manifest?.requires?.capabilities?.includes('browser-pages')) hint.textContent = t('plugins.browserConsent');
+  else if (plugin.manifest?.id === 'ashub-desktop-control' && plugin.packageName === plugin.manifest.id) hint.textContent = t('plugins.desktopConsent');
   if (permissions.length) {
     const declared = node('details', 'permission-declared');
     declared.append(node('summary', '', t('plugins.declared')), node('span', '', permissions.join(' ')));

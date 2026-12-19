@@ -106,7 +106,7 @@ export class CollaborationTasks {
   private chunks = new Set<string>();
   // Live-only: never write uncertainty into a receipt that was saved successfully.
   private unsavedTerminal = new Set<string>();
-  private listeners = new Set<() => void>();
+  private listeners = new Map<() => void, ReadonlySet<string>>();
   private observers = new Set<() => void>();
   /** Metadata only; durable receipts remain the source of truth after reconnect. */
   snapshot(sourceId: string) {
@@ -324,7 +324,7 @@ export class CollaborationTasks {
     task.startedAt ??= task.updatedAt;
     this.active.set(task.recipientId, id);
     try { this.save(task); } catch (e) { console.error("[collaboration] receipt save failed", e); }
-    this.notify();
+    this.notify(id);
   }
   finish(id: string, state: TaskState, error?: string) {
     const task = this.get(id);
@@ -336,7 +336,7 @@ export class CollaborationTasks {
     for (const update of task.supplements ?? []) if (update.state === "pending" || update.state === "uncertain") update.state = "dropped";
     // A diagnostics write failure must not interrupt the user's agent output.
     try { this.saveTransition(task); } catch (e) { console.error("[collaboration] receipt save failed", e); }
-    this.notify();
+    this.notify(id);
   }
   stopSession(id: string) {
     this.event(id, "agent:cancelled", {});
@@ -497,7 +497,7 @@ export class CollaborationTasks {
           catch (e) { finish(e); }
         };
         const abort = () => finish(signal?.reason ?? new Error("Cancelled"));
-        this.listeners.add(check); signal?.addEventListener("abort", abort, { once: true });
+        this.listeners.set(check, new Set(watched.map(w => w.id))); signal?.addEventListener("abort", abort, { once: true });
         inputPending?.addEventListener('abort', check, { once: true });
         try {
           unsubscribe = subscribeInvalidation?.(check);
@@ -560,12 +560,14 @@ export class CollaborationTasks {
       const check = () => { if (taskTerminal(this.get(id).state)) finish(); };
       const abort = () => { finish(); reject(signal?.reason ?? new Error("Cancelled")); };
       const timer = setTimeout(finish, ms);
-      this.listeners.add(check); signal?.addEventListener("abort", abort, { once: true });
+      this.listeners.set(check, new Set([id])); signal?.addEventListener("abort", abort, { once: true });
     });
     signal?.throwIfAborted();
   }
-  private notify() {
-    for (const listener of [...this.listeners]) listener();
+  // Task transitions only affect their own watches. Signals and lifecycle
+  // invalidations must still reach coordinators waiting on other tasks.
+  private notify(id?: string) {
+    for (const [listener, ids] of [...this.listeners]) if (id === undefined || ids.has(id)) listener();
     for (const listener of [...this.observers]) { try { listener(); } catch { /* Extensions cannot interrupt task completion. */ } }
   }
 }

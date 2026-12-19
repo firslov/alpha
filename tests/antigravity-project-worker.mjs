@@ -12,6 +12,26 @@ import { fileURLToPath } from 'node:url';
 
 const delivery = { summary: 'Fixture review verified', artifacts: [], unresolved: [] };
 
+async function cancelDuringStartup(t) {
+  const { createAntigravityBridge } = await import('../dist/builtin-plugins/google-antigravity/bridge.js');
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'worker-init-'));
+  const env = process.env;
+  let bridge, resume;
+  t.after(async () => {
+    bridge?.close(); resume?.('DIRECT'); process.env = env;
+    if (bridge) await fsp.rm(path.join(os.tmpdir(),bridge.getRestoreState().antigravityWorkerDir),{recursive:true,force:true});
+    await fsp.rm(root,{recursive:true,force:true});
+  });
+  process.env = {...env, PATH:root, HTTPS_PROXY:'', https_proxy:''};
+  await fsp.writeFile(path.join(root,process.platform==='win32'?'agy.exe':'agy'),'fixture',{mode:0o755});
+  const pending = new Promise(resolve => {resume=resolve});
+  bridge = createAntigravityBridge({projectWorker:true,cwd:process.cwd()},()=>pending);
+  const controller = new AbortController();
+  const task = bridge.submitTask({signal:controller.signal,read:()=>assert.fail('cancelled input read')});
+  controller.abort();
+  await assert.rejects(Promise.race([task,delay(400,'timeout',{ref:false})]),{name:'AbortError'});
+}
+
 function fakeAgy(dir) {
   let serial = 0, held, previous;
   const log = (event, data = {}) => fs.appendFileSync(path.join(dir, 'events.jsonl'), JSON.stringify({ event, pid: process.pid, ...data }) + '\n');
@@ -524,3 +544,5 @@ else test('Antigravity reviews follow live component availability and persist on
     t.diagnostic(result.stdout.trim());
   });
 });
+
+if (!process.argv[2]) test('worker cancellation settles before a pending startup completes', cancelDuringStartup);

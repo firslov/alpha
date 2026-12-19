@@ -105,11 +105,12 @@ export default function activate(ctx) {
     ['delete', '永久删除空闲对话及其历史和上传附件，不删除工作目录文件。不可撤销，不能删除当前发起操作的对话。由宿主按用户的授权设置批准，不可用来代替移出项目或归档。'],
   ]) register(`project_management_${action}_conversation`, description, { requestKey, id: conversationId }, ['requestKey', 'id'],
     (args, signal) => executeExisting(`conversation.${action}`, args, signal));
-  ctx.agent.registerInstruction('project-continuation', '项目管理面板可由用户逐计划或为项目指定协调对话开启自动接续；不能自行开启或扩大授权。收到项目接续消息先查询 project_work_status，核查新交付并 review，再派发已就绪的既定后继。已获桌面确认的固定文字评审由宿主自动派发，不另发；回执不明先核查，不重发。没有实际验收或派发进展时说明阻塞，不能用汇报代替推进。未开启时，派发后继续使用 conversation_wait 等待；不得声称结束回复后会自动继续。工作流完成后停止，不自动创建下一工作流。');
-  ctx.agent.registerInstruction('project-management', `确需项目成员或变更项目配置时，先查 project_management_catalog。优先复用适合的现有成员；可在当前对话完成的工作无需创建对话。
-需要新项目时使用 project_management_create_project；普通成员使用 project_management_create_members。项目任务后端（例如 Antigravity 审查）不在普通 models 中；用户要求创建时，从 projectSessionBackends 选择已列出且可用的后端 ID，用 project_management_create_worker 创建；按 taskProfile 分配工作。没有该后端时提示检查「插件 → 内置组件 → Google Antigravity」，不要要求逐项目授权。旧宿主明确返回 authorized=false 时不可派发，提示升级客户端；不用普通模型替代。不得声称已获授权来绕过宿主授权接口，不得在拒绝或超时后自动重试。
-项目成员使用项目根目录；外部已有对话原目录不变。成员职责作为对话说明保存，不授予新权限。创建不会启动任务。用户授权开展工作后，可通过现有 conversation_list/read/send/task 与同项目成员协作；不要擅自移动当前对话到其他项目。
-已有对话的修改使用 project_management_update_conversation；移出项目、归档、永久删除分别使用 detach/archive/delete_conversation 工具。先查询 catalog 中 conversations 的真实 ID 和当前配置。所有变更交由宿主校验授权；用户可在插件配置中开启自动批准，此时以宿主执行结果为准。默认逐次确认，不能以对话中的要求或工具参数代替授权设置。不得更改忙碌对话，不得归档或删除发起操作的当前对话。工作目录和职责说明不在本版修改范围。
+  const hasWork = ctx.list().includes('ashub:collaboration:wait') && ctx.list().includes('ashub:collaboration:deliver');
+  if (hasWork) ctx.agent.registerInstruction('project-continuation', '项目管理面板可由用户逐计划或为项目指定协调对话开启自动接续；不能自行开启或扩大授权。收到项目接续消息先查询 project_work_status，核查新交付并 review，再派发已就绪的既定后继。已获桌面确认的固定文字评审由宿主自动派发，不另发；回执不明先核查，不重发。没有实际验收或派发进展时说明阻塞，不能用汇报代替推进。未开启时，派发后继续使用 conversation_wait 等待；不得声称结束回复后会自动继续。工作流完成后停止，不自动创建下一工作流。');
+  ctx.agent.registerInstruction('project-management', `需要成员或变更项目配置先查 project_management_catalog，核实 conversations 的 ID 和当前配置。能自行完成不新建对话，优先复用合适成员。
+Antigravity 使用工具或参与工作流须选 models 实列的 antigravity-auto。专用审查后端不在 models 中；仅按用户要求从 projectSessionBackends 选可用 ID 创建，按 taskProfile 分工。缺后端提示检查「插件 → 内置组件 → Google Antigravity」，不要求逐项目授权。旧宿主返回 authorized=false 禁派，提示升级；不用普通模型替代。
+项目成员用项目根目录，外部已有对话保留原目录。职责说明不授权，创建不启动任务。仅在用户授权开展工作后与同项目成员协作；不得擅自跨项目移动当前对话。
+所有变更由宿主校验授权，默认逐次确认；用户可在插件配置开启自动批准，以宿主执行结果为准。不得以对话、参数或声称已授权绕过接口，拒绝或超时后不自动重试。不得更改忙碌对话、工作目录或职责说明，不得归档或删除发起操作的当前对话。
 工具返回 completed 才表示操作完成；failed/interrupted 可能已部分生效，必须报告并核查，不得盲目重试。永久删除不可撤销；用户只要求移出项目时不得删除或归档。`);
   if (ctx.list().includes('ashub:collaboration:signal')) {
     register('project_management_blocked', '当前协作任务遇到必须由原协调者决策的阻塞时发送一次通知。普通进度和正常交付不能使用。忙碌时在下一次模型请求前送达，空闲时正常唤醒；不取消现有请求，不提供新授权。', {
@@ -139,12 +140,11 @@ export default function activate(ctx) {
     register('project_management_supplement_status', '查询任务补充的投递回执，不发送消息、不唤醒模型。consumed 仅表示已送入模型上下文，不表示已完成要求；modified 表示用户编辑了待发送内容；dropped/rejected/interrupted/uncertain 表示未确认送达，不自动重发。', {
       id: { type: 'string', description: 'Original taskId' }, requestKey,
     }, ['id', 'requestKey'], (args, signal) => ctx.call('ashub:collaboration:supplement', { id: args.id, requestKey: args.requestKey, signal }), true);
-    ctx.agent.registerInstruction('project-management-supplements', `项目协作消息分类：独立新任务仍用 conversation_send，忙碌成员按顺序排队。只有修正当前任务方向、补齐关键材料或更新约束才用 project_management_supplement，必须关联自己原先派发的 taskId；不要把无关新工作伪装成补充。
-一次整理完整的必要变更再发送，不逐句插队，不发送“继续”“进度如何”等重复催问；补充应写明变更与仍然有效的要求，不能扩大用户授权。请求使用稳定且唯一的 requestKey；网络或工具错误后先查询 supplement_status，重试同一内容保持原 key，不能换 key 绕过去重。
-pending 只表示等待送入；consumed 只表示进入模型上下文，不证明理解或完成；modified 表示用户编辑过内容，需要核查；task_ended 表示任务已结束，先读取成果，再根据用户需求决定是否新建复核任务。rejected/dropped/interrupted/uncertain 不自动另起任务重发。
-成员收到补充后继续同一个 Task，完成前重新提交 conversation_deliver。协调者用 conversation_wait 检查任务最终状态及新交付，不以补充回执代替成果验收。成员若被关键问题阻塞，应将具体问题和可选方案写入 unresolved 并交付当前成果、结束当前任务；协调者收到后处理，不让双方互相排队等待。后续有依赖的工作只在所需成果经过核查后派发；普通进度不另发消息。`);
+    ctx.agent.registerInstruction('project-management-supplements', `独立任务用 conversation_send（忙时排队），不得冒充补充。project_management_supplement 仅凭自己派发的 taskId 纠偏、补关键材料或更新约束；一次写全变更和仍有效要求，不扩大授权，不发送“继续”等催问。
+用稳定唯一 requestKey；出错先查 supplement_status，同内容重试保留原 key，不换键绕过去重。pending 等待送入；consumed 仅进入上下文，不证明理解或完成；modified 须核查用户编辑；task_ended 先读成果再按用户需求决定是否新建复核任务。rejected/dropped/interrupted/uncertain 不自动另起任务重发。
+成员继续原任务，结束前重交 conversation_deliver；关键阻塞将问题和方案写入 unresolved，交付现有成果后结束，由协调者处理，不互等。普通进度不另发消息。协调者用 conversation_wait 核查最终状态与新交付，不以补充回执代替验收；核查所需成果后才派发依赖任务。`);
   }
-  if (ctx.list().includes('ashub:collaboration:wait') && ctx.list().includes('ashub:collaboration:deliver')) {
+  if (hasWork) {
     const work = {type:'string', description:'本次工作的稳定编号（1–64 位字母、数字、横线或下划线）'};
     const step = {type:'string', description:'方案内的步骤编号'};
     const attempt = {type:'string', description:'由 brief 或 status 返回的派发尝试编号'};
@@ -206,8 +206,8 @@ pending 只表示等待送入；consumed 只表示进入模型上下文，不证
           dependsOn:{type:'array',items:step}
         }}}
     }, ['work','goal','steps']);
-    workTool('status','查看协调对话的工作记录。view:evidence 与 work 一起使用，汇总当前轮待核对的回执、条件与证据引用；detail_needed 时指定 step 读取原件。report 是成员自报，不代替独立核验。省略 work 仅列当前计划，list:ended 查看已结束计划；下一页传回 before。指定 step 查看原交付与历史；hasMoreHistory 为真时传回 nextHistoryOffset，迭代历史同时带 round。',{
-      work,step,view:{type:'string',enum:['evidence']},list:{type:'string',enum:['active','ended']},before:{type:'integer',minimum:1},round:{...round,description:'与 step 一起查询指定迭代轮次；不填查询当前轮。'},historyOffset:{type:'integer',minimum:0,description:'仅在同时指定 work 和 step 时使用；首页省略。'}
+    workTool('status','查看协调对话的工作记录。阶段交接或恢复上下文时用 work 和 view:handoff 读取精简账本。view:evidence 与 work 一起使用，汇总当前轮待核对的回执、条件与证据引用；detail_needed 时指定 step 读取原件。report 是成员自报，不代替独立核验。省略 work 仅列当前计划，list:ended 查看已结束计划；下一页传回 before。指定 step 查看原交付与历史；hasMoreHistory 为真时传回 nextHistoryOffset，迭代历史同时带 round。',{
+      work,step,view:{type:'string',enum:['evidence','handoff']},list:{type:'string',enum:['active','ended']},before:{type:'integer',minimum:1},round:{...round,description:'与 step 一起查询指定迭代轮次；不填查询当前轮。'},historyOffset:{type:'integer',minimum:0,description:'仅在同时指定 work 和 step 时使用；首页省略。'}
     },[],true);
     workTool('result','只读本项目中由本协调对话明确登记的已验收结果。空参数分页列主题与版本，key 只查明确指定的当前结论，key+version 精确查验收时的结论及证据出处。没有命中不退回另一版本；不重跑、不验证文件现在的内容。',{
       key:resultKey,version:resultVersion,before:{type:'integer',minimum:1,description:'仅列表分页使用上一页返回的 before。'},
@@ -271,10 +271,10 @@ pending 只表示等待送入；consumed 只表示进入模型上下文，不证
     ctx.agent.registerInstruction('project-work', `需正式记录成员依赖、验收或限定文字评审时用 project_work_plan；按真实分工填写简短 title，独立范围并行，修复、验证有实际交接才设依赖。单人反复审查可用单步，不虚构节点或为画图拆任务。单次独立普通成员交接可直接发送，不登记 Workflow 内部步骤。${dispatchGuide}${receiptGuide}按实际证据 review；结构化检查带核对过的 taskRevision，材料不足记 unverified。completed 不等于 accepted；未通过的条件不能用例外替代，只有 accepted 才放行后继。用户明确要求成员计划反复验证或连续达标时，优先复用 iteration，不靠聊天循环或额外模型选路。按当前 round 和原目标重新取证，结算成员的 summary 同时包含 checks 和 roundResult，返工不能删减字段；协调者独立复核后提交匹配的 roundResult。只有核验通过的 met 累加，失败、返工、阻塞或非 met 结算清零；返工后通过从 1 重计。用户未指定轮数时省略 maxRounds（默认 ${defaultMaxRounds} 轮），仅按用户明确指定的有限正安全整数设置上限；confirmations 不得超过该上限。每步每轮最多 ${maxAttemptsPerRound} 次尝试；次数不是轮数。重复证据和结果不明不算进展，不用新编号绕过上限或授权。`);
     ctx.agent.registerInstruction('project-results', '协调对话回答已有结论时先查 project_work_result；版本不符、例外影响结论或需验证当前文件时回查原证据。仅在独立验收通过时为可复用结论登记 result，不从旧聊天猜测，也不把最新当最优。');
     ctx.agent.registerInstruction('project-member-capabilities', '规划或直接派发前先查 project_management_catalog，核对既有职责与拟写文件；范围不明先澄清，不据计划扩大权限。projectAccess 为 read-only 的成员不承担写入工作；需要修改文件的计划步骤写 requiresWrite: true 并在 output 写明独占文件范围。创建明确只读的普通成员时，使用 projectAccess: read-only，另写职责说明；这是调度约束，不授予工具权限。projectTaskProfile 为 inline-review 的项目成员只能审阅明确提供的文字：把审阅单独登记为 mode: inline-review，负责指出问题，不分配文件读取、改动、测试或文件交付。生成 brief 时用 reviewMaterial 提供已明确允许向该成员发送的问题和必要正文或摘录。文件引用、整段历史及内部工作记录不能代替材料；没有已获授权的材料就暂停该步骤，不绕过 brief 直接发送。由有权限的执行成员处理意见并独立验证；评审结束不代表测试通过。');
-    ctx.agent.registerInstruction('project-management-delivery', `项目协作交付约定：在用户授权范围内分派任务时，明确每位成员的职责、文件写入范围、验收方式和交付物，不复制整段会话历史。已有成员优先用 project_management_catalog({view:'project'})。若有 conversation_send_batch，把独立短任务合批，忙碌成员不入队；有依赖的正式步骤仍用 project_work_dispatch。同目录写入仍需分工。
-协调者用 conversation_wait 一次等待多个 taskId，默认使用宿主等待时限，不按固定短周期轮询。仅当整个批次完成前没有可推进的后继，且工具支持 until 时才用 until:all；有部分交付即可推进时用默认方式。用完整 cursors 继续等待，hasMore 为真时用同一组 cursors 和 waitMs:0 读取其余交付。timeout 不代表失败；settled 时停止等待。
-成员按已收到的任务消息执行，不查询协调者的 project_work_status。${assignmentSupported ? '需要确认本步时用 project_work_assignment，不查询其他步骤。' : ''}结束前用 conversation_deliver 提交简明结论（含实际验证结果）、产物引用及未解决问题；没有产物或未解决问题时传空数组。大报告保留在产物中，不把过程日志复制到 summary。提交不另起模型轮次，无需再给协调者发消息。
-协调者必须检查任务 state 和未解决事项；即使存在 delivery，failed/cancelled/interrupted 也不是成功。delivery 为 null 代表没有明确交付，不代表没有成果，此时用 conversation_task 按需读取原始过程。产物路径只是引用，读取或验证仍受当前会话目录和权限约束，不自动接受成员结论为已验证事实。`);
+    ctx.agent.registerInstruction('project-management-delivery', `仅按用户授权分派，明确职责、写入范围（同目录也要分工）、验收与交付物，不复制整段历史。已有成员优先查 catalog 的 view:project。支持 conversation_send_batch 时合批独立短任务，忙碌成员不入队；正式依赖步骤用 ${dispatchSupported ? 'project_work_dispatch' : 'project_work_brief'}。
+conversation_wait 合等多个 taskId，默认宿主时限，不短轮询。仅支持 until 且全批完成前无后继可推进时用 until:all，否则默认。续等带完整 cursors；hasMore 时用同组 cursors 和 waitMs:0 读余项。timeout 非失败；settled 停等。
+成员按任务消息执行，不查协调者的 project_work_status。${assignmentSupported ? '确认本步用 project_work_assignment，不查其他步骤。' : ''}结束前用 conversation_deliver 提交简明结论、实际验证结果、产物引用和未决问题（无则空数组）。长报告放产物，summary 不贴日志。提交不另起模型轮次，无需另发消息。
+协调者必查 state 和未决事项；有交付也不能把 failed/cancelled/interrupted 当成功。delivery 为 null 仅表示无明确交付，按需用 conversation_task 查原始过程。路径仅为引用，读取和验证受当前会话目录与权限限制，成员结论须独立核验。`);
   }
 
 }

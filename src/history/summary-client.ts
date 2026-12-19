@@ -24,7 +24,7 @@ export async function generateSummary(
   client: SummaryClient,
   messages: Array<{ role: string; content: string }>,
   signal: AbortSignal,
-  options: { model?: string; headers?: Record<string, string>; params?: Record<string, unknown>; timeoutMs?: number; maxTokens?: number; onUsage?: (usage: SummaryUsage) => void } = {},
+  options: { model?: string; headers?: Record<string, string>; params?: Record<string, unknown>; timeoutMs?: number; maxTokens?: number; onUsage?: (usage: SummaryUsage) => void; onDelta?: (text:string) => void } = {},
   onRun?: (run: Promise<string>) => void,
 ): Promise<string> {
   const controller = new AbortController();
@@ -56,7 +56,15 @@ export async function generateSummary(
         }
         const choice = chunk.choices?.[0];
         if (choice?.delta?.tool_calls?.length) throw new Error("Unexpected tool call in summary");
-        text += choice?.delta?.content ?? "";
+        const delta = choice?.delta?.content;
+        if (chunk.choices?.length) {
+          if (finished || incomplete || chunk.choices.length !== 1 || (delta != null && typeof delta !== 'string'))
+            throw Error('Unexpected text stream');
+          // A truncated terminal chunk is never an instruction. Drain the
+          // usage-only trailer so the underlying metered client sees it.
+          if (delta && (!choice?.finish_reason || choice.finish_reason === 'stop')) options.onDelta?.(delta);
+        }
+        text += delta ?? "";
         if (text.length > SUMMARY_LIMITS.maxRawText) throw new SummaryOutputLimitError("raw-length");
         const finish = choice?.finish_reason;
         if (finish === "stop") finished = true;
@@ -64,7 +72,7 @@ export async function generateSummary(
           // Streaming providers can report billable usage after truncation.
           // Allow the terminal usage frame without accepting partial output.
           const failure = finish === "length" ? new SummaryOutputLimitError("token-limit") : new Error("Incomplete summary");
-          if (!options.onUsage || (finish !== "length" && finish !== "content_filter")) throw failure;
+          if ((!options.onUsage && !options.onDelta) || (finish !== "length" && finish !== "content_filter")) throw failure;
           incomplete ??= failure;
         }
       }

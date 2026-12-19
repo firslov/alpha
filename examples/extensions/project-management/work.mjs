@@ -440,7 +440,7 @@ function reviewResult(plan, step, attempt, args) {
   return {
     step, attempt: attempt.id, decision: attempt.review.decision,
     ...(attempt.taskId ? { taskId: attempt.taskId } : {}),
-    ...(policy ? { reviewedRound: args.round, round: policy.round, iterationState: terminal ?? 'active', streak: policy.streak } : {}),
+    ...(policy ? { reviewedRound: args.round, round: policy.round, iterationState: terminal ?? 'active', streak: iterationStreak(plan) } : {}),
     ...(terminal === 'limited' ? {limit:iterationLimit(plan),settledRounds:policy.history.length} : {}),
     completed: policy ? terminal === 'completed' : plan.steps.every(s => decision(s) === 'accepted'),
     ready: ready.map(s => ({step:s.id, ...(s.executor ? {executor:s.executor.kind} : s.mode ? {mode:s.mode} : {})})),
@@ -843,7 +843,7 @@ export function workflow(ctx) {
     }
     if (action === "dispatch" && [args.previousTaskId, args.reviewMaterial, args.artifactSelection].some(v => v !== undefined))
       throw Error("按编号派发只能使用已准备的原简报，不能替换交接材料");
-    if (action==='status' && args.view!==undefined && args.view!=='evidence') throw Error('无效的状态视图');
+    if (action==='status' && args.view!==undefined && !['evidence','handoff'].includes(args.view)) throw Error('无效的状态视图');
     if (action === 'status' && !args.work) {
       if (args.step || args.view) throw Error('查询步骤或验收材料必须指定 work');
       const kind=args.list??'active',before=args.before??Number.MAX_SAFE_INTEGER;
@@ -877,6 +877,21 @@ export function workflow(ctx) {
     if (expectedScope) assertPlanGeneration(plan, expectedScope.generation);
     else if (!plan) throw Error("工作不存在");
     if (action === "status") {
+      if (args.view === 'handoff') {
+        if (args.step!==undefined || args.round!==undefined || args.historyOffset!==undefined) throw Error('交接只汇总当前轮');
+        // Reconstruct only the durable frontier. No host reads, no unreviewed
+        // reports, no transcript, and no inference that a dispatch finished.
+        const { goal, steps, iteration } = snapshot(plan);
+        return { work:args.work, goal, state:planEndState(plan) ?? 'active',
+          ...(iteration ? {round:iteration.round,streak:iteration.streak} : {}),
+          steps:steps.map(({id,state,attempt,taskId,waitingFor},i) => {
+            const review = latest(plan.steps[i])?.review;
+            return {id,state,attempt,taskId,waitingFor, ...(review ? {
+              taskRevision:review.taskRevision, ...(state==='accepted' ? {conclusion:review.reason,result:review.result} : {reason:review.reason}),
+              ...(review.unresolved?.length ? {issues:review.unresolved.map(u=>u.disposition)} : {})
+            } : {})};
+          }), note:'账本快照，不代表当前文件或执行状态；继续前核对原件与未决项。' };
+      }
       if (args.view==='evidence' && (args.step!==undefined || args.round!==undefined || args.historyOffset!==undefined))
         throw Error('验收材料只汇总当前轮；查询具体记录请使用 step / round');
       const selectedRound = args.round === undefined ? currentRound(plan) : args.round;
@@ -895,8 +910,21 @@ export function workflow(ctx) {
         const canReadPython=plan.steps.some(s=>s.executor?.kind==='python') && await supportsLocal('python');
         let batch;
         if (byTask.size) {
-          try { batch=await ctx.call('ashub:collaboration:wait',{targets:[...byTask.keys()].map(id=>({id})),waitMs:0,signal}); }
-          catch { signal?.throwIfAborted(); }
+          try {
+            const snapshot=ids=>ctx.call('ashub:collaboration:wait',{targets:ids.map(id=>({id})),waitMs:0,signal});
+            batch=await snapshot([...byTask.keys()]);
+            // Read only omitted terminal receipts. Keep the first snapshot's
+            // revisions; the checks below still reject changed deliveries.
+            let page=batch;
+            const missing=new Set(batch.statuses.filter(s=>s.terminal && byTask.has(s.id)).map(s=>s.id));
+            while(page.hasMore) {
+              const count=missing.size;
+              for(const result of page.results) missing.delete(result.id);
+              if(!missing.size || missing.size===count) break;
+              page=await snapshot([...missing]);
+              batch={...batch,results:[...batch.results,...page.results.filter(r=>missing.has(r.id))]};
+            }
+          } catch { signal?.throwIfAborted(); }
         }
         const recheck=async()=>{
           const current=await context(signal);

@@ -6,10 +6,13 @@ export interface ChildUsage {
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
 }
 
 type RawUsage = Partial<ChildUsage>;
-type ProviderCache = { codex: boolean; hit?: number; stop?: () => void; opened?: true };
+type ProviderCache = { codex: boolean; hit?: number; stop?: () => void; opened?: true; group?: object;
+  reasoning?: number; cacheWrite?: number; toolPause?: boolean; pauseCharge?: number };
 type UsageModel = Readonly<{ provider: string; model: string }>;
 type PendingRequest = { estimate: number; prompt?: number; observed?: () => RawUsage | undefined; cache?: ProviderCache };
 
@@ -96,6 +99,12 @@ export class SubagentBudget {
     if (wasEstimated) this.#estimated--;
   }
 
+  // A single ACP terminal meter covers its own unmetered tool pauses.
+  reconcilePause(maximum: number) {
+    this.#outputCharged -= maximum;
+    this.#unreportedOutputAttempts--;
+  }
+
   report(output: number, cached: number) {
     this.#cached += cached;
     this.#output += output;
@@ -116,6 +125,10 @@ export class SubagentUsage {
   #input = 0;
   #cached = 0;
   #output = 0;
+  #details: { cacheWrite?: number; reasoning?: number } = {};
+  #reports = { cacheWrite: 0, reasoning: 0 };
+  #pauses = new WeakMap<object, PendingRequest[]>();
+  #covered = 0;
   #pending?: PendingRequest;
   // Per run, not per shared workflow/checkpoint budget. null is irreversible.
   #model?: UsageModel | null;
@@ -123,7 +136,7 @@ export class SubagentUsage {
   #settleAttempts = new Set<() => void>();
   #unreported = 0;
   #cacheReports = 0;
-  get cacheReported() { return this.#requests > 0 && this.#cacheReports === this.#requests; }
+  get cacheReported() { return this.#cacheReports > 0 && this.#cacheReports + this.#covered === this.#requests; }
   #ended?: number;
   constructor(readonly budget: SubagentBudget) { budget.open(); }
 
@@ -174,8 +187,17 @@ export class SubagentUsage {
       charge(raw?.completion_tokens);
       // Make the best known input visible to siblings before retry backoff.
       // A late iterator must not reconcile a newer logical request or attempt.
-      if (pending && pending === this.#pending && pending.observed === observed)
-        this.#reconcilePrompt(pending, count(raw?.prompt_tokens));
+      if (pending && pending === this.#pending && pending.observed === observed) {
+        if (cache.group && cache.toolPause && !raw && !signal?.aborted) {
+          // Keep one allowance (the largest) until this turn reports its meter.
+          const previous = this.#pauses.get(cache.group)?.find(p => p.cache?.pauseCharge !== undefined)?.cache;
+          if (previous?.pauseCharge !== undefined) {
+            this.budget.reconcilePause(Math.min(previous.pauseCharge, maximum));
+            previous.pauseCharge = Math.max(previous.pauseCharge, maximum);
+          } else cache.pauseCharge = maximum;
+        }
+        this.#reconcilePrompt(pending, cacheCount(raw?.prompt_tokens));
+      }
     };
     const listener = signal && addAbortListener(signal, settle);
     this.#settleAttempts.add(settle);
@@ -202,13 +224,22 @@ export class SubagentUsage {
       if (codex.sessionId) {
         cache.stop = observeCodexUsage(codex.url, codex.sessionId, usage => {
           cache.hit = cacheCount(usage.input_tokens_details?.cached_tokens);
+          cache.reasoning = cacheCount(usage.output_tokens_details?.reasoning_tokens);
+          cache.cacheWrite = cacheCount(usage.input_tokens_details?.cache_write_tokens);
         });
       }
       return open();
     }
     const stream = await open();
-    return (async function* () {
+    let started = false;
+    const observed = (async function* () {
+      started = true;
+      let toolPause = false;
       for await (const chunk of stream) {
+        const finish = (chunk as { choices?: { finish_reason?: string }[] } | null)?.choices?.[0]?.finish_reason;
+        if (finish) toolPause = finish === 'tool_calls';
+        const group = (chunk as {usageGroup?: unknown} | null)?.usageGroup;
+        if (group && typeof group === 'object') cache.group = group;
         const usage = (chunk as { usage?: { prompt_cache_hit_tokens?: unknown;
           prompt_tokens_details?: { cached_tokens?: unknown } } } | null)?.usage;
         // DeepSeek's native counter takes precedence over OpenAI details.
@@ -216,7 +247,18 @@ export class SubagentUsage {
         if (hit !== undefined) cache.hit = hit;
         yield chunk;
       }
+      cache.toolPause = toolPause; // Only clean EOF, never a failed or abandoned stream.
     })();
+    // Cancellation during open calls return() before the generator enters for-await.
+    const close = observed.return.bind(observed);
+    observed.return = async value => {
+      if (started) return close(value);
+      started = true;
+      const result = await close(value);
+      await stream[Symbol.asyncIterator]().return?.();
+      return result;
+    };
+    return observed;
   }
 
   report(usage: ChildUsage) {
@@ -225,8 +267,8 @@ export class SubagentUsage {
     if (this.#pending || this.#requests === 0) this.#settleRequest(usage);
   }
 
-  #reconcilePrompt(pending: PendingRequest, reported: number) {
-    if (!reported) return;
+  #reconcilePrompt(pending: PendingRequest, reported: number | undefined) {
+    if (reported === undefined) return;
     const adjustment = reported - (pending.prompt ?? pending.estimate);
     const wasEstimated = pending.prompt === undefined;
     pending.prompt = reported;
@@ -242,25 +284,64 @@ export class SubagentUsage {
     const provider = pending?.cache;
     // Even an undispatched logical request contributes estimated input.
     if ((pending || core) && !provider?.opened) this.#model = null;
+    // A local ACP turn can pause for several kernel tools. Keep estimates
+    // until the same in-process turn actually returns its cumulative meter.
+    // A cancelled, replaced or unmetered turn remains incomplete.
+    if (pending && provider?.group) {
+      const group = provider.group;
+      if (provider.toolPause && !raw && pending.prompt === undefined) {
+        const pauses = this.#pauses.get(group) ?? [];
+        pauses.push(pending);
+        this.#pauses.set(group, pauses);
+      } else if (cacheCount(raw?.prompt_tokens) !== undefined) {
+        for (const pause of this.#pauses.get(group) ?? []) {
+          this.#input -= pause.estimate;
+          this.#unreported--;
+          this.#covered++;
+          this.budget.reconcileInput(-pause.estimate, true);
+          if (pause.cache?.pauseCharge !== undefined && cacheCount(raw?.completion_tokens) !== undefined)
+            this.budget.reconcilePause(pause.cache.pauseCharge);
+        }
+        this.#pauses.delete(group);
+      }
+    }
     if (!core && !raw && provider?.hit === undefined) return;
     // The kernel fills absent prompt/completion counts with zero. Do not let
     // those placeholders erase observed provider data. Prefer its cache decoder.
-    const reported = count(core?.prompt_tokens) || count(raw?.prompt_tokens);
+    const reported = count(core?.prompt_tokens) || cacheCount(raw?.prompt_tokens);
     if (pending) this.#reconcilePrompt(pending, reported);
     // Neither kernel zero nor a translated Codex zero proves a cache miss.
     const rawHit = cacheCount(raw?.cached_tokens);
     const hit = provider?.hit ?? (cacheCount(core?.cached_tokens) ||
       (provider?.codex && rawHit === 0 ? undefined : rawHit));
     if (pending && hit !== undefined) this.#cacheReports++;
-    const cached = Math.min(reported || pending?.prompt || Infinity, hit ?? 0);
+    const cached = Math.min(reported ?? pending?.prompt ?? Infinity, hit ?? 0);
     const output = count(core?.completion_tokens) || count(raw?.completion_tokens);
     this.#cached += cached;
     this.#output += output;
+    // Details are cumulative stream samples, not additional budget charges.
+    const cacheWrite = provider?.cacheWrite ?? cacheCount(raw?.cache_write_tokens) ?? cacheCount(core?.cache_write_tokens);
+    const reasoning = provider?.reasoning ?? cacheCount(raw?.reasoning_tokens) ?? cacheCount(core?.reasoning_tokens);
+    if (cacheWrite !== undefined && reported !== undefined && cacheWrite <= reported) {
+      this.#reports.cacheWrite++;
+      this.#details.cacheWrite = (this.#details.cacheWrite ?? 0) + cacheWrite;
+    }
+    if (reasoning !== undefined && reasoning <= output) {
+      this.#reports.reasoning++;
+      this.#details.reasoning = (this.#details.reasoning ?? 0) + reasoning;
+    }
     this.budget.report(output, cached);
   }
 
   snapshot() {
+    const details: { cacheWrite?: number; reasoning?: number; reasoningMin?: number; cacheWriteMin?: number } = {};
+    for (const key of ['reasoning','cacheWrite'] as const) {
+      const value = this.#details[key];
+      if (value === undefined) continue;
+      if (this.#reports[key] + this.#covered === this.#requests) details[key] = value;
+      else if (value > 0) details[key === 'reasoning' ? 'reasoningMin' : 'cacheWriteMin'] = value;
+    }
     return { requests: this.#requests, clientAttempts: this.#clientAttempts, input: this.#input, cached: this.#cached, output: this.#output,
-      estimatedRequests: this.#unreported, elapsedMs: Math.round((this.#ended ?? performance.now()) - this.#started) };
+      ...details, estimatedRequests: this.#unreported, elapsedMs: Math.round((this.#ended ?? performance.now()) - this.#started) };
   }
 }

@@ -7,9 +7,9 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.0.6 源码](https://github.com/firslov/alpha/tree/v0.0.6)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.0 源码](https://github.com/firslov/alpha/tree/v0.1.0)
 
-**0.0.6 更新**：在工作流图中逐轮查看验收结果。调试时可单独授权同一任务在 10 分钟内继续一次。远控端优化了长会话列表的导航体验。[更新日志](CHANGELOG.md)
+**0.1.0 更新**：支持选择 Google Antigravity 模型、在远控端分享回复长图，以及在个人助手中按需查看个人档案。[更新日志](CHANGELOG.md)
 
 **Codex 余量**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
 
@@ -44,11 +44,19 @@ npm start
 
 ## 使用智能体
 
-1. 用自己的 API 凭据配置模型提供商，或使用受支持的 Codex 登录方式。新建会话，选择模型和工作目录。费用与额度由提供商决定。
+1. 配置 API 凭据、登录 Codex，或使用 [Antigravity](#antigravity实验性)。新建会话，选择模型和工作目录。费用与额度由提供商决定。
 2. 先让智能体检查一个文件。你可以查看流式回复、展开工具调用、预览文件并处理审批请求。后续消息可以排队，也可以在当前轮次执行中补充指令。需要继续工作时，搜索并重新打开历史会话。
 3. 需要并行处理时，将多个会话加入同一项目，分配不同任务并核对各成员的交付结果。需要在会话内复用特定角色时，可配置[自定义子代理](docs/custom-subagents.md)。
 
 扩展可提供定时任务、语音输入、浏览器自动化和个人记忆等功能。实际可用性取决于安装情况、配置与系统权限。启用第三方代码前请阅读[插件安装指南](docs/plugin-installation.md)。
+
+### Antigravity（实验性）
+
+安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在「插件 → 内置组件」启用 **Google Antigravity**，然后在普通对话的模型菜单中选择账号支持的模型和思考强度。**antigravity-auto** 仍跟随 CLI 默认设置。普通项目成员和子代理预设可单独配置。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话和仅限文字审查的项目成员仍使用独立通道。
+
+alpha 会将本轮所需的对话历史、图片和工具结果交给 CLI，并通过临时 MCP 服务提供当前智能体可用的工具。这些调用仍由 alpha 执行和审批。CLI 在临时目录中以沙盒模式启动，但不能保证其自带工具全部停用，请只使用可信的 CLI。若 CLI 未连接会话的 MCP 服务，alpha 会报错，不会自动改用其他提供商。
+
+支持旧版 MCP 和新版按需加载。开启提供商余额功能后，桌面和配套远控端可查看 `agy usage --json` 提供的剩余比例和重置时间（CLI 1.5.22 起），不会发起模型对话。切换 Google 账号后请手动刷新。协作用量中缓存读取已计入输入，思考已计入输出；未报告的历史明细不按零处理。
 
 ### 手机远控
 

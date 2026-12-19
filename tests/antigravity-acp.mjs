@@ -13,6 +13,664 @@ test("desktop Antigravity uses the selected system proxy route", async () => {
   assert.equal(antigravityProxyUrl("PROXY user:pass@127.0.0.1:7897"), undefined);
 });
 
+// An actual stdio peer (no account or provider network calls). The host under
+// test owns both the real agent loop and the installed project-management tools.
+async function fixtureCli() {
+  const { spawn } = await import('node:child_process');
+  const { createInterface } = await import('node:readline');
+  const assert = (await import('node:assert/strict')).default;
+  const base = 'gemini-4-hydrogen';
+  const ids = ['high','xhigh','medium','low'].map(level => base+'-'+level).concat(['sample-model-low', 'sample-model-high', 'text-model']);
+  if ((await import('node:fs')).existsSync(process.env.HOME+'/neon-cli')) ids.push('gemini-4-neon-low');
+  let currentModelId = ids[0];
+  const legacy = (await import('node:fs')).existsSync(process.env.HOME+'/legacy-cli');
+  if (process.argv[2] === '--version') {
+    console.log(legacy ? '1.5.0' : '1.6.0');
+    return;
+  }
+  if (legacy || (await import('node:fs')).existsSync(process.env.HOME+'/expect-standard')) assert(!process.argv.includes('--agent'));
+  else if (process.cwd().split(/[\\/]/).at(-1).startsWith('alpha-model-')) {
+    const flag = process.argv.indexOf('--agent');
+    assert(flag > 0);
+    const name = process.argv[flag+1];
+    assert.match(name,/^alpha-[a-f0-9-]+$/);
+    const profile = await (await import('node:fs/promises')).readFile(`.agents/agents/${name}.md`,'utf8');
+    assert(profile.includes(`name: ${name}\n`));
+    assert.match(profile,/^excludeDefaultComponents: true$/m);
+    assert(!profile.includes(process.env.HOME));
+  }
+  assert.equal(process.argv[2], 'acp');
+  assert(process.argv.includes('--sandbox') && process.argv.includes('--include-default-customizations=false'));
+  assert(!process.argv.includes('--dangerously-skip-permissions'));
+  assert(!process.env.AGENT_SH_HOME && !process.env.ASHUB_TOKEN && !process.env.GEMINI_API_KEY);
+  const write = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
+  let tools, child, serverName, seq = 0, prompts = 0;
+  const pending = new Map();
+  function rpc(method, params) {
+    const id = ++seq;
+    return new Promise(resolve => {
+      pending.set(id, resolve);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+  // agy 1.5.18 asks for permission *before* calling the session MCP. The
+  // qualified name, not the human-readable title, identifies the tool.
+  const once = {kind:'allow_once', optionId:'allow', name:'Allow'};
+  const deny = {kind:'reject_once', optionId:'deny', name:'Deny'};
+  const always = {kind:'allow_always',optionId:'always',name:'Always'};
+  function permission(tool, overrides = {}, options = [once,deny], session = sessionId) {
+    const id = `permission-${++seq}`, name = `mcp_${serverName}_${tool}`;
+    const toolCall = {sessionUpdate:'tool_call',toolCallId:`call_${seq}`,name,status:'pending',kind:'other',title:`Run ${name}`,...overrides};
+    return new Promise(resolve => {
+      pending.set(id,resolve);
+      write({id,method:'session/request_permission',params:{sessionId:session,toolCall,options}});
+    });
+  }
+  const checkPermission = async (name,...rest) => {
+    assert.deepEqual(await permission(name,...rest),{outcome:'selected',optionId:'allow'});
+  };
+  const call = async (name, args = {}) => {
+    await checkPermission(name);
+    const res = await rpc('tools/call', { name, arguments: args });
+    assert(!res.error, name + ': ' + JSON.stringify(res.error));
+    return res.result.content.map(b => b.text).join('');
+  };
+  const sessionId = 'fake';
+  const emit = text => write({method: 'session/update', params: {sessionId,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }}});
+  createInterface({input: process.stdin}).on('line', async line => {
+    const { id, method, params, result } = JSON.parse(line);
+    const ack = result => write({id, result});
+    try {
+      if (method === 'initialize') return ack({ protocolVersion:1, agentCapabilities:{promptCapabilities:{image:true}} });
+      if (method === 'session/new') {
+        assert.equal(params.cwd, process.cwd());
+        const server = params.mcpServers[0];
+        if (server) {
+          serverName = server.name;
+          const env = Object.fromEntries(server.env.map(({name,value})=>[name,value]));
+          child = spawn(server.command, server.args, { env, stdio:['pipe','pipe','inherit'] });
+          createInterface({input:child.stdout}).on('line', line => {
+            const response = JSON.parse(line);
+            pending.get(response.id)?.(response); pending.delete(response.id);
+          });
+          assert((await rpc('initialize',{protocolVersion:'2025-06-18'})).result.capabilities.tools);
+          tools = (await rpc('tools/list',{})).result.tools.map(tool => tool.name);
+        }
+        return ack({sessionId,models:{currentModelId,availableModels:ids.map(modelId=>({modelId}))}});
+      }
+      if (method === 'session/set_model') {
+        assert.equal(params.sessionId,sessionId); assert(ids.includes(params.modelId));
+        assert.equal(prompts,0,'never repurpose an existing warm chat across models');
+        currentModelId=params.modelId;
+        return ack({});
+      }
+      if (pending.has(id)) { pending.get(id)(result?.outcome); pending.delete(id); return; }
+      if (method !== 'session/prompt') return;
+      const raw = params.prompt[0].text;
+      const header = raw.split('\n',1)[0];
+      if (tools && prompts === 0) assert(header.includes(`Exact ToolName values: ${JSON.stringify(tools)}.`));
+      else assert(!header.includes('Exact ToolName values:'));
+      const transcript = JSON.parse(raw.slice(raw.indexOf('\n') + 1));
+      const task = transcript.at(-1).content;
+      prompts++;
+      if (task.includes('Tools are paused')) {
+        assert(!tools); emit('bounded report');
+      } else if (task.includes('PREVIEW_PROBE')) {
+        for (let i=0;i<4;i++) {
+          const result=await call('read_file',{path:'large.txt',offset:1+i*100,limit:100});
+          assert.match(result,/alpha: output preview/);
+          if (i===3) assert.match(result,/State the strongest finding/);
+        }
+        assert.match(await call('read_file',{path:'example.txt'}),/sample-value/);
+        emit('preview resumed');
+      } else if (task.includes('LOOP_PROBE')) {
+        let warned=false;
+        for (let i=0;i<20;i++) {
+          const result=await call('read_file',{path:'example.txt'});
+          if (result.includes('Repeated identical reads')) warned=true;
+          if (i===6) assert(warned,'no duplicate-read warning');
+        }
+        assert.fail('unbounded reads');
+      } else if (task.includes('MID_TURN')) {
+        assert.equal(await call('fixture_lookup',{key:'hold'}),'answer:hold');
+        if (task.includes('HOLD_AFTER_RECEIPT')) { emit('waiting'); return; }
+        emit(`${currentModelId}:${prompts}`);
+      } else if (task.includes('SWARM_ROUTE')) {
+        emit(await call('agentswarm',{type:'explore',items:['a','b'],prompt_template:'MODEL_PROBE {{item}}'}));
+      } else if (task.includes('CHILD_ROUTE')) {
+        const reply = await call('explore',{task:'MODEL_PROBE'});
+        const id = reply.match(/Subagent id: (\S+) —/)?.[1];
+        if (id && task.includes('RESUME')) {
+          const {resumable} = JSON.parse(await call('subagent_resume',{id}));
+          emit(`resumable=${resumable}; ` + await call('subagent_resume',{id,task:'MODEL_PROBE'}));
+        } else emit(reply);
+      } else if (task.includes('MODEL_PROBE')) {
+        emit(`${currentModelId}:${prompts}`);
+      } else if (task.includes('REUSE_PROBE')) {
+        if (task.includes('DROP_ACTIVE')) return process.exit(0);
+        emit(JSON.stringify({cwd:process.cwd(), prompts, count:transcript.length, serverName}));
+        if (task.includes('DROP_IDLE')) setTimeout(()=>process.exit(0),50);
+      } else if (task.includes('CONTINUITY_')) {
+        const n = Number(task.match(/CONTINUITY_(\d+)/)[1]);
+        assert.equal(prompts, n, 'ACP prompt count');
+        if (n === 1) assert.equal(transcript[0].role, 'system');
+        else {
+          assert.equal(transcript.length, 1, 'continuation resubmitted history');
+          assert.equal(transcript[0].role, 'user');
+        }
+        if (n === 2) {
+          assert.equal(params.prompt[1]?.type, 'image');
+          assert.equal(await call('fixture_lookup', {key:'two'}), 'answer:two');
+        }
+        emit(`OK ${n}`);
+      } else if (task.includes('PROVIDER_MAIN')) {
+        for (const name of ['fixture_lookup','read_file','write_file','conversation_list','workflow_debug','project_work_status','todolist','subagent_custom']) assert(tools.includes(name), 'missing '+name);
+        assert.equal(params.prompt[1]?.type, 'image');
+        const _meta = {serverName,toolName:'read_file'};
+        await checkPermission('read_file',{name:undefined,_meta},[always,once]);
+        const lazyArgs = {ServerName:serverName,ToolName:'ls',Arguments:{path:'.'}};
+        const lazy = {kind:'execute',name:'call_mcp_tool',args:lazyArgs,rawInput:lazyArgs};
+        await checkPermission('ls',lazy);
+        for (const args of [
+          ['ls',{...lazy,name:'run_command'}], ['ls',{...lazy,rawInput:undefined}], ['ls',{...lazy,_meta}],
+          ['ls',{...lazy,args:{...lazyArgs,ServerName:'other'}}], ['ls',{...lazy,rawInput:{...lazyArgs,ToolName:'read_file'}}],
+          ['ls',lazy,[always]], ['ls',lazy,[once],'expired'],
+          ['read_file',{kind:'execute'}], ['read_file',{name:undefined}], ['read_file',{name:'mcp_alpha_wrong_read_file'}],
+          ['read_file',{_meta:{..._meta,toolName:'ls'}}], ['not_a_real_tool'], ['ls',{},[once],'another-session'],
+          ['ls',{},[always]], ['ls',{},[once,{...always,optionId:'allow'}]],
+        ]) assert.deepEqual(await permission(...args),{outcome:'cancelled'});
+        assert.match(await call('ls',{path:'.'}),/example\.txt/);
+        assert.equal((await rpc('tools/call',{name:'not_a_real_tool'})).error.code,-32602);
+        assert.equal((await rpc('tools/call',{name:'read_file',arguments:{}})).error.code,-32602);
+        const invalid = await rpc('tools/call',{name:'read_file',arguments:{path:42}});
+        assert.equal(invalid.error.code,-32602);
+        assert.match(invalid.error.message,/not executed.*path: string/);
+        assert(!invalid.error.message.includes('42'));
+        for (const files of [[{path:'example.txt'}], [{path:'example.txt'},{path:'example.txt',limit:121}]]) {
+          const rejected = await rpc('tools/call',{name:'read_files',arguments:{files}});
+          assert.equal(rejected.error?.code,-32602);
+          assert.match(rejected.error.message,/files: \[\{path: string/);
+          assert(!rejected.error.message.includes('example.txt'));
+        }
+        for (const probe of [{id:false},{id:1,requestKey:'both'},{}]) {
+          assert.equal((await rpc('tools/call',{name:'fixture_lookup',arguments:{key:'bad',probe}})).error?.code,-32602);
+        }
+        const [plugin,file] = await Promise.all([call('fixture_lookup',{key:'fixture',probe:{id:1}}),call('read_file',{path:'example.txt'})]);
+        assert.match(plugin,/answer:fixture/);
+        await checkPermission('fixture_lookup');
+        const literal = await rpc('tools/call',{name:'fixture_lookup',arguments:{key:'literal'}});
+        assert.equal(literal.result.content[0].text,'Error: example');
+        assert.notEqual(literal.result.isError,true,'successful output is not an error flag');
+        assert.match(file,/sample-value/);
+        await checkPermission('write_file'); // The CLI handoff is not a host write approval.
+        const denied = await rpc('tools/call',{name:'write_file',arguments:{path:'denied.txt',content:'must not run'}});
+        assert.equal(denied.result.isError,true);
+        assert.match(denied.result.content[0].text,/denied/i);
+        assert.match(await call('todolist',{todos:[{title:'test task',status:'done'}]}),/test task/);
+        assert.match(await call('conversation_list'),/currentId/);
+        const catalog = JSON.parse(await call('project_management_catalog'));
+        assert(!catalog.models.some(m=>m.model==='antigravity-auto'));
+        const model = catalog.models.find(m=>m.provider==='antigravity' && m.model==='antigravity/'+base);
+        assert(model && catalog.currentProjectId);
+        assert.deepEqual(model.thinkingLevels,['low','medium','high','xhigh']);
+        const receipt = JSON.parse(await call('project_management_create_members', {requestKey:'ordinary-member',members:[{
+          title:'Fixture member', instructions:'Read example.txt for the coordinator.',projectId:catalog.currentProjectId,
+          provider:model.provider,model:model.model,thinking:'medium',proxyEnabled:false,
+        }]}));
+        assert.equal(receipt.status,'completed',receipt.error);
+        const work = 'provider-test', step = 'read';
+        await call('project_work_plan',{work,goal:'Check example.txt',steps:[{id:step,member:receipt.results[0].instanceId,
+          output:'Read example.txt and report its value.',criteria:'Match project file contents'}]});
+        const {taskId,attempt} = JSON.parse(await call('project_work_dispatch',{work,step}));
+        const wait = JSON.parse(await call('conversation_wait',{targets:[{id:taskId}],waitMs:8000}));
+        const delivery = wait.results[0];
+        assert.equal(delivery?.state,'completed',JSON.stringify(wait).slice(0,400));
+        assert.equal(delivery.delivery.summary,file);
+        const review = await call('project_work_review',{work,step,attempt,taskId,decision:'accepted',reason:'Both reads match'});
+        assert.equal(JSON.parse(review).completed,true,review);
+        await call('workflow_debug',{action:'status'});
+        assert.match(await call('subagent_custom',{action:'run',role:'reader',task:'READER_ONLY'}),/child answer/);
+        assert.match(await call('explore',{task:'MODEL_PROBE'}),/gemini-4-hydrogen-xhigh:1/);
+        if (process.platform === 'darwin') {
+          const receipt = await call('workflow_python',{script:'check.py',input:'TEXT_WORKFLOW',roles:[{role:'reader'}]});
+          assert.match(receipt,/workflow answer/);
+          const debug = await call('workflow_debug',{action:'start',goal:'Check example',scopes:['src'],tests:['tests/status.test.mjs'],rounds:1});
+          assert(!debug.startsWith('Error:'),debug);
+          assert.equal(JSON.parse(debug).state,'clean',debug);
+        }
+        emit('Tools '); emit('verified');
+      } else if (task.includes('Cross-conversation message')) {
+        assert.equal(currentModelId,base+'-medium','member has an independent effort');
+        const id = task.match(/^Task: (\S+)/m)[1];
+        const summary = await call('read_file',{path:'example.txt'});
+        assert.match(summary,/sample-value/);
+        await call('conversation_deliver',{id,summary,artifacts:[],unresolved:[]});
+        emit('member done');
+      } else if (tools?.includes('submit_result')) {
+        assert(!tools.includes('write_file') && !tools.includes('workflow_debug'));
+        assert.match(await call('read_file',{path:'src/status.mjs'}),/sample-value/);
+        await call('submit_result',{findings:[]});
+        return; // A terminal tool can finish the kernel without another stream.
+      } else if (task.includes('READER_ONLY')) {
+        assert.deepEqual(tools,['read_file']);
+        assert.equal((await rpc('tools/call',{name:'write_file',arguments:{path:'denied.txt',content:'x'}})).error.code,-32602);
+        assert.match(await call('read_file',{path:'example.txt'}),/sample-value/);
+        emit('child answer');
+      } else if (task.includes('TEXT_WORKFLOW')) {
+        assert(!tools); emit('workflow answer');
+      } else if (task.includes('PROVIDER_RESTORE')) {
+        assert.equal(currentModelId,base+'-xhigh','restore applies the saved effort');
+        assert(transcript.some(m=>m.role==='tool' && m.content.includes('answer:fixture')));
+        assert(!raw.includes('private-fixture-metadata')); emit('history OK');
+      } else if (task.includes('LIMIT_NOTICE')) {
+        emit('⚠ 5-hour third-party usage limit reached. ');
+        emit('Switch to Gemini models or wait for your limit to reset. Resets in 3h25m22s.');
+        if (task.includes('QUOTED')) emit(' This was the reported error.');
+        return ack({stopReason:'end_turn'});
+      } else if (task.includes('PROVIDER_BLOCKED')) {
+        if (task.includes('NO_ONCE')) emit('Checking…'); // a preamble is not a final answer
+        const result = task.includes('NO_ONCE') ? await permission('ls',{},[always]) : await permission('ls',{name:'native_tool'});
+        assert.deepEqual(result,{outcome:'cancelled'});
+        // agy can return end_turn without a final message after a denial.
+      } else if (task.includes('PROVIDER_PENDING')) {
+        await call('write_file',{path:'late.txt',content:'must not run'});
+        assert.fail('should have been cancelled');
+      } else if (task.includes('PROVIDER_WAIT')) { emit('Waiting'); return; }
+      else { assert(!tools); emit('summary'); }
+      const usage = task.includes('PROVIDER_RESTORE') ? {inputTokens:111,outputTokens:12} :
+        {inputTokens:80,cachedReadTokens:31,cachedWriteTokens:5,outputTokens:12,thoughtTokens:7,totalTokens:123};
+      ack({ stopReason:'end_turn',usage });
+      // A completed prompt may be followed by buffered updates. They belong
+      // neither to the completed answer nor to the next warm prompt.
+      if (task.includes('CONTINUITY_')) emit('STALE');
+    } catch (error) { write({id, error:{code:-32603,message:String(error.stack).slice(0,750)}}); }
+  });
+}
+
+test('Antigravity ordinary model uses the kernel for MCP tools, permissions, workflow children and restored turns', {
+  timeout: 27000, skip: process.platform === 'win32' || process.env.ASHUB_TEST_EXCLUDED === '1',
+}, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'alpha-model-fixture-')));
+  const home = path.join(root,'home'), cwd = path.join(root,'project');
+  const previous = process.env;
+  let active, restored, hub;
+  t.after(async () => {
+    restored?.close(); await hub?.shutdown(); process.env = previous;
+    await fs.rm(root,{recursive:true,force:true});
+  });
+  await fs.mkdir(home); await fs.mkdir(cwd);
+  await fs.writeFile(path.join(root,'agy'), `#!${process.execPath}\n(${fixtureCli.toString()})();\n`,{mode:0o755});
+  await fs.writeFile(path.join(cwd,'example.txt'),'sample-value');
+  await fs.mkdir(path.join(cwd,'src')); await fs.mkdir(path.join(cwd,'tests'));
+  await fs.writeFile(path.join(cwd,'src/status.mjs'),`export const status='sample-value';`);
+  await fs.writeFile(path.join(cwd,'tests/status.test.mjs'),`import {test} from 'node:test';import assert from 'node:assert/strict';import {status} from '../src/status.mjs';test('status',()=>assert.equal(status,'sample-value'));`);
+  await fs.writeFile(path.join(cwd,'check.py'),'def main(input):\n    return run("reader",input)["result"]\n');
+  await fs.writeFile(path.join(home,'settings.json'),JSON.stringify({disabledBuiltins:['codex-provider','rolling-history'],startupBanner:false}));
+  await fs.cp(new URL('../examples/extensions/project-management/',import.meta.url),path.join(home,'extensions','project-management'),{recursive:true});
+  await fs.writeFile(path.join(home,'extensions','fixture.mjs'), `export default ctx=>ctx.agent.registerTool({
+    name:'fixture_lookup', description:'Lookup', input_schema:{type:'object', properties:{ key:{type:'string'},
+      probe:{type:'object',oneOf:[{required:['id']},{required:['requestKey']}],properties:{id:{anyOf:[{type:'integer'},{type:'string'}]}}} },required:['key']},
+    async execute({key}) {return {content:key==='literal'?'Error: example':'answer:'+key,exitCode:0}} });`);
+  process.env = { ...(previous.ALPHA_DEBUG_NODE && {ALPHA_DEBUG_NODE:previous.ALPHA_DEBUG_NODE}), ALPHA_AGY_LEAN:'1', PATH:root+path.delimiter+previous.PATH, TMPDIR:root, HOME:home, AGENT_SH_HOME:home, ASHUB_TOKEN:'fixture',SHELL:'/bin/bash',HISTFILE:path.join(home,'history') };
+  const fetchLocal = globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async()=>assert.fail('Unexpected provider HTTP request'));
+  const {createDesktopIntegrations} = await import('../dist/integrations.js');
+  const {AshBridge} = await import('../dist/bridges/ash.js');
+  const {startHub} = await import('../dist/hub.js');
+  const role = { id:'00000000-0000-4000-8000-000000000002',name:'reader',systemPrompt:'Read test material.',tools:['read_file'],maxIterations:4,budgetTokens:1000 };
+  let projectId;
+  hub = startHub({host:'127.0.0.1',port:0,webRoot:'./web', desktopIntegrations:await createDesktopIntegrations(async()=> 'DIRECT'),
+    makeBridge:opts=>{
+      const instance = new AshBridge({...opts,customSubagents:()=>({projectId,profiles:[role]})});
+      active ??= instance;
+      return instance;
+    }});
+  await once(hub.server,'listening');
+  const api = (route,body,method=body?'POST':'GET')=>fetchLocal(`http://127.0.0.1:${hub.server.address().port}${route}`,{method,body:JSON.stringify(body),headers:{Authorization:'Bearer fixture','Content-Type':'application/json'}});
+  const provider='antigravity', model='antigravity/sample-model';
+  const cached = await (await fetchLocal(`http://127.0.0.1:${hub.server.address().port}/api/models`,{
+    headers:{Authorization:'Bearer fixture',Prefer:'respond-async'}
+  })).json();
+  assert.equal(cached.localModelsRefreshAt,0);
+  assert.deepEqual(cached.providers.find(p=>p.name===provider).models,[]);
+  const catalog = await (await api('/api/models/antigravity')).json();
+  const fresh = await (await api('/api/models')).json();
+  assert(fresh.localModelsRefreshAt > Date.now());
+  assert.deepEqual(fresh.providers.find(p=>p.name===provider).models,catalog.models);
+  const hydrogen='antigravity/gemini-4-hydrogen';
+  assert.equal(catalog.defaultModel,hydrogen);
+  assert.deepEqual(catalog.models.map(m=>[m.id,m.thinkingLevels]),[
+    [hydrogen,['low','medium','high','xhigh']],['antigravity/sample-model',['low','high']],['antigravity/text-model',[]],
+  ]);
+  const readCatalog = async () => (await (await api('/api/models?refresh=1')).json()).providers.find(p=>p.name===provider);
+  const cli = path.join(root,'agy');
+  await fs.rename(cli,cli+'.paused');
+  await fs.writeFile(cli,`#!${process.execPath}\nprocess.exit(1);\n`,{mode:0o755});
+  const offline = await readCatalog();
+  assert.equal(offline.unavailable,true);
+  assert.deepEqual(offline.models,[]);
+  assert.equal(offline.defaultModel,undefined);
+  await fs.rename(cli+'.paused',cli);
+  assert.equal((await readCatalog()).defaultModel,hydrogen);
+  const {instanceId}=await (await api('/sessions',{cwd})).json();
+  assert(instanceId); await active.ready();
+  assert.equal(active.backendRegistered,false,'never silently start a CLI when no API is configured');
+  projectId=(await (await api('/api/projects',{ action:'create',name:'test',cwd,add:[instanceId] })).json())[0].id;
+  assert(projectId);
+  const legacy='antigravity-auto';
+  for (const [opts,expected] of [[{},hydrogen],[{model:legacy,isRestored:true},legacy]]) {
+    const probe=new AshBridge({cwd,provider,...opts});
+    try {
+      await probe.ready();
+      assert.equal(probe.getThinking().model,expected);
+      assert(!(await probe.getModels()).models.some(m=>m.model===legacy));
+    } finally { probe.close(); }
+  }
+  assert(!(await api(`/${instanceId}/model`,{model:legacy,provider},'PUT')).ok);
+  const selected = await api(`/${instanceId}/model`,{model,provider},'PUT');
+  assert.equal(selected.status,200,await selected.text());
+  const events=[], pending = Promise.withResolvers();
+  let exposed;
+  active.core.bus.on('llm:request', request => {
+    if (!exposed && request.tools?.some(t=>t.function?.name==='project_work_plan')) exposed=request.tools;
+  });
+  let hold = false;
+  active.onEvent(e=>{
+    events.push(e);
+    if(e.name!=='permission:request') return;
+    if(hold) pending.resolve(e.payload.requestId);
+    else queueMicrotask(()=>active.decidePermission(e.payload.requestId, e.payload.explicit?'approved':'denied'));
+  });
+  for (const i of [1,2,3]) {
+    const query = `CONTINUITY_${i}`;
+    await active.submit(i === 2 ? JSON.stringify({query,images:[{data:'AA==',mimeType:'image/png'}]}) : query);
+    assert.equal((await active.snapshot({skipTokens:true})).messages.at(-1).content,`OK ${i}`);
+  }
+  assert.equal(events.filter(e=>e.name==='agent:usage' && e.payload.prompt_cache_hit_tokens===31).length,3);
+  await fs.writeFile(path.join(cwd,'large.txt'),Array.from({length:400},(_,i)=>`${i}:${'x'.repeat(150)}`).join('\n'));
+  const previewBridge = new AshBridge({cwd,provider,model,historyAccess:{}});
+  t.after(()=>previewBridge.close());
+  await previewBridge.ready();
+  previewBridge.core.handlers.advise('dynamic-context:build', () => 'kernel preview fixture');
+  await previewBridge.submit('Why PREVIEW_PROBE?');
+  assert.equal((await previewBridge.snapshot({skipTokens:true})).messages.at(-1).content,'preview resumed');
+  previewBridge.close();
+  const loopBridge = new AshBridge({cwd,provider,model});
+  t.after(()=>loopBridge.close());
+  await loopBridge.ready();
+  await loopBridge.submit('LOOP_PROBE');
+  const loop = (await loopBridge.snapshot({skipTokens:true})).messages;
+  assert.equal(loop.at(-1).content,'bounded report');
+  assert.equal(loop.flatMap(m=>m.tool_calls??[]).filter(c=>c.function.name==='read_file').length,12);
+  events.length = 0;
+  assert.equal((await api(`/${instanceId}/sa-model`,{type:'explore',model:hydrogen+'@'+provider},'PUT')).status,200);
+  assert.equal((await api(`/${instanceId}/sa-budget`,{type:'explore',reasoning:'xhigh'},'PUT')).status,200);
+  await active.submit(JSON.stringify({query:'PROVIDER_MAIN',images:[{data:'AA==',mimeType:'image/png'}]}));
+  // Compare every kernel definition, including project-only and optional tools,
+  // without executing them. The stdio peer is the same one used by agy.
+  const {openModelMcp}=await import('../dist/builtin-plugins/google-antigravity/provider-mcp.js');
+  const {spawn}=await import('node:child_process');
+  const {createInterface}=await import('node:readline');
+  assert(exposed?.length);
+  const mcp=await openModelMcp(exposed,()=>assert.fail('unexpected tool execution'),assert.fail);
+  const d=mcp.descriptor;
+  const peer=spawn(d.command,d.args,{env:Object.fromEntries(d.env.map(x=>[x.name,x.value]))});
+  try {
+    const lines=createInterface({input:peer.stdout})[Symbol.asyncIterator]();
+    let id=0;
+    const rpc=async(method,params={})=>{
+      peer.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');
+      return JSON.parse((await lines.next()).value);
+    };
+    await rpc('initialize');
+    const listed=(await rpc('tools/list')).result.tools;
+    assert.deepEqual(listed,JSON.parse(JSON.stringify(exposed.map(({function:f})=>({name:f.name,description:f.description,inputSchema:f.parameters})))));
+    for(const t of listed) assert(mcp.authorize({kind:'other',name:`mcp_${d.name}_${t.name}`}));
+    t.diagnostic(`${listed.length} project tool schemas matched`);
+  } finally {mcp.close();peer.kill();}
+  const snap=await active.snapshot({skipTokens:true});
+  assert.equal(snap.messages.at(-1).content,'Tools verified');
+  assert(events.some(e=>e.name==='agent:todo'));
+  assert(events.some(e=>e.name==='permission:request' && e.payload.kind==='file-write'));
+  const meter=events.find(e=>e.name==='agent:usage' && e.payload.prompt_tokens===111)?.payload;
+  assert.deepEqual([meter?.completion_tokens,meter?.total_tokens,meter?.prompt_cache_hit_tokens,meter?.prompt_cache_miss_tokens,meter?.cache_write_tokens,meter?.reasoning_tokens], [12,123,31,80,5,7]);
+  const reader=events.find(e=>e.name==='subagent:done'&&e.payload.task==='READER_ONLY')?.payload;
+  assert.deepEqual([reader?.usage?.input,reader?.usage?.output,reader?.usage?.cached,reader?.usage?.cacheWrite,reader?.usage?.reasoning,reader?.usage?.estimatedRequests,reader?.cacheReported], [111,12,31,5,7,0,true]);
+  await assert.rejects(fs.stat(path.join(cwd,'denied.txt')),{code:'ENOENT'});
+  assert(snap.messages.some(m=>m.role==='tool'&&String(m.content).includes('answer:fixture')));
+  const pick = async level => {
+    const r = await api(`/${instanceId}/thinking`, {provider,model:hydrogen,level});
+    assert.equal(r.status,200,await r.clone().text());
+    assert.equal((await r.json()).level,level);
+  };
+  const probe = async (expected, n = 1) => {
+    await active.submit('MODEL_PROBE');
+    assert.equal((await active.snapshot({skipTokens:true})).messages.at(-1).content,`${expected}:${n}`);
+  };
+  assert.equal((await api(`/${instanceId}/model`,{model:hydrogen,provider},'PUT')).status,200);
+  assert.deepEqual(active.getThinking().levels,['low','medium','high','xhigh']);
+  assert.equal((await api(`/${instanceId}/thinking`,{provider,model:hydrogen,level:'max'})).status,400);
+  await pick('low'); await probe('gemini-4-hydrogen-low'); await probe('gemini-4-hydrogen-low',2);
+  await pick('default'); await probe('gemini-4-hydrogen-high');
+  await pick('xhigh'); await probe('gemini-4-hydrogen-xhigh');
+  const call=snap.messages.find(m=>m.tool_calls?.length).tool_calls[0];
+  call.providerMetadata={signature:'private-fixture-metadata'};
+  restored = new AshBridge({cwd,provider,model:hydrogen,restoreState:active.getRestoreState(),initialMessages:snap.messages,isRestored:true});
+  await restored.ready(); assert.equal(restored.getThinking().level,'xhigh');
+  await restored.submit('PROVIDER_RESTORE');
+  assert.equal((await restored.snapshot({skipTokens:true})).messages.at(-1).content,'history OK');
+  await restored.submit('LIMIT_NOTICE_QUOTED');
+  assert.match((await restored.snapshot({skipTokens:true})).messages.at(-1).content,/reported error/);
+  await assert.rejects(restored.submit('LIMIT_NOTICE'),/third-party usage limit reached/i);
+  await assert.rejects(restored.submit('PROVIDER_BLOCKED'),/tool permission blocked: .*alpha MCP tool/i);
+  await assert.rejects(restored.submit('PROVIDER_BLOCKED_NO_ONCE'),/tool permission blocked: .*one-time approval/i);
+  assert.equal(await active.backgroundCompleteSpecified([{role:'user',content:'BACKGROUND'}],AbortSignal.timeout(4000),{provider,model}),'summary');
+  // Another session may choose an API default. Revocation must not redirect
+  // our next turn, even when that default has both a model and credentials.
+  const { updateSettings } = await import('agent-sh/settings');
+  updateSettings({defaultProvider:'other',providers:{other:{models:['other-model'],defaultModel:'other-model',apiKey:'fixture',baseURL:'https://other.invalid'}}});
+  await active.reloadProviders();
+  assert((await active.getModels()).models.some(m=>m.provider==='other'));
+  // Pin a different family and a non-default variant while both are listed.
+  const setChild = async name => {
+    assert.equal((await api(`/${instanceId}/sa-model`,{type:'explore',model:name},'PUT')).status,200);
+  };
+  await setChild('antigravity/sample-model@antigravity');
+  assert.equal((await api(`/${instanceId}/sa-budget`,{type:'explore',reasoning:'high'},'PUT')).status,200);
+  const checkChild = async (expected = /sample-model-high:1/) => {
+    await active.submit('CHILD_ROUTE');
+    assert.match((await active.snapshot({skipTokens:true})).messages.at(-1).content,expected);
+  };
+  await checkChild();
+  const started=Promise.withResolvers();
+  active.onEvent(e=>{if(e.name==='agent:response-chunk')started.resolve()});
+  const waiting=active.submit('PROVIDER_WAIT');
+  await started.promise;
+  const setEnabled=enabled=>api('/api/plugins',{id:'builtin:integration:google-antigravity',enabled},'PUT');
+  const failed=assert.rejects(waiting,/integration changed/i);
+  assert.equal((await setEnabled(false)).status,200); await failed;
+  const owner = async () => (await (await api('/sessions')).json()).find(s => s.instanceId === instanceId);
+  assert.equal(active.getThinking().provider,provider);
+  assert.equal((await owner()).provider,provider);
+  assert((await owner()).backendUnavailable);
+  assert(!(await active.getModels()).models.some(m=>m.provider===provider));
+  assert.equal((await api('/api/models/antigravity')).status,404);
+  assert.equal((await setEnabled(true)).status,200);
+  assert(!(await owner()).backendUnavailable);
+  // A new enable cycle starts without an account catalog. Don't silently lose
+  // an explicit setting or inherit the kernel's unrelated global preference.
+  assert.equal(active.getThinking().level, 'xhigh');
+  await probe('gemini-4-hydrogen-xhigh');
+  await checkChild(); // No menu refresh: the same pinned preset must still reach ACP.
+  const swarm = async () => {
+    await active.submit('SWARM_ROUTE');
+    return (await active.snapshot({skipTokens:true})).messages.at(-1).content;
+  };
+  assert.equal((await swarm()).match(/sample-model-high:1/g)?.length,2);
+  await active.submit('CHILD_ROUTE RESUME');
+  assert.match((await active.snapshot({skipTokens:true})).messages.at(-1).content,/resumable=true; sample-model-high:1/);
+  await setChild('antigravity/text-model@antigravity');
+  await checkChild(/text-model:1/); // no effort variants on this family
+  await setChild('antigravity/retired@antigravity');
+  await checkChild(/model is not available: antigravity\/retired/);
+  assert.equal((await api('/api/models/antigravity')).status,200);
+  await checkChild(/model is not available: antigravity\/retired/);
+  await setChild('other-model@other');
+  await checkChild(/subagent model.*provider.*inherit/i);
+  assert.match(await swarm(),/subagent model.*provider.*inherit/i);
+  await setChild('inherit');
+  await checkChild(/gemini-4-hydrogen-high:1/);
+  assert.equal(active.getThinking().level,'xhigh');
+  hold = true;
+  const writing = active.submit('PROVIDER_PENDING');
+  const late = await pending.promise;
+  // Replacing the model during an MCP pause would hand a completed tool's
+  // result to a new session, possibly even a different provider.
+  const switchWhileBusy = await api(`/${instanceId}/model`,{model,provider},'PUT');
+  assert.equal(switchWhileBusy.status,409,await switchWhileBusy.text());
+  assert.equal(active.getThinking().model,hydrogen);
+  assert.equal((await setEnabled(false)).status,200);
+  assert.equal((await writing).stopReason,'cancelled');
+  active.decidePermission(late,'approved');
+  await assert.rejects(fs.stat(path.join(cwd,'late.txt')),{code:'ENOENT'});
+  assert.equal((await setEnabled(true)).status,200);
+});
+
+test('Antigravity warm sessions require matching host history, routing and scope; failed prompts are not replayed', {
+  timeout: 20000, skip: process.platform === 'win32' || process.env.ASHUB_TEST_EXCLUDED === '1',
+}, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'alpha-acp-reuse-')));
+  const prev = process.env, owners = Array.from({length:6}, () => new AbortController());
+  t.after(async () => {
+    for (const owner of owners) owner.abort();
+    process.env = prev;
+    await fs.rm(root,{recursive:true,force:true});
+  });
+  await fs.writeFile(path.join(root,'agy'),`#!${process.execPath}\n(${fixtureCli.toString()})();\n`,{mode:0o755});
+  process.env={ALPHA_AGY_LEAN:'1',PATH:root+path.delimiter+prev.PATH,HOME:root,TMPDIR:root,AGENT_SH_HOME:root};
+  const {streamModel} = await import('../dist/builtin-plugins/google-antigravity/provider.js');
+  const integration = new AbortController();
+  const base=[{role:'system',content:'host'},{role:'user',content:'REUSE_PROBE'}];
+  const tools=[{type:'function',function:{name:'fixture_lookup',parameters:{type:'object'}}}];
+  async function send(owner, messages, changes={}) {
+    const request={run:{},signal:AbortSignal.timeout(4000),sessionId:'aba123',model:'antigravity-auto',messages,tools,
+      conversation:{scope:owner.signal, integration:integration.signal,dynamicPrefix:0},...changes};
+    let answer='';
+    for await (const c of streamModel(request)) answer+=c.choices[0].delta.content??'';
+    return {...JSON.parse(answer), next:[...messages,{role:'assistant',content:answer},base[1]]};
+  }
+  const missing = dir => assert.rejects(fs.stat(dir),{code:'ENOENT'});
+  const [a,b]=owners;
+  await fs.writeFile(path.join(root,'neon-cli'),'');
+  const neon = {model:'antigravity/gemini-4-neon',effort:'low',tools:[]};
+  delete process.env.ALPHA_AGY_LEAN;
+  const standard = path.join(root,'expect-standard');
+  const high = await send(a,base,{model:'antigravity/gemini-4-hydrogen',effort:'high',tools:[]});
+  assert.equal(high.prompts,1);
+  const automatic = await send(a,base,neon);
+  process.env.ALPHA_AGY_LEAN='0';
+  await fs.writeFile(standard,'');
+  const optOut = await send(a,automatic.next,neon);
+  assert.equal(optOut.prompts,1);
+  await missing(automatic.cwd);
+  await fs.unlink(standard);
+  await fs.unlink(path.join(root,'neon-cli'));
+  delete process.env.ALPHA_AGY_LEAN;
+  await assert.rejects(send(a,base,{model:'antigravity/sample-model', effort:'xhigh'}), /thinking level is unavailable/);
+  await assert.rejects(send(a,base,{model:'antigravity/missing'}), /model is not available/);
+  // A selection made during a tool pause applies to the next user turn, not
+  // to the receipt of the already running prompt.
+  const mid = {run:{}, signal:AbortSignal.timeout(4000), model:'antigravity/gemini-4-hydrogen', effort:'low', tools,
+    messages:[{role:'user',content:'MID_TURN'}]};
+  const offers = [];
+  for await (const chunk of streamModel(mid)) offers.push(chunk);
+  const [offer] = offers.at(-1).choices[0].delta.tool_calls;
+  let resumed = '';
+  for await (const chunk of streamModel({...mid,effort:'xhigh',messages:[...mid.messages,
+    {role:'assistant',tool_calls:[offer]}, {role:'tool',tool_call_id:offer.id,content:'answer:hold'}]})) {
+    resumed += chunk.choices[0].delta.content ?? '';
+  }
+  assert.equal(resumed,'gemini-4-hydrogen-low:1');
+  {
+  const heldTurn = {...mid,run:{},signal:AbortSignal.timeout(2500),messages:[{role:'user',content:'MID_TURN HOLD_AFTER_RECEIPT'}]};
+  const heldOffers=[];
+  for await (const chunk of streamModel(heldTurn)) heldOffers.push(chunk);
+  const [call] = heldOffers.at(-1).choices[0].delta.tool_calls;
+  const resumedController = new AbortController();
+  const pendingStream = streamModel({...heldTurn,signal:resumedController.signal,messages:[...heldTurn.messages,
+    {role:'assistant',tool_calls:[call]},{role:'tool',tool_call_id:call.id,content:'answer:hold'}]});
+  assert.equal((await pendingStream.next()).value.choices[0].delta.content,'waiting');
+  const waiting = pendingStream.next();
+  setImmediate(()=>resumedController.abort(new Error('cancel resumed stream')));
+  await assert.rejects(waiting,/cancel resumed stream/);
+  }
+  const compact = {...mid,run:{},conversation:{scope:b.signal,dynamicPrefix:0},
+    messages:[base[0],base[1],{role:'assistant',content:'older'},...mid.messages]};
+  const before=[];
+  for await (const chunk of streamModel(compact)) before.push(chunk);
+  const [held]=before.at(-1).choices[0].delta.tool_calls;
+  let after='';
+  for await (const chunk of streamModel({...compact,conversation:{...compact.conversation,autoCompacted:true},
+    messages:[base[0],{role:'user',content:'checkpoint'},...mid.messages,{role:'assistant',tool_calls:[held]},
+      {role:'tool',tool_call_id:held.id,content:'answer:hold'}]})) after+=chunk.choices[0].delta.content??'';
+  assert.equal(after,'gemini-4-hydrogen-low:1');
+  // A duplicate receipt must not turn a paused tool into a new full-history
+  // prompt. Only the matching kernel response can unblock this MCP call.
+  const pending={run:{},signal:AbortSignal.timeout(4000),model:'antigravity-auto',tools,
+    conversation:{scope:a.signal,dynamicPrefix:0},messages:[base[0],{role:'user',content:'PROVIDER_PENDING'}]};
+  const writer=[{type:'function',function:{name:'write_file',parameters:{type:'object'}}}];
+  const paused=[];
+  for await(const chunk of streamModel({...pending,tools:writer})) paused.push(chunk);
+  const [{index,...call}]=paused.at(-1).choices[0].delta.tool_calls;
+  const receipt={role:'tool',tool_call_id:call.id,content:'REUSE_PROBE'};
+  const bad=[...pending.messages,{role:'assistant',content:null,tool_calls:[call]},receipt,receipt];
+  await assert.rejects(send(a,bad,{...pending,messages:bad,tools:writer}),/Missing or ambiguous alpha tool receipt/);
+  const prefix='<dynamic_context>\ntransient\n</dynamic_context>\n\n';
+  // Only the host block is transient, even with a user-authored lookalike.
+  const parts=[{type:'text',text:prefix},{type:'text',text:'REUSE_PROBE'},
+    {type:'image_url',image_url:{url:'data:image/png;base64,AA=='}}];
+  const photo=await send(a,[base[0],{role:'user',content:[{type:'text',text:prefix},...parts]}],{
+    conversation:{scope:a.signal,integration:integration.signal,dynamicPrefix:1}});
+  photo.next[1]={role:'user',content:parts};
+  const follow=await send(a,photo.next);
+  assert.equal(follow.count,1); assert.equal(follow.prompts,2);
+  const first = await send(a,[base[0],{role:'user',content:prefix+base[1].content}],{
+    conversation:{scope:a.signal,integration:integration.signal,dynamicPrefix:prefix.length}});
+  first.next[1]=base[1];
+  const other = await send(b,first.next);
+  assert.notEqual(other.cwd,first.cwd); assert.equal(other.count,4);
+  await fs.writeFile(path.join(root,'legacy-cli'),'');
+  const background = await send(a,first.next,{conversation:undefined});
+  await fs.unlink(path.join(root,'legacy-cli'));
+  assert.equal(background.prompts,1);
+  assert.equal(background.count,4); await missing(background.cwd);
+  const second = await send(a,first.next);
+  assert.equal(second.count,1);assert.equal(second.prompts,2);assert.equal(second.serverName,first.serverName);
+  b.abort(); await missing(other.cwd);
+  const edited = [...second.next]; edited[1]={role:'user',content:'edited'};
+  const changed = await send(a,edited);
+  assert.equal(changed.count,edited.length); await missing(first.cwd);
+  const differentTools = await send(a,changed.next,{tools:[]});
+  assert.equal(differentTools.count,changed.next.length);await missing(changed.cwd);
+  const compacted = await send(a,base,{tools:[]});
+  assert.equal(compacted.count,2);await missing(differentTools.cwd);
+  await fs.writeFile(path.join(root,'settings.json'),JSON.stringify({'ashub.network':{proxyEnabled:false}}));
+  const direct = await send(a,compacted.next,{tools:[]});
+  assert.equal(direct.count,compacted.next.length);await missing(compacted.cwd);
+  const drop=[...direct.next.slice(0,-1),{role:'user',content:'REUSE_PROBE DROP_ACTIVE'}];
+  await assert.rejects(send(a,drop,{tools:[]}),e=>e.headers?.get('x-should-retry')==='false');
+  await missing(direct.cwd);
+  const lost = await send(a,[...drop,{role:'user',content:'REUSE_PROBE DROP_IDLE'}],{tools:[]});
+  for(let i=0; i<100 && (await fs.stat(lost.cwd).catch(()=>null)); ++i) await new Promise(r=>setTimeout(r,15));
+  await missing(lost.cwd);
+  const fresh=await send(a,lost.next,{tools:[]}); assert.equal(fresh.count,lost.next.length);
+  for(const scope of owners.slice(2)) await send(scope,base,{tools:[]});
+  await missing(fresh.cwd); // bounded idle cache evicts the least recent conversation
+  integration.abort();
+  assert(!(await fs.readdir(root)).some(name=>name.startsWith('alpha-model-')));
+});
+
 test("Antigravity is an opt-in interactive desktop session that resumes by ACP ID", { timeout: 20000 }, async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "ashub-antigravity-test-"));
   process.env.AGENT_SH_HOME = home;

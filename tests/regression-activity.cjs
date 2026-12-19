@@ -73,8 +73,9 @@ async function runSwarmTool(x,items,entries){
  }walk(sf);assert(execute,'swarm tool missing');
  const events=[];let next=0;
  const presets={explore:{tools:[]}};
- Object.assign(x.e.context,x.e.load('src/unicode.ts'),{
-  core:{bus:{emit:(name,payload)=>events.push({name,payload})}},
+ Object.assign(x.e.context,x.e.load('src/unicode.ts'),x.e.load('src/swarm-runtime.ts'),{
+  core:{handlers:{call(){}},bus:{emit:(name,payload)=>events.push({name,payload})}},
+  getSubagentScope:()=>({cwd:x.e.dir}),matchesSubagentScope:scope=>scope.cwd===x.e.dir,
   // Only the explore preset is configured; the fixture has no model catalog.
   resolvePreset:type=>({preset:presets[type],override:{},model:undefined}),
   resolvePresetModel:model=>model,resolvePresetTools:preset=>preset.tools,

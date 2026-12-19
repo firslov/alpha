@@ -33,8 +33,8 @@ const hasAnyApiKey = (cfg) => {
   if (cfg?.anyProviderConfigured === true) return true;
   const providers = cfg?.providers;
   if (!providers || typeof providers !== "object") return false;
-  return Object.values(providers).some(
-    (p) => p && typeof p.apiKey === "string" && p.apiKey.trim()
+  return Object.entries(providers).some(
+    ([id, p]) => id !== 'antigravity' && p && typeof p.apiKey === "string" && p.apiKey.trim()
   );
 };
 

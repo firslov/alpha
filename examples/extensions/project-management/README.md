@@ -131,6 +131,8 @@
 
 ### 轻量派发和验收材料
 
+- 长任务阶段交接或上下文压缩后，原协调者可以先用 `project_work_status({work,view:"handoff"})` 恢复目标、当前轮次、步骤状态、验收结论与已登记版本。只查本项目本协调者的账本，不复制成员原文，不重新读取文件，不发送消息。`dispatched` 只表示有派发回执，继续处理前用 `view:"evidence"` 核对实际交付；`receipt_pending` 按原尝试查回执，不创建新任务。
+
 - 为现有成员分工先查 `project_management_catalog({view:"project"})`，只返回当前项目与可用成员的职责标记和忙闲状态。同一个目录附带上次的 `ifRevision`，无变化只返回 `unchanged`；创建或修改成员仍查默认完整目录。老宿主可以返回完整目录给插件，再由插件缩减输出；新版宿主不读取模型目录。
 - 新版宿主的 `conversation_send_batch({common,items})` 用于 2–12 位不同普通成员的独立短任务。`common` 会逐人收到，不放仅供部分成员看的材料。每条使用固定 `requestKey`；忙碌成员标为 `busy`，不插队或排队；回执不明时停止本批、列出 `notAttempted`。若中止导致整批结果没返回，用 `conversation_task({requestKey})` 只读核对各原键，不重发；`not_found` 只表示当下未发现回执。正式依赖、返工、文字评审仍走各自的 `project_work_dispatch` 路径。
 - `project_work_status({work,view:"evidence"})` 一次提供当前待核对交付的任务版本、验收条件、证据引用与未决项，也可展示已批准执行的固定输入零模型回执。它不读产物文件、不运行脚本、不接受交付。`detail_needed` 时用 `status({work,step})` 展开；对成员验收带实际核查过的 `taskRevision`，版本变化后先重新检查证据。仅 `review` 的 `accepted` 才解锁后继。

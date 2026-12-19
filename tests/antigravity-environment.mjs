@@ -12,6 +12,27 @@ const testOptions = {
   timeout: 20000,
 };
 
+test('Antigravity quota exposes only valid fractions and future resets, with independent cache and refresh', async t => {
+  const {normalizeUsage} = await import('../dist/builtin-plugins/google-antigravity/quota.js');
+  const {createProviderBalanceService} = await import('../dist/services/provider-balance.js');
+  let now=1000, reads=0;
+  const parse = (...buckets) => normalizeUsage({status:'SUCCESS',command:{data:{groups:[{name:'private',buckets}]}}},now);
+  const weekly = n=>({window:'weekly',remaining_fraction:n,reset_time:new Date(12000).toISOString(),name:'private'});
+  assert.equal(parse(weekly(1.1),weekly(-1),weekly(null),weekly('0.4'),{...weekly(1),reset_time:'invalid'}).is_available,false);
+  assert.deepEqual(parse(weekly(0)).windows,[{seconds:604800,remaining:0,resetAt:12000}]);
+  assert.deepEqual(parse({...weekly(.8),window:'hourly'},{...weekly(.6),window:'daily'},weekly(1),weekly(0))
+    .windows.map(w=>[w.seconds,w.remaining]),[[86400,60],[604800,0]]);
+  const service=createProviderBalanceService({now:()=>now,localQuota:async p=>{assert.equal(p,'antigravity');reads++;return parse(weekly(.7654));}});
+  t.after(()=>service.close());
+  const query = force=>service.query('antigravity',force);
+  const both = await Promise.all([query(),query(true)]);
+  assert.equal(reads,1);assert.deepEqual(both[0],both[1]);
+  assert.deepEqual(both[0],{is_available:true,updatedAt:1000,windows:[{seconds:604800,remaining:76.54,resetAt:12000}],credits:null});
+  await query();assert.equal(reads,1);await query(true);assert.equal(reads,2);
+  service.invalidate();await query();assert.equal(reads,3);
+  now=12000;assert.equal((await query()).is_available,false);assert.equal(reads,4);
+});
+
 async function proxyFixture(t, beforeCleanup) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ashub-agy-env-test-'));
   const report = path.join(dir, 'environment.jsonl');

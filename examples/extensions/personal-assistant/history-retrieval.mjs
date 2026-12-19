@@ -9,7 +9,9 @@ const noise = new Set(['当时','以前','过去','告诉','记得','提到','�
 
 
 export function completeHistory(api, grantId, id, sourceId, needComplete=true) {
-  const first = api.entry(grantId,id,sourceId,0);
+  return readOriginal(api,grantId,id,sourceId,api.entry(grantId,id,sourceId,0),needComplete);
+}
+function readOriginal(api,grantId,id,sourceId,first,needComplete=true) {
   if (first.id!==sourceId || (first.offset??0)!==0 || typeof first.text!=='string') throw Error('历史记录位置不匹配');
   if(!needComplete)return {...first,more:false}; // Only test role and header; caller returns the original page.
   let {text,more,nextOffset} = first;
@@ -39,17 +41,23 @@ export function recentOriginals(assistant,id,currentText) {
   if(!guard.complete)return [];
   let cursor=api.latestUser(c.grantId,id);
   const current=currentText && norm(currentText.trim()), result=[], visited=new Set();
-  let scanned=0;
+  let scanned=0, paged=0; // Eligible text and continuation work have separate ceilings.
   while (cursor && visited.size<maxEntries && !visited.has(cursor)) {
     visited.add(cursor);
     const first=api.entry(c.grantId,id,cursor,0);
     // Do not request tool, assistant or generated payload continuations.
     if (first.role==='user' && !guard.ignored.has(cursor) && !generatedHistory.test(first.text.trimStart())
       && !(visited.size===1 && current && (first.more ? current.startsWith(norm(first.text)) : current===norm(first.text.trim())))) {
-      const row=first.more ? completeHistory(api,c.grantId,id,cursor) : first;
-      scanned+=row.text.length;
-      if(scanned>maxScannedChars)break;
-      if(eligibleOriginal(row,guard))result.push(row);
+      // Bound continuation reads separately. An incomplete paste is never
+      // evidence and must not exhaust the budget for older one-page facts.
+      if (!first.more || paged<maxScannedChars) {
+        const row=readOriginal(api,c.grantId,id,cursor,first);
+        if(first.more)paged+=row.text.length;
+        if(!row.more && scanned+row.text.length<=maxScannedChars && eligibleOriginal(row,guard)) {
+          scanned+=row.text.length;
+          result.push(row);
+        }
+      }
     }
     cursor=first.previousId;
   }

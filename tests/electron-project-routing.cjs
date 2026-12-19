@@ -34,8 +34,9 @@ app.whenReady().then(async () => {
     if (path.basename(file) === 'projects.js') data = data.toString() + '\nexport { newProjectChat, modelPrices };';
     if (path.basename(file) === 'codex-quota.js') data = data.toString() + `
       window.setQuota = remaining => {
-        snapshot = { is_available: true, windows: [{ seconds: 18000, remaining }] };
-        expires = Date.now() + 300000;
+        const state = quotas.get('codex');
+        state.snapshot = { is_available: true, windows: [{ seconds: 18000, remaining }] };
+        state.expires = Date.now() + 300000;
         update();
       };`;
     res.setHeader('Content-Type', file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html');

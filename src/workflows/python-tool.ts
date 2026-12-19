@@ -8,7 +8,7 @@ import { PYTHON_BATCH_LIMIT, PYTHON_CALL_LIMIT, PYTHON_INPUT_LIMIT, PYTHON_PACKE
   darwinPythonWorkflowLauncher, isPythonWorkflowTimeout, PythonSetupError, workflowRecord, workflowText,
   type PythonChildReceipt, type PythonWorkflowLauncher } from './python-runner.js';
 import { METRIC_PRESET, metricWorkflowProperties, prepareMetricWorkflow, loadMetricWorkflow } from './metric-citations.js';
-import { EVIDENCE_PRESET, checksSchema, packetSchema, packetRef, prepareEvidenceWorkflow, loadEvidenceWorkflow, validateEvidenceResult } from './evidence-check.js';
+import { EVIDENCE_PRESET, captureBytes, checksSchema, packetSchema, packetRef, prepareEvidenceWorkflow, loadEvidenceWorkflow, validateEvidenceResult } from './evidence-check.js';
 
 export const METRIC_CHILD_LIMITS = Object.freeze({ maxIterations: 1, budgetTokens: 1024 });
 const METRIC_INPUT_TOKENS = 16_384;
@@ -49,7 +49,6 @@ const identity = (v: unknown): v is string => workflowText(v, 256) && !!v.trim()
 const modelName = (v: unknown): v is string => identity(v) && /^[A-Za-z0-9][A-Za-z0-9_./:@+-]*$/u.test(v);
 const scriptName = (v: unknown): v is string => typeof v === 'string' && v.length <= 512 && v.endsWith('.py') &&
   v.split('/').every(p => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u.test(p) && !/\s/u.test(p) && p !== 'node_modules');
-const fileVersion = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 
 class ProjectRootError extends Error {
   constructor() { super('Current session must be at its active project root.'); }
@@ -62,42 +61,6 @@ function directory(name: string) {
   return { root, key: `${s.dev}:${s.ino}` };
 }
 
-// Callers validate the relative name and upper bound for this specific surface.
-// Capture by descriptor, then check it still denotes the same project entry.
-function captureBytes(root: string, relative: string, limit: number, min: number) {
-  function statPath() {
-    const parts = relative.split('/');
-    let absolute = root, stat!: fs.BigIntStats;
-    for (const [index, part] of parts.entries()) {
-      absolute = path.join(absolute, part);
-      stat = fs.lstatSync(absolute, { bigint: true });
-      if (!(index === parts.length - 1 ? stat.isFile() && stat.nlink === 1n : stat.isDirectory()))
-        throw Error('Expected a regular project file without links.');
-    }
-    if (fs.realpathSync(absolute) !== absolute || stat.size < BigInt(min) || stat.size > BigInt(limit))
-      throw Error('Invalid or oversized project file.');
-    return { absolute, version: fileVersion(stat), size: Number(stat.size) };
-  }
-  const before = statPath();
-  const fd = fs.openSync(before.absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  let source: Buffer;
-  try {
-    const match = () => {
-      const stat = fs.fstatSync(fd, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== 1n || fileVersion(stat) !== before.version) throw Error('Project script changed.');
-    };
-    match();
-    source = Buffer.alloc(before.size);
-    for (let offset = 0; offset < source.length;) {
-      const length = fs.readSync(fd, source, offset, source.length - offset, offset);
-      if (length === 0) throw Error('Project script changed.');
-      offset += length;
-    }
-    match();
-    if (statPath().version !== before.version) throw Error('Project script changed.');
-  } finally { fs.closeSync(fd); }
-  return { source, hash: createHash('sha256').update(source).digest('hex'), version: before.version };
-}
 function capture(root: string, script: string) {
   const captured = captureBytes(root, script, PYTHON_SOURCE_LIMIT, 1);
   const text = captured.source.toString('utf8');

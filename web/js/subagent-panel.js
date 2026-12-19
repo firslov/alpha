@@ -1,4 +1,4 @@
-import { reasoningLevels, normalizeReasoning, reasoningLabel } from "./reasoning.js";
+import { displayModel, reasoningLevels, normalizeReasoning, reasoningLabel } from "./reasoning.js";
 import { t } from "./i18n.js";
 import { escape } from "./utils.js";
 import { currentSessionId, agentInfo } from "./state.js";
@@ -110,13 +110,13 @@ let _modelsGeneration = 0;
 const fetchModelsCatalog = () => {
   // Mirror sse.js: an OpenRouter catalog stuck at ≤1 model means its async
   // catalog fetch had not finished when cached — retry.
-  const stale = _modelsCache?.providers?.some(
+  const stale = _modelsCache?.localModelsRefreshAt <= Date.now() || _modelsCache?.providers?.some(
     (p) => p.name === "openrouter" && (p.models?.length || 0) <= 1
   );
   if (_modelsCache && !stale) return Promise.resolve(_modelsCache);
   if (!_modelsPromise) {
     const generation = _modelsGeneration;
-    const pending = fetch("/api/models")
+    const pending = fetch('/api/models', agentInfo.provider === 'antigravity' ? {} : {headers:{Prefer:'respond-async'}})
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => {
         if (generation !== _modelsGeneration) return fetchModelsCatalog();
@@ -232,7 +232,14 @@ const ensureOverrideOption = (select, value) => {
   const at = value.lastIndexOf("@");
   const opt = document.createElement("option");
   opt.value = value;
-  opt.textContent = at > 0 ? `${value.slice(0, at)} (${value.slice(at + 1)})` : value;
+  const source = at > 0 ? value.slice(at + 1) : '';
+  const active = agentInfo.provider;
+  const conflict = source && active && source !== active && (source === 'antigravity' || active === 'antigravity');
+  opt.textContent = at > 0 ? `${value.slice(0, at)} (${source})` : value;
+  if (conflict) {
+    opt.disabled = true;
+    opt.textContent = `${t('sa.model.incompatible')} · ${opt.textContent}`;
+  }
   select.appendChild(opt);
 };
 
@@ -358,23 +365,31 @@ const makeReasoningSelect = (type, current) => {
   select.className = "p-select sa-reasoning";
   select.title = t("sa.reasoning.title");
   const provider = agentInfo.provider;
-  const levels = reasoningLevels(provider);
-  select.innerHTML = levels.map(l => `<option value="${l}">${reasoningLabel(l, provider)}</option>`).join("");
-  const normalized = normalizeReasoning(current ?? FALLBACK_TYPES[type]?.reasoning ?? "low", provider);
-  const initial = levels.includes(normalized) ? normalized : "low";
-  select.value = initial;
-  select.dataset.prev = initial;
+  let levels = reasoningLevels(provider);
+  const local = provider === 'antigravity';
+  const apply = value => {
+    const normalized = normalizeReasoning(value, provider);
+    select.value = levels.includes(normalized) ? normalized : local ? 'off' : 'low';
+    select.dataset.prev = select.value;
+  };
+  let saved = current ?? FALLBACK_TYPES[type]?.reasoning ?? 'low';
+  select.setModelLevels = supported => {
+    // The stored 'off' value means no effort override for an ACP model.
+    if (local) levels = ['off', ...reasoningLevels(provider).filter(level => level !== 'off' && supported?.includes(level))];
+    select.innerHTML = levels.map(l => `<option value="${l}">${local && l === 'off' ? escape(t('model.thinking.default')) : reasoningLabel(l, provider)}</option>`).join('');
+    select.disabled = levels.length < 2;
+    apply(saved);
+  };
+  select.setModelLevels(agentInfo.thinkingLevels);
   select.addEventListener("change", () => {
     const card = select.closest(".sa-card");
     if (!card) return;
     const prev = select.dataset.prev;
     const value = select.value;
-    select.dataset.prev = value;
+    saved = select.dataset.prev = value;
     commitBudgetField(card, "reasoning", value, (entry) => {
-      const v = typeof entry?.reasoning === "string" ? entry.reasoning : prev;
-      const normalized = normalizeReasoning(v, provider);
-      select.value = levels.includes(normalized) ? normalized : prev;
-      select.dataset.prev = select.value;
+      saved = typeof entry?.reasoning === 'string' ? entry.reasoning : prev;
+      apply(saved);
     });
   });
   return select;
@@ -422,6 +437,7 @@ const buildModelSelects = () => {
       const mySeq = select._modelSeq = (select._modelSeq ?? 0) + 1;
       select._modelSaving = true;
       const value = select.value;
+      select.syncEffort?.();
       const previous = select.dataset.confirmed ?? "inherit";
       const sid = currentSessionId();
       if (!sid) { select._modelSaving = false; return; }
@@ -461,7 +477,10 @@ const buildModelSelects = () => {
           // Invalidate GETs started while this write was pending, even if
           // their responses arrive after the write has completed.
           ++saModelSeq;
-          if (mySeq === select._modelSeq) select._modelSaving = false;
+          if (mySeq === select._modelSeq) {
+            select._modelSaving = false;
+            if (sid === currentSessionId()) select.syncEffort?.();
+          }
           if (sid !== currentSessionId()) document.dispatchEvent(new Event("ash:subagent-model-changed"));
           document.dispatchEvent(new Event("ash:subagent-budget-settled"));
         });
@@ -479,8 +498,8 @@ const refreshModelDropdowns = function refreshModelDropdowns() {
   const modelChange = saModelSeq;
   const sid = currentSessionId();
   if (!sid) return;
-  // The backend strips @provider from overrides and reuses the main
-  // session's provider, so only the current provider's models are listed.
+  // Children share the parent transport. Show stale overrides, but only
+  // offer models from the active provider for new selections.
   const provider = agentInfo.provider || "";
   Promise.all([
     fetchModelsCatalog(),
@@ -508,7 +527,7 @@ const refreshModelDropdowns = function refreshModelDropdowns() {
       for (const p of (d?.providers ?? [])) {
         if (provider && p?.name !== provider) continue;
         for (const m of (p?.models ?? [])) {
-          if (typeof m.id === "string") models.push({ id: m.id, provider: typeof p.name === "string" ? p.name : "" });
+          if (typeof m.id === 'string') models.push({ id: m.id, provider: typeof p.name === 'string' ? p.name : '', levels: m.thinkingLevels });
         }
       }
 
@@ -524,13 +543,22 @@ const refreshModelDropdowns = function refreshModelDropdowns() {
           const opts = [`<option value="inherit">inherit</option>`];
           for (const m of models) {
             const val = `${m.id}@${m.provider}`;
-            opts.push(`<option value="${escape(val)}">${escape(m.id)}</option>`);
+            opts.push(`<option value="${escape(val)}">${escape(m.provider === 'antigravity' ? displayModel(m.id, m.provider) : m.id)}</option>`);
           }
           select.innerHTML = opts.join("");
         }
         ensureOverrideOption(select, selected);
         select.value = selected;
         select.dataset.confirmed = selected;
+        if (provider === 'antigravity') {
+          const reasoning = select.closest('.sa-card')?.querySelector('.sa-reasoning');
+          select.syncEffort = () => {
+            const target = select.value === 'inherit' ? models.find(m => m.id === agentInfo.model)
+              : models.find(m => `${m.id}@${m.provider}` === select.value || m.id === select.value);
+            reasoning?.setModelLevels(target?.levels);
+          };
+          select.syncEffort();
+        }
         select._modelsLoaded = true;
         select.disabled = false;
       });
@@ -546,6 +574,11 @@ const refreshModelDropdowns = function refreshModelDropdowns() {
 // a new panel whose first read happened to finish before that save.
 document.addEventListener("ash:subagent-model-changed", () => {
   if (saPanel && !saPanel.hidden) refreshModelDropdowns();
+});
+// A family switch within one provider changes the levels for inherited models.
+document.addEventListener('ash:thinking-changed', event => {
+  if (!saPanel || saPanel.hidden || agentInfo.provider !== 'antigravity' || event.detail?.session !== activeSession.peek()) return;
+  saTypes?.querySelectorAll('.sa-model-select').forEach(select => select.syncEffort?.());
 });
 
 let budgetRefreshPending = false;

@@ -1,5 +1,6 @@
 import { networkPolicy, saveNetworkPolicy, loadNetworkPolicy } from "./network-settings.js";
 import { thinkingLabel } from "./thinking-control.js";
+import { displayModel } from "./reasoning.js";
 import { routingPreferences, saveRouting, taskTypes, recommendRoute, priceKey, readPrices } from './project-routing.js';
 import { toast } from "./toast.js";
 import { projectSessionStatus } from "./project-status.js";
@@ -724,6 +725,14 @@ function usageSum(records) {
     return usageCount(n) ? n : null;
   };
   const total = { input: sum('input'), output: sum('output'), cached: sum('cached') };
+  for (const key of ['reasoning','cacheWrite']) {
+    const exact = sum(key);
+    if (exact !== null) total[key] = exact;
+    else {
+      const min = rows.reduce((n,r) => n + (r[key] ?? r[key+'Min'] ?? 0), 0);
+      if (usageCount(min) && min > 0) total[key+'Min'] = min;
+    }
+  }
   if (total.cached === null) {
     const known = rows.map(cacheFloor).filter(usageCount);
     const min = known.reduce((a, b) => a + b, 0);
@@ -769,6 +778,14 @@ function usageRow(label, record) {
     const cell = el('span');
     const value = key === 'cached' ? cacheDisplay(record) : usageNumber(record[key]);
     cell.append(el('small', '', usageText(key)), document.createTextNode(value));
+    if (key === 'output' || key === 'cached') {
+      const detail = key === 'output' ? 'reasoning' : 'cacheWrite';
+      const count = record[detail] ?? record[detail+'Min'];
+      if (usageCount(count) && count > 0 && count <= record[key === 'output' ? 'output' : 'input']) {
+        const n = record[detail] == null ? t('projects.usage.atLeast', { value: usageNumber(count) }) : usageNumber(count);
+        cell.append(el('small', '', `${usageText(detail)} ${n}`));
+      }
+    }
     row.append(cell);
   }
   return row;
@@ -818,8 +835,8 @@ function modelPrices(container, { provider, model, input, cached, output }) {
   container.append(estimate, settings);
 }
 
-function quotaCaption() {
-  return usageText('subscription') + ' · ' + (cachedQuotaWindows() || usageText('notFetched'));
+function quotaCaption(provider) {
+  return usageText('subscription') + ' · ' + (cachedQuotaWindows(provider) || usageText('notFetched'));
 }
 
 function usageFold(title, render, count) {
@@ -856,7 +873,12 @@ function usageModels(models) {
       if (!folded) card.append(el('strong', '', name));
       card.append(usageRow(null, row));
       if (!attributed) card.append(el('p', 'usage-note', usageText('noEstimate')));
-      else if (provider.trim().toLowerCase() === 'codex') card.append(el('p', 'usage-note usage-quota', quotaCaption()));
+      else if (['codex','antigravity'].includes(provider.trim().toLowerCase())) {
+        const key = provider.trim().toLowerCase();
+        const note = el('p', 'usage-note usage-quota', quotaCaption(key));
+        note.dataset.provider = key;
+        card.append(note);
+      }
       else modelPrices(card, row);
       return card;
     }));
@@ -960,7 +982,7 @@ async function openProjectUsage({ id, sessionIds }) {
     for (const [key, node] of bindings) setText(node, usageMemberTitle(names.get(key), key));
   });
   document.addEventListener('codex-quota-change', () => {
-    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption());
+    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption(note.dataset.provider));
   }, { signal: controller.signal });
   function draw(snapshotOnly = false) {
     if (!view.node.open) return;
@@ -1367,9 +1389,9 @@ function newProjectChat(project) {
       const b = button(backend.label, () => chooseModel(null, backend), 'project-model-option');
       b.ariaPressed = String(selectedBackend === backend); appendChoice(b, `backend:${backend.id}`);
     }
-    for (const model of catalog.filter(m => (m.id + ' ' + m.provider).toLowerCase().includes(query))) {
+    for (const model of catalog.filter(m => (m.id + ' ' + m.provider + ' ' + displayModel(m.id, m.provider)).toLowerCase().includes(query))) {
       const b = button('', () => chooseModel(model), 'project-model-option');
-      b.append(el('span', '', model.id), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model);
+      b.append(el('span', '', displayModel(model.id, model.provider)), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model);
       appendChoice(b, `model:${JSON.stringify([model.provider, model.id])}`);
     }
     if (catalogLoading) modelOptions.append(el('p', 'project-note', t('projects.loading')));
@@ -1429,14 +1451,19 @@ function newProjectChat(project) {
   const hint = el('p', 'project-note', t('projects.isolateHint')); hint.hidden = true;
   const backendHint = el('p', 'project-note', t('projects.taskBackendHint'));
   backendHint.id = 'project-task-backend-hint';
-  isolated.addEventListener('change', () => { hint.hidden = !!selectedBackend || !isolated.checked; });
+  const candidate = el('textarea', 'p-input');
+  candidate.rows = 2; candidate.spellcheck = false; candidate.value = '';
+  candidate.placeholder = t('projects.candidateFiles');
+  candidate.setAttribute('aria-label', t('projects.candidateFiles'));
+  candidate.hidden = true;
+  isolated.addEventListener('change', () => syncOptions());
   const error = el('p', 'project-error'); error.setAttribute('role', 'alert');
   let busy = false, createdId = '';
   const creationBlocked = () => needsModelChoice || (selectedBackend ? !!backendRead :
     !explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading);
   const syncOptions = () => {
     const external = !!selectedBackend;
-    modelToggle.textContent = selectedBackend?.label ?? (selectedModel ? selectedModel.id + ' · ' + selectedModel.provider : t('projects.defaultModel'));
+    modelToggle.textContent = selectedBackend?.label ?? (selectedModel ? displayModel(selectedModel.id, selectedModel.provider) + ' · ' + selectedModel.provider : t('projects.defaultModel'));
     if (external) modelToggle.setAttribute('aria-describedby', backendHint.id);
     else modelToggle.removeAttribute('aria-describedby');
     create.disabled = busy || (!createdId && creationBlocked());
@@ -1448,8 +1475,9 @@ function newProjectChat(project) {
     // These fields have explicit flex display rules, so hide them visually as well.
     thinkingField.style.display = vpnField.style.display = external ? 'none' : '';
     option.hidden = external;
-    hint.hidden = external || !isolated.checked;
+    hint.hidden = candidate.hidden = external || !isolated.checked;
     isolated.disabled = busy || !!createdId || external;
+    candidate.disabled = isolated.disabled || !isolated.checked;
     chooseLevel(); chooseVpn();
   };
   const openCreated = () => {
@@ -1461,7 +1489,9 @@ function newProjectChat(project) {
     if (createdId) { openCreated(); return; }
     if (creationBlocked()) return;
     // Bind creation to the root displayed when this dialog opened.
+    const candidatePaths = isolated.checked && !selectedBackend ? candidate.value.split(/\r?\n/).filter(line => line.trim()) : [];
     const body = { projectId: project.id, cwd: projectRoot,
+      ...(candidatePaths.length ? { candidatePaths } : {}),
       ...(title.value.trim() ? { title: title.value.trim() } : {}),
       ...(selectedBackend ? { backend: selectedBackend.id } : {
         isolated: isolated.checked,
@@ -1509,7 +1539,7 @@ function newProjectChat(project) {
     document.removeEventListener('ash:integration-settings-changed', refreshBackends);
   }, { once: true });
   view.node.addEventListener('cancel', ev => { if (busy) ev.preventDefault(); });
-  view.content.append(titleField, routing, modelField, backendHint, thinkingField, vpnField, field, option, hint, error, create);
+  view.content.append(titleField, routing, modelField, backendHint, thinkingField, vpnField, field, option, hint, candidate, error, create);
   void loadModels(); void loadBackends(); title.focus();
 }
 export function createProject() { edit(null); }

@@ -397,6 +397,18 @@ test('failed activation restores native provider reasoning, cache and request-he
   assert.deepEqual(read(), before); runtime.close(); assert.deepEqual(read(), before);
 });
 
+test('operating tips follow successful receipts only, survive preview and expire on send, reset or disposal', async () => {
+  const { ctx } = await makeContext(), scope = pluginScope(ctx);
+  scope.ctx.agent.registerToolGuide(['sample_open'], 'sample operating tip');
+  const active = () => ctx.call('dynamic-context:build').includes('sample operating tip');
+  const receipt = (toolName='sample_open',isError=false) => ctx.bus.emit('conversation:message-appended',{role:'tool',toolName,isError,content:'ok'});
+  receipt('other'); receipt('sample_open',true); assert(!active());
+  for(const event of ['llm:request','agent:cancel-request','agent:reset-session','agent:query']) {
+    receipt(); assert(active()); assert(active()); ctx.bus.emit(event,{query:'next'}); assert(!active());
+  }
+  receipt(); assert(active()); scope.dispose(); assert(!active()); receipt(); assert(!active());
+});
+
 test('provider hook disposal restores defaults for a newly configured provider', async () => {
   const { ctx } = await makeContext(), scope = pluginScope(ctx);
   const provider = { id: 'hook-fixture', apiKey: 'fixture-only', models: ['fixture'] };

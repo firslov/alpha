@@ -48,7 +48,7 @@ before(async () => {
     return fetchOriginal(input, init);
   };
   fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ defaultProvider: 'fixture', startupBanner: false,
-    providers: { fixture: { apiKey: 'fixture-key', baseURL: `${origin}/fixture/v1`, defaultModel: model, models: [model] } } }));
+    providers: { fixture: { apiKey: 'fixture-key', baseURL: `${origin}/fixture/v1`, defaultModel: model, models: [model, 'fixture-fast'] } } }));
   ({ AshBridge } = await import('../dist/bridges/ash.js'));
   ({ withPluginIdentity } = await import('../dist/plugin-approvals.js'));
 });
@@ -114,6 +114,39 @@ test('saved role uses kernel tools and original model; inline roles have fresh c
   const blocked = await execute(tool, { action: 'run', profile: { ...inline, tools: ['bash'] }, task: 'Invalid tool scope' });
   assert.equal(blocked.isError, true);
   assert.equal((await execute(tool, { action: 'run', profile: { ...inline, tools: ['subagent_custom'] }, task: 'Invalid recursive tool' })).isError, true);
+});
+
+test('desktop planner shares the current provider, never sends history or tools, meters calls and stops at its cap',async t=>{
+  const {bridge,events}=await fixture(t);
+  const lifetime=new AbortController();
+  const open=selection=>bridge.plugins.desktopPlanner(selection,lifetime.signal,'Choose one scroll command.');
+  assert.throws(()=>open('unknown-model'),/unavailable/);
+  const run=open('current');
+  const context='{"query":"scoreboard","labels":["Sports"]}';
+  const deltas=[];
+  reply=()=>({content:'DOWN\n'});
+  const before=requests.length;
+  for(let i=0;i<3;i++)await run(context,lifetime.signal,text=>deltas.push(text));
+  const {body}=requests.at(-1);
+  assert.equal(body.model,model);assert.equal(body.max_tokens,384);assert.deepEqual(names(),[]);
+  assert.equal(body.messages.length,2);assert.equal(body.messages[1].content,context);
+  assert.deepEqual(deltas,Array(3).fill('DOWN\n'));
+  await assert.rejects(run(context,lifetime.signal,()=>{}),/budget/);
+  const done=events.filter(e=>e.name==='subagent:done');assert.equal(done.length,3);
+  for(const {payload} of done){
+    assert.deepEqual(payload.usageModel,{provider:'fixture',model});assert.equal(payload.usage.requests,1);
+    assert.equal(payload.usage.clientAttempts,1);assert(!payload.error);
+  }
+  await open('fixture-fast')(context,lifetime.signal,()=>{});
+  assert.equal(requests.at(-1).body.model,'fixture-fast');
+  assert.deepEqual(events.filter(e=>e.name==='subagent:done').at(-1).payload.usageModel,{provider:'fixture',model:'fixture-fast'});
+  const cancelled=open(model),old=open('current');
+  bridge.core.bus.emit('config:switch-model',{id:'fixture-fast',provider:'fixture'});
+  try { await assert.rejects(old(context,lifetime.signal,()=>{}),/changed/); }
+  finally { bridge.core.bus.emit('config:switch-model',{id:model,provider:'fixture'}); }
+  lifetime.abort();
+  await assert.rejects(cancelled(context,new AbortController().signal,()=>{}));
+  assert.equal(requests.length-before,4);
 });
 
 test('checkpoint stays in its originating conversation, role, project, and real directory', async t => {

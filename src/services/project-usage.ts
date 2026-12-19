@@ -1,4 +1,4 @@
-import { count, usageEntries, type Reason } from './usage-ledger.js';
+import { count, usageEntries, type Entry, type Reason } from './usage-ledger.js';
 export { recordUsageFrame, deleteUsageLedger } from './usage-ledger.js';
 import type { Session } from './session-types.js';
 import type { CollaborationTasks } from '../collaboration.js';
@@ -8,7 +8,8 @@ import { workAssignments } from './usage-assignments.js';
 type TaskUsage = Usage & { taskId: string; memberId: string };
 type Scope = { projectId: string; collaboration: CollaborationTasks; workLedger?: () => string | undefined };
 
-type Usage = { input: number; output: number; cached: number | null; cachedMin?: number };
+type Usage = { input: number; output: number; cached: number | null; cachedMin?: number;
+  reasoning?: number; cacheWrite?: number; reasoningMin?: number; cacheWriteMin?: number };
 type Bucket = 'main' | 'subagent' | 'workflow';
 type Member = Record<Bucket, Usage | null> & { id: string; partial: boolean; reasons?: Reason[] };
 function flag(row: Member, reason: Reason) {
@@ -16,13 +17,18 @@ function flag(row: Member, reason: Reason) {
   if (!(row.reasons ??= []).includes(reason)) row.reasons.push(reason);
 }
 
-function add(row: Member, key: Bucket, input: unknown, output: unknown, cached: unknown, incomplete = false) {
+function add(row: Member, key: Bucket, entry: Entry) {
+  const { input, output, cached, incomplete, reasoning, cacheWrite } = entry;
   const previous = row[key];
   if (!count(input) || !count(output) || (previous && (!count(previous.input + input) || !count(previous.output + output)))) {
     flag(row, 'invalid');
     return;
   }
   const sample: Usage = { input, output, cached: null };
+  if (count(reasoning) && reasoning <= output) sample.reasoning = reasoning;
+  else if (count(entry.reasoningMin) && entry.reasoningMin <= output) sample.reasoningMin = entry.reasoningMin;
+  if (count(cacheWrite) && cacheWrite <= input) sample.cacheWrite = cacheWrite;
+  else if (count(entry.cacheWriteMin) && entry.cacheWriteMin <= input) sample.cacheWriteMin = entry.cacheWriteMin;
   if (count(cached) && cached <= input) {
     if (!incomplete) sample.cached = cached;
     else if (cached > 0) sample.cachedMin = cached;
@@ -33,6 +39,14 @@ function add(row: Member, key: Bucket, input: unknown, output: unknown, cached: 
 
 function sum(a: Usage, b: Usage): Usage {
   const total: Usage = { input: a.input + b.input, output: a.output + b.output, cached: null };
+  for (const key of ['reasoning', 'cacheWrite'] as const) {
+    const floor = key === 'reasoning' ? 'reasoningMin' : 'cacheWriteMin';
+    if (a[key] !== undefined && b[key] !== undefined) total[key] = a[key] + b[key];
+    else {
+      const min = (a[key] ?? a[floor] ?? 0) + (b[key] ?? b[floor] ?? 0);
+      if (min > 0) total[floor] = min;
+    }
+  }
   if (a.cached !== null && b.cached !== null) total.cached = a.cached + b.cached;
   else {
     // An explicitly reported zero is evidence; no observations is not.
@@ -105,7 +119,7 @@ export async function projectUsage(ids: readonly string[], sessions: Map<string,
       if (entry.kind === 'notice') continue;
       if (entry.child) pending.set(entry.child, (pending.get(entry.child) ?? 0) + (entry.kind === 'start' ? 1 : -1));
       if (entry.kind === 'start' || entry.input === undefined) continue;
-      const sample = add(row, entry.kind, entry.input, entry.output, entry.cached, entry.incomplete);
+      const sample = add(row, entry.kind, entry);
       if (!sample) continue;
       addModel(row, models, sample, entry.model);
       if (entry.binding) attribute(id, entry.binding, sample);

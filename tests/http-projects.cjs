@@ -167,6 +167,16 @@ const {once}=require('node:events');
   const locations=await api('/api/projects/workspaces');assert.equal(locations[isolated.cwd].branch,isolated.branch);
   await api('/'+isolated.instanceId+'/',null,'DELETE');
   assert.equal(fs.readFileSync(path.join(isolated.cwd,'file.txt'),'utf8'),'base','closing chat must retain worktree');
+  const snapshot={projectId:p.id,cwd:repo,isolated:true,candidatePaths:['file.txt']};
+  for(const args of [{isolated:false},{cwd:undefined},{candidatePaths:['../file.txt']},{candidatePaths:[]}]) {
+    const reject=await fetch(base+'/api/projects/session',{method:'POST',headers,body:JSON.stringify({...snapshot,...args})});
+    assert.equal(reject.status,400);
+  }
+  const local=await api('/api/projects/session',snapshot);
+  assert.equal(fs.readFileSync(path.join(local.cwd,'file.txt'),'utf8'),'local edits');
+  assert.match(local.candidate.digest,/^[a-f0-9]{64}$/);
+  assert.equal(local.candidate.head,run('rev-parse','HEAD').trim());
+  await api('/'+local.instanceId+'/',null,'DELETE');
   await api('/'+gitChat.instanceId+'/',null,'DELETE');
   const ctx=await api(`/${b.instanceId}/export`);
   assert(JSON.stringify(ctx).includes('Restored communication'));

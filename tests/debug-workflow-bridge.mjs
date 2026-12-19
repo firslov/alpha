@@ -133,6 +133,9 @@ test('real Ash bridge presents approval and then runs the Python workflow throug
   const result = JSON.parse(received.content);
   assert.equal(result.state, 'clean', received.content);
   assert.equal(result.rounds, 2);
+  assert.deepEqual(result.testEvidence.observations.map(o=>[o.stage,o.counts.pass]),[['baseline',1],['1:test:0',1],['2:test:0',1]]);
+  assert.equal(result.testEvidence.observations.at(-1).delta.missing,0);
+  assert.match(result.testEvidence.suiteSha256,/^[a-f0-9]{64}$/);
   assert.equal(result.usage.requests, 5);
   assert.equal(result.usage.estimatedRequests, 5);
   assert.equal(completions.at(-1).usage.requests, 1);

@@ -58,7 +58,20 @@ app.whenReady().then(async () => {
     await win.loadURL(base + '/' + empty.instanceId + '/');
     await js(`(async () => {
       (await import('/js/i18n.js')).setLang('zh');
-      (await import('/js/sse.js')).setModelCache({providers:[{name:'gemini',models:[{id:'gemini-fixture'}]}]});
+      const original = window.fetch;
+      window.ordinaryEnabled = true;
+      const catalog = () => ({providers:[{name:'gemini',models:[{id:'gemini-fixture'}]},
+        ...(window.ordinaryEnabled ? [window.discoveryFailed ? {name:'antigravity',models:[],unavailable:true} :
+          {name:'antigravity',defaultModel:'antigravity/gemini-flash',models:[
+            {id:'antigravity/gemini-4-hydrogen',modalities:['text','image'],thinkingLevels:['low','medium','high','xhigh']},
+            {id:'antigravity/gemini-flash',modalities:['text','image']}]}] : [])]});
+      window.fetch = (url, options) => {
+        if (url === '/api/models?refresh=1') window.discoveryFailed = false;
+        else if (url !== '/api/models') return original(url, options);
+        return Promise.resolve(Response.json(catalog()));
+      };
+      window.restoreModelFetch = () => { window.fetch = original; };
+      (await import('/js/sse.js')).setModelCache(catalog());
     })()`);
     const shown = selector => `!!document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`;
     for (const [selector, label] of [['#project-create', '新建项目'], ['#sidebar-create', '新建会话']]) {
@@ -101,6 +114,14 @@ app.whenReady().then(async () => {
     const chip = "document.querySelector('session-view:not([hidden]) .usage-model-balance')";
     const picker = '.model-dropdown:not([hidden])';
     const special = picker + ' .model-antigravity';
+    const agentModel = picker + ' [data-provider=antigravity][data-model="antigravity/gemini-flash"]';
+    const legacy = picker + ' [data-model=antigravity-auto]';
+    const retry = picker + ' .model-antigravity-retry';
+    assert.deepEqual(await js(`(async () => {
+      const config = await import('/js/config-panel.js');
+      const keys = await config.loadProviderCatalog({ force: true });
+      return keys.providers.map(p => p.name);
+    })()`), ['gemini'], 'API key forms must exclude the Google sign-in provider');
     const searchStatus = () => js(`document.querySelector('${picker} .model-search-empty').textContent`);
     const openPicker = async id => {
       await wait(`window.__ash.sessions.get('${id}')?.hasHistory === false && !window.__ash.sessions.get('${id}')?.state.replaying`);
@@ -138,10 +159,42 @@ app.whenReady().then(async () => {
     await wait('innerWidth === 1180');
     console.log('PASS visible narrow picker stays anchored above the model chip throughout entry');
 
+    // Hold the account lookup until after the first paint and close/reopen.
+    await js(`(async()=>{
+      const pickerModule = await import('/js/sse.js');
+      const original = window.fetch;
+      const cached = await (await original('/api/models')).json();
+      const provider = cached.providers.find(p=>p.name==='antigravity');
+      provider.models = [{id:'antigravity-auto'}];
+      delete provider.defaultModel;
+      window.discoveryFailed = true;
+      pickerModule.setModelCache({...cached, localModelsRefreshAt:0});
+      window.fetch=(url,options)=>url==='/api/models' ? new Promise(resolve=>{
+        window.finishCatalog=()=>{window.fetch=original;resolve(original(url,options));};
+      }) : original(url,options);
+    })()`);
     await openPicker(empty.instanceId);
+    assert(!await js(`!!document.querySelector('${legacy}')`));
+    assert(!await js(shown(retry)), 'pending discovery is not failure');
+    await js(`document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}))`);
+    await openPicker(empty.instanceId);
+    await js('window.finishCatalog()');
+    await wait(shown(retry));
+    assert.match(await js(`document.querySelector('${retry}').textContent`), /agy acp --login.*重试/);
+    assert(!await js(`!!document.querySelector('${picker} [data-provider=antigravity][data-model]')`));
+    await js(`document.querySelector('${retry}').click()`);
+    await wait(shown(picker + ' [data-model="antigravity/gemini-4-hydrogen"]'));
     assert(await js(shown(special)));
     assert.match(await js(`document.querySelector('${special}').textContent`), /不支持 alpha 插件/);
     assert(await js(shown(picker + ' [data-provider=gemini][data-model]')));
+    assert(await js(shown(agentModel)));
+    const family = picker + ' [data-provider=antigravity][data-model="antigravity/gemini-4-hydrogen"]';
+    assert(await js(shown(family)));
+    assert.equal(await js(`document.querySelector('${family}').textContent`), 'Gemini 4 Hydrogen');
+    assert.match(await js(`document.querySelector('${agentModel}').textContent`), /CLI 当前模型.*agy acp --login.*alpha 工具.*工作流/);
+    assert(await js(`document.querySelector('${picker} .model-recommended [data-model]') === document.querySelector('${agentModel}')`));
+    assert(!await js(`!!document.querySelector('${legacy}')`));
+    assert(await js(`(async () => (await import('/js/sse.js')).modelSupportsImages('antigravity-auto','antigravity'))()`));
     await js(`(async()=>{
       const original=fetch, initial=await (await original('/integrations')).json();
       window.integrationReplies=[]; window.restoreIntegrationFetch=()=>window.fetch=original;
@@ -153,6 +206,7 @@ app.whenReady().then(async () => {
       document.querySelector('#query').value='Unsent ordinary draft';
     })()`);
     const refreshPicker=()=>js(`document.dispatchEvent(new Event('ash:integration-settings-changed'))`);
+    await js('window.ordinaryEnabled=false');
     await refreshPicker();await wait('integrationReplies.length===1');
     assert(!await js(shown(special)),'switch invalidates the ordinary backend immediately');
     assert.equal(await searchStatus(), '', 'a pending backend refresh must not announce no results');
@@ -161,7 +215,11 @@ app.whenReady().then(async () => {
     await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
     assert(!await js(shown(special)),'a late enabled snapshot cannot resurrect the switched-off backend');
     assert.equal(await searchStatus(), '未找到匹配的模型或后端。');
+    assert(!await js(`!!document.querySelector('${agentModel}')`), 'disabled model removed, not just filtered');
+    await js('window.ordinaryEnabled=true');
     await refreshPicker();await wait('integrationReplies.length===3');await js('integrationReplies[2](true)');await wait(shown(special));
+    await wait(`!!document.querySelector('${agentModel}')`);
+    assert(!await js(shown(agentModel)), 'restored ordinary model respects the active ACP filter');
     assert.equal(await searchStatus(), '', 'a visible backend is a result');
     assert(await js(`(()=>{const s=document.querySelector('.model-search-input');return s===document.activeElement&&s.value==='acp'&&s.selectionEnd===1&&document.querySelector('#query').value==='Unsent ordinary draft'})()`));
     await js(`restoreIntegrationFetch();document.querySelector('#query').value=''`);
@@ -237,6 +295,84 @@ app.whenReady().then(async () => {
     await setProjectMember(true);
     assert(!await js(shown(special)));
     await checkSearch('acp', 'focus returns to the search when the focused option becomes ineligible');
+
+    await searchModels('gemini 4 hydrogen');
+    assert(await js(shown(family)));
+    assert(!await js(shown(agentModel)));
+    await checkSearch('gemini 4 hydrogen','search by family display name');
+    await js(`(() => {
+      const session = window.__ash.sessions.get('${existing.instanceId}');
+      Object.assign(session.agentInfo, {provider:'antigravity', model:'antigravity-auto'});
+      document.dispatchEvent(new CustomEvent('ash:busy-change'));
+    })()`);
+    await searchModels('谷歌');
+    assert(!await js(`!!document.querySelector('${legacy}')`), 'a legacy chat cannot reselect auto');
+    assert(!await js(`!!document.querySelector('${picker} .model-recommended .selected')`), 'CLI current is not the legacy chat selection');
+    assert(await js(shown(agentModel)), 'ordinary model remains available in project conversations');
+    assert(!await js(shown(special)));
+    await js(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => {
+        if (url !== '/${existing.instanceId}/model' || options?.method !== 'PUT') return original(url, options);
+        window.modelRequest = JSON.parse(options.body);
+        return Promise.resolve(Response.json({}));
+      };
+      try { document.querySelector('${agentModel}').click(); }
+      finally { window.fetch = original; }
+    })()`);
+    assert.deepEqual(await js('window.modelRequest'), { provider: 'antigravity', model: 'antigravity/gemini-flash' });
+    assert.equal(await js(`window.__ash.sessions.get('${existing.instanceId}').kind`), 'agent');
+    await wait(`!document.querySelector('${family}').disabled`);
+    await js(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === '/${existing.instanceId}/model' && options?.method === 'PUT') {
+          window.modelRequest = JSON.parse(options.body);
+          return Promise.resolve(Response.json({}));
+        }
+        if (url === '/${existing.instanceId}/thinking') {
+          if (options?.method === 'POST') window.levelRequest = JSON.parse(options.body);
+          return Promise.resolve(Response.json({...window.modelRequest, level:window.levelRequest?.level ?? 'default',
+            levels:['low','medium','high','xhigh'], supported:true}));
+        }
+        return original(url,options);
+      };
+      document.querySelector('${family}').click();
+    })()`);
+    const levels = picker+' .model-thinking-option';
+    await wait(shown(levels+'[data-level=xhigh]:enabled'));
+    const picked = {provider:'antigravity', model:'antigravity/gemini-4-hydrogen'};
+    assert.deepEqual(await js('window.modelRequest'),picked);
+    assert.deepEqual(await js(`[...document.querySelectorAll('${levels}')].map(b=>b.dataset.level)`),['default','low','medium','high','xhigh']);
+    const busy = state => js(`(async()=>{
+      const {setBusy} = await import('/js/state.js');
+      setBusy(window.__ash.sessions.get('${existing.instanceId}'),${state});
+    })()`);
+    await busy(true);
+    assert(await js(`document.querySelector('${agentModel}').disabled`),'do not switch transports during a tool pause');
+    await js(`document.querySelector('${levels}[data-level=xhigh]').click()`);
+    await wait(`${chip}.textContent.includes('Gemini 4 Hydrogen@antigravity [xhigh]')`);
+    assert.deepEqual(await js('window.levelRequest'),{...picked,level:'xhigh'});
+    await busy(false);
+    await wait(`!document.querySelector('${agentModel}').disabled`);
+    console.log('PASS search by family label and switch ordinary model and thinking effort');
+    assert.equal(starts, 0, 'ordinary selection never starts the independent backend');
+    await js(`(async () => {
+      const request = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === '/${existing.instanceId}/sa-types') return Promise.resolve(Response.json([{type:'explore',tools:['ls'],reasoning:'high'}]));
+        if (url === '/${existing.instanceId}/sa-model') return Promise.resolve(Response.json({models:{explore:'gemini-fixture@gemini'}}));
+        return request(url,options);
+      };
+      (await import('/js/subagent-panel.js')).setSgOpen(true);
+    })()`);
+    const card = '#sa-types .sa-card[data-type=explore]';
+    await wait(`document.querySelector('${card} .sa-model-select')?.value === 'gemini-fixture@gemini'`);
+    assert(await js(`document.querySelector('${card} .sa-model-select option:checked').disabled`));
+    assert.match(await js(`document.querySelector('${card} .sa-model-select option:checked').textContent`),/提供商不匹配/);
+    assert(await js(`document.querySelector('${card} .sa-reasoning').disabled`));
+    await js(`(async () => { (await import('/js/subagent-panel.js')).setSgOpen(false); window.restoreModelFetch(); })()`);
+    console.log('PASS incompatible subagent preset remains visible without offering parent effort levels');
 
     await js(`window.__ash.switchTo('${empty.instanceId}'); document.getElementById('query').value = '保留这段草稿';`);
     await openPicker(empty.instanceId);

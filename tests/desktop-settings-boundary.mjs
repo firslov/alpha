@@ -54,13 +54,20 @@ test('desktop app selection keeps scope and approval distinct across preview, sa
   const c='org.example.Legacy';
   writeDesktopSettings(policy,{enabled:false,allowedApps:[c]},'initial');
   const initial=await resource.view({locale:'en'});
-  assert.deepEqual(initial.form.fields.map(f=>[f.id,f.type]),[['allowedApps','choices'],['captureBackend','select']]);
+  assert.deepEqual(initial.form.fields.map(f=>[f.id,f.type]),[['allowedApps','choices'],['planner','text'],['captureBackend','select']]);
+  assert.equal(initial.form.fields[1].value,'');
+  await assert.rejects(resource.prepare('save',{...initial.form.values,allowedApps:a,planner:'https://other.test'}),/Invalid/);
+  const plan=await resource.prepare('save',{...initial.form.values,allowedApps:c,planner:'current'},{locale:'en'});
+  assert.match(plan.preview.fields.find(f=>f.label==='Quick Find').value,/current.*provider/);
   assert.deepEqual(initial.form.fields[0].options.map(o=>o.value),[a,b,c]);
   assert.match(initial.note,/inactive/);assert.equal(initial.form.fields[0].value,c);
   const set=async allowedApps=>resource.prepare('save',{allowedApps,captureBackend:'legacy',revision:(await resource.view()).form.values.revision},{locale:'en'});
   const prepared=await set(`${a}\n${b}`);
   assert.match(prepared.preview.fields[0].value,/Editor · org\.example\.A/);assert.equal(readDesktopState(policy).config.enabled,false);
   await prepared.execute();
+  const prefs=await resource.view();
+  await (await resource.prepare('save',{...prefs.form.values,allowedApps:`${a}\n${b}`,planner:'current'})).execute();
+  assert.equal(readDesktopState(policy).config.planner,'current');
   const first=new DesktopService(policy);const old=first.desktopApproval(a);old.remember();first.desktopApproval(b).remember();
   assert.equal(Object.hasOwn((await resource.view()).form.values,'approvedApps'),false);
   await first.close(); // app edits while no session-side service is running

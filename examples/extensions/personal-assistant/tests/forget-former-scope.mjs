@@ -26,6 +26,17 @@ function fixture(t) {
   };
 }
 
+test('forgetting also seals the source and scoped identity of a dependent short reply across restart', t => {
+  const f=fixture(t), source=f.source('drink.detail','u3','是的');
+  source.refs[0].contextId='q';
+  const dependent=f.store.learn({...f.local,title:'饮品细节',content:f.local.content+'，不加糖'},source);
+  f.store.forget(f.promoted.id,f.promoted.revision);
+  f.restart();
+  assert.equal(f.store.get(dependent.id).state,'forgotten');
+  assert(f.store.state('ignored:a').includes('u3'));
+  assert.equal(f.store.forgottenCopy(dependent)?.id,dependent.id);
+});
+
 test('forgetting a scope-promoted record blocks renamed copies in its former scope after history rolls over', t => {
   const f = fixture(t);
   let row = f.promoted;

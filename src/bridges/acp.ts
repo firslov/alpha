@@ -117,6 +117,14 @@ export interface AcpBridgeExtra {
   initializeTimeoutMessage?: string;
   formatRpcError?: (error: NonNullable<JsonRpcMessage["error"]>) => string;
   denyPermissions?: boolean;
+  /** Sequential provider prompts, never a restored session or a project reviewer. */
+  modelTurn?: {
+    update: (update: Record<string, unknown>) => void;
+    model?: string | ((current: string | undefined, available: string[]) => string | undefined);
+    requiresImages?: boolean;
+    authorizeMcp?: (call: unknown) => boolean;
+    permissionBlocked?: (reason: 'unrecognized' | 'no-once') => void;
+  };
   /** No restored context, MCP servers, or forwarded stream events. */
   freshTextTurns?: boolean;
   /** @deprecated Compatibility for existing direct AcpBridge callers. */
@@ -136,6 +144,8 @@ export class AcpBridge extends EventEmitter implements Bridge {
   readonly readOnlyContext = true;
   readonly backendId = "acp";
   readonly supportsImages = false;
+  private modelImages = false;
+  get acceptsModelImages() { return this.modelImages; }
   private transportError: Error | null = null;
   private child?: ChildProcess;
   private environmentPreparation?: AbortController;
@@ -148,6 +158,7 @@ export class AcpBridge extends EventEmitter implements Bridge {
   private initPromise: Promise<void>;
   private loading = false;
   private processing = false;
+  private permissionsSealed = false;
   private config: Partial<AcpBridgeExtra>;
   private translator = new Translator();
   private freshSessionIds = new Set<string>();
@@ -212,11 +223,15 @@ export class AcpBridge extends EventEmitter implements Bridge {
 
   private async initialize(opts: BridgeOpts, mcpServers: readonly AcpMcpServer[], signal: AbortSignal): Promise<void> {
     const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as {
-      protocolVersion: number; agentCapabilities?: { loadSession?: boolean };
+      protocolVersion: number; agentCapabilities?: { loadSession?: boolean; promptCapabilities?: { image?: boolean } };
     };
     signal.throwIfAborted();
     if (init.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`);
     if (this.config.freshTextTurns) return;
+    this.modelImages = init.agentCapabilities?.promptCapabilities?.image === true;
+    if (this.config.modelTurn?.requiresImages && !this.modelImages) {
+      throw new Error('This ACP server does not support images');
+    }
     const cwd = opts.cwd ?? process.cwd();
     const oldId = opts.restoreState?.acpSessionId;
     if (opts.isRestored || opts.initialMessages?.length || oldId) {
@@ -229,9 +244,19 @@ export class AcpBridge extends EventEmitter implements Bridge {
         this.sessionId = oldId;
       } finally { this.loading = false; }
     } else {
-      const result = await this.request("session/new", { cwd, mcpServers }) as { sessionId: string };
+      const result = await this.request("session/new", { cwd, mcpServers }) as {
+        sessionId: string; models?: { currentModelId?: string; availableModels?: { modelId: string }[] };
+      };
       if (typeof result?.sessionId !== "string" || !result.sessionId) throw new Error("ACP did not return a session ID");
       this.sessionId = result.sessionId;
+      const requested = this.config.modelTurn?.model;
+      const current = result.models?.currentModelId;
+      const available = result.models?.availableModels?.map(m => m.modelId) ?? [];
+      const modelId = typeof requested === 'function' ? requested(current, available) : requested;
+      if (modelId && current !== modelId) {
+        if (!available.includes(modelId)) throw Error(`ACP model is not available: ${modelId}`);
+        await this.request('session/set_model', { sessionId: this.sessionId, modelId });
+      }
     }
   }
 
@@ -242,6 +267,26 @@ export class AcpBridge extends EventEmitter implements Bridge {
 
   submit(text: string): Promise<{ stopReason: string }> {
     return this.submitPrompt(text);
+  }
+
+  async submitModelPrompt(prompt: readonly object[], signal: AbortSignal) {
+    await this.ready();
+    signal.throwIfAborted();
+    if (!this.config.modelTurn || !this.sessionId || this.processing) throw Error('ACP provider is unavailable');
+    this.processing = true;
+    this.permissionsSealed = false;
+    const seal = () => { this.processing = false; this.permissionsSealed = true; };
+    try {
+      const result = await this.request('session/prompt', { sessionId: this.sessionId, prompt }, seal) as {
+        stopReason?: string; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number;
+          cachedReadTokens?: number; cachedWriteTokens?: number; thoughtTokens?: number };
+      };
+      // ACP updates carry no prompt id. Two immediate callbacks can both run
+      // before a separate trailing pipe write. Drain a short burst while sealed;
+      // this cannot disambiguate arbitrarily late protocol violations.
+      await new Promise<void>(resolve => setTimeout(() => setImmediate(resolve), 10));
+      return result;
+    } finally { seal(); }
   }
 
   protected async submitPrompt(text: string, signal?: AbortSignal): Promise<{ stopReason: string }> {
@@ -262,11 +307,13 @@ export class AcpBridge extends EventEmitter implements Bridge {
     }
 
     this.processing = true;
+    this.permissionsSealed = false;
+    const seal = () => { this.permissionsSealed = true; this.cancelPendingPermissions(); };
     try {
       const result = await this.request("session/prompt", {
         sessionId: this.sessionId,
         prompt: [{ type: "text", text: query }],
-      }) as { stopReason: string };
+      }, seal) as { stopReason: string };
       if (this.config.emitCancelledEvent && result?.stopReason === "cancelled") this.emit("event", { name: "agent:cancelled", payload: {} });
       return result;
     } finally { this.processing = false; }
@@ -306,6 +353,7 @@ export class AcpBridge extends EventEmitter implements Bridge {
   }
 
   cancel(): void {
+    this.permissionsSealed = true;
     if (this.sessionId) this.notify("session/cancel", { sessionId: this.sessionId });
     // A turn cancellation cannot retract a decision already submitted to the pipe.
     this.cancelPendingPermissions();
@@ -323,10 +371,17 @@ export class AcpBridge extends EventEmitter implements Bridge {
   }
 
   close(): void {
+    this.permissionsSealed = true;
     this.environmentPreparation?.abort(new Error("ACP bridge closed"));
     this.settlePermissions();
     try { this.child?.stdin?.end(); } catch {}
     try { this.child?.kill(); } catch {}
+  }
+
+  /** One-shot probes have no turn to drain and must not leave a stalled child behind. */
+  terminate(): void {
+    this.close();
+    try { this.child?.kill('SIGKILL'); } catch {}
   }
 
   async snapshot(): Promise<ContextSnapshot> {
@@ -393,6 +448,10 @@ export class AcpBridge extends EventEmitter implements Bridge {
 
     if (msg.method === "session/update") {
       const params = msg.params as { sessionId?: string; update?: Record<string, unknown> };
+      if (this.config.modelTurn) {
+        if (this.processing && params?.sessionId === this.sessionId && params.update) this.config.modelTurn.update(params.update);
+        return;
+      }
       if (this.config.freshTextTurns) {
         const { update } = params ?? {};
         const content = update?.content as { type?: string; text?: string } | undefined;
@@ -411,12 +470,27 @@ export class AcpBridge extends EventEmitter implements Bridge {
   private handleRequest(msg: JsonRpcMessage): void {
     if (msg.method === "session/request_permission") {
       const requestId = msg.id!;
-      if (this.config.denyPermissions) {
-        this.send({ jsonrpc: "2.0", id: requestId, result: { outcome: { outcome: "cancelled" } } });
+      const p = (msg.params ?? {}) as AcpPermissionRequest;
+      const cancel = () => this.send({ jsonrpc: '2.0', id: requestId, result: { outcome: { outcome: 'cancelled' } } });
+      if (this.permissionsSealed || (p.sessionId !== undefined && p.sessionId !== this.sessionId)) return cancel();
+      if (this.config.modelTurn || this.config.denyPermissions) {
+        const turn = !this.config.denyPermissions && this.processing && p.sessionId === this.sessionId && this.config.modelTurn;
+        const recognized = turn && turn.authorizeMcp?.(p.toolCall);
+        // Grant just this hop to the MCP server. Never select a persistent
+        // permission, including through an ambiguous option ID.
+        const options = Array.isArray(p.options) ? p.options : [];
+        const once = recognized && options.find(o => o?.kind === 'allow_once' && typeof o.optionId === 'string' && o.optionId.trim());
+        const allow = once && !options.some(o => o !== once && o?.optionId === once.optionId);
+        if (turn && !allow) turn.permissionBlocked?.(recognized ? 'no-once' : 'unrecognized');
+        const outcome = allow ? { outcome: 'selected', optionId: once.optionId } : { outcome: 'cancelled' };
+        this.send({ jsonrpc: "2.0", id: requestId, result: { outcome } });
         return;
       }
-      const params = (msg.params ?? {}) as AcpPermissionRequest;
-      const options = (Array.isArray(params.options) ? params.options : []).filter(o => o && typeof o.optionId === "string" && typeof o.name === "string" && (o.kind === undefined || typeof o.kind === "string"));
+      const params = p;
+      const options = Array.isArray(params.options) ? params.options : [];
+      if (!options.length || options.some(o => !o || typeof o.optionId !== 'string' || !o.optionId.trim() ||
+          typeof o.name !== 'string' || (o.kind !== undefined && typeof o.kind !== 'string')) ||
+          new Set(options.map(o => o.optionId)).size !== options.length) return cancel();
       const kind = mapAcpKind(params.toolCall?.kind ?? params.kind);
       const title = (typeof params.toolCall?.title === "string" ? params.toolCall.title : "") || (typeof params.description === "string" ? params.description.trim() : "")
         || options.map((o) => o.name).join(" / ")

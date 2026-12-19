@@ -1,5 +1,11 @@
 {
   "name": "Google Antigravity",
   "description": "plugins.descAntigravity",
-  "desktop": true
+  "desktop": true,
+  "provider": {
+    "id": "antigravity",
+    "transport": "acp",
+    "reasoningFormat": "effort",
+    "models": [{ "id": "antigravity-auto", "modalities": ["text", "image"] }]
+  }
 }

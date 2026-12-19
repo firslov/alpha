@@ -141,6 +141,22 @@ test('cross-member model totals keep the safe boundary and stay omitted after ov
   assert.deepEqual(Array.from(result.members, m => [m.main.input, m.partial]), [[max - 1, false], [7, true]]);
 });
 
+test('project usage keeps reasoning inside output and cache reads inside input across mixed history',async t=>{
+  const e=env();t.after(()=>fs.rmSync(e.dir,{recursive:true,force:true}));
+  const {projectUsage}=e.load('src/services/project-usage.ts');
+  const usageModel={provider:'antigravity',model:'auto'};
+  const replay=[];
+  const emit=(name,payload)=>replay.push(`id: ${replay.length+1}\ndata: ${JSON.stringify({meta:{name,source:'a',usageModel},payload})}\n\n`);
+  const read=async()=>JSON.parse(JSON.stringify(await projectUsage(['a'],new Map([['a',{replay}]]),e.dir,{projectId:'p',collaboration:{}})));
+  emit('agent:usage',{...main,reasoning_tokens:2,cache_write_tokens:1});
+  emit('subagent:done',{usageModel,cacheReported:true,usage:{...child,reasoning:1,cacheWrite:0}});
+  const first=await read();
+  assert.deepEqual(first.models[0],{...usageModel,input:20,output:5,cached:7,reasoning:3,cacheWrite:1});
+  emit('agent:usage',main);
+  const next=await read();
+  assert.deepEqual(next.models[0],{...usageModel,input:32,output:8,cached:11,reasoningMin:3,cacheWriteMin:1});
+});
+
 test('mixed cache reports preserve only observed hits across buckets, models and bound tasks', async t => {
   const e = env();
   t.after(() => fs.rmSync(e.dir, { recursive: true, force: true }));
@@ -192,6 +208,8 @@ test('ledger deduplicates live and disk, keeps pre-compaction usage and removes 
   const frame = `id: 73\ndata: ${JSON.stringify({meta:{name:'subagent:done',source:'a'},payload:{subagentId:'x',usageModel:{provider:'demo',model:'actual'},usage:{input:123,output:4,cached:0,requests:1,estimatedRequests:0}}})}\n\n`;
   const read = session => projectUsage(['a'],new Map([['a',session]]),e.dir,{projectId:'p'});
   for (let i=0;i<2;i++) recordUsageFrame(e.dir,'a',frame);
+  // The old projection did not include details. Reprojecting them must not double the charge.
+  recordUsageFrame(e.dir,'a',frame.replace('"input":123', '"input":123,"reasoning":2,"cacheWrite":1'));
   const start = 'id: 72\ndata: {"meta":{"source":"a","name":"subagent:started"},"payload":{"subagentId":"x"}}\n\n';
   const live = await read({replay:[start,frame]});
   assert.equal(live.members[0].partial,false);

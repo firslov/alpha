@@ -221,9 +221,16 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
           const b = await read(req);
           // Reading the body can outlive logout, expiry, or device revocation.
           login(req); owns(l.user, id);
-          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'codex-quota', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
+          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'codex-quota', 'antigravity-quota', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
           if (!allowed.includes(b.op)) throw fail(403, '该操作不支持远程调用');
           rate(`device:${id}:${b.op}`, b.op === 'submit' || b.op === 'create' ? 30 : 300, 60000);
+          if (b.op === 'antigravity-quota' || b.op === 'codex-quota') {
+            const args = b.args;
+            if (typeof args?.session !== 'string' || !/^[a-f0-9]{4,32}$/.test(args.session) ||
+                Object.keys(args).some(k => k !== 'session' && k !== 'refresh') ||
+                (args.refresh !== undefined && typeof args.refresh !== 'boolean')) throw fail(400, '额度参数无效');
+            if (args.refresh) rate(`quota-refresh:${id}:${b.op}`, 30, 60000);
+          }
           const result = await rpc(id, b.op, b.args || {});
           // Do not disclose a late result to a browser whose access was revoked.
           login(req); owns(l.user, id);
@@ -316,7 +323,7 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
       }
       if (method !== 'GET') throw fail(405, 'Method not allowed');
       const name = route === '/' ? 'index.html' : route.slice(1);
-      const files = { 'appearance.js':'text/javascript', 'conversation-history.js':'text/javascript', 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
+      const files = { 'appearance.js':'text/javascript', 'conversation-history.js':'text/javascript', 'archive-history.js':'text/javascript', 'composer-pcm.js':'text/javascript','composer-pcm-worklet.js':'text/javascript','composer-media.js':'text/javascript','composer-media.css':'text/css', 'plugin-resource-view.js':'text/javascript', 'math.js':'text/javascript', 'artifact-images.js':'text/javascript', 'reply-share-render.js':'text/javascript', 'reply-share.js':'text/javascript', 'reply-share.css':'text/css', 'image-resources.js':'text/javascript', 'image-resources.css':'text/css', 'file-preview.js':'text/javascript', 'file-preview-renderers.js':'text/javascript', 'file-preview.css':'text/css', 'index.html': 'text/html', 'app.js': 'text/javascript', 'approval-preview.js': 'text/javascript', 'style.css': 'text/css', 'conversation-scrollbar.css': 'text/css', 'conversation-scrollbar.js': 'text/javascript', 'sw.js': 'text/javascript', 'manifest.webmanifest': 'application/manifest+json', 'icon.svg': 'image/svg+xml', 'icon-192.png': 'image/png', 'icon-512.png': 'image/png', 'apple-touch-icon.png': 'image/png', 'marked.min.js': 'text/javascript', 'markdown-compat.js': 'text/javascript', 'conversation-presentation.js': 'text/javascript', 'dompurify.min.js': 'text/javascript' };
       if (/^katex\/(?:katex\.min\.(?:js|css)|fonts\/KaTeX_[A-Za-z0-9_-]+\.(?:woff2?|ttf))$/.test(name)) {
         const vendor = path.join(publicDir,name);
         if (!fs.existsSync(vendor) || !fs.statSync(vendor).isFile()) throw fail(404,'Not found');

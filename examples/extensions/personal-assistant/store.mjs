@@ -529,16 +529,19 @@ export class MemoryStore {
         if (independent.length) this.setState(key + ':independent', {forgottenId:old.id, ids:independent});
         else forgottenScopes.add(scope);
       }
-      for (const ref of evidence) {
-        const key = 'ignored:' + ref.conversationId;
-        this.setState(key, [...new Set([...(this.state(key) ?? []), ref.id])]);
-      }
-      // Scope raw-text suppression to the originating conversation. This
-      // does not change the visibility of independently established memories.
-      const claims = [old, ...versions.map(v=>v.value)], guards = new Map();
-      for (const conversationId of new Set([...evidence.map(ref=>ref.conversationId),
-        old.source.conversationId, old.source.context?.conversationId,
-        this.state('learning')?.modelSessionId].filter(Boolean))) {
+      const guards = new Map();
+      const seal = (target, history, refs) => {
+        const claims = [target, ...history.map(v=>v.value)];
+        for (const conversationId of new Set([...refs.map(ref=>ref.conversationId),
+          target.source.conversationId, target.source.context?.conversationId,
+          this.state('learning')?.modelSessionId].filter(Boolean))) {
+          const ignoredKey='ignored:'+conversationId;
+          const ids=refs.filter(ref=>ref.conversationId===conversationId).map(ref=>ref.id);
+          if(ids.length)this.setState(ignoredKey,[...new Set([...(this.state(ignoredKey) ?? []),...ids])]);
+          sealClaims(conversationId,claims);
+        }
+      };
+      const sealClaims = (conversationId,claims) => {
         const key = 'raw-forgotten:'+conversationId, prior = this.state(key) ?? {};
         const hashes = new Set(prior.hashes ?? []), covered = new Set(prior.covered ?? []);
         const {assistantId} = this.profile(), anchors = new Map((prior.anchors ?? []).map(([h,n])=>[h,new Set(n)]));
@@ -558,6 +561,28 @@ export class MemoryStore {
         }
         this.setState(key,{hashes:[...hashes],anchors:[...anchors].map(([h,n])=>[h,[...n]]),covered:[...covered]});
         guards.set(conversationId,historyGuard(this,conversationId));
+      };
+      seal(old,versions,evidence);
+      // Freeze the original guards for selection: a dependent short answer
+      // must not cause unrelated facts to be withdrawn by transitive matches.
+      const derivatives=[];
+      if(guards.size)for(const row of this.memoryTargets()){
+        const refs=row.source.refs??[];
+        if(forgottenIds.has(row.id) || row.source.type!=='learned' || !refs.length || !refs.every(ref=>ref.contextId&&guards.has(ref.conversationId)))continue;
+        const fields=[row.title,row.content,row.source.topic,...(row.source.aliases??[]),...(row.source.scenarios??[])];
+        if(refs.some(ref=>fields.some(field=>typeof field==='string'&&guards.get(ref.conversationId).matches(field)))) derivatives.push(row);
+      }
+      for(const row of derivatives){
+        forgottenIds.add(row.id);
+        const history=this.history(row.id), refs=this.evidenceIds(row,history);
+        for(const ref of refs){
+          sourceIds.add(ref.id);
+          evidence.push(ref);
+          this.deleteThemeEvidenceMatches('conversation_id=? AND source_id=?',[ref.conversationId,ref.id]);
+        }
+        const key=scopedTombstoneKey(row);
+        if(!this.state(key))this.setState(key,row.id);
+        seal(row,history,refs);
       }
       // A different source can repeat a forgotten claim. If the existing
       // history guard identifies its stored quotation as a forgotten copy,
@@ -573,18 +598,6 @@ export class MemoryStore {
             && typeof ref.quote==='string' && guard.matches(ref.quote)))blocked.add(JSON.stringify([dep.conversation_id,dep.source_id]));
         }
         for(const key of blocked) this.deleteThemeEvidenceMatches('conversation_id=? AND source_id=?',JSON.parse(key));
-      }
-      // Short replies grounded only by questions can inherit precisely
-      // the forgotten value. Withdraw those derivatives, while separate or
-      // independently evidenced facts retain their own lifecycle.
-      if(guards.size)for(const row of this.memoryTargets()){
-        const refs=row.source.refs??[];
-        if(row.source.type!=='learned' || !refs.length || !refs.every(ref=>ref.contextId&&guards.has(ref.conversationId)))continue;
-        const fields=[row.title,row.content,row.source.topic,...(row.source.aliases??[]),...(row.source.scenarios??[])];
-        if(refs.some(ref=>fields.some(field=>typeof field==='string'&&guards.get(ref.conversationId).matches(field)))){
-          forgottenIds.add(row.id);
-          for(const ref of refs)sourceIds.add(ref.id);
-        }
       }
       // Background recovery state may contain short source text or a completed
       // model result. Erase those derived copies in the same transaction, rather
@@ -970,6 +983,16 @@ export class MemoryStore {
   }
 
   history(id) { return this.db.prepare('SELECT revision,value FROM versions WHERE memory_id=? ORDER BY revision DESC LIMIT 10').all(id).map(r => ({ revision: r.revision, value: JSON.parse(r.value) })); }
+  recallUnion(lanes) {
+    if (!lanes.length) return [];
+    this.ensureRecallIndex();
+    // Match each bounded FTS expression separately in one SQLite snapshot.
+    // Deduplicate IDs before loading evidence; ranking happens in retrieve().
+    const matches=lanes.map(tokens=>tokens.map(w=>'"'+w.replaceAll('"','""')+'"').join(' OR '));
+    return this.db.prepare(`SELECT * FROM memories WHERE state='active' AND id IN (
+      SELECT s.id FROM json_each(?) AS lane CROSS JOIN memory_search AS s
+      WHERE memory_search MATCH lane.value) LIMIT 1000`).all(JSON.stringify(matches)).map(parsed);
+  }
   recallCandidates(tokens, limit=24, offset=0) {
     if (!tokens.length) return [];
     this.ensureRecallIndex();

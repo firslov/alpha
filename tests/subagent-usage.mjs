@@ -107,6 +107,109 @@ const streamChunks = (usage, ...chunks) => runSubagentModelAttempt(usage, 50, un
   yield* chunks;
 })(), ignoreBudgetStop);
 
+test('ACP zero input settles only the matching paused request; absent counts stay estimated',async()=>{
+  const budget=new SubagentBudget(10,10000,60000,100), usage=new SubagentUsage(budget), usageGroup={};
+  for(const chunk of [{usageGroup,choices:[{finish_reason:'tool_calls'}]},
+    {usageGroup,usage:{prompt_tokens:0,completion_tokens:12,prompt_tokens_details:{cached_tokens:0},completion_tokens_details:{reasoning_tokens:3}}}]) {
+    usage.begin(prompt);
+    await drain(runSubagentModelAttempt(usage,50,undefined,()=>usage.observeResponse(async()=> (async function*(){yield chunk;})()),ignoreBudgetStop));
+    usage.report({prompt_tokens:0,completion_tokens:chunk.usage?.completion_tokens??0});
+  }
+  usage.finish();const {input,output,reasoning,estimatedRequests}=usage.snapshot();
+  assert.deepEqual({input,output,reasoning,estimatedRequests},{input:0,output:12,reasoning:3,estimatedRequests:0});
+  assert.equal(usage.cacheReported,true);assert.equal(budget.snapshot().input,0);
+  assert.equal(budget.snapshot().outputCharged,12);
+  assert.equal(budget.snapshot().unreportedOutputAttempts,0);
+  const sibling=budget.reserveOutput(88);sibling(1);assert.equal(budget.snapshot().outputCharged,13);
+});
+
+test('ACP repeated clean tool pauses share one allowance per group; failed streams stay charged', async () => {
+  const budget = new SubagentBudget(), usage = new SubagentUsage(budget);
+  const a = {}, b = {}, limit = 65_536;
+  async function step(usageGroup, meter, fail = false) {
+    usage.begin(prompt);
+    await drain(runSubagentModelAttempt(usage, limit, undefined, () => usage.observeResponse(async () => (async function* () {
+      yield meter ? { usageGroup, usage: meter } : { usageGroup, choices: [{ finish_reason: 'tool_calls' }] };
+      if (fail) throw Error('failed after tool chunk');
+    })()), ignoreBudgetStop));
+    usage.report(meter ?? { prompt_tokens: 0, completion_tokens: 0 });
+  }
+  for (let i = 0; i < 12; i++) await step(a);
+  assert.equal(budget.snapshot().outputCharged, limit);
+  assert.equal(budget.snapshot().unreportedOutputAttempts, 1);
+  await step(b);
+  assert.equal(budget.snapshot().outputCharged, 2 * limit);
+  await assert.rejects(step(a, undefined, true), /failed after tool chunk/);
+  assert.equal(budget.snapshot().outputCharged, 3 * limit);
+  await step(a, { prompt_tokens: 100, completion_tokens: 12 });
+  assert.equal(budget.snapshot().outputCharged, 2 * limit + 12);
+  await step(b, { prompt_tokens: 50, completion_tokens: 7 });
+  usage.finish();
+  assert.equal(budget.snapshot().outputCharged, limit + 19);
+  assert.equal(budget.snapshot().unreportedOutputAttempts, 1);
+  assert.equal(budget.snapshot().outputReserved, 0);
+});
+
+test('unrelated streams do not reconcile a pause or report partial detail as exact', async () => {
+  const group = new SubagentBudget(), usage = new SubagentUsage(group);
+  usage.begin(prompt);
+  await drain(streamChunks(usage, { choices: [{ finish_reason: 'tool_calls' }] }));
+  usage.report({ prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 });
+  assert.equal('reasoning' in usage.snapshot(), false);
+  assert.equal('cacheWrite' in usage.snapshot(), false);
+  const terminal = { usage: { prompt_tokens: 100, completion_tokens: 12, total_tokens: 112,
+    prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 20 },
+    completion_tokens_details: { reasoning_tokens: 7 } } };
+  usage.begin(prompt);
+  await drain(streamChunks(usage, terminal, terminal, { usage: {} }));
+  usage.report({ prompt_tokens: 100, completion_tokens: 12, cached_tokens: 40 });
+  usage.finish();
+  const { cached, output, reasoningMin, cacheWriteMin, estimatedRequests } = usage.snapshot();
+  assert.deepEqual({ cached, output, reasoningMin, cacheWriteMin, estimatedRequests },
+    { cached: 40, output: 12, reasoningMin: 7, cacheWriteMin: 20, estimatedRequests: 1 });
+  assert.equal('reasoning' in usage.snapshot(),false);
+  assert.equal('cacheWrite' in usage.snapshot(),false);
+  assert.equal(usage.cacheReported, false);
+  assert.equal(group.snapshot().outputCharged, 50 + 12);
+});
+
+test('raw detail fallback preserves explicit zeros and sums only reported values', async () => {
+  const usage = new SubagentUsage(new SubagentBudget());
+  for (const n of [0, 2, 3]) {
+    usage.begin(prompt);
+    await drain(streamChunks(usage, { usage: { prompt_tokens: 100, completion_tokens: 10,
+      prompt_tokens_details: { cache_write_tokens: n }, completion_tokens_details: { reasoning_tokens: n } } }));
+    if (!n) {
+      usage.report({ prompt_tokens: 100, completion_tokens: 10 });
+      assert.equal(usage.snapshot().cacheWrite, 0);
+      assert.equal(usage.snapshot().reasoning, 0);
+    }
+  }
+  usage.finish();
+  const { input, output, reasoning, cacheWrite } = usage.snapshot();
+  assert.deepEqual({ input, output, reasoning, cacheWrite }, { input: 300, output: 30, reasoning: 5, cacheWrite: 5 });
+});
+
+test('cancellation during open or a terminal empty read cannot finish successfully', async () => {
+  for (const duringOpen of [true, false]) {
+    const group = new SubagentBudget(), usage = new SubagentUsage(group);
+    usage.begin(prompt);
+    const controller = new AbortController();
+    let reads = 0, closed = 0;
+    const stream = runSubagentModelAttempt(usage, 50, controller.signal, () => usage.observeResponse(async () => {
+      if (duringOpen) controller.abort();
+      return { [Symbol.asyncIterator]() { return this; },
+        async next() { reads++; controller.abort(); return { done:true }; },
+        async return() { closed++; return { done:true }; } };
+    }), ignoreBudgetStop);
+    await assert.rejects(stream.next(), { name:'AbortError' });
+    assert.equal(reads, duringOpen ? 0 : 1);
+    if (duringOpen) assert.equal(closed, 1);
+    assert.equal(group.snapshot().outputReserved, 0);
+    usage.finish();
+  }
+});
+
 test('abort releases the reservation while iterator.return is queued behind next', async () => {
   const group = new SubagentBudget();
   const usage = new SubagentUsage(group);

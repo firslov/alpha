@@ -108,7 +108,9 @@ export async function handleProjectRequest(req: http.IncomingMessage, res: http.
         if (!legacy) projects.directory(input.projectId, input.cwd);
         if (!directory || !path.isAbsolute(directory) || !(await fs.promises.stat(directory)).isDirectory()) throw new Error("Choose an existing absolute working directory");
         check();
-        if (legacy || input.isolated) workspace = await createIsolatedWorkspace(directory, runtime.worktreesDirectory);
+        if (input.candidatePaths !== undefined && (legacy || !input.isolated || !input.cwd || backend))
+          throw Error('Candidate paths require an isolated session and the displayed project root');
+        if (legacy || input.isolated) workspace = await createIsolatedWorkspace(directory, runtime.worktreesDirectory, input.candidatePaths);
         check();
         created = await runtime.create(workspace?.cwd ?? directory, backend?.kind);
         check();
