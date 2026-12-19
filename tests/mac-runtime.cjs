@@ -31,14 +31,18 @@ async function main() {
     assert.match(execFileSync(rg.rgPath, ['--version'], { encoding: 'utf8', timeout: 10000 }), /^ripgrep /);
     for (const name of ['hub.js', 'bridges/ash.js']) await import(pathToFileURL(path.join(root, 'dist', name)).href);
     const extensions = path.join(root, 'examples/extensions');
-    for (const entry of ['scheduled-tasks/app.mjs', 'voice-input/app.mjs', 'desktop-control/index.js']) {
+    const plugins = ['scheduled-tasks/app.mjs', 'voice-input/app.mjs'];
+    if (process.platform === 'darwin') plugins.push('desktop-control/index.js');
+    for (const entry of plugins) {
       const plugin = await import(pathToFileURL(path.join(extensions, entry)).href);
       assert.equal(typeof plugin.default, 'function', `Bundled plugin must be importable: ${entry}`);
     }
-    const capture = path.join(extensions, 'desktop-control/native/capture');
-    fs.accessSync(capture, fs.constants.X_OK);
-    const architectures = execFileSync('/usr/bin/lipo', ['-archs', capture], { encoding: 'utf8', timeout: 10000 });
-    assert.deepEqual(architectures.trim().split(/\s+/).sort(), ['arm64', 'x86_64']);
+    if (process.platform === 'darwin') {
+      const capture = path.join(extensions, 'desktop-control/native/capture');
+      fs.accessSync(capture, fs.constants.X_OK);
+      const architectures = execFileSync('/usr/bin/lipo', ['-archs', capture], { encoding: 'utf8', timeout: 10000 });
+      assert.deepEqual(architectures.trim().split(/\s+/).sort(), ['arm64', 'x86_64']);
+    }
     const pty = req('node-pty');
     await new Promise((resolve, reject) => {
       const term = pty.spawn('/bin/sh', ['-c', 'printf ASHUB_PTY_OK'], { cwd: home, env: process.env });

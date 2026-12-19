@@ -12,8 +12,12 @@ try {
   const npm=process.env.npm_execpath;
   const args=['pack',spec,'--json','--ignore-scripts'];
   const output=npm?execFileSync(process.execPath,[npm,...args],{cwd:temp,encoding:'utf8'}):execFileSync(process.platform==='win32'?'npm.cmd':'npm',args,{cwd:temp,encoding:'utf8',shell:process.platform==='win32'});
-  const archive=JSON.parse(output)[0].filename;
-  if(archive!==path.basename(archive))throw Error('Invalid npm archive name');
+  const packed=JSON.parse(output);
+  const archive=(Array.isArray(packed)?packed[0]:packed?.[name])?.filename;
+  if(typeof archive!=='string'||!archive.endsWith('.tgz')||archive!==path.basename(archive))throw Error('Invalid npm archive name');
+  const entry=require('../package-lock.json').packages['node_modules/'+name];
+  const integrity='sha512-'+require('node:crypto').createHash('sha512').update(fs.readFileSync(path.join(temp,archive))).digest('base64');
+  if(entry?.integrity!==integrity)throw Error(`Integrity mismatch for ${name}`);
   const extract=fs.mkdtempSync(path.join(temp,'extract-'));
   // GNU tar interprets a drive letter in the archive path as a remote host.
   execFileSync('tar',['-xzf',archive,'-C',path.basename(extract)],{cwd:temp});

@@ -48,3 +48,8 @@ jobs:
       - run: npm run test:steering
       - run: npm run test:compaction
       - run: node --test tests/kernel-patch.cjs tests/codex-browser.mjs tests/regression-dependencies.cjs
+      - name: Verify packaged Linux runtime
+        if: runner.os == 'Linux'
+        run: |
+          npx electron-builder --config electron-builder.local.yml --linux --x64 --dir --publish never
+          ELECTRON_RUN_AS_NODE=1 release/linux-unpacked/alpha tests/mac-runtime.cjs release/linux-unpacked/resources/app x64
