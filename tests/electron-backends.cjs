@@ -123,11 +123,17 @@ app.whenReady().then(async()=>{
    active.focus();
    window.stableCatalog={list,active,top:list.scrollTop,markup:list.innerHTML,count:{button:0,h3:0},original};
    document.createElement=function(tag,...args){if(tag==='button'||tag==='h3')stableCatalog.count[tag]++;return original.call(this,tag,...args);};
+   // Exercise a real media catalog poll concurrently with the session refresh.
+   window.dispatchEvent(new Event('focus'));
    document.getElementById('refresh').click();
   })()`);
   for(let n=0;n<100&&(entriesDelay||!requests.slice(stableStart).some(r=>r.op==='project-groups'));n++)await new Promise(r=>setTimeout(r,20));
   assert.equal(entriesDelay,null,'optional entry read is independent of the held project read');
-  assert.deepEqual(requests.slice(stableStart).filter(r=>r.key==='one').map(r=>r.op).sort(),['capabilities','plugin-entries','project-groups','sessions']);
+  const duringRefresh=requests.slice(stableStart).filter(r=>r.key==='one');
+  const mediaReads=duringRefresh.filter(r=>r.op==='composer-input');
+  assert(mediaReads.length>0,'focus must exercise the independent composer catalog');
+  for(const {args} of mediaReads)assert.deepEqual(args,{session:'cdef',action:'list'});
+  assert.deepEqual(duringRefresh.filter(r=>r.op!=='composer-input').map(r=>r.op).sort(),['capabilities','plugin-entries','project-groups','sessions']);
   finishStableEntries(assistantEntries);
   await js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
   projectGate=null;finishStableProjects();
