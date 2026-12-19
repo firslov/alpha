@@ -155,7 +155,7 @@ try {
   await check('alpha prompt replaces identity while preserving kernel context', async () => {
     const prompt = bridge.core.handlers.call('system-prompt:build');
     assert.match(prompt, /^你是 alpha 中的 AI 助手/);
-    assert.match(prompt, /# alpha 协作方式/);
+    assert.match(prompt, /# alpha 工作环境/);
     assert.match(prompt, /行动范围与授权/);
     for (const marker of ['GLOBAL_PROMPT_RULE_PRESERVED', 'PROJECT_PROMPT_RULE_PRESERVED', 'GLOBAL_SKILL_PRESERVED', 'EXTENSION_PROMPT_RULE_PRESERVED']) assert(prompt.includes(marker), marker);
     assert(prompt.includes('Current working directory: ' + dir));
@@ -164,7 +164,7 @@ try {
     assert(!prompt.includes('FILE MODIFICATION POLICY:'));
     assert(!prompt.includes('never instruct the user to run terminal commands themselves'));
     assert(!prompt.includes("the user doesn't see it directly"));
-    assert.equal(prompt.split('# alpha 协作方式').length - 1, 1);
+    assert.equal(prompt.split('# alpha 工作环境').length - 1, 1);
     assert.equal(bridge.core.handlers.call('system-prompt:build'), prompt);
   });
   await check('main agent streams a response and retains conversation', async () => {
