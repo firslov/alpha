@@ -322,7 +322,11 @@ app
 
       await ok('browser_open', { url: host + '/form' });
       const keptGuest = guest();
-      const splitWidth = await ui("document.querySelector('main').getBoundingClientRect().width");
+      const settledWidth = async () => {
+        await until(() => ui(`['.app','main'].every(selector => !document.querySelector(selector).getAnimations().some(a => a instanceof CSSTransition && (a.pending || a.playState === 'running')))`));
+        return ui("document.querySelector('main').getBoundingClientRect().width");
+      };
+      const splitWidth = await settledWidth();
       await keptGuest.executeJavaScript("document.querySelector('#description').value='unsaved draft'");
       const restoredEntry = () => ui("!document.querySelector('.browser-restore').hidden && document.querySelector('.browser-pane').hidden && !document.querySelector('main').classList.contains('with-browser-pane')");
       await ui("document.querySelector('.browser-keep').focus()");
@@ -332,7 +336,7 @@ app
       assert.equal(guest(), undefined, 'stale layout cannot remount a collapsed page');
       await until(restoredEntry);
       assert(await ui("document.activeElement.matches('.browser-restore')"));
-      assert((await ui("document.querySelector('main').getBoundingClientRect().width")) > splitWidth + 200, 'chat reclaims the split width');
+      assert((await settledWidth()) > splitWidth + 200, 'chat reclaims the split width');
       await ui('switchTo("bbbbbb")');
       await until(() => ui("document.querySelector('.browser-restore').hidden"));
       await ui('switchTo("aaaaaa")');
