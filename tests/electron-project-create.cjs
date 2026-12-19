@@ -337,6 +337,17 @@ app.whenReady().then(async () => {
     return {sidebar:document.querySelector('.sidebar').getBoundingClientRect().width,
       row:title.closest('.project-chat-row').clientWidth, title:title.getBoundingClientRect().width};
   })()`);
+  // The grid can finish before nested list indents and scrollbar gutters settle.
+  // Sample the final row, not a transient title width during the container change.
+  await wait(`(() => {
+    const row=document.querySelector('[data-project-group="scale-29"] .project-other-list .project-chat:not(.current) .project-chat-name');
+    if (!row) return false;
+    for(let el=row;el;el=el.parentElement) {
+      if(el.getAnimations().some(a=>a instanceof CSSTransition && (a.pending || a.playState==='running')))return false;
+    }
+    return true;
+  })()`);
+  await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
   const layout=await measureNarrow();
   assert(layout.sidebar===200 && layout.title>100,`Unexpected narrow sidebar layout: ${JSON.stringify(layout)}`);
   // Exercise a constrained content box independently of OS scrollbar settings.
