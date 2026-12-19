@@ -1045,9 +1045,15 @@ app
       const recurringClick = (snapshot) =>
         call(a, 'browser_act', { action: 'click', daily: true, ref: item(snapshot, '签到') });
       count = events.length;
-      assert(!(await recurringClick(recurringPage)).isError);
+      const beforeDaily = Number(await guest().executeJavaScript('localStorage.count || 0'));
+      const firstDaily = await recurringClick(recurringPage);
+      assert(!firstDaily.isError, `First daily click: ${firstDaily.content}`);
+      await until(async () => Number(await guest().executeJavaScript('localStorage.count')) === beforeDaily + 1);
       recurringPage = await ok('browser_observe', {});
-      assert.equal(JSON.parse((await recurringClick(recurringPage)).content).status, 'already-attempted');
+      const duplicateDaily = await recurringClick(recurringPage);
+      assert(!duplicateDaily.isError, `Daily quota check: ${duplicateDaily.content}`);
+      assert.equal(JSON.parse(duplicateDaily.content).status, 'already-attempted');
+      assert.equal(Number(await guest().executeJavaScript('localStorage.count')), beforeDaily + 1);
       assert.equal(events.length, count);
       const runsBeforeRevocation = await guest().executeJavaScript('localStorage.count');
       setPluginAutoApproval(settings, feature.pluginId, false);

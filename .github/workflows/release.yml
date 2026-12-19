@@ -31,6 +31,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.source.outputs.sha }}
+      verified: ${{ steps.ci.outputs.verified }}
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Validate source input
         env:
@@ -53,8 +57,20 @@ jobs:
       - id: source
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - id: ci
+        if: steps.source.outputs.sha == github.sha && github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALPHA_RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/release-version.cjs
+          if git diff --quiet -- package.json package-lock.json; then
+            node scripts/release-ci.cjs
+          fi
+
   core-checks:
     needs: prepare
+    if: needs.prepare.outputs.verified != 'true'
     uses: ./.github/workflows/core-checks.yml
     with:
       ref: ${{ needs.prepare.outputs.source }}
@@ -62,6 +78,7 @@ jobs:
       macos_kernel: true
   kernel-compat:
     needs: prepare
+    if: needs.prepare.outputs.verified != 'true'
     uses: ./.github/workflows/kernel-compat.yml
     with:
       ref: ${{ needs.prepare.outputs.source }}
@@ -69,6 +86,7 @@ jobs:
       macos_via_desktop: true
   windows-compat:
     needs: prepare
+    if: needs.prepare.outputs.verified != 'true'
     uses: ./.github/workflows/windows-compat.yml
     with:
       ref: ${{ needs.prepare.outputs.source }}
@@ -76,6 +94,12 @@ jobs:
 
   tag:
     needs: [prepare, core-checks, kernel-compat, windows-compat]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      ((needs.prepare.outputs.verified == 'true' && needs.core-checks.result == 'skipped' &&
+        needs.kernel-compat.result == 'skipped' && needs.windows-compat.result == 'skipped') ||
+       (needs.core-checks.result == 'success' && needs.kernel-compat.result == 'success' &&
+        needs.windows-compat.result == 'success'))
     permissions:
       contents: write
     runs-on: ubuntu-latest
