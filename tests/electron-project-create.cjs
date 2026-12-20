@@ -334,7 +334,9 @@ app.whenReady().then(async () => {
     !document.querySelector('.app').getAnimations().some(a => a.transitionProperty === 'grid-template-columns' && a.playState === 'running')`);
   const measureNarrow=()=>js(`(() => {
     const title=document.querySelector('[data-project-group="scale-29"] .project-other-list .project-chat:not(.current) .project-chat-name');
+    const nested=title.closest('.project-other-list');
     return {sidebar:document.querySelector('.sidebar').getBoundingClientRect().width,
+      nested:nested.clientWidth, indent:getComputedStyle(nested).paddingInlineStart,
       row:title.closest('.project-chat-row').clientWidth, title:title.getBoundingClientRect().width};
   })()`);
   // The grid can finish before nested list indents and scrollbar gutters settle.
@@ -363,6 +365,12 @@ app.whenReady().then(async () => {
   console.log('Narrow sidebar',layout,gutter);
   assert(gutter.sidebar===200 && gutter.title>100,JSON.stringify(gutter));
   await js(`document.querySelector('#projects').style.paddingInlineEnd=''`);
+  // The nested row can have less room than the outer query container reports.
+  const cap = await win.webContents.insertCSS('#projects [data-project-group="scale-29"] .project-details { max-inline-size: 150px; box-sizing: border-box; }');
+  try {
+    const narrow = await measureNarrow();
+    assert(narrow.nested<=150 && narrow.title>100,JSON.stringify(narrow));
+  } finally { await win.webContents.removeInsertedCSS(cap); }
   await js(`document.activeElement.click()`);
   assert(await js(`!!document.activeElement.closest('.project-menu:popover-open')`));
   await findKey('Escape');

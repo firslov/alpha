@@ -52,7 +52,8 @@
 }
 .sidebar #projects .project-other-list { padding-inline-start: 16px; }
 @container project-list (max-width: 205px) {
-  .sidebar #projects .project-other-list { padding-inline-start: clamp(0px, 100cqi - 165px, 8px); }
+  /* Use the actual nested width after the scrollbar and parent inset, not the outer container. */
+  .sidebar #projects .project-other-list { padding-inline-start: clamp(0px, 100% - 162px, 8px); }
   .sidebar #projects .project-details { margin-inline-start: 0; padding-inline-start: 2px; }
   .sidebar #projects .project-details .project-chat { gap: 2px; padding-inline: 2px; }
 }
