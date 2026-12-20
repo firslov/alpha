@@ -25,6 +25,11 @@ export class ReadProgress {
       'Give a provisional finding early, check only gaps that could change it, then answer.';
   }
   private recent = new Map<string, string>();
+  // Separate advisory window: intervening planning or writes must still reset
+  // the consecutive-read guard. Keep only digests, never file contents.
+  private window = new Map<string, string>();
+  private hits = 0;
+  private review = false;
   private repeats = 0;
   private duplicate = false;
   private warned = false;
@@ -48,6 +53,20 @@ export class ReadProgress {
     const prior = this.recent.get(key);
     const result = prior && name === 'read_file' && content.startsWith('File unchanged since last read.')
       ? prior : createHash('sha256').update(content).digest('hex');
+    // New evidence pays down prior repeats; sparse hits must not accumulate
+    // indefinitely across hours of otherwise productive work.
+    if (this.window.get(key) === result) {
+      if (++this.hits >= 6) {
+        this.review = true;
+        this.hits = 0;
+      }
+    } else {
+      this.hits = Math.max(0, this.hits - 1);
+      this.review = false;
+    }
+    this.window.delete(key);
+    this.window.set(key, result);
+    if (this.window.size > 128) this.window.delete(this.window.keys().next().value!);
     this.recent.delete(key);
     this.recent.set(key, result);
     if (this.recent.size > 64) this.recent.delete(this.recent.keys().next().value!);
@@ -76,6 +95,7 @@ export class ReadProgress {
     if (this.finish) return 'Repeated identical reads continued after a warning. Tools are paused. Answer now from available evidence; distinguish verified findings from gaps and incomplete work.';
     if (this.repeats >= 3) return 'Repeated identical reads this turn. Do not restart exploration after compaction. Summarize findings now; only investigate a specific remaining gap with a different query.';
     if (this.duplicate && this.repeats === 1 && this.pendingRead && !this.checkpoint) return 'Same read and result this turn. Reuse the evidence if available. If truncated, request only missing ranges; recheck when freshness or verification requires it.';
+    if (this.review) return 'Several reads returned the same evidence across steps. Record progress, source IDs and remaining gaps. Reuse verified findings; recheck only when needed. If authorized, split independent gaps across workers without duplicating their review.';
     if (this.checkpoint) return `State your preliminary finding now, then answer. Only check a specific missing fact that might reverse it (${5 - this.followups} follow-up rounds left).`;
     if (this.focused && this.rounds === 4) return 'State the strongest finding so far and what remains uncertain before reading more.';
     if (this.consecutive >= 12) return 'Give a brief progress update. Reuse evidence, batch independent reads and finish when sufficient.';
@@ -84,6 +104,7 @@ export class ReadProgress {
   sent() {
     const notify = this.pendingRead && this.focused;
     this.pendingRead = false;
+    this.review = false;
     if (this.repeats >= 3) this.warned = true;
     if (this.consecutive >= 12) this.consecutive = 0;
     if (!notify) return;

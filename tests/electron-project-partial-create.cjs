@@ -9,12 +9,11 @@ const fixture = env();
 app.setPath('userData', fixture.dir);
 app.setPath('sessionData', fixture.dir);
 const webRoot = path.join(root, 'web');
-const backend = { id: 'google-antigravity', label: 'Fixture Antigravity', kind: 'antigravity' };
 const failure = 'Fixture title save failed';
 const scenarios = [
-  { id: 'fa1101', worker: true, partial: true },
+  { id: 'fa1101', partial: true },
   { id: 'fa1102', legacy: true, partial: true },
-  { id: 'fa1103', worker: true },
+  { id: 'fa1103', legacy:true },
   { id: 'fa1104' },
 ];
 const watchdog = setTimeout(() => { console.error('Project recovery fixture timed out'); app.exit(1); }, 30000);
@@ -39,14 +38,14 @@ app.whenReady().then(async () => {
       if (pathname === '/api/models') return json({ providers: [] });
       if (pathname === '/api/settings/network') return json({ proxyEnabled: true, sessions: {} });
       if (await handleProjectRequest(req, res, {
-        sessions, projects, sessionBackends: [backend],
+        sessions, projects,
         readBody: async request => {
           let raw = ''; for await (const chunk of request) raw += chunk;
           requests.push(JSON.parse(raw)); return raw;
         },
         create: async (cwd, kind) => {
-          assert.equal(kind, scenario.worker ? backend.kind : undefined);
-          const created = { id: scenario.id, cwd, kind: kind ?? 'agent', projectWorker: !!kind };
+          assert.equal(kind,undefined);
+          const created = { id: scenario.id, cwd, kind:'agent' };
           launches.push(created.id); sessions.set(created.id, created); return created;
         },
         saveSessionMetaDebounced() {},
@@ -88,7 +87,6 @@ app.whenReady().then(async () => {
     const dialog = `document.querySelector('dialog[open]')`;
     const primary = `${dialog}?.querySelector('.primary')`;
     const selector = name => `${dialog}?.querySelector(${JSON.stringify(name)})`;
-    const option = `[...document.querySelectorAll('dialog .project-model-option')].find(el => el.textContent.trim() === ${JSON.stringify(backend.label)})`;
     for (scenario of scenarios) {
       await win.loadURL(origin);
       await js(`(async () => {
@@ -114,11 +112,6 @@ app.whenReady().then(async () => {
       await js(`document.querySelector('.project-toggle').click();document.querySelector('.project-heading .project-more').click();document.querySelector('.project-group-actions:popover-open .project-new-chat').click()`);
       await wait(`!!${selector('input[name=title]')}`);
       await js(`const title = ${selector('input[name=title]')}; title.value='A saved-title fixture'`);
-      if (scenario.worker) {
-        await js(`${selector('.project-model-toggle')}.click()`);
-        await wait(`!!${option}`);
-        await js(`${option}.click()`);
-      }
       await js(`${primary}.click();${primary}.click()`);
       if (scenario.partial) {
         await wait(`${primary}?.textContent === 'Open created conversation' && !${primary}.disabled`);
@@ -134,17 +127,17 @@ app.whenReady().then(async () => {
       console.log('Project recovery fixture:', JSON.stringify({ scenario, evidence }));
       assert.equal(evidence.url, `/${scenario.id}/`);
       assert.equal(evidence.publishedCount, 0);
-      assert.equal(evidence.kind, scenario.worker ? 'antigravity' : 'agent');
+      assert.equal(evidence.kind, 'agent');
       assert.deepEqual(evidence.responses, [{ status: scenario.partial ? 400 : 200, data: {
-        instanceId: scenario.id, cwd: fixture.dir, kind: scenario.worker ? 'antigravity' : 'agent',
+        instanceId: scenario.id, cwd: fixture.dir, kind: 'agent',
         ...(scenario.partial ? { error: 'Error: ' + failure } : {}),
       } }]);
       assert.deepEqual(Array.from(projects.list()[0].sessionIds), launches, 'the member is retained, not recreated');
       assert.equal(requests.length, launches.length);
     }
     assert.deepEqual(launches, scenarios.map(s => s.id));
-    assert.deepEqual(requests.map(r => r.backend), [backend.id, undefined, backend.id, undefined]);
-    console.log('PASS partial worker recovery, legacy missing-kind recovery, and normal worker/agent creation without duplicate POSTs');
+    assert(requests.every(r=>!Object.hasOwn(r,'backend')));
+    console.log('PASS partial recovery, legacy missing-kind recovery, and normal creation without duplicate POSTs');
   } finally {
     win?.destroy(); server.closeAllConnections();
     if (server.listening) await new Promise(resolve => server.close(resolve));

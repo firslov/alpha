@@ -7,7 +7,7 @@ const image = (size, fill = 1) => ({ type: 'image_url', image_url: { url: 'data:
 const reference = part => JSON.parse(part.text.match(/preserved at (".*?")\. To/s)[1]);
 function fixture() { const e = env(); return { e, uploads: path.join(e.dir, 'uploads'), ...e.load('src/image-context.ts') }; }
 
-test('historical images are bounded newest first, with lossless references and unchanged history', () => {
+test('within a turn historical images are bounded newest first, with lossless references and unchanged history', () => {
   const x = fixture(), older = image(300, 1), recent = image(300, 2);
   const input = { tools, messages: [
     { role: 'user', content: 'inspect' },
@@ -15,7 +15,7 @@ test('historical images are bounded newest first, with lossless references and u
     { role: 'assistant', content: 'inspected' },
     { role: 'tool', tool_call_id: 'recent', content: [recent] },
     { role: 'assistant', content: 'inspected again' },
-    { role: 'user', content: 'summarize' },
+
   ] };
   const before = JSON.stringify(input), out = x.imageContext(input, x.uploads, 'session-a', 450);
   assert.equal(JSON.stringify(input), before);
@@ -195,8 +195,24 @@ test('fresh image batches consume the history allowance without changing new inp
 });
 test('current user images reserve space and unused allowance retains recent history', () => {
   const x=fixture(), old=image(150,1), fresh=image(150,2);
-  const input={tools,messages:[{role:'tool',content:[old]},{role:'assistant',content:'done'},{role:'user',content:[fresh]}]};
+  const input={tools,messages:[{role:'user',content:[fresh]},{role:'tool',content:[old]},{role:'assistant',content:'done'}]};
   assert.equal(x.imageContext(input,x.uploads,'a',500),input);
   const out=x.imageContext(input,x.uploads,'a',300);
-  assert.equal(out.messages[2].content[0],fresh); assert.equal(out.messages[0].content[0].type,'text');
+  assert.equal(out.messages[0].content[0],fresh); assert.equal(out.messages[1].content[0].type,'text');
+});
+
+test('closed turns stay byte-stable across new images; admission and recall agree with the wire', () => {
+  const x = fixture(), old = image(140,1), recent = image(150,2);
+  const prior = [{role:'user',content:[old]}, {role:'assistant',content:'read'}, {role:'tool',content:[recent]}, {role:'assistant',content:'done'}];
+  const messages = [...prior,{role:'user',content:'next'}], base = x.imageContext({tools,messages},x.uploads,'a',500).messages;
+  assert.equal(base[0].content[0].type,'text'); assert.equal(base[2].content[0].type,'text');
+  for (const size of [10, 400, 1200]) {
+    const fresh = image(size,3), input = [...messages,{role:'assistant',content:'read'},{role:'tool',content:[fresh]}];
+    const wire=x.imageContext({tools,messages:input},x.uploads,'a',500).messages;
+    assert.deepEqual(wire.slice(0,base.length),base);
+    assert.deepEqual(x.imageProjector(tools,x.uploads,'a',500)(input),wire);
+    assert.equal(wire.at(-1).content[0],fresh);
+  }
+  assert.deepEqual(fs.readFileSync(reference(base[2].content[0])), Buffer.alloc(150,2));
+  assert.equal(prior[2].content[0],recent); assert.equal(x.imageProjector([],x.uploads,'a'),undefined);
 });

@@ -9,6 +9,114 @@ import { createCompactionStrategy, safeCutPoints } from '../dist/history/compact
 import { estimateContextTokens, emptyMemory, parseMemory, renderMemory, SUMMARY_LIMITS, summaryInput, textPage, validateCheckpointMemory } from '../dist/history/context-memory.js';
 import { createHistoryReader, historyTool } from '../dist/history/history-reader.js';
 import { generateSummary } from '../dist/history/summary-client.js';
+import { previewToolResults } from '../dist/history/tool-result-preview.js';
+import { fallbackMemory } from '../dist/history/context-memory.js';
+import { ReadProgress } from '../dist/read-progress.js';
+
+test('duplicate read images are wire-only and return after a cut or explicit recall', () => {
+  const pair = (id, name='read_file', data='AAAA') => [
+    {role:'assistant',tool_calls:[{id,function:{name}}]},
+    {role:'tool',tool_call_id:id,content:[{type:'image_url',image_url:{url:`data:image/png;base64,${data}`}}]},
+  ];
+  const history = [...pair('a'),...pair('b'),...pair('c','conversation_history'),...pair('d','read_file','BBBB'),{role:'user',content:'again'},...pair('e')];
+  const view = previewToolResults(history);
+  assert.equal(view[3].content[0].type,'text');
+  for (const i of [1,5,7,10]) assert.equal(view[i].content[0].type,'image_url');
+  assert.equal(previewToolResults(history.slice(2))[1].content[0].type,'image_url');
+  assert.equal(history[3].content[0].type,'image_url');
+  assert.equal(previewToolResults(history.slice(0,4))[3].content[0].type,'image_url', 'the last read survives even when the first copy becomes a reference');
+  const multi = pair('multi');
+  multi[1].content.push(pair('different','read_file','BBBB')[1].content[0]);
+  assert.equal(previewToolResults([...pair('first'),...multi])[3],multi[1]);
+  const entries = [{id:'11111111',message:{role:'assistant',content:'pending review'}},{id:'22222222',message:history[1]},
+    ...Array.from({length:10},(_,i)=>({id:`3333333${i}`,message:{role:'tool',content:'log'}}))];
+  const memory = fallbackMemory(entries);
+  assert.match(memory.history[0].text,/pending review/);
+  assert.match(memory.history[1].text,/22222222/);
+  assert(validateCheckpointMemory({version:1,mode:'fallback',memory},new Set(entries.map(e=>e.id))));
+});
+
+test('last available fallback slot keeps the newest update within each category', () => {
+  const previous = emptyMemory();
+  for (let i=0;i<23;i++) previous.state[i<12?'goal':'open'].push({text:`task ${i}`,sourceIds:['11111111']});
+  const ids = new Set(['11111111','22222220','22222221']);
+  for (const kind of ['assistant','tool','image']) {
+    const entries = ['pending','completed'].map((text,i)=>({id:`2222222${i}`,message:kind==='image'
+      ? {role:'tool',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}
+      : {role:kind,content:text}}));
+    const memory = fallbackMemory(entries,previous);
+    assert.deepEqual(memory.history.map(item=>item.sourceIds),[['22222221']]);
+    assert(validateCheckpointMemory({version:1,mode:'fallback',memory},ids));
+  }
+});
+
+test('successive tool-only fallbacks keep latest progress, visual evidence and fresh logs within bounds', () => {
+  const source = [
+    {id:'11111111',message:{role:'assistant',content:'pending review'}},
+    {id:'22222222',message:{role:'tool',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}},
+  ];
+  let memory = fallbackMemory(source);
+  for (let round=0; round<5; round++) {
+    const delta = Array.from({length:8},(_,i)=>({id:`444444${round}${i}`,message:{role:'tool',content:`log ${round}-${i}`}}));
+    source.push(...delta);
+    memory = fallbackMemory(delta,memory);
+    const ids = memory.history.flatMap(item=>item.sourceIds);
+    for (const id of ['11111111','22222222',delta.at(-1).id]) assert(ids.includes(id),id);
+    assert(validateCheckpointMemory({version:1,mode:'fallback',memory},new Set(source.map(e=>e.id))));
+  }
+});
+
+test('fallback retains the caption and uses the recoverable image index, not the part offset', () => {
+  const content = [{type:'text',text:'frame 12'}, {type:'image_url',image_url:{url:'https://example.org/a'}},
+    {type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}];
+  const note = () => fallbackMemory([{id:'12345678',message:{role:'tool',content}}]).history[0].text;
+  assert.match(note(), /imageIndex=1.*frame 12/);
+  content.pop();
+  assert.doesNotMatch(note(), /imageIndex=/);
+  const original = {id:'11111111',message:{role:'tool',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}};
+  const external = ['22222222','33333333'].map(id=>({id,message:{role:'tool',content}}));
+  const updates = ['old','current','latest'].map((text,i)=>({id:`4444444${i}`,message:{role:'assistant',content:text}}));
+  for (const result of [fallbackMemory([original,...external,...updates]),fallbackMemory([...external,...updates],fallbackMemory([original]))]) {
+    const ids = result.history.flatMap(item=>item.sourceIds);
+    assert(ids.includes(original.id));
+    assert.deepEqual(ids.filter(id=>id.startsWith('44')),['44444441','44444442']);
+  }
+});
+
+test('repeated workflow cuts retain new visual evidence instead of pinning stale images', () => {
+  let prior=emptyMemory();
+  for (let i=1;i<=16;i++) {
+    const e={id:String(i).padStart(8,'0'),message:{role:'tool',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}};
+    prior=withReceipts(fallbackMemory([e],prior),[],prior);
+  }
+  assert.deepEqual(prior.history.flatMap(x=>x.sourceIds),['00000015','00000016']);
+});
+
+test('new evidence clears a pending repeat warning and sparse repeats do not accumulate', () => {
+  const reads = new ReadProgress();
+  const read = path => { reads.record('todolist',{},'ok',false); reads.record('ls',{path},'ok',false); };
+  for(let i=0;i<7;i++) read('.');
+  assert.match(reads.hint,/independent gaps/);
+  for(let i=0;i<12;i++) {
+    read(`new-${i}`);
+    assert.equal(reads.hint,'');
+    read('.');
+    assert.equal(reads.hint,'');
+  }
+});
+
+test('interleaved repeated evidence advises without stopping reads', () => {
+  const reads = new ReadProgress();
+  for(let i=0;i<7;i++) {
+    reads.record('todolist',{},'ok',false);
+    reads.record('ls',{path:'.'},'unchanged',false);
+    if(i<6) reads.sent();
+  }
+  assert.match(reads.hint,/independent gaps/);
+  assert.equal(reads.finish,false);
+  reads.sent();
+  assert.equal(reads.hint,'');
+});
 import { estimateMessagesTokens } from 'agent-sh/utils/token-estimate.js';
 
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { resolve, promise }; };
@@ -211,6 +319,86 @@ test('incremental compression preserves early instructions and updates state aft
   assert.equal(calls,5);assert.equal(previousSeen,4);
 });
 
+import { indexReceipts, restoreEvidence, withReceipts } from '../dist/history/receipt-memory.js';
+const deliveryPair = i => {
+  const id=`task-${i}`, callId=`delivery-${i}`, args={id,summary:'report '+i+': '+'evidence '.repeat(170),artifacts:[{label:'output',path:`artifact-${i}.md`}],unresolved:['review pending']};
+  return [{role:'assistant',content:null,tool_calls:[{id:callId,type:'function',function:{name:'conversation_deliver',arguments:JSON.stringify(args)}}]},
+    {role:'tool',tool_call_id:callId,content:JSON.stringify({id,submitted:true})}];
+};
+test('complete workflow receipts compact locally, remain unverified and restore from their own branch',async t=>{
+  const pairs=Array.from({length:28},(_,i)=>deliveryPair(i)).flat();
+  const f=await fixture(t,[{role:'user',content:'Verify before accepting'},...pairs,...history(1)]);
+  let calls=0;f.helpers.summarize=async input=>{calls++;return goodSummary(input)};
+  assert(await f.run({target:9000}));assert.equal(calls,0);
+  const checkpoint=f.store.getEntry(f.store.getActiveLeaf()).checkpoint;
+  assert.equal(checkpoint.diagnostics.reason,'structured-history');assert.equal(checkpoint.diagnostics.inputTokens,0);
+  const notes=checkpoint.memory.history.filter(x=>x.text.startsWith('Workflow history'));
+  assert(notes.length>0 && notes.length<=3);assert.match(notes[0].text,/artifact-.*\.md/);assert.match(notes[0].text,/review pending/);
+  assert.equal(notes[0].sourceIds.length,2);
+  assert.match(createHistoryReader(()=>f.store)({id:notes[0].sourceIds[0]}).text,/conversation_deliver/);
+  assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
+});
+test('a confirmed delivery and exact final echo fold once; edits and structured evidence survive',()=>{
+  const pair = deliveryPair(0);
+  const call = pair[0].tool_calls[0].function, args = JSON.parse(call.arguments);
+  const fold = (summary, echo=summary) => {
+    call.arguments=JSON.stringify({...args,summary,finish:true});
+    const entries=[...pair,{role:'assistant',content:echo}].map((message,i)=>({id:`1111111${i}`,message}));
+    return indexReceipts(entries)(entries);
+  };
+  const report=JSON.stringify({checks:[{criterion:1,observation:'x'.repeat(365),outcome:'unverified',evidence:'missing'}],roundResult:{outcome:'stalled'}});
+  const folded=fold(report);
+  assert.deepEqual(folded.residual,[]);
+  assert.match(folded.notes[0].text,/unverified/);
+  assert(!folded.notes[0].text.includes('truncated'));
+  assert.deepEqual(folded.notes[0].sourceIds,['11111110','11111111','11111112']);
+  assert.equal(fold('report','corrected').residual[0].message.content,'corrected');
+  const oversized=JSON.stringify({checks:[{observation:'a'.repeat(1200)}]});
+  assert.equal(fold(oversized).residual.length,3,'a long structured report is not a prose excerpt');
+});
+
+test('mixed history summarizes the residual only; an unconfirmed delivery cannot become a checkpoint fact',async t=>{
+  const bad=deliveryPair(40);bad[1].content='{"id":"another-task","submitted":true}';
+  const f=await fixture(t,[...deliveryPair(1),...bad,...history(8)]);let input;
+  f.helpers.summarize=async messages=>{input=JSON.parse(messages[1].content);return goodSummary(messages)};
+  assert(await f.run());assert(!JSON.stringify(input).includes('artifact-1.md'));
+  assert.match(JSON.stringify(input),/another-task/);
+  const cp=f.store.getEntry(f.store.getActiveLeaf()).checkpoint;
+  assert(cp.diagnostics.inputTokens<=8192);assert.equal(cp.mode,'semantic');
+  assert.match(JSON.stringify(cp.memory),/artifact-1.md/);
+});
+
+test('receipt compaction preserves unresolved work across cuts and excludes partial or urgent waits',()=>{
+  const rows = Array.from({length:4},(_,i)=>deliveryPair(i)).flat().map((message,i)=>({id:`1111111${i}`,message}));
+  const fn = rows[0].message.tool_calls[0].function;
+  fn.arguments = JSON.stringify({...JSON.parse(fn.arguments),unresolved:['EARLY-BLOCKER']});
+  const {notes}=indexReceipts(rows)(rows);
+  assert.match(JSON.stringify(notes),/EARLY-BLOCKER/);
+  const prior=withReceipts(emptyMemory(),notes);
+  const later=withReceipts(emptyMemory(),notes.slice(-1),prior);
+  assert.match(JSON.stringify(later),/EARLY-BLOCKER/);
+  const full=emptyMemory();
+  for(let i=0;i<24;i++)full.state[i<12?'goal':'open'].push({text:`state ${i}`,sourceIds:['11111111']});
+  assert.equal(restoreEvidence(full,later),undefined,'a full semantic result cannot silently discard the withheld receipts');
+  assert.match(JSON.stringify(restoreEvidence(emptyMemory(),later)),/EARLY-BLOCKER/);
+  fn.arguments=JSON.stringify({...JSON.parse(fn.arguments),unresolved:['a'.repeat(290),'b'.repeat(290),'c'.repeat(290)]});
+  assert.equal(indexReceipts(rows)(rows).residual.length,2,'do not truncate a long blocker list into a workflow fact');
+  const t={id:'T',revision:1,state:'completed'},d={summary:'ready',artifacts:[],unresolved:[]};
+  const wait = (targets,extra={})=>{
+    const pair=[{id:'a',message:{role:'assistant',tool_calls:[{id:'q',function:{name:'conversation_wait',arguments:JSON.stringify({targets})}}]}},
+      {id:'b',message:{role:'tool',tool_call_id:'q',content:JSON.stringify({reason:'changed',results:[{...t,delivery:d}],statuses:[t],...extra})}}];
+    return indexReceipts(pair)(pair).residual.length;
+  };
+  assert.equal(wait([t]),0);assert.equal(wait([t,{id:'other'}]),2);assert.equal(wait([t],{attention:[{id:'urgent'}]}),2);
+});
+test('semantic checkpoints keep the recoverable tool image index without sending image bytes to the summary model',async t=>{
+  const f=await fixture(t,[{role:'user',content:'inspect'}, {role:'assistant',tool_calls:[{id:'id',function:{name:'read_file'}}]},
+    {role:'tool',tool_call_id:'id',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}, ...history()]);
+  f.helpers.summarize=async messages=>{assert(!JSON.stringify(messages).includes('base64'));return goodSummary(messages)};
+  assert(await f.run());const cp=f.store.getEntry(f.store.getActiveLeaf()).checkpoint;
+  assert.equal(cp.mode,'semantic');assert.match(JSON.stringify(cp.memory),/imageIndex=0/);
+});
+
 test('invalid JSON, invented sources and unavailable summaries use bounded fallback',async t=>{
   for(const bad of ['not json',JSON.stringify({state:{goal:[{text:'done',sourceIds:['invented']}],open:[],next:[],blockers:[]},history:[]}),null]) {
     const f=await fixture(t);f.helpers.summarize=async()=>{if(bad===null)throw Error('offline');return bad};
@@ -240,6 +428,8 @@ test('semantic deadline aborts a noncooperative summary and commits only verifie
     assert.equal(diagnostics.at(-1).reason,'summary-timeout');
     const checkpoint=f.store.getEntry(leaf).checkpoint;
     assert.equal(checkpoint.mode,'fallback');
+    assert.equal(checkpoint.diagnostics.reason,'summary-timeout');
+    assert.equal(checkpoint.diagnostics.deadlineMs,20);
     assert(checkpoint.diagnostics.inputTokens>0,'the attempted request still counts toward input cost');
     assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
     assert(f.bridge.messages[0].content.includes('验证完成前不要停止'));

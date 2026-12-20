@@ -12,10 +12,7 @@ import { projectUsage } from "../services/project-usage.js";
 
 import { projectGraph } from '../services/project-graph.js';
 let usageReads = 0;
-import type { SessionKind } from "../bridges/types.js";
 import type { CollaborationTask, CollaborationTasks } from "../collaboration.js";
-import type { ProjectWorkerBackend } from "../integrations.js";
-import { bindProjectWorkerBackend } from "../services/project-worker-policy.js";
 import type { ActivityProjectSnapshot, PluginActivity } from "../services/plugin-activities.js";
 
 export interface ProjectHttpRuntime {
@@ -26,8 +23,7 @@ export interface ProjectHttpRuntime {
   activities?(projectId: string, snapshot?: ActivityProjectSnapshot): PluginActivity[];
   worktreesDirectory: string;
   readBody(req: http.IncomingMessage): Promise<string>;
-  create(cwd: string, workerKind?: SessionKind): Promise<Session>;
-  sessionBackends?: readonly ProjectWorkerBackend[];
+  create(cwd: string): Promise<Session>;
   saveSessionMetaDebounced(session: Session): void;
   setSessionTitle(session: Session, title: string, user?: boolean): Promise<void>;
 }
@@ -68,11 +64,6 @@ export async function handleProjectRequest(req: http.IncomingMessage, res: http.
       } catch { return fail(500); }
       finally { usageReads--; }
     }
-    if (req.method === "GET" && url === "/api/projects/session-backends") {
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ backends: (runtime.sessionBackends ?? []).map(({ id, label, taskProfile }) => ({ id, label, taskProfile })) }));
-      return true;
-    }
     if (req.method === "POST" && (url === "/api/projects/worktree" || url === "/api/projects/session")) {
       let workspace: Awaited<ReturnType<typeof createIsolatedWorkspace>> | undefined;
       let created: Session | undefined;
@@ -86,15 +77,10 @@ export async function handleProjectRequest(req: http.IncomingMessage, res: http.
         if (input.thinking !== undefined && (typeof input.thinking !== "string" || (!input.model && input.thinking !== "default")
           || (input.thinking !== "default" && !reasoningProfile({ id: input.model, provider: input.provider })?.levels.includes(input.thinking)))) throw new Error("Unsupported thinking level for this model");
         const legacy = url === "/api/projects/worktree";
-        const backend = input.backend === undefined ? undefined : runtime.sessionBackends?.find(b => b.id === input.backend);
-        if (input.backend !== undefined && (!backend || legacy)) throw new Error("Project worker backend unavailable");
-        if (backend && (input.isolated || input.model !== undefined || input.provider !== undefined || input.thinking !== undefined || input.proxyEnabled !== undefined)) {
-          throw new Error("Project worker does not accept checkout, model, thinking or VPN options");
-        }
+        // Never turn a stale backend selection into a tool-capable member.
+        if (Object.hasOwn(input, 'backend')) throw new Error('Project conversations require a provider model, not a backend');
         const projectRoot = projects.list().find(p => p.id === input.projectId)?.cwd;
-        const validateBackend = backend ? bindProjectWorkerBackend(runtime.sessionBackends!, backend) : undefined;
         const check = () => {
-          validateBackend?.();
           if (projects.isDeleting()) throw new Error("Project deletion in progress; retry shortly");
           const project = projects.list().find(p => p.id === input.projectId);
           if (!project) throw new Error("Project no longer exists");
@@ -108,11 +94,11 @@ export async function handleProjectRequest(req: http.IncomingMessage, res: http.
         if (!legacy) projects.directory(input.projectId, input.cwd);
         if (!directory || !path.isAbsolute(directory) || !(await fs.promises.stat(directory)).isDirectory()) throw new Error("Choose an existing absolute working directory");
         check();
-        if (input.candidatePaths !== undefined && (legacy || !input.isolated || !input.cwd || backend))
+        if (input.candidatePaths !== undefined && (legacy || !input.isolated || !input.cwd))
           throw Error('Candidate paths require an isolated session and the displayed project root');
         if (legacy || input.isolated) workspace = await createIsolatedWorkspace(directory, runtime.worktreesDirectory, input.candidatePaths);
         check();
-        created = await runtime.create(workspace?.cwd ?? directory, backend?.kind);
+        created = await runtime.create(workspace?.cwd ?? directory);
         check();
         if (typeof input.proxyEnabled === "boolean") writeNetworkPolicy(input.proxyEnabled, created.id);
         if (input.model) {

@@ -246,10 +246,12 @@ app.whenReady().then(async () => {
           win.webContents.sendInputEvent({type:'keyUp',keyCode:'Tab',modifiers:backwards?['shift']:[]});
         }
         await sleep(40);
+        // The viewport can be 390px while the sidebar grid is still collapsing.
+        // Measure both the title bar and welcome actions in the settled layout.
+        await js("Promise.all(document.querySelector('.app').getAnimations().map(a=>a.finished.catch(()=>{}))).then(()=>true)");
         assert(await js(`document.querySelector('#version-label').getBoundingClientRect().right <= innerWidth &&
           document.querySelector('#conn').scrollWidth <= document.querySelector('#conn').clientWidth + 1`),
           'title bar status and version fit at 390px in '+language);
-        await js("Promise.all(document.querySelector('.app').getAnimations().map(a=>a.finished.catch(()=>{}))).then(()=>true)");
         assert(await js(`(()=>{const button=document.querySelector('#no-session-cta'),rect=button.getBoundingClientRect();
           return document.activeElement===button && button.matches(':focus-visible') && button.clientWidth+1>=button.scrollWidth &&
             rect.left>=0 && rect.right<=innerWidth && !document.querySelector('#no-session-empty .template') &&

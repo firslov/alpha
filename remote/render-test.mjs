@@ -991,32 +991,21 @@ test('a running task remains refreshable at its current output boundary', async 
   assert.deepEqual(offsets, [0,8]); assert.equal(article.innerHTML, 'First 🟡 finished');
   assert.equal(more.hidden, true);
 });
-test('mobile review task shows progress, then the structured conclusion without displaying its input', async () => {
-  const r = setup({ mobile: true }); r.run("user='alice';device='desktop';sessions=[{instanceId:'aaaaaa',title:'Coordinator'}]");
-  const argsSeen = []; const pending = deferred();
-  r.fetch(async (_url, options) => {
-    const {args} = JSON.parse(options.body); argsSeen.push(args);
-    if (!args.taskId) return ok([{id:'r',sourceId:'aaaaaa',recipientId:'bbbbbb',message:'not for display',taskProfile:'inline-review',state:'running'}]);
-    if (argsSeen.length === 2) return ok({taskProfile:'inline-review',state:'running',terminal:false});
-    return pending.promise;
+test('old specialized tasks and their material are excluded from mobile lists and detail',async()=>{
+  const r=setup({mobile:true});r.run("user='alice';device='desktop'");
+  const argsSeen=[];
+  r.fetch(async(_url,options)=>{
+    const {args}=JSON.parse(options.body);argsSeen.push(args);
+    const legacy={id:'r',taskProfile:'inline-review',message:'private excerpt',text:'private response',state:'running'};
+    return ok(args.taskId?legacy:[legacy,{id:'normal',message:'visible',state:'running'}]);
   });
   await r.run("showTasks({id:'p',name:'Project'})");
-  const choice = r.$('modal-body').children.at(-1);
-  assert.deepEqual(choice.children.map(x=>x.textContent), ['Coordinator → 评审员','只读评审','进行中']);
-  await choice.onclick();
-  const body = r.$('modal-body'), status = body.children.find(n => n.role === 'status');
-  const article = body.querySelector('.task-output'), refresh = body.children.at(-1);
-  assert.equal(r.$('modal-title').textContent,'只读评审');
-  assert.equal(article.children[0].textContent,'等待评审结论');
-  const update = refresh.onclick();
-  await refresh.onclick(); assert.equal(argsSeen.length,3,'overlapping refreshes are ignored');
-  pending.resolve(ok({taskProfile:'inline-review',state:'completed',terminal:true,review:{summary:'结论 <b>逐字展示</b>',unresolved:['核对资料']}}));
-  await update;
-  assert.equal(status.textContent,'已完成');
-  assert.equal(article.children[0].textContent,'结论 <b>逐字展示</b>');
-  assert.equal(article.children.at(-1).children[0].textContent,'核对资料');
-  assert.equal(refresh.hidden,true);
-  assert.deepEqual(argsSeen.map(a=>[a.includeReviews,a.offset]), [[true,undefined],[true,0],[true,0]]);
+  const body=r.$('modal-body');
+  assert.equal(body.children.length,2);assert.equal(body.children.at(-1).children[1].textContent,'visible');
+  await body.children.at(-1).onclick();
+  assert.equal(body.querySelector('.task-output').innerHTML,'');
+  assert.match(body.querySelector('.task-error').textContent,/任务结果不可用/);
+  assert.deepEqual(argsSeen,[{projectId:'p'},{projectId:'p',taskId:'normal',offset:0}]);
 });
 
 test('task pagination errors are visible in the dialog and retry the same offset', async () => {

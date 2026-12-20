@@ -89,7 +89,7 @@ function localExecutor(raw, allowPacket) {
 }
 export function writeDutyConflict(step, member, root, registeredRoot) {
   if (!step.requiresWrite) return;
-  if (member?.projectAccess === 'read-only' || member?.projectTaskProfile === inlineReview || member?.readOnlyContext)
+  if (member?.projectAccess === 'read-only' || member?.readOnlyContext)
     return `${step.id}：该成员当前仅可只读，不能承担写入步骤`;
   if (!validWriteDirectory(root, member?.cwd, registeredRoot))
     return `${step.id}：写入步骤需要与已登记项目根目录一致的成员工作目录`;
@@ -106,11 +106,11 @@ export function normalizePlan(args, members, allowLocal = false, projectRoot, al
     args.steps.length > 12
   )
     throw Error("一次工作包含 1–12 个步骤");
-  let autoReviews = 0;
   const steps = args.steps.map((s) => {
     const local = Object.hasOwn(s, 'executor');
-    if (local ? !allowLocal || ['mode','member','autoReviewMaterial'].some(k=>Object.hasOwn(s,k)) || isStructured(s.criteria)
-      : !members.has(s.member)) throw Error(local ? '本地步骤不能同时指定成员、文字评审模式或结构化验收场景' : '负责人必须是同项目的其他活动成员');
+    if (retiredStep(s)) throw Error('不再支持专用评审步骤，请使用普通项目成员');
+    if (local ? !allowLocal || Object.hasOwn(s,'member') || isStructured(s.criteria) : !members.has(s.member))
+      throw Error(local ? '本地步骤不能同时指定成员或结构化验收场景' : '负责人必须是同项目的其他活动成员');
     const deps = s.dependsOn ?? [];
     if (
       !Array.isArray(deps) ||
@@ -118,18 +118,12 @@ export function normalizePlan(args, members, allowLocal = false, projectRoot, al
       new Set(deps).size !== deps.length
     )
       throw Error("依赖列表无效");
-    if (s.mode !== undefined && s.mode !== "inline-review") throw Error("无效字段：mode");
-    if (s.requiresWrite !== undefined && (s.requiresWrite !== true || local || s.mode === inlineReview))
+    if (s.requiresWrite !== undefined && (s.requiresWrite !== true || local))
       throw Error('requiresWrite 仅适用于需写入的普通成员步骤');
-    const material = Object.hasOwn(s, "autoReviewMaterial") ? text(s.autoReviewMaterial, 2000, "autoReviewMaterial") : undefined;
-    if (material !== undefined && (s.mode !== inlineReview || ++autoReviews > 4))
-      throw Error("自动派发仅适用于文字评审，每份计划最多 4 项");
     const step = {
-      ...(material === undefined ? {} : { autoReviewMaterial: material }),
       id: key(s.id),
       ...(s.title === undefined ? {} : { title: text(s.title, 60, 'title') }),
       ...(local ? { executor: localExecutor(s.executor, allowPacket) } : { member: s.member }),
-      ...(s.mode ? { mode: s.mode } : {}),
       ...(s.requiresWrite ? { requiresWrite: true } : {}),
       output: text(s.output, 1200, "output"),
       criteria: normalizeCriteria(s.criteria),
@@ -171,9 +165,6 @@ export function recordPlan(conn, scope, spec, members, reviewCycle) {
     if (step.executor) continue;
     const member = members.get(step.member);
     checkWriteDuty(step, member, spec.writeRoot);
-    const reviewOnly = member.projectTaskProfile === inlineReview;
-    if (reviewOnly !== (step.mode === inlineReview))
-      throw Error(`${step.id}：${reviewOnly ? '该成员仅审阅提供的文字，请改为 inline-review 步骤；文件操作、测试和文件交付须另行分配' : '该成员未声明 inline-review 能力'}`);
   }
   const plan = { generation: randomUUID(), createdAt:Date.now(), spec, goal: spec.goal, steps: spec.steps.map(s => ({ ...s, attempts: [] })),
     ...(reviewCycle ? { reviewCycle } : {}),
@@ -210,9 +201,46 @@ function waiting(plan, step) {
     (id) => decision(plan.steps.find((s) => s.id === id)) !== "accepted",
   );
 }
+// Never upgrade an old, material-only step to a tool-capable assignment.
+export const retiredStep = step => step.mode !== undefined || step.autoReviewMaterial !== undefined || step.attempts?.at(-1)?.reviewOnly === true;
+// Only an explicit member-scoped block leaves independent work open.
+// This includes legacy ledgers, where a block had no scope.
+export function planBlock(plan) {
+  return plan.steps.find(s => decision(s) === 'blocked' && (s.executor || latest(s).review.block?.scope !== 'step'));
+}
+function assertOpen(plan) {
+  const hold = planBlock(plan);
+  if (hold) throw Error(`步骤 ${hold.id} 阻塞整份计划，先核实解除条件，不派发新任务`);
+}
+// A revision is a single-step continuation of the last *reviewed* receipt,
+// not a fresh batch candidate. Local executions and blocks never auto-retry.
+export function readySteps(plan) {
+  if (planEndState(plan) || planBlock(plan)) return [];
+  return plan.steps.filter(s => {
+    if (retiredStep(s)) return false;
+    const last = latest(s);
+    return (!last || (!s.executor && last.taskId && last.review?.decision === 'revise')) && !waiting(plan, s).length;
+  });
+}
+function retryFields(s) {
+  return decision(s) === 'revise' && !s.executor ? {previousTaskId:latest(s).taskId} : {};
+}
+function blockFields(args, step) {
+  // An exact replay of a historical decision need not invent new evidence.
+  if (args.block === undefined) return {};
+  const block = args.block;
+  const scope = block?.scope === undefined ? 'plan' : block.scope;
+  if (args.decision !== 'blocked' || !block || !['step','plan'].includes(scope) ||
+      Object.keys(block).some(k => !['scope','resumeWhen'].includes(k)) || (step.executor && scope === 'step'))
+    throw Error('block 只用于阻塞；仅成员步骤可声明局部阻塞，范围不明时应暂停整份计划');
+  return {block:{scope, resumeWhen:text(block.resumeWhen, 240, 'block.resumeWhen')}};
+}
+function requireBlockCondition(review) {
+  if (review.decision === 'blocked' && !review.block)
+    throw Error('blocked 须在 reason 说明外部依赖并提供 block.resumeWhen 解除条件；原成员可补证或修复时请用 revise');
+}
 const dispatchLimit = 8000;
 const handoffSummaryReserve = 128;
-const inlineReview = "inline-review";
 const artifactLine = ({ label, path }) => "产物引用（核对访问权限与当前版本）：" + JSON.stringify({ label, path });
 function handoffArtifacts(plan, step, requested) {
   const available = new Map(step.dependsOn.map((dependency) => [
@@ -436,14 +464,15 @@ function stepTiming(plan, step, attempt, hostTiming) {
 function reviewResult(plan, step, attempt, args) {
   if (args.detail === true) return snapshot(plan);
   const policy = plan.iteration, terminal = planEndState(plan);
-  const ready = terminal ? [] : plan.steps.filter(s => !latest(s) && !waiting(plan, s).length);
+  const ready = readySteps(plan);
   return {
     step, attempt: attempt.id, decision: attempt.review.decision,
     ...(attempt.taskId ? { taskId: attempt.taskId } : {}),
     ...(policy ? { reviewedRound: args.round, round: policy.round, iterationState: terminal ?? 'active', streak: iterationStreak(plan) } : {}),
     ...(terminal === 'limited' ? {limit:iterationLimit(plan),settledRounds:policy.history.length} : {}),
     completed: policy ? terminal === 'completed' : plan.steps.every(s => decision(s) === 'accepted'),
-    ready: ready.map(s => ({step:s.id, ...(s.executor ? {executor:s.executor.kind} : s.mode ? {mode:s.mode} : {})})),
+    ...(attempt.review.block ? {block:attempt.review.block} : {}),
+    ready: ready.map(s => ({step:s.id, ...retryFields(s), ...(s.executor ? {executor:s.executor.kind} : {})})),
   };
 }
 // Only compact attempts with an explicit preparation marker are known unsent.
@@ -455,6 +484,7 @@ const preparedResult = a => ({state:'prepared', attempt:a.id,
 function snapshot(plan) {
   const iteration = iterationView(plan);
   const attemptLimited = iteration?.limit?.kind === 'attempts';
+  const hold = planBlock(plan);
   return {
     goal: plan.goal,
     ...(iteration ? { iteration } : {}),
@@ -465,23 +495,22 @@ function snapshot(plan) {
       return {
         id: step.id,
         ...(step.executor ? { executor: step.executor.kind } : { member: step.member }),
-        ...(step.mode ? { mode: step.mode } : {}),
         output: step.output,
         criteria: step.criteria,
         dependsOn: step.dependsOn,
         state:
           decision(step) ??
-          (step.executor && attempt ? localSnapshotState(attempt) : attempt?.taskId
+          (retiredStep(step) ? 'unavailable' : step.executor && attempt ? localSnapshotState(attempt) : attempt?.taskId
             ? "dispatched"
             : attempt
               ? pendingState(attempt)
-              : planClosure(plan) ? 'stopped' : needs.length ? 'waiting' : attemptLimited ? 'limited' : 'ready'),
+              : planClosure(plan) ? 'stopped' : needs.length ? 'waiting' : attemptLimited ? 'limited' : hold ? 'paused' : 'ready'),
         ...(needs.length ? { waitingFor: needs } : {}),
         ...(attempt
           ? {
               attempt: attempt.id,
               taskId: attempt.taskId,
-              review: attempt.review && { decision: attempt.review.decision, reason: attempt.review.reason },
+              review: attempt.review && { decision: attempt.review.decision, reason: attempt.review.reason, block:attempt.review.block },
             }
           : {}),
       };
@@ -540,7 +569,7 @@ export function verifiedDispatchTask(step, attempt, receipt, expectedTaskId) {
   return typeof id === 'string' && id.length <= 160 && id.length > 0 && id.trim() === id && !id.includes('\0') ? id : null;
 }
 
-export function workflow(ctx) {
+export function workflow(ctx, { sendHookInstalled = false } = {}) {
   const lifetime = new AbortController();
   const handlers = ctx.list?.() ?? [];
   const canVerifyDispatch = handlers.includes("ashub:collaboration:dispatch-receipt");
@@ -585,6 +614,12 @@ export function workflow(ctx) {
       conn.exec("ROLLBACK");
       throw e;
     }
+  }
+  const ledgerAbsent = () => !db && !fs.statSync(path.join(directory(ctx),'work.sqlite'),{throwIfNoEntry:false});
+  function missingWork(c, noLedger = false) {
+    const why = noLedger ? '当前配置没有工作流账本，请核对配置及插件安装位置' :
+      '当前项目和协调对话中未找到该编号，请核对原协调对话、工作编号及是否已删除';
+    return Error(`工作不存在：${why}（project=${c.project}，owner=${c.owner}）。可用 project_work_status 分查当前与 list:ended；不要据此新建计划或重派。`);
   }
   function load(conn, scope) {
     const row = conn
@@ -648,18 +683,37 @@ export function workflow(ctx) {
   function liveBrief(issued) {
     try {
       const plan=load(storage(),issued.scope), step=plan?.steps.find(s=>s.id===issued.step), a=step&&latest(step);
-      return !!plan&&!planClosure(plan)&&plan.generation===issued.generation&&a?.id===issued.id;
+      return !!plan&&step&&!retiredStep(step)&&!planClosure(plan)&&!planBlock(plan)&&plan.generation===issued.generation&&a?.id===issued.id;
     } catch {return false;}
+  }
+  // A fresh activation has no in-memory direct briefs. An ordinary generated
+  // header identifies the plan.
+  // A status read re-registers a pending brief. Never infer a fresh send from it.
+  async function needsBriefCheck(args, signal) {
+    const header=/^\[项目协作 ([\w-]{1,64})\/([\w-]{1,64}) · ([a-f0-9-]{36})\]\n/.exec(args?.message);
+    if (!header) return false;
+    const id=header[3];
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) || isWorkDispatching(id)) return false;
+    if (ledgerAbsent()) return true;
+    const {project,owner}=await context(signal,true);
+    const p=load(storage(),[project,owner,header[1]]);
+    const s=p?.steps.find(s=>s.id===header[2]);
+    // A linked keyed send may still return its existing idempotent receipt.
+    return !args.requestKey || s?.member!==args.id || !s.attempts.some(a=>a.id===id&&a.taskId&&a.requestKey===args.requestKey);
   }
   // Older direct sends have no host admission callback. Reject deleted briefs
   // we issued, and keep confirmation from crossing one already being admitted.
-  ctx.agent?.adviseTool?.('conversation_send', async (next,args,onChunk,execution)=>{
+  async function adviseSend(next,args,onChunk,execution) {
     const issued=issuedBrief(args);
-    if(!issued)return next(args,onChunk,execution);
+    if(!issued) {
+      if(await needsBriefCheck(args,execution?.signal))
+        return {content:'请先用 project_work_status 核对原步骤和回执，不重发旧简报。',exitCode:1,isError:true};
+      return next(args,onChunk,execution);
+    }
     if(!liveBrief(issued))return {content:'计划已删除或变化；不会发送旧简报。',exitCode:1,isError:true};
     const finish=beginWorkDispatch(issued.id,true);
     try{return await next(args,onChunk,execution);}finally{finish();}
-  });
+  }
   ctx.bus.on("agent:tool-started", (event) => {
     if (event.name !== "conversation_send" || !event.toolCallId) return;
     const issued = issuedBrief(event.rawInput);
@@ -701,7 +755,7 @@ export function workflow(ctx) {
       projectRoot: c.projects?.find(p => p.id === c.currentProjectId)?.cwd,
       members: new Map(
         c.conversations
-          .filter((s) => s.projectId === c.currentProjectId && s.id !== c.currentId)
+          .filter((s) => !s.projectWorker && !s.projectTaskProfile && s.projectId === c.currentProjectId && s.id !== c.currentId)
           .map((s) => [s.id, s]),
       ),
     };
@@ -733,7 +787,11 @@ export function workflow(ctx) {
       v.sourceId === s.sourceId && v.recipientId === s.recipientId && v.revision === s.revision);
     return { status: s, result };
   }
-  return async function execute(action, args, signal, expectedScope) {
+  // Standalone callers do not have the session entry's lazy send hook.
+  if (!sendHookInstalled) ctx.agent?.adviseTool?.('conversation_send', adviseSend);
+  return Object.assign(execute,{adviseSend});
+  async function execute(action, args, signal, expectedScope, wakeKey) {
+    if (Object.hasOwn(args, 'reviewMaterial')) throw Error('不再支持专用评审材料');
     const c = await context(signal, action === 'result');
     if (expectedScope) {
       if (c.project !== expectedScope.project || c.owner !== expectedScope.owner) throw Error("项目归属已变化");
@@ -762,13 +820,13 @@ export function workflow(ctx) {
       signal?.throwIfAborted();
       if (!receipt || receipt.taskId !== taskId || receipt.projectId !== c.project || receipt.recipientId !== c.owner ||
           receipt.state !== 'running' || !c.members.has(receipt.sourceId)) throw Error('没有可读取的当前工作步骤');
-      const plan = load(storage(), [c.project, receipt.sourceId, work]);
+      const plan = ledgerAbsent() ? undefined : load(storage(), [c.project, receipt.sourceId, work]);
       // The recipient can start before the sender has linked the receipt. In
       // that interval require the exact host key, recipient and body digest.
       const matches = plan?.steps.filter(s => {
-        if (s.executor || s.mode === inlineReview || s.member !== c.owner) return false;
+        if (s.executor || retiredStep(s) || s.member !== c.owner) return false;
         const a = latest(s);
-        return a && !a.reviewOnly && (a.taskId ? a.taskId === taskId : verifiedDispatchTask(s, a, receipt, taskId) === taskId);
+        return a && (a.taskId ? a.taskId === taskId : verifiedDispatchTask(s, a, receipt, taskId) === taskId);
       }) ?? [];
       if (matches.length !== 1) return {state:'unavailable', note:'以任务消息中的说明为准；不要查询或等待协调者的计划账本。'};
       const s = matches[0], settles = plan.spec.iteration?.reviewStep === s.id;
@@ -782,6 +840,10 @@ export function workflow(ctx) {
         output:s.output, criteria:s.criteria, ...(isStructured(s.criteria) ? {summaryFields:reportFields(settles)} : {}),
         ...(plan.iteration ? {round:currentRound(plan), settlesRound:settles} : {}) };
     }
+    // A cold recovery request must not turn a missing profile into a fresh
+    // empty ledger. Surface real storage errors instead of treating them as a miss.
+    const noLedger = action !== 'plan' && ledgerAbsent();
+    if (noLedger && !(action === 'status' && !args.work)) throw missingWork(c, true);
     if (action === 'dispatch' && Object.hasOwn(args, 'steps')) {
       if (!canGuardDispatch) throw Error('宿主不支持受保护的批量派发');
       if (Object.keys(args).some(k => !['work','steps','round'].includes(k)) || !Array.isArray(args.steps) ||
@@ -789,12 +851,11 @@ export function workflow(ctx) {
       const ids = Array.from(args.steps, key);
       if (new Set(ids).size !== ids.length) throw Error('批量派发步骤编号不可重复');
       const work = key(args.work), plan = load(storage(), [c.project, c.owner, work]);
-      if (!plan) throw Error('工作不存在');
+      if (!plan) throw missingWork(c);
       assertIterationRound(plan, args.round); assertIterationActive(plan);
       for (const id of ids) {
         const s = getStep(plan, id);
-        if (s.executor || s.mode === inlineReview || c.members.get(s.member)?.projectTaskProfile === inlineReview)
-          throw Error('批量派发仅用于普通成员；本地执行或文字评审须单独处理');
+        if (s.executor || retiredStep(s)) throw Error('批量派发仅用于可用的普通成员步骤');
       }
       const binding = { project:c.project, owner:c.owner, work, generation:plan.generation };
       const results = [];
@@ -821,7 +882,7 @@ export function workflow(ctx) {
       if (!canDispatchBrief(ctx)) throw Error("宿主不支持按编号派发");
       const work = key(args.work), p = load(storage(), [c.project, c.owner, work]);
       if (expectedScope) assertPlanGeneration(p, expectedScope.generation);
-      else if (!p) throw Error('工作不存在');
+      else if (!p) throw missingWork(c);
       const binding = { project:c.project, owner:c.owner, work, generation:p.generation };
       const prepared = await execute("brief", { ...args, compact: true }, signal, binding);
       // Only a newly prepared attempt may be sent automatically within this explicit dispatch call.
@@ -841,13 +902,14 @@ export function workflow(ctx) {
           note: "宿主未确认派发，请用 project_work_link 核对回执，再决定是否继续原尝试。" };
       }
     }
-    if (action === "dispatch" && [args.previousTaskId, args.reviewMaterial, args.artifactSelection].some(v => v !== undefined))
+    if (action === "dispatch" && [args.previousTaskId, args.resolution, args.artifactSelection].some(v => v !== undefined))
       throw Error("按编号派发只能使用已准备的原简报，不能替换交接材料");
     if (action==='status' && args.view!==undefined && !['evidence','handoff'].includes(args.view)) throw Error('无效的状态视图');
     if (action === 'status' && !args.work) {
       if (args.step || args.view) throw Error('查询步骤或验收材料必须指定 work');
       const kind=args.list??'active',before=args.before??Number.MAX_SAFE_INTEGER;
       if (!['active','ended'].includes(kind) || !Number.isSafeInteger(before) || before<1) throw Error('无效的计划列表或游标');
+      if (noLedger) return {works:[]};
       const rows=storage().prepare('SELECT rowid,name,data FROM work WHERE project=? AND owner=? AND rowid<? ORDER BY rowid DESC LIMIT 50');
       const works=[]; let cursor=before,last;
       for (;;) {
@@ -875,19 +937,22 @@ export function workflow(ctx) {
     }
     const conn = storage(), plan = load(conn, scope);
     if (expectedScope) assertPlanGeneration(plan, expectedScope.generation);
-    else if (!plan) throw Error("工作不存在");
+    else if (!plan) throw missingWork(c);
+    if (action !== 'status' && retiredStep(getStep(plan, args.step)))
+      throw Error('此步骤使用已停用的评审通道，仅可查看历史');
     if (action === "status") {
       if (args.view === 'handoff') {
         if (args.step!==undefined || args.round!==undefined || args.historyOffset!==undefined) throw Error('交接只汇总当前轮');
         // Reconstruct only the durable frontier. No host reads, no unreviewed
         // reports, no transcript, and no inference that a dispatch finished.
         const { goal, steps, iteration } = snapshot(plan);
+        const ready = new Set(readySteps(plan));
         return { work:args.work, goal, state:planEndState(plan) ?? 'active',
           ...(iteration ? {round:iteration.round,streak:iteration.streak} : {}),
           steps:steps.map(({id,state,attempt,taskId,waitingFor},i) => {
             const review = latest(plan.steps[i])?.review;
             return {id,state,attempt,taskId,waitingFor, ...(review ? {
-              taskRevision:review.taskRevision, ...(state==='accepted' ? {conclusion:review.reason,result:review.result} : {reason:review.reason}),
+              taskRevision:review.taskRevision, ...(state==='accepted' ? {conclusion:review.reason,result:review.result} : {reason:review.reason,block:review.block,...(ready.has(plan.steps[i]) ? retryFields(plan.steps[i]) : {})}),
               ...(review.unresolved?.length ? {issues:review.unresolved.map(u=>u.disposition)} : {})
             } : {})};
           }), note:'账本快照，不代表当前文件或执行状态；继续前核对原件与未决项。' };
@@ -906,7 +971,7 @@ export function workflow(ctx) {
       }
       if (args.view === 'evidence') {
         const pending = plan.steps.filter(s=>latest(s) && !decision(s));
-        const byTask = new Map(pending.filter(s=>latest(s).taskId && c.members.has(s.member)).map(s=>[latest(s).taskId,s]));
+        const byTask = new Map(pending.filter(s=>!retiredStep(s) && latest(s).taskId && c.members.has(s.member)).map(s=>[latest(s).taskId,s]));
         const canReadPython=plan.steps.some(s=>s.executor?.kind==='python') && await supportsLocal('python');
         let batch;
         if (byTask.size) {
@@ -944,6 +1009,14 @@ export function workflow(ctx) {
         const fresh=load(conn,scope);
         assertPlanGeneration(fresh,plan.generation);
         if (currentRound(fresh)!==currentRound(plan)) throw Error('任务轮次已变化，请查看当前状态');
+        if (wakeKey) {
+          const id=createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+          const row=conn.prepare('SELECT data FROM continuation WHERE id=?').get(id);
+          const wake=row && JSON.parse(row.data);
+          if (!wake?.enabled || wake.pending?.key!==wakeKey || wake.pending.superseded ||
+              wake.spec!==createHash('sha256').update(JSON.stringify(fresh.spec)).digest('hex') ||
+              planEndState(fresh) || fresh.steps.some(s=>s.executor || retiredStep(s) || decision(s)==='blocked')) return;
+        }
         const statusById=new Map((batch?.statuses??[]).map(s=>[s.id,s]));
         const deliveryById=new Map((batch?.results??[]).map(s=>[s.id,s]));
         const candidates=[];
@@ -951,6 +1024,9 @@ export function workflow(ctx) {
           const attempt=latest(step), prior=plan.steps.find(s=>s.id===step.id)?.attempts.at(-1);
           if (prior?.id!==attempt.id || prior?.taskId!==attempt.taskId) throw Error('派发或回执已变化，请重新查询');
           const {taskId}=attempt;
+          // Retired reviews are ledger history only, even if the ID is listed again.
+          if (retiredStep(step)) return {step:step.id,attempt:attempt.id,...(taskId?{taskId,member:step.member}:{}),
+            state:'unavailable',materialState:'unverified',timing:stepTiming(fresh,step,attempt)};
           const member=step.executor?undefined:current.members.get(step.member);
           const raw=member&&statusById.get(taskId);
           const host=raw?.sourceId===c.owner&&raw.recipientId===step.member ? raw : undefined;
@@ -986,13 +1062,12 @@ export function workflow(ctx) {
           row.material=material;
         }
         return {work:scope[2],...(fresh.iteration?{round:currentRound(fresh)}:{}),...(planClosure(fresh)?{closure:fresh.closure}:{}),evidence,
-          ready:planEndState(fresh)?[]:fresh.steps.filter(s=>!latest(s)&&!waiting(fresh,s).length).flatMap(s=>{
+          ready:readySteps(fresh).flatMap(s=>{
             const member=current.members.get(s.member);
             const available=s.executor ? canRunLocal && (s.executor.kind!=='python'||canReadPython) && (!s.executor.packet||allowPacket)
-              : member && !member.backendUnavailable && member.projectTaskAuthorized!==false &&
-                (s.mode===inlineReview)===(member.projectTaskProfile===inlineReview) &&
+              : member && !member.backendUnavailable &&
                 !writeDutyConflict(s,member,current.projectRoot,fresh.spec.writeRoot);
-            return available ? [{step:s.id,readyAt:stepTiming(fresh,s)?.readyAt}] : [];
+            return available ? [{step:s.id,...retryFields(s),readyAt:latest(s)?.reviewedAt ?? stepTiming(fresh,s)?.readyAt}] : [];
           })};
       }
       // After the last await, verify the ledger identities before mixing in
@@ -1023,8 +1098,7 @@ export function workflow(ctx) {
         const member = c.members.get(item.member);
         if (item.executor) {
           if ((!allowPacket && getStep(plan,item.id).executor.packet) || !await supportsLocal(item.executor)) item.executorUnavailable = true;
-        } else if (!member) item.memberUnavailable = true;
-        else if (member.projectTaskProfile === inlineReview) item.projectTaskProfile = inlineReview;
+        } else if (!member || retiredStep(getStep(plan,item.id))) item.memberUnavailable = true;
       }
       async function inspect(action) {
         let value, error;
@@ -1044,6 +1118,10 @@ export function workflow(ctx) {
       function projectHostStatus(item, host) {
         if (item.state !== 'dispatched' || selectedRound !== currentRound(plan)) return;
         item.hostState = host.state;
+        if (host.receiptPersisted === false) {
+          item.receiptPersisted = false;
+          return;
+        }
         if (host.terminal) {
           item.state = 'awaiting_review';
           // Show a confirmed failure immediately; only review writes the ledger.
@@ -1059,9 +1137,9 @@ export function workflow(ctx) {
           throw Error('迭代历史分页必须传入上一页返回的 round');
         const offset = args.historyOffset ?? step.attempts.length;
         if (!Number.isSafeInteger(offset) || offset < 0) throw Error('历史偏移须为非负整数');
-        const result = id ? await inspect(() => hostTask(id, step.member, c, signal)) : undefined;
+        const result = id && !retiredStep(step) ? await inspect(() => hostTask(id, step.member, c, signal)) : undefined;
         assertCurrentStatus();
-        if (!plan.iteration && !id && pending?.message && !pending.compact)
+        if (!retiredStep(step) && !plan.iteration && !id && pending?.message && !pending.compact)
           briefs.set(briefKey(pending.requestKey, pending.message), {
             scope,
             generation: plan.generation,
@@ -1099,7 +1177,7 @@ export function workflow(ctx) {
         for (; index >= 0; --index) {
           const attempt = step.attempts[index];
           const { message, ...compact } = attempt;
-          const record = plan.iteration || attempt.compact ? compact : attempt;
+          const record = retiredStep(step) || plan.iteration || attempt.compact ? compact : attempt;
           const added = JSON.stringify(record).length + 1;
           if (detail.history.length && (size + added > 88_000 || detail.history.length >= 20)) break;
           size += added;
@@ -1147,7 +1225,7 @@ export function workflow(ctx) {
     const step = getStep(plan, args.step);
     if (action === 'review' && args.detail !== undefined && typeof args.detail !== 'boolean') throw Error('detail 必须为布尔值');
     const roundResult = action === 'review' ? normalizeRoundResult(plan, step, args.decision, args.roundResult) : undefined;
-    const publication = action === 'review' ? reviewedResult(args.result, args.decision) : {};
+    const publication = action === 'review' ? {...blockFields(args, step), ...reviewedResult(args.result, args.decision)} : {};
     if (step.executor) {
       if (action === 'run_local') {
         if (!canRunLocal || !signal) throw Error('本地步骤需要支持该能力的宿主和活动对话');
@@ -1169,6 +1247,7 @@ export function workflow(ctx) {
           if (retry && (!last || last.review || last.localReceipt?.state !== 'not_started'))
             throw Error('只能明确重试已确认未开始且尚未验收的本地尝试');
           if (waiting(p,s).length) throw Error('前置步骤尚未验收通过');
+          assertOpen(p);
           if (!supported) throw Error('当前宿主不支持此本地执行器');
           const executor = s.executor.packet ? localExecutor(s.executor, allowPacket) : compileLocal(p.goal, s);
           const id = randomUUID();
@@ -1238,6 +1317,7 @@ export function workflow(ctx) {
           return reviewResult(p, s.id, a, args);
         }
         if (planClosure(p)) throw Error('本工作流已停止或被接替，不再登记新验收');
+        requireBlockCondition(review);
         a.review=review; a.reviewedAt=Date.now();
         indexAcceptedReview(conn,scope,s.id,a,p.iteration?.round);
         save(conn,scope,p);return reviewResult(p, s.id, a, args);
@@ -1271,59 +1351,48 @@ export function workflow(ctx) {
           };
         }
         if (!last && args.previousTaskId) throw Error("没有可返工的上一轮任务");
+        const blocked = last?.review?.decision === 'blocked';
+        if (!blocked && args.resolution !== undefined) throw Error('resolution 只用于解除已经核实的阻塞');
+        if (!blocked || last.review.block?.scope === 'step') assertOpen(p);
+        const resolution = blocked
+          ? text(args.resolution,240,'resolution（先核验解除条件，不自动重发）') : undefined;
         const member = c.members.get(s.member);
         checkWriteDuty(s, member, c.projectRoot, p.spec.writeRoot);
         if (s.writePaths?.length && !validWriteDirectory(c.projectRoot, member.cwd, p.spec.writeRoot))
           throw Error("项目根目录或成员工作目录已变化，请重新确认写入范围后登记计划");
-        const reviewOnly = member.projectTaskProfile === inlineReview;
-        if ((s.mode === inlineReview && !reviewOnly) || (p.iteration && (s.mode === inlineReview) !== reviewOnly))
-          throw Error("计划要求的成员能力当前不可用");
-        if (!reviewOnly && args.reviewMaterial !== undefined) throw Error("该步骤不接收 reviewMaterial");
-        if (reviewOnly && args.artifactSelection !== undefined) throw Error("文字评审不接收产物引用，请改用 reviewMaterial");
-        if (reviewOnly && args.reviewMaterial === undefined) return {
-          state: "review_material_required",
-          note: "此成员只能评审明确允许发送的文字。请在 reviewMaterial 中提供评审问题和必要正文或摘录；文件路径、产物引用和历史不会自动交接。" +
-            (isStructured(s.criteria) ? "如获授权，请在 reviewMaterial 中明确提供场景编号和提交 checks 报告的要求。" : ""),
-        };
-        if (reviewOnly && !canVerifyDispatch) throw Error("宿主无法验证文字评审的派发回执，请升级后重试");
         const id = randomUUID();
-        let message, artifactSelection;
-        if (reviewOnly) {
-          // Only explicit review material may be sent. Keep all plan text and handoffs local.
-          message = text(args.reviewMaterial, dispatchLimit, "reviewMaterial");
-        } else {
-          const { available, selected } = handoffArtifacts(p, s, args.artifactSelection);
-          const parts = briefParts(scope[2], p, s, id, last, selected);
-          const requiredCharacters = parts.base.length - parts.artifactChars;
-          const remaining = dispatchLimit - requiredCharacters;
-          if (remaining < 0) return {
-            state: "handoff_capacity_exceeded",
-            note: isStructured(s.criteria) && last?.review
-              ? "步骤说明、上一轮证据或完整验收例外超出单条派发容量。请按原验收记录拆分后续工作，核对所需证据和例外。"
-              : "步骤说明和完整验收例外已超出单条派发容量。请按原验收记录拆分后续工作，分批交接所需例外。",
-            characterLimit: dispatchLimit,
-            requiredCharacters,
-          };
-          const artifactBudget = Math.max(0, remaining - parts.summaries.length * handoffSummaryReserve);
-          if (parts.artifactChars > artifactBudget) return {
-            state: "handoff_selection_required",
-            note: "所选产物超出交接可用容量。请在 artifactSelection 中减少或更换产物。",
-            artifactBudget,
-            selectedCharacters: parts.artifactChars,
-            inputs: [...available].map(([step, artifacts]) => ({
-              step,
-              artifacts: artifacts.map((a) => ({ index: a.index, label: a.label, characters: artifactLine(a).length + 1,
-                selected: selected.get(step).includes(a) })),
-            })),
-          };
-          message = formatBrief(parts);
-          if (args.artifactSelection !== undefined)
-            artifactSelection = [...selected].map(([step, artifacts]) => ({ step, artifactIndexes: artifacts.map((artifact) => artifact.index) }));
-        }
-        const requestKey = !canVerifyDispatch ? undefined : !reviewOnly && isStructured(s.criteria) && handlers.includes('ashub:collaboration:assignment') ? reportKey(scope[2],id) : id;
+        let artifactSelection;
+        const { available, selected } = handoffArtifacts(p, s, args.artifactSelection);
+        const parts = briefParts(scope[2], p, s, id, last, selected);
+        const requiredCharacters = parts.base.length - parts.artifactChars;
+        const remaining = dispatchLimit - requiredCharacters;
+        if (remaining < 0) return {
+          state: "handoff_capacity_exceeded",
+          note: isStructured(s.criteria) && last?.review
+            ? "步骤说明、上一轮证据或完整验收例外超出单条派发容量。请按原验收记录拆分后续工作，核对所需证据和例外。"
+            : "步骤说明和完整验收例外已超出单条派发容量。请按原验收记录拆分后续工作，分批交接所需例外。",
+          characterLimit: dispatchLimit,
+          requiredCharacters,
+        };
+        const artifactBudget = Math.max(0, remaining - parts.summaries.length * handoffSummaryReserve);
+        if (parts.artifactChars > artifactBudget) return {
+          state: "handoff_selection_required",
+          note: "所选产物超出交接可用容量。请在 artifactSelection 中减少或更换产物。",
+          artifactBudget,
+          selectedCharacters: parts.artifactChars,
+          inputs: [...available].map(([step, artifacts]) => ({
+            step,
+            artifacts: artifacts.map((a) => ({ index: a.index, label: a.label, characters: artifactLine(a).length + 1,
+              selected: selected.get(step).includes(a) })),
+          })),
+        };
+        const message = formatBrief(parts);
+        if (args.artifactSelection !== undefined)
+          artifactSelection = [...selected].map(([step, artifacts]) => ({ step, artifactIndexes: artifacts.map((artifact) => artifact.index) }));
+        const requestKey = !canVerifyDispatch ? undefined : isStructured(s.criteria) && handlers.includes('ashub:collaboration:assignment') ? reportKey(scope[2],id) : id;
         const compact = args.compact === true;
-        s.attempts.push({ id, message, dispatchPhase: 'prepared', ...(requestKey ? { requestKey } : {}),
-          reviewOnly, ...(compact ? { compact } : {}), ...(artifactSelection ? { artifactSelection } : {}) });
+        s.attempts.push({ id, message, dispatchPhase: 'prepared', ...(resolution ? {resolution} : {}), ...(requestKey ? { requestKey } : {}),
+          ...(compact ? { compact } : {}), ...(artifactSelection ? { artifactSelection } : {}) });
         save(conn, scope, p);
         if (compact) return { attempt: id };
         briefs.set(briefKey(requestKey, message), {
@@ -1366,10 +1435,9 @@ export function workflow(ctx) {
       if (a.taskId) return { taskId: a.taskId };
       assertIterationRound(p, args.round);
       assertIterationActive(p);
+      assertOpen(p);
       if (a.message !== attempt.message || a.requestKey !== attempt.requestKey || waiting(p, s).length)
         throw Error("派发记录或前置验收已变化");
-      if ((member.projectTaskProfile === inlineReview) !== a.reviewOnly)
-        throw Error("成员的文字评审能力已变化，不能派发原简报");
       checkWriteDuty(s, member, current.projectRoot, p.spec.writeRoot);
       if (s.writePaths?.length && !validWriteDirectory(current.projectRoot, member.cwd, p.spec.writeRoot))
         throw Error("项目根目录或成员工作目录已变化，不能派发原简报");
@@ -1382,17 +1450,17 @@ export function workflow(ctx) {
       const finish = beginWorkDispatch(a.id,!canGuardDispatch);
       try {
         const result = canGuardDispatch ? await ctx.call('ashub:work:guard-dispatch', {
-          ...send, signal:dispatchSignal, before:(admission,external)=>{
+          ...send, signal:dispatchSignal, before:admission=>{
             const live=load(storage(),scope);
             assertPlanGeneration(live,plan.generation);
             const currentStep=getStep(live,s.id), current=latest(currentStep);
             assertIterationRound(live,args.round);
             assertIterationActive(live);
+            assertOpen(live);
             const matching = current?.id===a.id && current.requestKey===send.requestKey &&
-              (current.taskId ? external && current.taskId===admission.taskId : current.message===send.message);
-            const reviewOnly = admission.memberProfile === inlineReview;
+              !current.taskId && current.message===send.message;
             if (admission.projectId!==c.project || !matching || currentStep.member!==send.id || waiting(live,currentStep).length ||
-                current.reviewOnly !== reviewOnly || (live.iteration && (currentStep.mode === inlineReview) !== reviewOnly))
+                retiredStep(currentStep) || admission.memberProfile)
               throw Error('派发尝试、成员能力或前置验收已变化');
             checkWriteDuty(currentStep,{cwd:admission.memberCwd,readOnlyContext:admission.readOnly},admission.projectRoot,live.spec.writeRoot);
             if (currentStep.writePaths?.length && !validWriteDirectory(admission.projectRoot, admission.memberCwd, live.spec.writeRoot))
@@ -1450,9 +1518,6 @@ export function workflow(ctx) {
       !current.members.has(step.member)
     )
       throw Error("项目归属已变化");
-    if (plan.iteration && args.decision==='accepted' &&
-        ((step.mode===inlineReview) !== (current.members.get(step.member)?.projectTaskProfile===inlineReview)))
-      throw Error('成员能力已变化，不能按原计划结算');
     if (
       !["accepted", "revise", "blocked"].includes(args.decision) ||
       !host.status.terminal
@@ -1460,8 +1525,10 @@ export function workflow(ctx) {
       throw Error("须在任务结束后选择有效的验收决定");
     if (args.decision === "accepted" && host.status.state !== "completed")
       throw Error("失败、中断或取消的任务不能验收通过");
-    if (args.decision === 'accepted' && host.status.receiptPersisted === false)
-      throw Error('宿主尚未持久确认完成回执，不能验收通过');
+    if (publication.block?.scope === 'step' && (host.status.state !== 'completed' || host.status.receiptPersisted === false))
+      throw Error('任务未确认完成，不能按局部阻塞继续自动接续');
+    if (host.status.receiptPersisted === false)
+      throw Error('宿主尚未持久确认完成回执，不能验收通过或登记返工、阻塞；请核对原回执');
     const coreReview = {
       decision: args.decision,
       reason: text(args.reason, 420, "reason"), ...publication,
@@ -1491,6 +1558,7 @@ export function workflow(ctx) {
         throw Error("本轮验收已登记，请勿覆盖");
       }
       if (planClosure(p)) throw Error('本工作流已停止或被接替，不再登记新验收');
+      requireBlockCondition(review);
       a.review = review;
       a.reviewedAt = Date.now();
       if (p.iteration && review.decision==='accepted' && isStructured(step.criteria))

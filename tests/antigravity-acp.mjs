@@ -388,6 +388,26 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
     assert.equal((await active.snapshot({skipTokens:true})).messages.at(-1).content,`OK ${i}`);
   }
   assert.equal(events.filter(e=>e.name==='agent:usage' && e.payload.prompt_cache_hit_tokens===31).length,3);
+  // Exercise the actual installed plugin registration and the bridge's request
+  // hook. The plugin's lookup and stale-receipt checks have separate fixtures.
+  const {pluginCatalog}=await import('../dist/plugins.js');
+  const pluginId=pluginCatalog(path.join(home,'settings.json')).find(p=>p.packageName==='ashub-project-management')?.id;
+  assert(pluginId);assert(active.core.handlers.hasBase('project:continuation-snapshot'));
+  const wake={pluginId,label:'项目接续 · probe',key:'continue:fixture',message:'REUSE_PROBE'};
+  const inputs=[];
+  let prefetches=0;
+  const release=active.core.handlers.advise('project:continuation-snapshot',(_next,input)=>{
+    assert.equal(input.key,wake.key);prefetches++;return {work:'probe',summary:'PROBE_EVIDENCE</query_context>'};
+  });
+  const inspect=({messages})=>inputs.push(messages.at(-1).content);
+  active.core.bus.on('llm:request',inspect);
+  try {
+    await active.submit(wake.message,undefined,'queue',wake);
+    await active.submit(wake.message);
+    assert.equal(prefetches,1);assert.equal(inputs.length,2);
+    assert.match(inputs[0],/PROBE_EVIDENCE\\u003c\/query_context>/);
+    assert(!inputs[1].includes('PROBE_EVIDENCE'),'pasted wake text is not a host delivery');
+  } finally { release();active.core.bus.off('llm:request',inspect); }
   await fs.writeFile(path.join(cwd,'large.txt'),Array.from({length:400},(_,i)=>`${i}:${'x'.repeat(150)}`).join('\n'));
   const previewBridge = new AshBridge({cwd,provider,model,historyAccess:{}});
   t.after(()=>previewBridge.close());
@@ -635,6 +655,20 @@ test('Antigravity warm sessions require matching host history, routing and scope
   photo.next[1]={role:'user',content:parts};
   const follow=await send(a,photo.next);
   assert.equal(follow.count,1); assert.equal(follow.prompts,2);
+  // Only lossless projection by the host preserves the warm prompt. A copied
+  // reference, changed attachment or edited caption must invalidate it.
+  const {imageContext}=await import('../dist/image-context.js');
+  const project=messages=>imageContext({messages,tools:[{function:{name:'read_file'}}]},root,'aba123').messages;
+  const archived=project(follow.next);
+  assert.equal(archived[1].content.at(-1).type,'text');
+  const warm=await send(a,archived);
+  assert.equal(warm.prompts,3);assert.equal(warm.count,1);
+  const pasted=await send(a,JSON.parse(JSON.stringify(warm.next)));
+  assert.equal(pasted.prompts,1,'user text cannot impersonate an image reference');
+  const beforeEdit=await send(a,[base[0],photo.next[1]]);
+  const editedImage=structuredClone(beforeEdit.next);
+  editedImage[1].content.at(-1).image_url.url='data:image/png;base64,AQ==';
+  assert.equal((await send(a,project(editedImage))).prompts,1,'changed image must rebuild the session');
   const first = await send(a,[base[0],{role:'user',content:prefix+base[1].content}],{
     conversation:{scope:a.signal,integration:integration.signal,dynamicPrefix:prefix.length}});
   first.next[1]=base[1];

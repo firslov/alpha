@@ -289,6 +289,42 @@ try {
       assert(!collected.content.includes('PROCESS LOG'));
     } finally { modelReply = () => ({ content: 'KERNEL_REPLY_OK' }); }
   });
+  await check('only confirmed solo deliveries can end a turn without a second model request', async () => {
+    const task = tasks.create('coordinator', 'fixture', 'Solo delivery', 'Solo delivery'); tasks.start(task.id);
+    const args = {id:task.id, summary:'Confirmed single delivery', artifacts:[], unresolved:[], finish:true};
+    const call = (id, value, index=0) => ({index,id,type:'function',function:{name:'conversation_deliver',arguments:JSON.stringify(value)}});
+    try {
+      for (const [label, calls, expected] of [
+        ['wrong task', [call('wrong-task',{...args,id:'wrong'})],2],
+        ['batch', [call('one',args),call('two',args,1)],2],
+        ['advisor error', [call('advisor', args)],2],
+        ['normalized', [call('normalized',{...args, artifacts:'[]',unresolved:'[]'})],1],
+        ['solo', [call('solo',args)],1],
+      ]) {
+        let rounds=0;
+        modelReply=data=>{
+          assert.equal(data.tools.find(t=>t.function.name==='conversation_deliver').function.parameters.properties.finish.type,'boolean');
+          return ++rounds===1?{tool_calls:calls}:{content:'Normal finish'};
+        };
+        const close = label === 'advisor error' ? bridge.core.handlers.advise('conversation:tool-final',()=>{throw Error('broken final advisor')}) : undefined;
+        const late = [];
+        const probe = ({name,payload}) => {
+          if (label !== 'solo' || name !== 'agent:response-chunk') return;
+          const text = payload.blocks?.[0]?.text;
+          if (text === args.summary) queueMicrotask(()=>late.push(bridge.steer('Should not leak','late-summary')));
+          if (text === '\n') late.push(bridge.steer('After close','late-newline'));
+        };
+        bridge.on('event',probe);
+        try { await within(bridge.submit(label)); } finally { close?.(); bridge.off('event',probe); }
+        if (label === 'solo') assert.deepEqual(late,[false,false]);
+        assert.equal(rounds,expected,label);
+        const messages=(await bridge.snapshot()).messages;
+        assert.equal(messages.at(-1).content,expected===1?args.summary:'Normal finish');
+        assert.equal(messages.at(-2).role,'tool');
+      }
+      assert.equal(tasks.get(task.id).state,'running','the normal queue owner, not a tool, settles the task');
+    } finally { tasks.finish(task.id,'completed'); modelReply=()=>({content:'KERNEL_REPLY_OK'}); }
+  });
   await check('large delivery batches survive actual kernel output limits with complete cursors', async () => {
     const targets = [], seen = new Set();
     const delivery = { summary: '结'.repeat(2000), artifacts: Array.from({ length: 8 }, (_, i) => ({ label: String(i) + '件'.repeat(119), path: 'p'.repeat(1000) })), unresolved: Array(8).fill('题'.repeat(300)) };

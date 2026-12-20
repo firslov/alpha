@@ -60,7 +60,7 @@ import { DeviceMigrationConflict, legacyMobileFeature, loadLegacyMobile, migrate
 import type { MobileAccessExtension } from "./remote/extension.js";
 import type { RemoteSecretStore } from "./remote/connector.js";
 import { DEEPSEEK_MODELS } from "./providers/deepseek.js";
-import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, localModelsRefreshAt, localProvider, optionalProvider, refreshLocalModels, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, INTEGRATION_GENERATIONS, type DesktopIntegrations, type ConversationBackend, type ProjectWorkerBackend } from './integrations.js';
+import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, localModelsRefreshAt, localProvider, optionalProvider, refreshLocalModels, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type DesktopIntegrations, type ConversationBackend } from './integrations.js';
 import { codexCatalogVersion, codexStatus } from "./providers/codex.js";
 import * as http from "node:http";
 import { settingsValidationError } from "./config-validation.js";
@@ -76,7 +76,7 @@ import { isDeepStrictEqual } from "node:util";
 import { execFile } from "node:child_process";
 import { isIP, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
-import type { BackgroundModelSelection, Bridge, BridgeFactory, BusEvent, CollaborationTurn, ContextSnapshot, SessionKind, PermissionOutcome } from "./bridges/types.js";
+import type { BackgroundModelSelection, Bridge, BridgeFactory, BusEvent, ContextSnapshot, SessionKind, PermissionOutcome } from "./bridges/types.js";
 import { resolveProvider, getProviderNames, getSettings } from "agent-sh/settings";
 import { listAllProviders, resolveApiKey, reloadKeysFile, KEYS_PATH } from "agent-sh/auth";
 import { SessionStore, type AgentMessage, type HistoryWriterLifecycle } from "./history/session-store.js";
@@ -111,7 +111,6 @@ export interface HubOpts {
   backendUnavailable?: (target: { kind: SessionKind; provider?: string; model?: string; projectWorker?: boolean }) => string | undefined;
   /** Legacy embedding hook. */
   makeAntigravityBridge?: BridgeFactory;
-  projectSessionBackends?: readonly ProjectWorkerBackend[];
   /** Internal lifecycle signal: prevents late creation after shutdown. */
   signal?: AbortSignal;
   historyWriterLifecycle?: (id: string) => HistoryWriterLifecycle;
@@ -119,7 +118,7 @@ export interface HubOpts {
 
 
 const AUTO_APPROVE_KEY = "ashub.permissions.autoApprove";
-const independentlySavedSettings = [AUTO_APPROVE_KEY, "ashub.network", BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED, PLUGIN_AUTO_APPROVE, "subagentModels", "subagentBudgets", "ashub.features.disabled", INTEGRATIONS_DISABLED, INTEGRATION_GENERATIONS];
+const independentlySavedSettings = [AUTO_APPROVE_KEY, "ashub.network", BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED, PLUGIN_AUTO_APPROVE, "subagentModels", "subagentBudgets", "ashub.features.disabled", INTEGRATIONS_DISABLED];
 
 let frameSeq = 0;
 const frameIdRe = /^id: (\d+)/;
@@ -532,7 +531,7 @@ export async function shutdownHub(server?: http.Server, sessions?: Map<string, S
   if (sessions) {
     await collectFailures(
       Array.from(sessions.values()).map(async (s) => {
-        try { requestTurnCancellation(s); } catch {}
+        try { s.bridge?.cancel?.(); } catch {}
         try {
           s.bridge?.settlePermissions?.();
           try { await withContextLock(s, async () => { await s.capture?.flush(); }); }
@@ -1000,9 +999,10 @@ const liveSessionPaths = new Set([
 ]);
 
 function backendUnavailable(target: { kind: SessionKind; provider?: string; model?: string; projectWorker?: boolean }, opts: HubOpts): string | undefined {
+  if (target.projectWorker) return 'This retired project review is available as read-only history.';
   if (target.kind !== 'agent') {
     const backend = opts.conversationBackends?.find(b => b.kind === target.kind);
-    if (!backend || (target.projectWorker && !opts.projectSessionBackends?.some(b => b.kind === target.kind && b.taskProfile === 'inline-review')))
+    if (!backend)
       return 'Conversation backend unavailable. Check the built-in component in Plugins.';
     return undefined;
   }
@@ -1038,20 +1038,16 @@ export function startHub(opts: HubOpts): {
   if (!desktopIntegrations && makeAntigravityBridge && !conversationBackends.some(b => b.kind === 'antigravity')) {
     conversationBackends.push({ kind: 'antigravity', defaultTitle: 'Antigravity', label: 'Google Antigravity', providerLabel: 'Google', switchFromAgent: true, makeBridge: makeAntigravityBridge });
   }
-  // Long-lived conversation tools close over these arrays. Change only the affected
-  // entry in place so a component switch reaches existing coordinators as well.
-  const registeredWorkers = conversationBackends.flatMap(b => b.project ? [{ ...b.project, kind: b.kind }] : []);
   opts = { ...opts, conversationBackends,
     backendUnavailable: target => backendUnavailable(target, opts),
     backendIdentity: kind => conversationBackends.find(b => b.kind === kind),
-    projectSessionBackends: desktopIntegrations ? registeredWorkers : opts.projectSessionBackends ?? registeredWorkers,
     makeBridge: bridgeOpts => {
       const kind = bridgeOpts.kind ?? 'agent';
       const unavailable = backendUnavailable({ ...bridgeOpts, kind }, opts);
       if (unavailable) throw new BackendUnavailable(unavailable);
       const id = bridgeOpts.sessionId;
       const bridge: Bridge = (conversationBackends.find(b => b.kind === kind)?.makeBridge ?? makeBridge)({ ...bridgeOpts,
-        invokePluginResource: kind === 'agent' && !bridgeOpts.projectWorker && id ? (plugin, request, approve) => {
+        invokePluginResource: kind === 'agent' && id ? (plugin, request, approve) => {
           const session = sessions.get(id);
           return interactions.invokeSession(plugin, id, request, approve, () => {
             if (!session || sessions.get(id) !== session || session.bridge !== bridge || session.kind !== 'agent' || session.projectWorker ||
@@ -1060,12 +1056,12 @@ export function startHub(opts: HubOpts): {
               throw Error('A writable current conversation is required');
           });
         } : undefined,
-        customSubagents: kind === 'agent' && !bridgeOpts.projectWorker && id ? () => {
+        customSubagents: kind === 'agent' && id ? () => {
           const project = customProjectFor(id);
           return project ? { projectId: project.id, profiles: customSubagents.read(project.id).profiles.map(({ generated: _generated, writeGrant: _grant, ...profile }) => profile) } : undefined;
         } : undefined,
-        saveGeneratedSubagent: kind === 'agent' && !bridgeOpts.projectWorker && id ? (draft, approve, signal, writePaths) => saveGeneratedSubagent(id, draft, approve, signal, writePaths) : undefined,
-        customSubagentWriteAllowed: kind === 'agent' && !bridgeOpts.projectWorker && id ? (projectId, roleId, target) => {
+        saveGeneratedSubagent: kind === 'agent' && id ? (draft, approve, signal, writePaths) => saveGeneratedSubagent(id, draft, approve, signal, writePaths) : undefined,
+        customSubagentWriteAllowed: kind === 'agent' && id ? (projectId, roleId, target) => {
           const project = customProjectFor(id);
           if (project?.id !== projectId || !project.cwd) return false;
           const grant = customSubagents.read(projectId).profiles.find(p => p.id === roleId)?.writeGrant;
@@ -1085,8 +1081,7 @@ export function startHub(opts: HubOpts): {
   }) };
   const hostEvents = new HostEvents();
   const sessionService = new SessionService({ events: hostEvents, busy: sessionBusy, thinking: sessionThinkingLevel,
-    onTurnSettled: opts.onConversationTurnSettled,
-    projectTaskAuthorized: kind => opts.projectSessionBackends?.some(b => b.kind === kind && b.taskProfile === 'inline-review') === true });
+    onTurnSettled: opts.onConversationTurnSettled });
   const sessions = sessionService.sessions;
   const desktopBackendChanged = (kind: SessionKind) => {
     invalidateBalanceCache(sessions);
@@ -1096,12 +1091,8 @@ export function startHub(opts: HubOpts): {
       void Promise.resolve(session.bridge?.reloadProviders?.()).catch(() => { /* A closing session may have released its registry. */ });
     }
     const current = desktopIntegrations?.backends.find(b => b.kind === kind);
-    const replace = <T extends { kind: SessionKind }>(entries: T[], next?: T) => {
-      const i = entries.findIndex(b => b.kind === kind);
-      entries.splice(i < 0 ? entries.length : i, i < 0 ? 0 : 1, ...(next ? [next] : []));
-    };
-    replace(conversationBackends, current);
-    replace(registeredWorkers, current?.project && { ...current.project, kind });
+    const index = conversationBackends.findIndex(b => b.kind === kind);
+    conversationBackends.splice(index < 0 ? conversationBackends.length : index, index < 0 ? 0 : 1, ...(current ? [current] : []));
     for (const s of sessions.values()) {
       if (s._closing || s._closed) continue;
       if (s.kind !== kind && !(s.kind === 'agent' && localProvider(s.provider ?? reservedProvider(s.model)))) continue;
@@ -1167,7 +1158,7 @@ export function startHub(opts: HubOpts): {
   const featureServices = createFeatureServices(hostEvents, lifecycle.signal, desktopIntegrations);
   featureServicesBySessions.set(sessions, featureServices);
   opts.collaboration = new CollaborationTasks(path.join(SESSIONS_DIR, "collaboration"));
-  opts.conversationAccess = id => conversationAccess(id, sessions, projects, opts.collaboration, opts.projectSessionBackends);
+  opts.conversationAccess = id => conversationAccess(id, sessions, projects, opts.collaboration);
   opts.imageResources = id => imageResources.bind(id, () => {
     lifecycle.signal.throwIfAborted();
     const session = sessions.get(id);
@@ -1261,14 +1252,6 @@ export function startHub(opts: HubOpts): {
       return session && session.kind === 'agent' && !session._closed && !session._closing
         ? { title: session.title, binding: JSON.stringify([session.id, session.cwd]), projectId: projects.list().find(p => p.sessionIds.includes(id))?.id } : undefined;
     },
-    reviewTarget: (id, projectId) => {
-      const s = sessions.get(id);
-      const group = projects.list().find(p => p.id === projectId && p.sessionIds.includes(id));
-      const backend = s?.projectWorker && opts.projectSessionBackends?.find(b => b.kind === s.kind);
-      if (!s || !group || !backend || backend.taskProfile !== 'inline-review' || s._closing || s._closed || s.backendUnavailable) return;
-      // Never reuse a legacy project-grant binding or a scheduled approval from a previous enable cycle.
-      return { title: s.title, binding: JSON.stringify(['component', s.id, s.cwd, group.id, group.cwd, backend.id, backend.availabilityKey ?? 'static']) };
-    },
     canManageWorkflows: id => isProjectManagementBroker(id, pluginCatalog(settingsPath()).find(p => p.id === id)),
     workflowTarget: (id, projectId) => {
       const s=sessions.get(id), p=projects.list().find(p=>p.id===projectId && p.sessionIds.includes(id));
@@ -1290,7 +1273,7 @@ export function startHub(opts: HubOpts): {
       await submitQuery(s, query, undefined, undefined, () => {
         if (sessions.get(d.targetId) !== s) throw Error('Conversation changed');
         before();
-      }, undefined, 'queue', settled, undefined, d.id);
+      }, undefined, 'queue', settled, d);
     },
   });
   const currentBackgroundBridge = (s: Session, cwd: string) =>
@@ -1444,20 +1427,7 @@ export function startHub(opts: HubOpts): {
                 if(!task.queueId ? turn?.taskId!==taskId : s._queuedWdToken===undefined) return 'unconfirmed';
                 return stopBoundTurn(s,task.queueId ? undefined : turn) ? 'stopping' : 'unconfirmed';
               },
-              async dispatchInlineReview({ grantId, owner, projectId, recipientId, requestKey, message, before }: {
-              grantId: string; owner: string; projectId: string; recipientId: string; requestKey: string; message: string; before(): void;
-            }) {
-              const signal = context.signal;
-              const validate = () => {
-                signal.throwIfAborted();
-                if (!brokerActive()) throw Error('Inline review is unavailable');
-                extensionMessages.assertInlineReview(id, grantId, owner, projectId, { recipientId, requestKey, message }, signal);
-              };
-              validate();
-              const access = opts.conversationAccess!(owner);
-              await access.send(recipientId, message, signal, requestKey, { admit: () => { validate(); before(); }, externalSend: validate });
-              return access.dispatchReceipt!({ requestKey }, signal);
-            } } : {}),
+            } : {}),
             snapshot: (owner: string) => {
               context.signal.throwIfAborted();
               const project = projects.list().find(p => p.sessionIds.includes(owner));
@@ -1520,8 +1490,7 @@ export function startHub(opts: HubOpts): {
           if (brokers.length === 1) return path.join(pluginDataDirectory(file, brokers[0]!.id), 'work.sqlite');
         },
         activities: (id, snapshot) => pluginActivities.list(id, snapshot), collaboration: opts.collaboration!, worktreesDirectory: path.join(SESSIONS_DIR, "worktrees"), readBody,
-      sessionBackends: opts.projectSessionBackends,
-      create: (cwd, workerKind) => createSession(sessions, opts, cwd, undefined, workerKind ?? "agent", undefined, workerKind ? true : undefined),
+      create: cwd => createSession(sessions, opts, cwd),
       saveSessionMetaDebounced, setSessionTitle })) return;
     if (url.split('?')[0] === '/api/plugins/install') {
       res.setHeader('Cache-Control', 'no-store');
@@ -1868,7 +1837,7 @@ export function startHub(opts: HubOpts): {
         // user's stop to this submission, not to later turns in the session.
         if (!turn?.stopRequested && !turn?.cancellationSent) {
           if (turn) turn.stopRequested = true;
-          try { requestTurnCancellation(session); } catch (err) {
+          try { session.bridge?.cancel?.(); } catch (err) {
             if (turn) turn.stopRequested = false;
             console.error("[hub] cancel:", err);
           }
@@ -2542,9 +2511,8 @@ async function createSession(
   sessions: Map<string, Session>, opts: HubOpts & { beforeRestorePublication?: () => Promise<void> }, cwd: string,
   existing?: RestoredSession, spawnKind: SessionKind = "agent",
   setup?: { instanceId?: string; instructions?: string; model?: string; provider?: string; proxyEnabled?: boolean | null },
-  projectWorker?: true,
 ): Promise<Session> {
-  return sessionLifecycle.create(sessions, opts, cwd, existing, spawnKind, setup, projectWorker);
+  return sessionLifecycle.create(sessions, opts, cwd, existing, spawnKind, setup);
 }
 async function restoreSessions(sessions: Map<string, Session>, opts: HubOpts): Promise<void> {
   return sessionLifecycle.restore(sessions, opts);
@@ -2583,21 +2551,11 @@ function usageBinding(session: Session) {
  * from a workflow-specific stop if other submissions could be affected. */
 function stopBoundTurn(session: Session, turn?: DirectTurn): boolean {
   if (session._closed || session._closing || !session.isProcessing || session.queuedItems?.size || session.queuedQueries?.length ||
-      (turn && directTurns.get(session)!==turn) || (!session.projectWorker && !session.bridge?.cancel)) return false;
+      (turn && directTurns.get(session)!==turn) || !session.bridge?.cancel) return false;
   if (turn?.stopRequested || turn?.cancellationSent) return true;
   if (turn) turn.stopRequested=true;
-  try { requestTurnCancellation(session); return true; }
+  try { session.bridge?.cancel?.(); return true; }
   catch (error) { if (turn) turn.stopRequested=false; console.error('[hub] workflow stop:',error); return false; }
-}
-
-function requestTurnCancellation(session: Session): void {
-  if (session.projectWorker) {
-    // submitTask owns backend cancellation through the turn signal. Calling
-    // bridge.cancel() as well would send a second ACP notification.
-    session._taskAbort?.abort();
-  } else {
-    session.bridge?.cancel?.();
-  }
 }
 
 function startIdleWatchdog(session: Session, onStuck: (err: Error) => void): number {
@@ -2623,7 +2581,7 @@ function startIdleWatchdog(session: Session, onStuck: (err: Error) => void): num
         // indefinite hangs from stuck API calls.
         if (Date.now() - idleSince >= 30 * 60 * 1000) {
           session._idleToken = undefined;
-          try { requestTurnCancellation(session); } catch {}
+          try { session.bridge?.cancel?.(); } catch {}
           onStuck(new Error("Request timed out after 30 minutes of inactivity — the agent may be stuck on an unresponsive API."));
           return;
         }
@@ -2631,7 +2589,7 @@ function startIdleWatchdog(session: Session, onStuck: (err: Error) => void): num
         return;
       }
       session._idleToken = undefined;
-      try { requestTurnCancellation(session); } catch {}
+      try { session.bridge?.cancel?.(); } catch {}
       onStuck(new Error("Request timed out — the agent may be stuck."));
     } else {
       session._idleSince = 0; // activity resumed within the window, reset idle tracking
@@ -3308,7 +3266,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
     session._cancelRestore?.();
     await session._restorePromise?.catch(() => {});
     stopIdleWatchdog(session);
-    try { requestTurnCancellation(session); } catch {}
+    try { session.bridge?.cancel?.(); } catch {}
     session.bridge?.settlePermissions?.();
     try {
       await withContextLock(session, async () => { await session.capture?.flush(); });
@@ -3330,7 +3288,7 @@ async function archiveSessionById(sessions: Map<string, Session>, id: string): P
     // Persist terminal approvals received during the final history flush.
     session.bridge?.settlePermissions?.();
     session._closed = true;
-    try { requestTurnCancellation(session); } catch {}
+    try { session.bridge?.cancel?.(); } catch {}
     try { session.bridge?.close(); } catch {}
     // End + clear SSE clients so late bridge events (e.g. permission
     // timeout) can't write to ended responses.
@@ -4064,8 +4022,7 @@ async function submitQuery(session: Session, query: string,
   taskId?: string,
   delivery: "queue" | "steer" = "queue",
   settled?: (state: "completed" | "failed" | "cancelled", error?: string) => void,
-  taskPort?: (signal: AbortSignal) => CollaborationTurn,
-  workflowDelivery?: string,
+  wake?: import('./services/extension-messages.js').Delivery,
 ) {
   const meta = (name: string) => ({
     source: session.id,
@@ -4076,9 +4033,7 @@ async function submitQuery(session: Session, query: string,
 
   return withContextLock(session, async () => {
     if (session._hostOperation) throw new Error("Conversation operation in progress");
-    if (session.projectWorker && (!taskId || !taskPort || !beforeSubmit || !session.bridge?.submitTask)) {
-      throw new Error("Project worker only accepts an authorized task");
-    }
+    if (session.backendUnavailable) throw new BackendUnavailable(session.backendUnavailable);
     // Cancellation notifications are not tagged with a turn ID. A bridge can
     // report idle before emitting the old stop or before its promise settles.
     // Do not admit a direct OR queued message into that gap (cancel can also
@@ -4146,14 +4101,8 @@ async function submitQuery(session: Session, query: string,
     // submit returns immediately, and its watchdog starts on agent:queued-submit
     // (arming it here would clobber the currently-running turn's).
     const wdToken = queued ? undefined : startIdleWatchdog(session, (err) => rejectTimeout!(err));
-    const taskAbort = session.projectWorker ? new AbortController() : undefined;
-    if (taskAbort) session._taskAbort = taskAbort;
     const cleanup = () => {
       if (wdToken !== undefined) stopIdleWatchdog(session, wdToken);
-      if (taskAbort) {
-        taskAbort.abort();
-        if (session._taskAbort === taskAbort) session._taskAbort = undefined;
-      }
     };
 
     // Ash decodes {query, images} from a string. Quote object-shaped text in
@@ -4162,15 +4111,10 @@ async function submitQuery(session: Session, query: string,
       ? JSON.stringify({ query, images: images ?? [] })
       : query;
 
-    const turn: DirectTurn | undefined = queued ? undefined : { stopRequested: false, cancellationSent: false, taskId, workflowDelivery };
+    const turn: DirectTurn | undefined = queued ? undefined : { stopRequested: false, cancellationSent: false, taskId, workflowDelivery: wake?.id };
     if (turn) directTurns.set(session, turn);
     const stillCurrent = () => !turn || directTurns.get(session) === turn;
-    const submitted = taskAbort
-      ? Promise.resolve().then(() => {
-        taskAbort.signal.throwIfAborted();
-        return session.bridge.submitTask!(taskPort!(taskAbort.signal));
-      })
-      : session.bridge.submit(submitPayload, queueId, delivery);
+    const submitted = session.bridge.submit(submitPayload, queueId, delivery, turn && wake);
     Promise.race([submitted, timeout])
       .then((result) => {
         cleanup();
@@ -4183,7 +4127,7 @@ async function submitQuery(session: Session, query: string,
             { query, queueId, delivery: item.delivery, ...(imageRefs?.length ? { images: imageRefs } : {}) }));
           return;
         }
-        const cancelled = result.stopReason === "cancelled" || !!turn?.cancellationSent || !!(taskAbort && turn?.stopRequested);
+        const cancelled = result.stopReason === "cancelled" || !!turn?.cancellationSent;
         if (stillCurrent() && cancelled && !turn?.cancellationSent) routeEvent(session, { name: "agent:cancelled", payload: {} });
         settled?.(cancelled ? "cancelled" : "completed");
         if (taskId) session.collaboration?.finish(taskId, cancelled ? "cancelled" : "completed");
@@ -4216,7 +4160,7 @@ async function submitQuery(session: Session, query: string,
         }
       })
       .catch((err) => {
-        const cancelled = !!(turn?.stopRequested || turn?.cancellationSent || (taskAbort && (session._closed || session._closing)));
+        const cancelled = !!(turn?.stopRequested || turn?.cancellationSent);
         const state = cancelled ? "cancelled" : "failed";
         const detail = cancelled ? undefined : String(err);
         settled?.(state, detail);
@@ -5603,9 +5547,8 @@ async function togglePin(req: http.IncomingMessage, res: http.ServerResponse, se
 }
 
 /** Project membership is checked on every call, including after lazy restore. */
-function conversationAccess(sourceId: string, sessions: Map<string, Session>, projects: ProjectStore, tasks?: CollaborationTasks,
-  projectSessionBackends?: readonly ProjectWorkerBackend[]): ConversationAccess {
-  return createConversationAccess(sourceId, { sessions, projects, tasks, projectSessionBackends, tasksDirectory: path.join(SESSIONS_DIR, "collaboration"), withContextLock, submitQuery,
+function conversationAccess(sourceId: string, sessions: Map<string, Session>, projects: ProjectStore, tasks?: CollaborationTasks): ConversationAccess {
+  return createConversationAccess(sourceId, { sessions, projects, tasks, tasksDirectory: path.join(SESSIONS_DIR, "collaboration"), withContextLock, submitQuery,
     publishQueue(session, name, payload) {
       const queuedAt = name === 'agent:queued' ? (payload as QueuedMessage | undefined)?.queuedAt : undefined;
       pushFrame(session, name, sseFrame({source: session.id, ts: queuedAt ?? Date.now(), name}, payload));
@@ -5621,8 +5564,6 @@ function hostAccess(sourceId: string, sessions: Map<string, Session>, projects: 
     busy: sessionBusy, describe: service.describe, version: () => service.events.version(), writeNetworkPolicy: service.writeNetworkPolicy,
     sessionThinkingLevel, expandHome, withContextLock, setSessionTitle, saveSessionMeta,
     create: (cwd, setup) => createSession(sessions, opts, cwd, undefined, 'agent', setup),
-    projectSessionBackends: opts.projectSessionBackends,
-    createProjectWorker: (cwd, kind) => createSession(sessions, opts, cwd, undefined, kind, undefined, true),
     archive: id => archiveSessionById(sessions, id), delete: (id, approved) => deleteSession(sessions, id, approved),
   });
 }

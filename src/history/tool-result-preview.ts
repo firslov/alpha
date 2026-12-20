@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AgentMessage } from './session-store.js';
 import { clipHeadTail } from '../unicode.js';
+import { ImageReference } from '../image-context.js';
 
 // Structured receipts, edits, permissions, images and provider-specific
 // tool protocols keep their own semantics. Only bound large plaintext logs.
@@ -33,16 +34,49 @@ export function recallToolResult(messages: Iterable<AgentMessage>, ref: string):
  * stable, even when the kernel moves its dynamic envelope to another message. */
 export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
   const names = new Map<string, string | undefined>();
+  // Scope to a single assembled turn. Never deduplicate by filename, remote
+  // URL or against images that have left the retained tail.
+  const images = new Map<string, number>();
+  // The image budget is applied after previews. A repeated fresh read must
+  // survive even if the earlier copy is about to become a file reference.
+  let lastAssistant = messages.length - 1;
+  while (lastAssistant >= 0 && messages[lastAssistant]!.role !== 'assistant') lastAssistant--;
   let result: AgentMessage[] | undefined;
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]!;
+    if (message.role === 'user') { images.clear(); names.clear(); }
     if (message.role === 'assistant') {
       names.clear();
       for (const call of message.tool_calls ?? []) {
-        if (call?.id) names.set(call.id, names.has(call.id) ? undefined : call.function?.name);
+        if (!call?.id) continue;
+        // Explicit reads of the lossless archive must bring the image back,
+        // even when the first copy in this turn is now outside its byte budget.
+        const recall = call.function?.name === 'read_file' && /_context_[a-f0-9]{64}\.(png|jpg|gif|webp)"/.test(call.function.arguments ?? '');
+        names.set(call.id, names.has(call.id) || recall ? undefined : call.function?.name);
       }
     }
     if (message.role !== 'tool' || !message.tool_call_id || !isTextLogTool(names.get(message.tool_call_id))) continue;
+    if (names.get(message.tool_call_id) === 'read_file' && Array.isArray(message.content)) {
+      // Multi-image results may refer to positions in the same result. Keep
+      // them intact even if one frame also appeared in an earlier read.
+      if (i > lastAssistant || message.content.filter(p => p?.type === 'image_url').length !== 1) continue;
+      let changed = false;
+      const content = message.content.map(part => {
+        const url = part?.image_url?.url;
+        if (part?.type !== 'image_url' || typeof url !== 'string' || !url.startsWith('data:image/')) return part;
+        if (Object.keys(part).length !== 2 || Object.keys(part.image_url).length !== 1) return part;
+        const key = url;
+        const earlier = images.get(key);
+        if (earlier === undefined) { images.set(key, i); return part; }
+        changed = true;
+        return new ImageReference(`[alpha: identical image ${i - earlier} messages earlier. Reopen the original with conversation_history using id and imageIndex if needed.]`, part);
+      });
+      if (changed) {
+        result ??= messages.slice();
+        result[i] = { ...message, content };
+      }
+      continue;
+    }
     const item = evidence(message);
     if (!item) continue;
     item.preview ??= `${clipHeadTail(item.text, 4400, 1400)}\n[alpha: output preview. Read the saved tool result with conversation_history({"toolResult":"${item.ref}"}); use nextOffset for later text.]`;

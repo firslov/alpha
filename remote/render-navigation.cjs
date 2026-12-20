@@ -30,9 +30,9 @@ const server=http.createServer((req,res)=>{
   if(u.pathname.endsWith('/devices'))return res.end(JSON.stringify([{id:'desktop',name:'我的 Mac',online:true}]));
   if(u.pathname.endsWith('/rpc')){let body='';req.on('data',d=>body+=d);return req.on('end',()=>{
    const {op,args}=JSON.parse(body);
-   if(op==='project-tasks')return res.end(JSON.stringify(args.taskId ? {taskProfile:'inline-review',state:'completed',terminal:true,
-     review:{summary:'评审结论：'+('LongWord'.repeat(60)),unresolved:['核对资料']}}
-     : [{id:'review-1',sourceId:'leader',recipientId:'worker',taskProfile:'inline-review',state:'completed'}]));
+   if(op==='project-tasks')return res.end(JSON.stringify(args.taskId ? {terminal:true,hasMore:false,
+     text:'任务结论：'+('LongWord'.repeat(60))+'\n\n- 核对资料'}
+     : [{id:'task-1',sourceId:'leader',recipientId:'research',message:'整理调查结果',state:'completed'}]));
    if(op==='plugin-resource'){
     resourceCalls.push(args);if(args.projectId!=='alpha'||!enabledProgress.some(e=>e.sessionId===args.session&&e.resourceId===args.resourceId)){res.writeHead(403);return res.end('{}');}
     if(args.receipt)return res.end(JSON.stringify({view:results.get(args.receipt)}));
@@ -89,13 +89,13 @@ const server=http.createServer((req,res)=>{
   for(const width of [320,390]) {
    await setViewportSize({width,height:844});
    await page.getByRole('button',{name:'协作任务',exact:true}).click();
-   assert.equal(await page.getByRole('button',{name:/只读评审/}).count(),0);
+   assert.equal(await page.getByRole('button',{name:/整理调查结果/}).count(),0);
    await page.getByRole('button',{name:'已结束的任务（1）'}).click();
-   await page.getByRole('button',{name:/只读评审/}).click();
-   const review=page.locator('.review-summary'); await review.waitFor();
-   assert.match(await review.textContent(),/^评审结论：/);
-   assert.equal(await page.locator('.review-unresolved li').textContent(),'核对资料');
-   assert(await page.locator('#modal').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'review text must wrap within the dialog at '+width);
+   await page.getByRole('button',{name:/整理调查结果/}).click();
+   const output=page.locator('.task-output'); await output.locator('li').waitFor();
+   assert.match(await output.textContent(),/^任务结论：/);
+   assert.equal(await output.locator('li').textContent(),'核对资料');
+   assert(await page.locator('#modal').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'task text must wrap within the dialog at '+width);
    await page.evaluate(()=>$('modal').close());
   }
   const plans=page.getByRole('button',{name:'工作流',exact:true});

@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AgentShellCore, LlmClient } from 'agent-sh';
@@ -8,8 +7,6 @@ import { isExternalConversationKind, type BridgeFactory, type SessionKind } from
 import { updateSettingsFile } from './settings-store.js';
 
 export const INTEGRATIONS_DISABLED = 'ashub.integrations.disabled';
-// Internal identity of an enable cycle, not a separate preference or a project grant.
-export const INTEGRATION_GENERATIONS = 'ashub.integrations.generations';
 export class BackendUnavailable extends Error {}
 // Reserved historical identities, not implementations. Without these, an old
 // provider could become a settings-only provider or be silently backfilled.
@@ -49,16 +46,8 @@ export interface LocalModelChunk {
     completion_tokens_details?: { reasoning_tokens: number } };
 }
 export interface ConversationBackendInfo { kind: SessionKind; label: string; providerLabel: string; switchFromAgent: boolean; defaultTitle?: string }
-export type ProjectTaskProfile = 'inline-review';
-export interface ProjectBackendInfo {
-  id: string;
-  label: string;
-  taskProfile: ProjectTaskProfile;
-}
-export type ProjectWorkerBackend = ProjectBackendInfo & { kind: SessionKind; availabilityKey?: string };
 export interface ConversationBackend extends ConversationBackendInfo {
   makeBridge: BridgeFactory;
-  project?: ProjectBackendInfo & { availabilityKey?: string };
 }
 export interface DesktopIntegrations {
   readQuota?(provider: string, signal: AbortSignal): Promise<Record<string, unknown>>;
@@ -295,26 +284,14 @@ export async function configureIntegrationProviders(ctx: IntegrationContext) {
   }
 }
 const pluginId = (d: Installed) => d.providerId && !d.desktop ? `builtin:provider:${d.providerId}` : `builtin:integration:${d.id}`;
-const generation = (value: unknown) => value === undefined ? 'initial' :
-  typeof value === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value) ? value : randomUUID();
 
-function saveEnabled(file: string, d: Installed, enabled: boolean, liveChanged = false) {
-  let key = 'initial';
+function saveEnabled(file: string, d: Installed, enabled: boolean) {
   updateSettingsFile(file, data => {
     const disabled = new Set(disabledIds(data));
-    if (d.desktop) {
-      const previous = data[INTEGRATION_GENERATIONS];
-      const generations = isRecord(previous) ? previous : {};
-      if (liveChanged || disabled.has(d.id) === enabled) {
-        key = randomUUID();
-        data[INTEGRATION_GENERATIONS] = { ...generations, [d.id]: key };
-      } else key = generation(generations[d.id]);
-    }
     if (enabled) disabled.delete(d.id); else disabled.add(d.id);
     data[INTEGRATIONS_DISABLED] = [...disabled];
     return data;
   });
-  return key;
 }
 
 /** Only Electron supplies this registry. Loading a descriptor does not start a CLI or contact a provider. */
@@ -325,29 +302,23 @@ export async function createDesktopIntegrations(resolveProxy: (url: string) => P
       const backend = (await load(d.entry)).createBackend!(resolveProxy);
       if (!backend || !isExternalConversationKind(backend.kind) || typeof backend.makeBridge !== 'function' ||
           !backend.label?.trim() || !backend.providerLabel?.trim() || typeof backend.switchFromAgent !== 'boolean' ||
-          (backend.project && (backend.project.taskProfile !== 'inline-review' || !backend.project.id?.trim() || !backend.project.label?.trim())) ||
-          [...active].some(([id, other]) => id !== d.id && (other.kind === backend.kind ||
-            (backend.project && other.project?.id === backend.project.id)))) throw Error();
+          [...active].some(([id, other]) => id !== d.id && other.kind === backend.kind)) throw Error();
       return backend;
     } catch {
       markUnavailable(d.id, 'Startup');
       throw new BackendUnavailable('Desktop integration could not be loaded.');
     }
   };
-  const register = (id: string, backend: ConversationBackend, key: string) => active.set(id,
-    backend.project ? { ...backend, project: { ...backend.project, availabilityKey: key } } : backend);
   initializeIntegrations();
-  // Recreating the desktop Hub must read the last committed switch AND epoch,
+  // Recreating the desktop Hub must read the last committed switch,
   // not reuse the process's original kernel-provider snapshot.
   let policy: Set<string> | undefined;
-  let generations: Record<string, unknown> = {};
   if (launchDisabled !== null) try {
     const saved = readPreferences(path.join(CONFIG_DIR, 'settings.json'));
     policy = new Set(disabledIds(saved));
-    if (isRecord(saved[INTEGRATION_GENERATIONS])) generations = saved[INTEGRATION_GENERATIONS];
   } catch { /* Unknown settings: keep disabled until the next clean launch. */ }
   for (const d of discover()) if (d.desktop && policy && !policy.has(d.id) && !failures.has(d.id)) {
-    try { register(d.id, await prepare(d), generation(generations[d.id])); } catch { /* Already diagnosed; siblings remain available. */ }
+    try { active.set(d.id, await prepare(d)); } catch { /* Already diagnosed; siblings remain available. */ }
   }
   const publish = (d: Installed) => {
     if (d.provider?.transport !== 'acp') return;
@@ -384,9 +355,9 @@ export async function createDesktopIntegrations(resolveProxy: (url: string) => P
         signal.throwIfAborted();
         // No await between the successful settings transaction and publication. An older
         // save cannot republish a disabled backend or invalidate an unrelated backend.
-        const key = saveEnabled(file, d, enabled, next !== current);
+        saveEnabled(file, d, enabled);
         if (next !== current) {
-          if (next) register(d.id, next, key); else active.delete(d.id);
+          if (next) active.set(d.id, next); else active.delete(d.id);
           publish(d);
           changed((next ?? current)!.kind);
         }

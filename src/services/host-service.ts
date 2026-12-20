@@ -8,9 +8,6 @@ import { HOST_OPERATION_TYPES } from "./host-contract.js";
 import { isProjectConversation, projectWorkingDirectory } from "./project-service.js";
 import { selectSessionModel, selectSessionThinking } from "./session-configuration.js";
 import { readNetworkPolicy, writeNetworkPolicy } from "../network-policy.js";
-import type { ProjectWorkerBackend } from "../integrations.js";
-import type { SessionKind } from "../bridges/types.js";
-import { bindProjectWorkerBackend } from "./project-worker-policy.js";
 import { resolveProjectAccess } from './project-access.js';
 export interface HostServiceRuntime {
   sessions: Map<string, Session>;
@@ -28,8 +25,6 @@ export interface HostServiceRuntime {
   setSessionTitle(session: Session, title: string, user?: boolean): Promise<void>;
   saveSessionMeta(session: Session): Promise<void>;
   create(cwd: string, setup: SessionSetup): Promise<Session>;
-  projectSessionBackends?: readonly ProjectWorkerBackend[];
-  createProjectWorker?(cwd: string, kind: SessionKind): Promise<Session>;
   archive(id: string): Promise<void>;
   delete(id: string, approvedOperation?: boolean): Promise<void>;
 }
@@ -44,7 +39,6 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
     return s;
   };
   const busy = runtime.busy;
-  const workerBackends = runtime.createProjectWorker ? runtime.projectSessionBackends ?? [] : [];
   const describe = (session: Session) => runtime.describe(session, projects.list(), readNetworkPolicy());
   const projectCatalog = (signal?: AbortSignal) => {
     signal?.throwIfAborted(); source();
@@ -55,10 +49,7 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
       if (!isProjectConversation(member) || member.id === sourceId) return [];
       const info=runtime.describe(member,[group],{proxyEnabled:false,sessions:{}},group.id);
       const {title,cwd,busy,readOnlyContext,backendUnavailable,projectAccess}=info;
-      return [{id,title,cwd,busy,projectId:group.id,readOnlyContext,backendUnavailable,projectAccess,
-        ...('projectWorker' in info?{projectWorker:info.projectWorker}:{}),
-        ...('projectTaskProfile' in info?{projectTaskProfile:info.projectTaskProfile}:{}),
-        ...('projectTaskAuthorized' in info?{projectTaskAuthorized:info.projectTaskAuthorized}:{})}];
+      return [{id,title,cwd,busy,projectId:group.id,readOnlyContext,backendUnavailable,projectAccess}];
     });
     return {view:'project',currentId:sourceId,currentProjectId:group.id,
       projects:[{id:group.id,name:group.name,cwd:group.cwd}],conversations};
@@ -68,20 +59,17 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
     const models = (await s.bridge.getModels?.())?.models ?? [];
     signal?.throwIfAborted(); source();
     const groups = projects.list(), network = readNetworkPolicy();
-    // Match the first group like describe(). Worker visibility depends on
-    // actual membership in the source group, not the projected project ID.
+    // Match the first group like describe().
     const membership = new Map<string, Project>();
     for (const project of groups) for (const id of project.sessionIds) {
       if (!membership.has(id)) membership.set(id, project);
     }
-    const group = membership.get(sourceId), members = new Set(group?.sessionIds);
+    const group = membership.get(sourceId);
     return { version: 1, operations: [...HOST_OPERATION_TYPES], supportsProjectAccess: true, currentId: sourceId,
       currentProjectId: group?.id ?? null,
-      conversations: [...sessions.values()].filter(s => isProjectConversation(s) &&
-        (!s.projectWorker || members.has(s.id))).map(s => runtime.describe(s, groups, network, membership.get(s.id)?.id ?? null)),
+      conversations: [...sessions.values()].filter(isProjectConversation)
+        .map(s => runtime.describe(s, groups, network, membership.get(s.id)?.id ?? null)),
       projects: groups, models,
-      projectSessionBackends: group ? workerBackends.filter(backend => backend.taskProfile === 'inline-review').map(backend => ({
-        id: backend.id, label: backend.label, taskProfile: backend.taskProfile, authorized: true })) : [],
       network: { proxyEnabled: network.proxyEnabled }, host: runtime.version() };
   };
   const prepare = async (op: Operation, signal?: AbortSignal): Promise<PreparedOperation> => {
@@ -216,46 +204,6 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
             throw new Error(`Conversation ${id}: operation may be partially applied; inspect before retrying. ${String(error)}`);
           } finally { target._hostOperation = false; target._onHostChange?.("operation-finished"); }
         } };
-    }
-    if (op.type === 'conversation.createProjectWorker') {
-      if (Object.keys(b).some(key => !['title', 'projectId', 'backend'].includes(key))) throw new Error('Unsupported project worker parameter');
-      const title = text(b.title, 'conversation title', 100);
-      const projectId = text(b.projectId, 'project id', 100);
-      const backendId = text(b.backend, 'project backend id', 100);
-      const backend = workerBackends.find(entry => entry.id === backendId);
-      const create = runtime.createProjectWorker;
-      if (!backend || !create) throw new Error('Project worker backend unavailable');
-      const project = projects.list().find(p => p.id === projectId && p.sessionIds.includes(sourceId));
-      if (!project) throw new Error('Project worker must be created in the requesting conversation’s project');
-      const cwd = projectWorkingDirectory(project, undefined, expandHome), real = fs.realpathSync(cwd);
-      const validateBackend = bindProjectWorkerBackend(workerBackends, backend);
-      const validate = () => {
-        signal?.throwIfAborted(); source();
-        if (deleting()) throw new Error('Project deletion in progress');
-        const current = projects.list().find(p => p.id === projectId);
-        if (!current?.sessionIds.includes(sourceId) || current.cwd !== project.cwd || current.name !== project.name) throw new Error('Project changed; submit a new plan');
-        validateBackend();
-        if (directory(cwd) !== cwd || fs.realpathSync(cwd) !== real) throw new Error('Directory changed');
-      };
-      validate();
-      return { preview: { title: '创建项目任务对话 / Create project worker', fields: fields({
-        '名称 / Name': title, '项目 / Project': `${project.name} (${projectId})`, '路径 / Directory': cwd,
-        '后端 / Backend': backend.label, ...(backend.taskProfile ? { '任务类型 / Task profile': backend.taskProfile } : {}),
-      }) }, validate, async execute() {
-        validate();
-        const created = await create(cwd, backend.kind);
-        try {
-          validate();
-          await setSessionTitle(created, title, true);
-          await saveSessionMeta(created);
-          validate();
-          projects.update({ action: 'members', id: projectId, add: [created.id] }, id => isProjectConversation(sessions.get(id)));
-          return { type: op.type, instanceId: created.id, title, projectId, cwd, kind: created.kind,
-            backend: backend.id, projectWorker: true, ...(backend.taskProfile ? { projectTaskProfile: backend.taskProfile } : {}) };
-        } catch (e) {
-          throw new Error(`Conversation ${created.id} was created but setup did not finish: ${String(e)}`);
-        }
-      } };
     }
     if (op.type !== 'conversation.create') throw new Error(`Unsupported host operation: ${op.type}`);
     if (Object.keys(b).some(key => !['title', 'projectId', 'cwd', 'provider', 'model', 'thinking', 'proxyEnabled', 'instructions', 'projectAccess'].includes(key)))

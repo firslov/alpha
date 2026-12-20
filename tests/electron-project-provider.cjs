@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 
 const root = path.resolve(__dirname, '../web');
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-project-task-backend-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-project-provider-'));
 const userData = path.join(tmp, 'userData');
 fs.mkdirSync(userData);
 app.setPath('userData', userData);
@@ -16,7 +16,7 @@ const backend = { id: 'google-antigravity', label: 'Google Antigravity (Experime
 const model = { id: 'fixture-model', thinkingLevels: ['high'] };
 const rejection = 'Fixture: creation rejected';
 const submissions = [];
-let advertiseBackend = true, backendRequests = 0, holdBackend;
+let backendRequests = 0;
 const removedControls = '.project-review-policy, .project-review-toggle, .project-review-setup';
 
 async function serve(req, res) {
@@ -28,12 +28,10 @@ async function serve(req, res) {
   if (req.method === 'GET') {
     if (pathname === '/api/projects/session-backends') {
       backendRequests++;
-      const available = advertiseBackend, held = holdBackend;
-      holdBackend = null;
-      if (held) await held;
-      return available === null ? json({ error: 'Not found' }, 404) : json({ backends: available ? [backend] : [] });
+      return json({backends:[backend]}); // Older server; this URL must not be consulted.
     }
-    if (pathname === '/api/models') return json({ providers: [{ name: 'codex', models: [model] }] });
+    if (pathname === '/api/models') return json({ providers: [{ name:'codex',models:[model] },
+      {name:'antigravity',models:[{id:'antigravity/gemini-neon',thinkingLevels:['low','high']}]}] });
     if (pathname === '/api/projects') return json([project]);
     if (pathname === '/api/projects/workspaces') return json({});
     if (pathname === '/api/settings/network') return json({ proxyEnabled: true, sessions: {} });
@@ -59,7 +57,7 @@ async function serve(req, res) {
 }
 
 const watchdog = setTimeout(() => {
-  console.error('Project task backend fixture timed out');
+  console.error('Project provider fixture timed out');
   app.exit(1);
 }, 30000);
 
@@ -116,27 +114,21 @@ app.whenReady().then(async () => {
     await wait(`!!${query('.project-heading .project-more')}`);
     await openCreate();
     await click(toggle);
-    await wait(`!!${option(backend.label)} && !!${option(model.id + 'codex')}`);
-    assert.equal(backendRequests, 1);
-
-    // Set normal choices first to catch leakage of stale configuration into a task POST.
+    await wait(`!!${option('Gemini Neonantigravity')} && !!${option(model.id + 'codex')}`);
+    assert.equal(backendRequests,0);
+    assert.equal(await js(`!!${option(backend.label)}`),false);
     await js(`${option(model.id + 'codex')}.click()`);
     await click(checkout);
     await js(`document.querySelectorAll('dialog .project-choices').forEach(group => group.lastElementChild.click())`);
     await click(toggle);
-    await js(`${option(backend.label)}.click()`);
-    assert.equal(await js(`${query(toggle)}.textContent`), backend.label);
-    assert.equal(await js(`${query(toggle)}.getAttribute('aria-describedby')`), hint.slice(1));
-    assert.equal(await js(visible(hint)), true);
-    assert.match(await js(`${query(hint)}.textContent`), /reviews only the text provided.*cannot open or edit project files/i);
-    assert.equal(await js(`!!${query(removedControls)}`), false, 'choosing the backend does not show retired project authorization controls');
-    assert.equal(await js(visible(checkout)), false);
-    assert.equal(await js(`${query(checkout)}.disabled`), true);
-    assert.deepEqual(await js(choiceVisibility), [false, false], 'thinking and proxy controls must be hidden');
+    assert.equal(await js(`!!${option(backend.label)}`), false);
+    await js(`${option('Gemini Neonantigravity')}.click()`);
+    assert.equal(await js(`!!${query(hint)}`),false);
+    assert.deepEqual(await js(choiceVisibility), [true,true]);
+    await js(`document.querySelector('dialog [data-choice=low]').click()`);
     await submit();
-    assert.deepEqual(submissions, [{ projectId: project.id, cwd: project.cwd, backend: backend.id }]);
-
-    // Selecting the regular model again restores normal controls and request shape.
+    assert.deepEqual(submissions[0], {projectId:project.id,cwd:project.cwd,isolated:true,
+      model:'antigravity/gemini-neon',provider:'antigravity',thinking:'low',proxyEnabled:false});
     await click(toggle);
     await js(`${option(model.id + 'codex')}.click()`);
     assert.equal(await js(visible(hint)), false);
@@ -149,32 +141,6 @@ app.whenReady().then(async () => {
     assert.deepEqual(submissions[1], { projectId: project.id, cwd: project.cwd, isolated: true,
       model: model.id, provider: 'codex', thinking: 'default', proxyEnabled: false });
 
-    // A newer component switch supersedes an in-flight enabled snapshot.
-    await click(toggle);
-    await js(`${option(backend.label)}.click(); ${query('dialog input[name=title]')}.value='Unsaved title'`);
-    let release;
-    holdBackend = new Promise(resolve => { release=resolve; });
-    const refresh = () => js(`document.dispatchEvent(new Event('ash:integration-settings-changed'))`);
-    await refresh();
-    while (backendRequests < 2) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(await js(`${query(primary)}.disabled`), true);
-    advertiseBackend = false;
-    await refresh();
-    await wait(`!${visible(hint)} && ${query(primary)}.disabled`);
-    release();
-    await click(toggle);
-    assert.equal(await js(`!!${option(backend.label)}`), false);
-    assert.equal(await js(`${query('dialog input[name=title]')}.value`), 'Unsaved title');
-    await click(primary);
-    assert.equal(submissions.length,2,'a withdrawn selection must not become a normal-session submit');
-    advertiseBackend = true;
-    await refresh();
-    await wait(`!!${option(backend.label)}`);
-    await js(`${option(backend.label)}.click()`);
-    await submit();
-    assert.deepEqual(submissions[2], { projectId: project.id, cwd: project.cwd, title:'Unsaved title', backend: backend.id });
-    console.log('PASS live project picker on/off, stale catalog, draft retention, and exact create requests');
-
     await js(`${query('dialog')}.close()`);
     await wait(`!${query('dialog')}`);
     await click('.project-heading .project-more');
@@ -182,16 +148,16 @@ app.whenReady().then(async () => {
     assert.equal(await js(`!!${query(removedControls)}`), false);
     await js(`${query('dialog')}.close()`);
     await wait(`!${query('dialog')}`);
-    advertiseBackend = null;
     await openCreate();
     await click(toggle);
     await wait(`!!${option(model.id + 'codex')}`);
     assert.equal(await js(`!!${option(backend.label)}`), false);
     assert.equal(await js(visible(hint)), false);
     await submit();
-    assert.deepEqual(submissions[3], { projectId: project.id, cwd: project.cwd, isolated: false });
-    assert.equal(submissions.length, 4);
-    console.log('PASS project authorization controls removed; older hosts keep normal creation');
+    assert.deepEqual(submissions[2], { projectId: project.id, cwd: project.cwd, isolated: false });
+    assert.equal(submissions.length, 3);
+    assert.equal(backendRequests, 0);
+    console.log('PASS only ordinary models, full provider settings and default model creation');
   } finally {
     win?.destroy();
     server?.closeAllConnections();

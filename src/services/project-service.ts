@@ -3,11 +3,9 @@ import * as fs from 'node:fs';
 import { ProjectStore, type Project } from '../projects.js';
 import type { HostEvents, HostVersion } from './host-events.js';
 import type { Session } from './session-types.js';
-import { isExternalConversationKind } from '../bridges/types.js';
 
 export function isProjectConversation(session: Session | undefined): session is Session {
-  return !!session && !session._closed && !session._closing &&
-    (session.kind === 'agent' || (isExternalConversationKind(session.kind) && session.projectWorker === true));
+  return !!session && !session._closed && !session._closing && session.kind === 'agent' && !session.projectWorker;
 }
 
 interface ProjectRuntime {
@@ -62,7 +60,12 @@ export class ProjectService extends ProjectStore {
         return { projects: this.update(input, () => false), deletedSessionIds: project.sessionIds };
       } finally { this.deleting = false; }
     }
-    return this.update(input, id => isProjectConversation(sessions.get(id)));
+    return this.update(input, id => {
+      const s = sessions.get(id);
+      // A pin only reorders an existing entry. Never add or move retired histories.
+      if (input.action === 'pin' && s?.projectWorker) return !s._closing && !s._closed;
+      return isProjectConversation(s);
+    });
   }
   /** Common invariant for project conversation creation from UI and plugins. */
   directory(projectId: string, requested?: unknown): string {

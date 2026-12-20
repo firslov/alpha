@@ -24,7 +24,7 @@ export function conversationBatchTool(access: ConversationAccess, send: BatchSen
   if (!prepare) return;
   return {
     name: 'conversation_send_batch', readOnly: false,
-    description: 'Send 2–12 independent, authorized tasks to distinct ordinary members of this project, using exact IDs. The optional common preamble goes to every recipient. Busy members are not queued. Check receipts and the unsent suffix; on interruption or uncertainty, look up original requestKeys with conversation_task without resending. Keep per-item keys and text unchanged. Do not use this tool for dependent steps or dedicated review workers.',
+    description: 'Send 2–12 independent, authorized tasks to distinct ordinary members of this project, using exact IDs. The optional common preamble goes to every recipient. Busy members are not queued. Check receipts and the unsent suffix; on interruption or uncertainty, look up original requestKeys with conversation_task without resending. Keep per-item keys and text unchanged. Do not use this tool for dependent steps.',
     input_schema: { type:'object', additionalProperties:false, required:['items'], properties:{
       common: {type:'string', maxLength:4000, description:'Optional shared task constraints, explicitly intended for every recipient'},
       items: {type:'array', minItems:2,maxItems:12, items:{type:'object',additionalProperties:false,required:['id','message','requestKey'],properties:{
@@ -101,6 +101,22 @@ export function conversationBatchTool(access: ConversationAccess, send: BatchSen
   };
 }
 
+/** Called synchronously after the kernel has recorded a single successful
+ * tool result. Neither a model's arguments nor a plugin response is proof. */
+export function deliveryAnswer(access: ConversationAccess, result: { toolName: string; content: unknown }, raw: unknown) {
+  if (result.toolName !== 'conversation_deliver' || typeof result.content !== 'string') return;
+  try {
+    const args = raw as import('./collaboration.js').TaskDelivery & { id: string; finish?: boolean };
+    if (args?.finish !== true || typeof args.id !== 'string') return;
+    const receipt = JSON.parse(result.content);
+    if (receipt?.submitted !== true || receipt.id !== args.id) return;
+    const saved = access.confirmedDelivery?.(args.id);
+    if (!saved || saved.summary !== args.summary || JSON.stringify(saved.unresolved) !== JSON.stringify(args.unresolved) ||
+        saved.artifacts.length !== args.artifacts.length || saved.artifacts.some((a,i) => a.path !== args.artifacts[i].path || a.label !== args.artifacts[i].label)) return;
+    return saved.summary;
+  } catch { return; } // Keep the ordinary model round on ambiguity or a stale task.
+}
+
 export function conversationTools(access: ConversationAccess): ToolDefinition[] {
   const tools: ToolDefinition[] = ["list", "read", "send"].map(action => ({
     name: `conversation_${action}`,
@@ -173,8 +189,9 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
     },
   }, {
     name: "conversation_deliver", readOnly: false, showOutput: true,
-    description: "Submit a concise explicit delivery for the collaboration task currently executing in THIS recipient conversation. Use its Task ID from the incoming message. Records the result without sending a new message, waking another model, or marking the turn complete. Include conclusions, artifact references and unresolved issues; references are not fetched or verified. May replace the delivery during this same running task; cannot modify another task or a finished task.",
+    description: "Submit a concise delivery for THIS recipient's running task. Include conclusions, unverified artifact references and unresolved issues. Does not message the sender or accept work. May replace only during this running task." + (access.confirmedDelivery ? " When done, call alone with finish:true to use the saved summary as your final answer. Omit to keep working." : ''),
     input_schema: { type: "object", properties: {
+      ...(access.confirmedDelivery ? { finish: { type: 'boolean', description: 'End this turn only after a confirmed solo delivery and no pending input.' } } : {}),
       id: { type: "string", description: "Task ID of the incoming collaboration message" },
       summary: { type: "string", minLength: 1, maxLength: 2000 },
       artifacts: { type: "array", maxItems: 8, items: { type: "object", properties: {

@@ -12,7 +12,7 @@ export interface ContextCheckpoint {
   sourceLeaf: string;
   mode: "semantic" | "fallback";
   memory: WorkingMemory;
-  diagnostics: { target: number; estimatedAfter: number; elapsedMs: number; inputTokens: number; omittedRecords: number };
+  diagnostics: { target: number; estimatedAfter: number; elapsedMs: number; inputTokens: number; omittedRecords: number; reason?: string; deadlineMs?: number };
 }
 
 /** Same representation as agent-sh 0.16.1. Metadata is not model input and
@@ -119,6 +119,11 @@ export function parseMemory(raw: string, sourceIds: Set<string>): MemoryValidati
   return validateMemory(decoded, sourceIds);
 }
 
+export function recallableImage(url: unknown) {
+  return typeof url === 'string' && url.length <= 28 * 1024 * 1024
+    ? /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\r\n]+)$/.exec(url) : null;
+}
+
 export function fallbackMemory(entries: MessageEntry[], previous?: WorkingMemory): WorkingMemory {
   const memory = emptyMemory();
   // Preserve earlier open work on a failed refresh, explicitly marked stale
@@ -126,16 +131,53 @@ export function fallbackMemory(entries: MessageEntry[], previous?: WorkingMemory
   if (previous) memory.state = JSON.parse(JSON.stringify(previous.state)) as WorkingMemory["state"];
   let count = Object.values(memory.state).flat().length;
   let chars = Object.values(memory.state).flat().reduce((n, item) => n + item.text.length, 0);
-  const add = (item: MemoryItem) => {
-    if (count >= SUMMARY_LIMITS.maxItems || chars + item.text.length > SUMMARY_LIMITS.maxTotalText) return;
-    memory.history.push(item); count++; chars += item.text.length;
+  // Allocate scarce slots newest first, then display each group chronologically.
+  const addGroup = (items: MemoryItem[]) => {
+    const selected: MemoryItem[] = [];
+    for (const item of items.reverse()) {
+      if (count >= SUMMARY_LIMITS.maxItems || memory.history.length + selected.length >= SUMMARY_LIMITS.maxItemsPerArray ||
+          chars + item.text.length > SUMMARY_LIMITS.maxTotalText) break;
+      selected.unshift(item); count++; chars += item.text.length;
+    }
+    memory.history.push(...selected);
   };
-  for (const e of entries.filter(e => e.message.role !== "user").slice(-6)) {
+  // Keep progress and visual evidence recoverable even after a long run of
+  // tool-only messages. Never turn an assistant claim into verified state.
+  const progress = entries.filter(e => e.message.role === 'assistant' && sourceText(e.message).trim()).slice(-2);
+  addGroup(progress.map(e => ({ text: `assistant (unverified): ${clipHeadTail(sourceText(e.message), 300, 180)}`, sourceIds: [e.id] })));
+  const visuals: MessageEntry[] = [];
+  const notes: MemoryItem[] = [];
+  for (let i = entries.length - 1; i >= 0 && visuals.length < 2; i--) {
+    const e = entries[i]!;
+    if (e.message.role !== 'tool' || !Array.isArray(e.message.content)) continue;
+    const images = e.message.content.filter(p => p?.type === 'image_url');
+    const index = images.findIndex(p => recallableImage(p.image_url?.url));
+    if (index < 0) continue; // External captions remain eligible as ordinary tool text.
+    const caption = clipHeadTail(sourceText(e.message), 240, 160);
+    visuals.push(e);
+    notes.unshift({ text: `tool (${images.length} images): conversation_history id=${e.id}, imageIndex=${index} ${caption}`, sourceIds: [e.id] });
+  }
+  addGroup(notes);
+  // Keep the latest two notes per kind in chronological order across failed
+  // refreshes. Do not reintroduce displaced notes as generic history.
+  const prior = previous?.history ?? [];
+  const progressNote = (item: MemoryItem) => item.text.startsWith('assistant (unverified):');
+  const visualNote = (item: MemoryItem) => /^tool \(\d+ images\): conversation_history /.test(item.text);
+  const fresh = memory.history.splice(0);
+  if (!progress.length) addGroup(prior.filter(progressNote).slice(-2));
+  else if (progress.length === 1 && fresh.some(progressNote)) addGroup(prior.filter(progressNote).slice(-1));
+  if (!visuals.length) addGroup(prior.filter(visualNote).slice(-2));
+  else if (visuals.length === 1 && fresh.some(visualNote)) addGroup(prior.filter(visualNote).slice(-1));
+  memory.history.push(...fresh);
+  const logs: MemoryItem[] = [];
+  for (const e of entries.filter(e => e.message.role !== 'user' && !visuals.includes(e)
+    && (e.message.role !== 'assistant' || !sourceText(e.message).trim())).slice(-5)) {
     const text = sourceText(e.message);
     const tools = e.message.tool_calls?.map(t => t.function?.name).filter(Boolean).join(", ");
-    if (text || tools) add({ text: `${e.message.role}: ${clipHeadTail(text || `Called ${tools}`, 240, 160)}`, sourceIds: [e.id] });
+    if (text || tools) logs.push({ text: `${e.message.role}: ${clipHeadTail(text || `Called ${tools}`, 240, 160)}`, sourceIds: [e.id] });
   }
-  if (previous) for (const item of previous.history.slice(0, 3)) add(item);
+  addGroup(logs);
+  addGroup(prior.filter(item => !progressNote(item) && !visualNote(item)).slice(0, 3));
   return memory;
 }
 

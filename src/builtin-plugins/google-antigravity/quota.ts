@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import type { IntegrationModule } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
 import { antigravityOptions, ANTIGRAVITY_SERVICE_URL } from './bridge.js';
-import { isRecord } from './mcp.js';
+import { isRecord } from './record.js';
 
 const unavailable = { is_available: false, error: 'unavailable' };
 const periods = new Map([['weekly', 604800], ['daily', 86400], ['hourly', 3600], ['five_hour', 18000]]);

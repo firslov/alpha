@@ -408,12 +408,9 @@ export class DevicePublisher {
             .filter((p) => p.sessionIds.length);
     }
     async projectTasks(args, epoch) {
-        // The scoped host has separate task and conversation visibility rules.
-        // Keep the legacy fallback limited to the original agent-only scope.
         if (this.opts.access) {
             if (typeof args?.projectId !== 'string' || !args.projectId) throw error('项目无效');
             const query = new URLSearchParams({ projectId: args.projectId });
-            if (args.includeReviews === true) query.set('reviewTasks', '1');
             if (args.taskId !== undefined) {
                 if (typeof args.taskId !== 'string' || !args.taskId) throw error('协作任务无效');
                 const offset = args.offset ?? 0;

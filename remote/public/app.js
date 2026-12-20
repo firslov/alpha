@@ -995,14 +995,16 @@ $('session-search-close').onkeydown = $('session-search-toggle').onkeydown = $('
 }
 syncSessionSearch();
 const taskStatusLabels = { queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成', cancelled: '已停止', interrupted: '已中断' };
-const inlineReviewLabel = '只读评审';
+// Older hosts can return specialized tasks whose input must never be rendered.
+const ordinaryTask = row => row && typeof row === 'object' && !('taskProfile' in row);
 const taskEnded = state => ['completed','failed','cancelled','interrupted'].includes(state);
 async function showTasks(project, history=false) {
   const g = generation, did = device;
   modal(project.name + ' · 协作任务', [el('p', '正在读取…')]); const ticket = taskView;
   const valid = () => g === generation && ticket === taskView && $('modal').open;
   try {
-    const tasks = await rpc('project-tasks', { projectId: project.id, includeReviews: true }, did); if (!valid()) return;
+    const result = await rpc('project-tasks', { projectId: project.id }, did); if (!valid()) return;
+    const tasks = result.filter(ordinaryTask);
     const title = id => sessions.find(s => s.instanceId === id)?.title || '对话';
     const draw=ended=>{
       const rows=tasks.filter(t=>taskEnded(t.state)===ended), n=tasks.filter(t=>taskEnded(t.state)).length;
@@ -1010,50 +1012,35 @@ async function showTasks(project, history=false) {
       if(ended||n)toolbar.append(button(ended?'返回当前任务':`已结束的任务（${n}）`,()=>draw(!ended),'text-button'));
       toolbar.append(button('刷新',()=>showTasks(project,ended),'text-button'));
       modal(project.name+(ended?' · 已结束的任务':' · 协作任务'),[toolbar,...rows.map(task=>{
-        const review=task.taskProfile==='inline-review', b=button('',()=>showTask(project,task,ended),'choice task-choice');
-        b.append(el('span',`${title(task.sourceId)} → ${review?'评审员':title(task.recipientId)}`,'task-route'),
-          el('strong',review?inlineReviewLabel:task.message||'协作任务'),el('small',task.state==='completed'?'执行已结束':taskStatusLabels[task.state]||task.state));return b;
+        const b=button('',()=>showTask(project,task,ended),'choice task-choice');
+        b.append(el('span',`${title(task.sourceId)} → ${title(task.recipientId)}`,'task-route'),
+          el('strong',task.message||'协作任务'),el('small',task.state==='completed'?'执行已结束':taskStatusLabels[task.state]||task.state));return b;
       }),...(!rows.length?[el('p',ended?'暂无已结束的共享任务':'暂无进行中的共享任务')]:[])]);
     };
     draw(history);
   } catch (e) { if (valid()) modal('无法读取协作任务', [el('p', e.message), button('重试', () => showTasks(project,history))]); }
 }
 async function showTask(project, task, history=false) {
-  const g = generation, did = device, review = task.taskProfile === 'inline-review';
+  if (!ordinaryTask(task)) return;
+  const g = generation, did = device;
   const article = el('article', undefined, 'message reply task-output'), error = el('p', '', 'task-error');
-  const status = el('small', taskStatusLabels[task.state] || '', 'task-route'); status.setAttribute('role', 'status');
-  const more = el('button', review ? '刷新进度' : '继续读取', 'choice'); more.type = 'button'; more.onclick = load;
+  const more = el('button', '继续读取', 'choice'); more.type = 'button'; more.onclick = load;
   let offset = 0, text = '';
-  modal(review ? inlineReviewLabel : '协作结果', [button('返回任务列表', () => showTasks(project,history), 'text-button'),
-    ...(review ? [status, el('p', '仅查看最终评审结论；评审材料和授权由桌面端管理。', 'task-route')] : [el('p', task.message)]),
-    error, article, more]); const ticket = taskView;
+  modal('协作结果', [button('返回任务列表', () => showTasks(project,history), 'text-button'),
+    el('p', task.message), error, article, more]); const ticket = taskView;
   const valid = () => g === generation && ticket === taskView && $('modal').open;
   async function load() {
     if (!valid() || more.disabled) return;
     more.disabled = true;
     try {
-      const page = await rpc('project-tasks', { projectId: project.id, taskId: task.id, offset, ...(review ? { includeReviews: true } : {}) }, did);
+      const page = await rpc('project-tasks', { projectId: project.id, taskId: task.id, offset }, did);
       if (!valid()) return;
-      if (review) {
-        if (page.taskProfile !== 'inline-review') throw Error('评审结果已不可用，请返回任务列表刷新。');
-        status.textContent = taskStatusLabels[page.state] || '';
-        error.textContent = '';
-        const output = page.review;
-        article.replaceChildren(el('p', output?.summary || (page.terminal ? '暂无已提交的评审结论' : '等待评审结论'), 'review-summary'));
-        if (output?.unresolved?.length) {
-          const list = el('ul', undefined, 'review-unresolved');
-          list.append(...output.unresolved.map(item => el('li', item)));
-          article.append(el('strong', '未决事项'), list);
-        }
-        more.hidden = page.terminal;
-        more.textContent = '刷新进度';
-      } else {
-        text += page.text; offset = page.nextOffset; error.textContent = page.error || '';
-        renderMarkdown(article, text || '暂时没有输出', task.recipientId, did);
-        // The current end of a running task is not the end of its eventual output.
-        more.hidden = !page.hasMore && page.terminal !== false;
-        more.textContent = page.hasMore ? '继续读取' : '刷新进度';
-      }
+      if (!ordinaryTask(page)) throw Error('任务结果不可用，请返回任务列表刷新。');
+      text += page.text; offset = page.nextOffset; error.textContent = page.error || '';
+      renderMarkdown(article, text || '暂时没有输出', task.recipientId, did);
+      // The current end of a running task is not the end of its eventual output.
+      more.hidden = !page.hasMore && page.terminal !== false;
+      more.textContent = page.hasMore ? '继续读取' : '刷新进度';
     } catch (e) {
       if (!valid()) return;
       error.textContent = e.message; more.hidden = false; more.textContent = '重试读取';

@@ -26,7 +26,6 @@ app.whenReady().then(async () => {
       if (hold) await hold;
       return json({ providers });
     }
-    if (req.url === '/api/projects/session-backends') return json({ backends: [{ id: 'special', label: 'Special' }] });
     const file = path.join(root, new URL(req.url, 'http://localhost').pathname === '/' ? 'index.html' : req.url);
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end(); }
     let data = fs.readFileSync(file);
@@ -159,15 +158,11 @@ app.whenReady().then(async () => {
     await js(`start('a')`);
     assert.equal(await js(`q('.primary').disabled`), true);
     assert.equal(await js(`q('.project-model-toggle').click(); q('.project-model-option[data-choice=default]').click(); q('.primary').disabled`), false);
-    await js(`document.documentElement.lang='zh'; start('a')`);
-    await wait(`!!q('[data-choice="backend:special"]')`);
-    await js(`q('.project-model-toggle').click(); q('[data-choice="backend:special"]').click(); set('title','独立审查')`);
-    assert.equal(await js(`q('.primary').disabled`), false);
     release(); await wait(ready);
-    assert.equal(await js('model()'), 'Special');
-    await js(`q('.primary').click()`); await wait(`q('.project-error').textContent.includes('fixture')`);
-    assert.deepEqual(writes, [['/api/projects/session', { projectId:'a', cwd:'/fixture', title:'独立审查', backend:'special' }]]);
-    console.log('PASS isolated routing, prices/quota, consent, preferences, explicit choices and delayed catalog/backend');
+    assert(await js(`q('.project-model-option[data-choice=default]').ariaPressed==='true'`));
+    assert.equal(await js(`q('[data-choice^="backend:"]')`),null);
+    assert.deepEqual(writes, []);
+    console.log('PASS isolated routing, prices/quota, consent, preferences, explicit choices and delayed catalog');
   } finally {
     clearTimeout(timeout); win?.destroy(); server.close(); server.closeAllConnections();
     fs.rmSync(tmp, { recursive: true, force: true });

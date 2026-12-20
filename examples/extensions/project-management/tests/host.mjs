@@ -8,16 +8,18 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import activate from "../index.mjs";
 
-for (const [label, receipt, numbered] of [
+for (const [label, receipt, numbered, guarded=false] of [
   ["legacy host", false, false],
   ["receipt-only host", true, false],
   ["numbered-dispatch host", true, true],
+  ["guarded host", true, true, true],
 ]) {
   test(`${label} advertises only supported dispatch and recovery`, () => {
     const tools = new Map(), instructions = new Map();
     const handlers = ["ashub:collaboration:wait", "ashub:collaboration:deliver",
       ...(receipt ? ["ashub:collaboration:dispatch-receipt"] : []),
       ...(numbered ? ["tool:execute", "tool:conversation_send"] : []),
+      ...(guarded ? ['ashub:work:guard-dispatch'] : []),
     ];
     activate({
       list: () => handlers,
@@ -29,6 +31,9 @@ for (const [label, receipt, numbered] of [
     });
     const brief = tools.get("project_work_brief");
     const guide = instructions.get("project-work");
+    assert.equal(Object.hasOwn(tools.get('project_work_plan').input_schema.properties,'iteration'),guarded);
+    assert.equal(guide.includes('iteration'),guarded);
+    assert.equal(guide.includes('maxRounds'),guarded);
     assert.match(brief.description, /conversation_send/);
     assert.equal(tools.has("project_work_dispatch"), numbered);
     assert.equal(Object.hasOwn(brief.input_schema.properties, "compact"), numbered);
@@ -229,7 +234,14 @@ test(
       });
       tasks.finish(taskId, "completed");
       runtimes.pop()();
+      // An in-place plugin update must retain the ledger identity. A new
+      // coordinator context can recover it without any previous messages.
+      const manifest=path.join(dest,'package.json');
+      fs.writeFileSync(manifest,JSON.stringify({...JSON.parse(fs.readFileSync(manifest,'utf8')),version:'9.9.9'}));
       const fresh = await open();
+      const restored = await fresh('project_work_status',{work:base.work,view:'handoff'});
+      assert.equal(restored.steps[0].taskId,taskId);
+      assert.equal(restored.steps[0].state,'dispatched');
       const checked = (await fresh('project_work_status',base)).host;
       assert.equal(checked.result.delivery.artifacts[0].path,'output.md');
       assert.equal(

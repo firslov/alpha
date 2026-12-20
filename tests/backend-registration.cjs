@@ -62,24 +62,22 @@ test('ordinary external conversations keep their first successful title on cold 
   } finally {await hub?.shutdown();}
 });
 
-test('an independent registered inline-review backend is usable, then restores read-only without its registration', async () => {
+test('registered chat cannot create a project backend or run a legacy review on restart', async () => {
   const e = env({ globals: { console, Date, setTimeout, clearTimeout, setInterval, clearInterval } });
   const { startHub } = e.hub();
   const kind = 'fixture-reviewer';
   let external = 0, native = 0;
-  const nativePorts = new Map(), received = [];
+  const nativePorts = new Map();
   const registration = { kind, label:'Fixture Reviewer', providerLabel:'Fixture', switchFromAgent:true,
-    project:{id:'fixture-review',label:'Fixture inline review',taskProfile:'inline-review'},
     makeBridge(options){
       external++;
       assert.equal(options.hostAccess,undefined); assert.equal(options.conversationAccess,undefined);
-      return Object.assign(new Bridge(options),{backendId:'fixture-bridge',readOnlyContext:true,
-        async submitTask(turn){ turn.assertExternalSendAllowed(); received.push(turn.read().message); return {stopReason:'done'}; } });
+      return Object.assign(new Bridge(options),{backendId:'fixture-bridge',readOnlyContext:true});
     } };
   const makeBridge = options => { native++; assert.equal(options.kind, 'agent'); nativePorts.set(options.sessionId,options); return new Bridge(options); };
   let hub, base;
   const start = async backends => {
-    hub = startHub({ host:'127.0.0.1', port:0, makeBridge, conversationBackends:backends });
+    hub = startHub({ host:'127.0.0.1', port:0,webRoot:path.join(e.dir,'web'), makeBridge, conversationBackends:backends });
     if (!hub.server.listening) await once(hub.server,'listening');
     base = `http://127.0.0.1:${hub.server.address().port}`;
   };
@@ -95,32 +93,33 @@ test('an independent registered inline-review backend is usable, then restores r
     assert.equal(native,0);
     const {instanceId:owner}=await json('/sessions',{cwd:e.dir});
     const [project]=await json('/api/projects',{action:'create',name:'Fixture project',cwd:e.dir,add:[owner]});
-    assert.equal((await json('/api/projects/session-backends')).backends[0].id, registration.project.id);
-    const {instanceId:worker}=await json('/api/projects/session',{projectId:project.id,cwd:e.dir,backend:registration.project.id});
-    let row=(await json('/sessions')).find(s=>s.instanceId===worker);
-    assert.equal(row.kind,kind);assert.equal(row.projectId,project.id);assert.equal(row.projectWorker,true);
-    assert.equal(row.projectTaskProfile,'inline-review');assert.equal(row.projectTaskAuthorized,true);
-    assert.equal(row.readOnlyContext,true);assert.equal(row.backendLabel,'Fixture Reviewer');
-    const ports = nativePorts.get(owner);
-    const {conversations} = await ports.hostAccess.catalog();
-    assert.equal(conversations.find(s=>s.id===worker)?.projectTaskProfile,'inline-review');
-    assert.equal((await request(`/${worker}/submit`,{query:'not a project assignment'})).status,409);
-    const assignment=await ports.conversationAccess.send(worker,'only this fixture text');
-    assert.ok(assignment.taskId);
-    for(let i=0;i<80&&!received.length;i++)await new Promise(resolve=>setTimeout(resolve,15));
-    assert.deepEqual(received,['only this fixture text']);
+    assert.equal((await request('/api/projects/session-backends')).status,404);
+    for(const backend of ['google-antigravity',null,'']) {
+      const r=await request('/api/projects/session',{projectId:project.id,cwd:e.dir,backend});
+      assert.equal(r.status,400);assert.match(await r.text(),/provider model/);
+    }
+    assert.equal((await json('/sessions')).length,2,'no silent fallback to the default provider');
+    const catalog=await nativePorts.get(owner).hostAccess.catalog();
+    assert(!('projectSessionBackends' in catalog));
+    assert(!catalog.operations.includes('conversation.createProjectWorker'));
     assert(!(await request('/sessions',{cwd:e.dir,kind:'unregistered-fixture'})).ok);
     assert(!(await request('/api/projects',{action:'members',id:project.id,add:[standalone]})).ok,'standalone sessions are not project workers');
     await hub.shutdown(); hub=undefined;
     // Seed a durable replay fixture; cold Hub must render it without a bridge.
     const dir=path.join(e.dir,'hub-sessions');
+    const worker='ccba12';
+    fs.writeFileSync(path.join(dir,`${worker}.meta.json`),JSON.stringify({id:worker,cwd:e.dir,title:'Prior review',startedAt:1,kind,projectWorker:true}));
+    fs.writeFileSync(path.join(dir,'projects.json'),JSON.stringify([{...project,sessionIds:[owner,worker]}]));
     fs.writeFileSync(path.join(dir,`${worker}.replay.jsonl`),
       `id: 7\ndata: ${JSON.stringify({meta:{name:'agent:response-segment',source:worker},payload:{text:'Prior fixture review'}})}\n\n`);
-    await start([]);
-    assert.equal((await json('/api/projects/session-backends')).backends.length,0);
-    row=(await json('/sessions')).find(s=>s.instanceId===worker);
-    assert.equal(row.kind,kind);assert.equal(row.projectId,project.id);assert.equal(row.projectTaskProfile,'inline-review');
-    assert.equal(row.projectTaskAuthorized,false);assert.equal(row.readOnlyContext,true);assert.match(row.backendUnavailable,/unavailable/i);
+    await start([registration]);
+    const row=(await json('/sessions')).find(s=>s.instanceId===worker);
+    assert.equal(row.kind,kind);assert.equal(row.projectId,project.id);assert.equal(row.projectWorker,true);
+    assert.equal(row.readOnlyContext,true);assert.match(row.backendUnavailable,/read-only history/i);
+    const [pinned]=await json('/api/projects',{action:'pin',id:project.id,sessionId:worker,pinned:true});
+    assert.deepEqual(pinned.pinnedSessionIds,[worker]);
+    assert.equal((await request('/api/projects',{action:'create',name:'Other',cwd:e.dir,add:[worker]})).status,400);
+    await json('/api/projects',{action:'pin',id:project.id,sessionId:worker,pinned:false});
     const response=await request(`/events?subs=${worker}:all`);
     assert.equal(response.status,200);
     const reader=response.body.getReader();let seen='';
@@ -131,7 +130,7 @@ test('an independent registered inline-review backend is usable, then restores r
     } finally { await reader.cancel(); }
     assert.match(seen,/Prior fixture review/);
     assert(!(await request(`/${worker}/submit`,{query:'should not run'})).ok);
-    assert.equal(external,2);assert.equal(native,1,'no fallback to the native factory');
+    assert.equal(external,1);assert.equal(native,1,'no fallback to the native factory');
     assert.equal(fs.existsSync(path.join(dir,`${worker}.jsonl`)),false,'external history stays outside the native tree');
   } finally { await hub?.shutdown(); }
 });

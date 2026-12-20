@@ -213,7 +213,7 @@ async function checkProjectReviewStartup(spec) {
   const assert = (await import('node:assert/strict')).default;
   const fs = (await import('node:fs/promises')).default;
   const { once } = await import('node:events');
-  const { createDesktopIntegrations, INTEGRATIONS_DISABLED, INTEGRATION_GENERATIONS } = await import('./dist/integrations.js');
+  const { createDesktopIntegrations, INTEGRATIONS_DISABLED } = await import('./dist/integrations.js');
   const { startHub } = await import('./dist/hub.js');
   const component = 'builtin:integration:google-antigravity';
   const file = `${process.env.AGENT_SH_HOME}/settings.json`;
@@ -233,7 +233,6 @@ async function checkProjectReviewStartup(spec) {
       assert.equal(response.status,200,`${route}: ${raw}`);return JSON.parse(raw);
     };
     const catalog=async ()=>(await json('/api/plugins')).plugins.find(entry=>entry.id===component);
-    const backends=async ()=>(await json('/api/projects/session-backends')).backends.map(row=>row.id);
     const chats=async ()=>(await json('/integrations')).conversationBackends.map(row=>row.kind);
     const readSettings=async()=>JSON.parse(await fs.readFile(file,'utf8'));
     const check = async enabled => {
@@ -244,7 +243,8 @@ async function checkProjectReviewStartup(spec) {
         assert.equal(entry.restartRequired, false);
         assert(!Object.hasOwn(entry, 'projectReview'), 'no secondary preference');
       }
-      assert.deepEqual(await backends(), enabled ? ['google-antigravity'] : []);
+      assert.equal((await call('/api/projects/session-backends')).status,404);
+      assert(!desktopIntegrations.backends.some(b=>b.project));
       assert.equal((await chats()).includes('antigravity'), enabled);
       assert.equal(hub.antigravityReviewPolicy, undefined);
     };
@@ -255,20 +255,15 @@ async function checkProjectReviewStartup(spec) {
     }
     assert.equal(await fs.readFile(file, 'utf8'), old);
     await check(spec.enabled);
-    const currentKey = () => desktopIntegrations.backends.find(b => b.kind === 'antigravity')?.project.availabilityKey;
-    if (spec.enabled) assert.equal(currentKey(), (await readSettings())[INTEGRATION_GENERATIONS]?.['google-antigravity'] ?? 'initial');
     const stale = await json('/api/config');
     for (const enabled of spec.toggles ?? []) {
-      const oldKey = currentKey();
       await json('/api/plugins', 'PUT', {id:component, enabled});
       await check(enabled);
       const prefs = await readSettings();
       assert.equal(prefs[INTEGRATIONS_DISABLED].includes('google-antigravity'), !enabled);
-      if (enabled) assert.equal(currentKey(), oldKey ?? prefs[INTEGRATION_GENERATIONS]['google-antigravity']);
       const response = await call('/api/config','PUT',stale);
       assert.equal(response.status,200,await response.text());
       const after = await readSettings();
-      assert.deepEqual(after[INTEGRATION_GENERATIONS], prefs[INTEGRATION_GENERATIONS]);
       assert.deepEqual(after[INTEGRATIONS_DISABLED], prefs[INTEGRATIONS_DISABLED]);
       await check(enabled);
     }
@@ -291,7 +286,7 @@ async function coldProjectReview(t, phases, initial={}) {
   }
 }
 
-test('one component switch publishes both desktop backends immediately and survives restart', {skip:omitted}, async t=>{
+test('one component switch publishes the standalone chat backend immediately and survives restart', {skip:omitted}, async t=>{
   await coldProjectReview(t,[
     {name:'component default on; turn off without restarting',enabled:true,toggles:[false]},
     {name:'saved off wins over legacy environment; turn on without restarting',legacy:true,enabled:false,toggles:[true,true]},
@@ -466,10 +461,10 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   assert(!(await live.getModels()).models.some(m => m.provider === 'gemini'));
   await live.submit('Use only another provider');
   assert.equal(calls, 1);
-  const [{ id: projectId }] = await json('/api/projects', 'POST', { action: 'create', name: 'Fixture', cwd: home, add: [instanceId, 'feed02'] });
-  assert.deepEqual((await liveOptions.hostAccess.catalog()).projectSessionBackends, []);
+  const [{ id: projectId }] = await json('/api/projects', 'POST', { action: 'create', name: 'Fixture', cwd: home, add: [instanceId] });
+  assert.equal((await liveOptions.hostAccess.catalog()).projectSessionBackends, undefined);
   await assert.rejects(liveOptions.hostAccess.execute({ idempotencyKey: 'omitted-worker-fixture', operations: [{ type: 'conversation.createProjectWorker',
-    input: { projectId, title: 'Unavailable reviewer', backend: 'google-antigravity' } }] }, () => assert.fail('Missing backend must not prompt')), /backend unavailable/);
-  await assert.rejects(liveOptions.conversationAccess.send('feed02', 'Do not deliver'), /backend unavailable/);
+    input: { projectId, title: 'Unavailable reviewer', backend: 'google-antigravity' } }] }, () => assert.fail('Missing backend must not prompt')), /Unsupported host operation/);
+  await assert.rejects(liveOptions.conversationAccess.send('feed02', 'Do not deliver'), /unavailable or outside this project/);
   assert.equal(launches, 1, 'reading old records and rejecting missing workers must not launch another backend');
 });

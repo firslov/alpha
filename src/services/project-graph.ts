@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CollaborationTasks } from '../collaboration.js';
 import { dispatchId } from './conversation-service.js';
 
-type State = 'waiting' | 'ready' | 'running' | 'queued' | 'review' | 'accepted' | 'revise' | 'blocked' | 'failed' | 'unknown';
+type State = 'waiting' | 'ready' | 'running' | 'queued' | 'review' | 'accepted' | 'revise' | 'blocked' | 'failed' | 'unavailable' | 'unknown';
 type Step = { id: string; title?: string; member: string | null; dependsOn: string[]; state: State; attempts: number; taskIds: string[] };
 type Plan = { work: string; owner: string; round?: number; maxRounds?: number; steps: Step[];
   phase?: string; timeline?: { round: number; outcome: string; reason: string }[] };
@@ -86,9 +86,14 @@ export function projectGraph(projectId: string, ids: readonly string[], collabor
           if (step.state === 'unknown') result.partial = true;
         }
       } else result.partial = true;
+      // Only an explicit member-scoped hold leaves other branches dispatchable.
+      const last = attempts.at(-1), review = last?.review;
+      // A stored decision remains history; a retired step cannot become ready or await review.
+      if (!review && (s.mode !== undefined || s.autoReviewMaterial !== undefined || last?.reviewOnly === true))
+        step.state = 'unavailable';
+      if (review?.decision === 'blocked' && (local || review.block?.scope !== 'step')) blocked = true;
       // Mirror iteration.mjs: only a conclusive last attempt exhausts the round.
       if (plan.round && attempts.length >= 3) {
-        const last = attempts.at(-1);
         if (['revise', 'blocked'].includes(last?.review?.decision) ||
             (!last?.review && last?.localReceipt?.state === 'not_started')) blocked = true;
       }

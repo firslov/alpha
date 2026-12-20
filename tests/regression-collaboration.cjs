@@ -224,7 +224,7 @@ test('batch rejects duplicate recipients/keys and ineligible members before send
   });
   await assert.rejects(run([first,batchItem(outside,'three')]),/outside this project/);
   c.kind='antigravity'; c.projectWorker=true;
-  await assert.rejects(run([first,second]),/ordinary/);
+  await assert.rejects(run([first,second]),/unavailable or outside this project/);
   assert.equal(f.tasks.list().length,0);
 });
 test('batch rechecks busy, project membership and cancellation at actual admission', async t => {

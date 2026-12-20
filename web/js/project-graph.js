@@ -4,7 +4,7 @@ import { projectSessionStatus } from './project-status.js';
 
 const label = key => t('projects.graph.' + key);
 const unknown = () => t('projects.usage.unknown');
-const states = new Set(['waiting', 'ready', 'running', 'queued', 'review', 'accepted', 'revise', 'blocked', 'failed']);
+const states = new Set(['waiting', 'ready', 'running', 'queued', 'review', 'accepted', 'revise', 'blocked', 'failed', 'unavailable']);
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const key = s => typeof s === 'string' && s.length > 0;
 const keys = a => Array.isArray(a) && a.every(key) && new Set(a).size === a.length;
@@ -213,7 +213,7 @@ export function mountGraph(view, getProject, read, el, button) {
             const card = n.card = el('article', 'graph-step' + (n.critical ? ' critical' : ''));
             card.dataset.state = state;
             const member = removed ? null : s.member;
-            const assignee = member === null && state === 'unknown' ? unknown() : describe(member);
+            const assignee = member === null && (state === 'unknown' || state === 'unavailable') ? unknown() : describe(member);
             card.title = member || assignee;
             const head = el('div', 'graph-step-head');
             const name = el('strong', '', display(s));

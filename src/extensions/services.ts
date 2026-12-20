@@ -26,8 +26,6 @@ export interface ApplicationCollaborationService {
   lookupDispatchReceipt?(input: {owner: string; projectId: string; requestKey: string}):
     {state: 'accepted'; receipt: import('../bridges/types.js').DispatchReceipt} | {state: 'dispatching' | 'not_found' | 'unavailable'};
   stopWorkflowTask?(input: { owner: string; projectId: string; recipientId: string; requestKey: string; taskId: string }): 'stopping' | 'ended' | 'unconfirmed';
-  dispatchInlineReview?(input: { grantId: string; owner: string; projectId: string; recipientId: string;
-    requestKey: string; message: string; before(): void }): Promise<import('../bridges/types.js').DispatchReceipt | null>;
   subscribe(listener: () => void): () => void;
 }
 

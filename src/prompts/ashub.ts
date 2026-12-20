@@ -9,7 +9,7 @@ const CORE = `当前是 alpha 的会话界面，可运行在桌面客户端或�
 
 先调查缺失信息，低风险可逆选择自主推进；仅在影响目标、正确性、授权或不可逆后果时具体询问。等待不等于同意，替换交付须先确认。用户补充、压缩或恢复后核对现状，延续约束和未完成工作，复用成果。局部受阻继续独立部分，说明阻塞和恢复条件，不虚称后台执行。
 
-简单问题直接回答。按工具说明选专用工具，适用技能先读完整说明；先定位入口，独立读取合批，依赖、审批和共享写入串行。复杂执行先明确验收条件，用可用的任务列表跟踪更新；纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
+简单问题直接回答。按工具说明选专用工具，适用技能先读完整说明；先定位入口，独立读取合批，依赖、审批和共享写入串行。复杂执行先明确验收条件，用可用的任务列表跟踪更新；工作流成员默认复用本步进度，不重复维护清单，用户另有要求除外。纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
 
 按实际来源、时效、单位与口径核实，区分证据、推断和未知。被质疑时复核并纠错。验证实际交付，不用模型自报替代证据，不混淆实现、构建、提交、发布与生效。结果不明不得放行。
 
@@ -36,7 +36,7 @@ export function buildTaskRoutingHint(route: TaskRoute): string {
     const send = route.send === 'conversation_send_batch'
       ? '仅对不同普通成员的独立短任务用 conversation_send_batch，核对逐项回执及未发部分'
       : '用 conversation_send 直接交给准确的普通成员，核对回执';
-    return `本轮组织建议（不是授权）：先核对现有成员、职责和授权。单次独立协作可${send}。有依赖、正式验收、限定文字评审或迭代则用正式计划；不重复派发。`;
+    return `本轮组织建议（不是授权）：先核对现有成员、职责和授权。单次独立协作可${send}。有依赖、正式验收或迭代则用正式计划；不重复派发。`;
   }
   if (route.kind === 'direct') return '';
   const parts = ['本轮组织建议（不是授权；以用户要求和实际审批为准）：', route.progress
@@ -48,7 +48,7 @@ export function buildTaskRoutingHint(route: TaskRoute): string {
   if (route.workflow === 'project_work_plan') {
     parts.push('先核对现有计划和成员；已授权的新任务用 project_work_plan 登记' +
       (route.kind === 'iteration' ? '并按目标设置 iteration。' : '分工和验收。'));
-    if (route.dispatch) parts.push('用 project_work_dispatch 派发就绪步骤。');
+    if (route.dispatch) parts.push('用 project_work_dispatch 派发就绪成员步骤。仅限所给文字且不能使用工具时，不得改派普通成员。');
     if (route.review) parts.push('用 project_work_review 据实验收。');
   } else if (route.workflow === 'workflow_debug') {
     parts.push('项目内有限范围修复用 workflow_debug 及获批的核心 Node 测试；已有外部测试回执可按工具说明只做对比。须经人工批准。');

@@ -34,7 +34,6 @@ export interface ConversationDispatchScope {
   projectId: string;
   projectRoot?: string;
   memberCwd?: string;
-  memberProfile?: string;
   readOnly: boolean;
 }
 
@@ -55,6 +54,8 @@ export interface ConversationAccess {
     until?: import("../collaboration.js").TaskWaitUntil): Promise<unknown>;
   /** A recipient can inspect its own running assignment, not the sender's ledger. */
   assignmentReceipt?(taskId: string, signal?: AbortSignal): DispatchReceipt;
+  /** Synchronous end-of-batch check. Does not settle or wake a task. */
+  confirmedDelivery?(taskId: string): import('../collaboration.js').TaskDelivery | undefined;
   deliver(id: string, delivery: import("../collaboration.js").TaskDelivery, signal?: AbortSignal): Promise<unknown>;
   task(id: string, offset?: number, waitMs?: number, signal?: AbortSignal): Promise<unknown>;
   list(): unknown;
@@ -66,21 +67,11 @@ export interface ConversationAccess {
   };
   read(id: string, limit: number, signal?: AbortSignal): Promise<unknown>;
   send(id: string, message: string, signal?: AbortSignal, requestKey?: string,
-    guard?: { admit(scope: ConversationDispatchScope): void; externalSend(scope: ConversationDispatchScope): void }): Promise<unknown>;
+    guard?: { admit(scope: ConversationDispatchScope): void }): Promise<unknown>;
   dispatchReceipt?(input: { taskId?: string; requestKey?: string }, signal?: AbortSignal): DispatchReceipt | null;
 }
 
-export interface CollaborationTurn {
-  readonly signal: AbortSignal;
-  read(): { id: string; message: string };
-  /** Fail closed if consent captured at dispatch no longer covers the next external send. */
-  assertExternalSendAllowed(): void;
-  deliver(value: import('../collaboration.js').TaskDelivery): Promise<unknown>;
-  blocked(requestKey: string, message: { question: string; evidence: string; recommendation: string }): Promise<unknown>;
-}
-
 export interface BridgeOpts {
-  projectWorker?: boolean;
   /** Hub-owned identity, stable across lazy restore and application restarts. */
   sessionId?: string;
   conversationAccess?: ConversationAccess;
@@ -179,8 +170,7 @@ export interface Bridge {
   getRestoreState?(): Record<string, unknown> | undefined;
 
   /** Submit a prompt; resolves at end of turn. */
-  submit(text: string, queueId?: string, delivery?: "queue" | "steer"): Promise<{ stopReason: string }>;
-  submitTask?(turn: CollaborationTurn): Promise<{ stopReason: string }>;
+  submit(text: string, queueId?: string, delivery?: "queue" | "steer", wake?: Pick<import('../services/extension-messages.js').Delivery, 'pluginId' | 'label' | 'key' | 'message'>): Promise<{ stopReason: string }>;
 
   /** Strict current-turn steering: never starts or queues a new turn. */
   steer?(text: string, queueId: string): boolean;

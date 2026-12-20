@@ -8,6 +8,7 @@ import { projectToolCalls } from "./tool-call-projection.js";
 import { estimateContextTokens, measureContext, fallbackMemory, parseMemory, renderMemory, summaryInput, validateCheckpointMemory, type ContextCheckpoint } from "./context-memory.js";
 import { previewToolResults } from './tool-result-preview.js';
 import { SummaryOutputLimitError } from "./summary-client.js";
+import { indexReceipts, restoreEvidence, withReceipts } from './receipt-memory.js';
 
 export interface CompactResult { before: number; after: number; evictedCount: number }
 
@@ -36,6 +37,7 @@ export interface RequestBudget {
   codex?: boolean;
   toolPreviews?: boolean;
   opaqueReasoningBytes?: number;
+  projectImages?: (messages: AgentMessage[]) => AgentMessage[];
   ratio: number;
   threshold: number;
   target: number;
@@ -146,7 +148,7 @@ function alignContext(raw: AgentMessage[], ids: (string | null)[], durable: Retu
 }
 
 // Keep semantic work off the critical path beyond this independent allowance.
-const SUMMARY_DEADLINE_MS = 15_000, SUMMARY_COOLDOWN_MS = 60_000, SUMMARY_FAILURE_LIMIT = 2;
+const SUMMARY_DEADLINE_MS = 15_000, SUMMARY_COOLDOWN_MS = 10 * 60_000, SUMMARY_FAILURE_LIMIT = 2;
 
 export function createCompactionStrategy(
   getStore: () => SessionStore | null,
@@ -157,10 +159,12 @@ export function createCompactionStrategy(
   summaryPolicy: { timeoutMs?: number; cooldownMs?: number } = {},
 ): CompactionStrategyHook {
   const locked = <T>(fn: () => Promise<T>) => runLocked ? runLocked(fn) : fn();
-  const timeoutMs = positiveInt(summaryPolicy.timeoutMs, SUMMARY_DEADLINE_MS);
+  // Scale with the bounded summary request, not the full conversation.
+  const deadline = (tokens: number) => positiveInt(summaryPolicy.timeoutMs,
+    SUMMARY_DEADLINE_MS + Math.min(30_000, Math.ceil(tokens / 1024) * 1500));
   const cooldownMs = positiveInt(summaryPolicy.cooldownMs, SUMMARY_COOLDOWN_MS);
   let running = false, summaryPending = false, lastUnproductive = "", lastMismatch = "";
-  let failures: { context: string | undefined; count: number; until: number } | undefined;
+  let health: { context: string | undefined; recent: boolean[]; until: number } | undefined;
   return async (helpers, opts, next) => {
     const options = opts as { target?: number; force?: boolean; request?: CompactionRequest; strategy?: { kind?: string; target?: number; keepRecent?: number; force?: boolean } } | undefined;
     const request = options?.request, budget = request?.budget;
@@ -212,10 +216,25 @@ export function createCompactionStrategy(
           && helpers.contextKey?.() === snapshot.contextKey && fingerprint(helpers.getMessages()) === snapshot.fingerprint;
       };
       const scale = budget?.scale ?? 1;
-      const project = (value: AgentMessage[]) => budget?.toolPreviews ? previewToolResults(value) : value;
+      const project = (value: AgentMessage[]) => {
+        const preview = budget?.toolPreviews ? previewToolResults(value) : value;
+        return budget?.projectImages?.(preview) ?? preview;
+      };
       const projected = project(messages);
-      const historyTokens = (value: AgentMessage[]) => Math.ceil(estimateContextTokens(value, budget?.codex) * scale);
+      const historyTokens = (value: AgentMessage[]) => {
+        // Match LiveView.forLLM: the reasoning alias is a history cost, not
+        // permanent system-prompt overhead after those messages are evicted.
+        const normalize = budget && value.some(m => m.role === 'assistant' &&
+          ('reasoning' in m || 'reasoning_content' in m || 'reasoning_details' in m));
+        const wire = !normalize ? value : value.map(m => m.role !== 'assistant' || 'reasoning_content' in m ? m :
+          { ...m, reasoning_content: 'reasoning' in m ? m.reasoning ?? '' : '' });
+        return Math.ceil(estimateContextTokens(wire, budget?.codex) * scale);
+      };
       const overhead = Math.max(0, before - historyTokens(project(raw)));
+      // A cut can change the first copy or release image allowance. Recompute
+      // on the retained tail, not on previously substituted references.
+      const tailAt = projected !== messages && messages.some((m, i) => projected[i] !== m && Array.isArray(m.content))
+        ? (cut: number) => project(messages.slice(cut)) : (cut: number) => projected.slice(cut);
       // The kernel's context:compact event wraps a caller-supplied strategy
       // with target: 0 (the default sentinel). Prefer the explicit strategy.
       const requested = options?.strategy?.target ?? options?.target;
@@ -246,18 +265,23 @@ export function createCompactionStrategy(
       const previous = validateCheckpointMemory(previousEntry?.checkpoint,
         new Set(previousPrefix.filter(e => sourceIds.has(e.id)).map(e => e.id))) ?? undefined;
       const summarizedIds = new Set(previous ? previousPrefix.map(e => e.id) : []);
+      const splitReceipts = indexReceipts(allEntries.filter(e => !summarizedIds.has(e.id)));
       const boundaries = safeCutPoints(messages).filter(i => i >= 2 && snapshot.ids[i]);
       const window = budget?.window ?? helpers.contextWindow?.() ?? 60000;
       const minTail = Math.min(4000, Math.max(256, Math.floor(window * 0.1)));
-      let chosen: { cut: number; firstKeptId: string; evicted: typeof allEntries; delta: typeof allEntries; memory: ReturnType<typeof fallbackMemory>; estimate: number } | undefined;
+      let chosen: { cut: number; firstKeptId: string; evicted: typeof allEntries; delta: typeof allEntries;
+        receipts: ReturnType<typeof splitReceipts>; memory: ReturnType<typeof fallbackMemory>; estimate: number } | undefined;
       for (const cut of boundaries) {
         const firstKeptId = snapshot.ids[cut]!;
         const end = allEntries.findIndex(e => e.id === firstKeptId);
         if (end < 1) continue;
         const evicted = allEntries.slice(0, end), delta = evicted.filter(e => !summarizedIds.has(e.id));
-        const memory = fallbackMemory(delta, previous), tail = projected.slice(cut);
+        // Include receipt notes in the cut estimate. Adding them after choosing
+        // the tail could silently evict every receipt near the target budget.
+        const receipts = splitReceipts(delta);
+        const memory = withReceipts(fallbackMemory(receipts.residual, previous), receipts.notes, previous), tail = tailAt(cut);
         const estimate = overhead + historyTokens([{ role: "user", content: renderMemory(evicted, memory, "fallback") }, ...tail]);
-        if (!chosen || estimate < chosen.estimate) chosen = { cut, firstKeptId, evicted, delta, memory, estimate };
+        if (!chosen || estimate < chosen.estimate) chosen = { cut, firstKeptId, evicted, delta, receipts, memory, estimate };
         if (estimate <= target || estimateContextTokens(tail, budget?.codex) < minTail) break;
       }
       if (!chosen || !meaningfulSavings(before, chosen.estimate) || (request?.reason === "overflow" && chosen.estimate > budget!.promptLimit)) {
@@ -269,10 +293,20 @@ export function createCompactionStrategy(
       const summaryLimits = budget ?? summaryBudget(window, 8192);
       const parent = helpers.signal;
       const manual = request ? request.reason === "manual" : !!force;
+      // A rejected/legacy checkpoint has no trusted incremental base. Rebuild
+      // from the originals with the full recovery budget instead of losing the head.
+      const rebuild = !!previousEntry && !previous;
+      const {residual, notes, omitted} = chosen.receipts;
+      const kept = chosen.memory.history;
+      const useResidual = !manual && !rebuild && notes.every(note => kept.includes(note));
+      const structured = useResidual && notes.length > 0 && residual.every(e => e.message.role === 'user');
+      const recent = health && health.context === snapshot.contextKey ? health : undefined;
+      const degraded = recent && recent.recent.filter(ok => !ok).length * 2 >= recent.recent.length;
       let mode: ContextCheckpoint["mode"] = "fallback", memory = chosen.memory;
-      let attempted = false, inputTokens = 0, omittedRecords = 0;
-      if (helpers.summarize && !parent?.aborted) {
-        const cooling = failures && failures.context === snapshot.contextKey && Date.now() < failures.until;
+      let attempted = false, inputTokens = 0, omittedRecords = useResidual ? omitted : 0;
+      if (structured && !manual) diagnostic.reason = 'structured-history';
+      else if (helpers.summarize && !parent?.aborted) {
+        const cooling = recent && Date.now() < recent.until;
         if (summaryPending || (!manual && cooling)) {
           diagnostic.reason = "summary-backoff";
           if (manual) {
@@ -280,15 +314,16 @@ export function createCompactionStrategy(
             return null;
           }
         } else {
-          const input = summaryInput(chosen.delta, previous, summaryLimits.summaryInputTokens);
-          omittedRecords = input.omittedRecords;
+          const input = summaryInput(useResidual ? residual : chosen.delta, previous,
+            rebuild ? summaryLimits.summaryInputTokens : Math.min(summaryLimits.summaryInputTokens, degraded && !manual ? 4096 : 8192));
+          omittedRecords += input.omittedRecords;
           if (input.usable) {
             const controller = new AbortController();
             const onCancel = () => controller.abort(parent?.reason);
             parent?.addEventListener("abort", onCancel, { once: true });
             if (parent?.aborted) onCancel();
             const timedOut = new Error("Semantic summary deadline exceeded");
-            const timeout = setTimeout(() => controller.abort(timedOut), timeoutMs);
+            const timeout = setTimeout(() => controller.abort(timedOut), deadline(input.inputTokens));
             let rejectAbort!: (reason: unknown) => void;
             const abort = new Promise<never>((_, reject) => { rejectAbort = reject; });
             const onAbort = () => rejectAbort(controller.signal.reason);
@@ -334,13 +369,20 @@ export function createCompactionStrategy(
       }
       if (parent?.aborted) return null;
       const estimate = (m: typeof memory, kind: typeof mode) => overhead + historyTokens([
-        { role: "user", content: renderMemory(chosen!.evicted, m, kind) }, ...projected.slice(chosen!.cut),
+        { role: "user", content: renderMemory(chosen!.evicted, m, kind) }, ...tailAt(chosen!.cut),
       ]);
       // A longer semantic answer cannot consume the runway reserved by planning.
-      if (mode === "semantic" && estimate(memory, mode) > Math.min(Math.max(target, chosen.estimate), before - Math.max(128, Math.ceil(before * 0.05)))) { memory = chosen.memory; mode = "fallback"; diagnostic.reason = "summary-too-large"; }
+      if (mode === 'semantic') {
+        const merged = restoreEvidence(memory, chosen.memory);
+        const size = merged ? estimate(merged, mode) : Infinity;
+        if (!merged || size > Math.max(target, chosen.estimate) || !meaningfulSavings(before, size)) {
+          memory = chosen.memory; mode = 'fallback'; diagnostic.reason = 'summary-too-large';
+        } else memory = merged;
+      }
       const checkpoint: ContextCheckpoint = { version: 1, sourceLeaf: snapshot.leaf, mode, memory,
         diagnostics: { target, estimatedAfter: estimate(memory, mode), elapsedMs: Date.now() - started,
-          inputTokens, omittedRecords } };
+          inputTokens, omittedRecords, ...(attempted ? { deadlineMs: deadline(inputTokens) } : {}),
+          ...(diagnostic.reason ? { reason: diagnostic.reason } : {}) } };
       if (!validateCheckpointMemory(checkpoint, new Set(chosen.evicted.map(e => e.id)))) {
         diagnostic.outcome = "failed";
         onWarn?.("compaction skipped: checkpoint evidence could not be verified");
@@ -387,11 +429,15 @@ export function createCompactionStrategy(
         // Count failures only once a current checkpoint actually commits. A
         // discarded, cancelled, or stale attempt does not poison later work.
         if (attempted) {
-          if (mode === "semantic") failures = undefined;
-          else {
-            const count = Math.min(SUMMARY_FAILURE_LIMIT, (failures?.context === snapshot.contextKey ? failures?.count ?? 0 : 0) + 1);
-            failures = { context: snapshot.contextKey, count, until: count >= SUMMARY_FAILURE_LIMIT ? Date.now() + cooldownMs : 0 };
-          }
+          // Local fit is not a provider failure; a valid answer can exceed a
+          // tight cut even when the summary service is healthy.
+          const ok = mode === 'semantic' || diagnostic.reason === 'summary-too-large';
+          const outcomes = manual && ok ? [true] : [...(recent?.recent ?? []), ok].slice(-4);
+          const failed = outcomes.filter(success => !success).length;
+          const pause = !ok && (diagnostic.reason === 'summary-timeout' ||
+            (failed >= SUMMARY_FAILURE_LIMIT && failed * 2 >= outcomes.length));
+          const delay = pause ? Math.min(60 * 60_000, cooldownMs * 2 ** (failed - 1)) : 0;
+          health = { context: snapshot.contextKey, recent: outcomes, until: Date.now() + delay };
         }
         if (diagnostic.reason === "summary-timeout") onWarn?.("compaction: semantic summary timed out; using source-backed fallback");
         else if (diagnostic.reason === "summary-invalid") onWarn?.("compaction: invalid semantic checkpoint; using source-backed fallback");

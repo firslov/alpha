@@ -1,17 +1,19 @@
 # <img src="web/assets/brand/icon.svg" width="36" alt=""> alpha
 
-Desktop and mobile start in Ivory or Graphite based on your system appearance. Use the theme button to cycle through both and Atlas Blue. Each device remembers your choice.
+Run AI agents on your computer. Follow tasks, review permission requests and share replies from your phone.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/assets/brand/graphite.jpg">
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.1 source](https://github.com/firslov/alpha/tree/v0.1.1)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.2 source](https://github.com/firslov/alpha/tree/v0.1.2)
 
-**New in 0.1.0:** Choose Google Antigravity models, share mobile replies as images, and ask the personal assistant for an on-demand profile. [Release notes](CHANGELOG.md)
+**New in 0.1.2:** Improved workflow recovery and progress tracking in long conversations. Select Antigravity models directly for project members. Legacy review conversations remain available as read-only history. [Release notes](CHANGELOG.md)
 
-**Codex quota:** Enable Provider balance and click the Codex quota beside the model to see remaining usage, reset times and credits when available. On mobile, connect to an updated desktop and tap the quota above the composer. This release also improves project grouping, long mobile titles and sticky task lists.
+**Usage limits:** Enable Provider balance on the desktop, then click the Codex or Google Antigravity quota beside the model to see the percentage remaining and reset time. Codex also shows credits when available.
+
+**Appearance:** Choose Ivory, Graphite or Atlas Blue on desktop. The mobile workspace follows your device’s light or dark mode automatically.
 
 English · [简体中文](README_CN.md)
 
@@ -44,15 +46,15 @@ For the desktop app, run `npm run electron:dev` instead of `npm start`. It build
 
 ## Work with agents
 
-1. Configure an API provider, use Codex sign-in, or select [Antigravity](#antigravity-experimental). Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
+1. Configure an API provider, use Codex sign-in, or select [Antigravity](#antigravity). Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
 2. Ask the agent to inspect a file. Follow streaming replies, expand tool calls, preview files and review approval requests. Queue follow-ups or steer an active turn. Search or reopen previous conversations to resume work.
 3. For parallel work, group conversations in a project. Give members distinct tasks and review their deliveries. Use [custom subagents](docs/custom-subagents.md) for reusable roles within a session.
 
 Extensions can add scheduled tasks, voice input, browser automation and personal memory. Availability depends on installation, configuration and platform permissions. Review the [installation guide](docs/plugin-installation.md) before enabling third-party code.
 
-### Antigravity (experimental)
+### Antigravity
 
-Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Enable **Google Antigravity** in Plugins and choose an account model and thinking level from the ordinary conversation's model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members and subagent presets can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. The separate Google chat and text-only project reviewer are **not** this provider.
+Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Enable **Google Antigravity** in Plugins and choose an account model and thinking level from the ordinary conversation's model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members and subagent presets can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. Choose a listed provider model for project collaboration. Standalone Google chat is separate. Former text-only project reviews remain available as read-only history.
 
 alpha sends the current conversation, including relevant history, images and tool results, to the CLI. It exposes the tools available to this agent via a per-turn MCP server. Calls through that server use alpha's normal permissions and workflow limits. The CLI starts in a temporary directory with its sandbox enabled, but it is still an external agent: its native tools are not guaranteed to be disabled. Use only with a trusted CLI. If your CLI cannot connect to session MCP servers, alpha reports the error instead of silently switching providers.
 
@@ -61,6 +63,9 @@ Both eager and lazy MCP tools are supported. Enable Provider balance to see the 
 ### Mobile access
 
 Open **Mobile Access** on the desktop, register or sign in, name the computer and authorize only the directories you need. Save your recovery code before closing the app. On your phone, open <https://alpha.aihao.world/mobile/>, sign in with the same account and select the computer and conversation. The desktop still runs the tasks and holds the files. Keep it awake, online and running alpha.
+
+- **Check usage:** In a supported conversation, tap the quota above the composer for Codex or Google Antigravity usage details.
+- **Share a reply:** Tap the share icon below a reply to preview and save it as an image. Only the selected reply is included. Check it for sensitive information before sharing.
 
 ## Development checks
 

@@ -329,7 +329,7 @@ function updateMember(v, s, primaryCwd, pinned, policy, active, shared) {
   setAttr(v.link, "aria-label", [title, ...labels].join(" · "));
   setTitle(v.link, [title, s.cwd, ...labels, shared ? t("projects.sharedWorkspaceHint") : ""].filter(Boolean).join("\n"));
   setMenuLabel(v.menu, t("projects.chatActions") + ": " + title);
-  const location = worker ? t(s.projectTaskProfile === 'inline-review' ? "projects.inlineReviewLabel" : "project.worker.title") : [s.model || t("projects.defaultModel"), thinkingLabel(s.thinkingLevel || "default"), vpn === null ? "" : t(vpn ? "network.on" : "network.off")].filter(Boolean).join(" · ");
+  const location = worker ? t("project.worker.title") : [s.model || t("projects.defaultModel"), thinkingLabel(s.thinkingLevel || "default"), vpn === null ? "" : t(vpn ? "network.on" : "network.off")].filter(Boolean).join(" · ");
   setText(v.location, location); setTitle(v.location, location);
   const external = !!s.cwd && (s.projectExternal ?? (!!primaryCwd && s.cwd !== primaryCwd));
   setHidden(v.directory, !external); setText(v.directory, external ? t("projects.otherDirectory") + " · " + (s.cwd.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) || s.cwd) : "");
@@ -1286,9 +1286,8 @@ function newProjectChat(project) {
   const levels = el('div', 'project-choices'); thinkingField.append(levels);
   const vpnField = el('div', 'project-field'); vpnField.append(el('span', '', t('network.title')));
   const vpnChoices = el('div', 'project-choices'); vpnField.append(vpnChoices);
-  let selectedModel = null, selectedBackend = null, thinking = 'default', proxyEnabled = null;
-  let catalog = [], catalogLoaded = false, catalogLoading = false, backends = [];
-  let backendRead, needsModelChoice = false;
+  let selectedModel = null, thinking = 'default', proxyEnabled = null;
+  let catalog = [], catalogLoaded = false, catalogLoading = false;
   const tr = (cn, en) => document.documentElement.lang.startsWith('zh') ? cn : en;
   const prefs = routingPreferences(project.id);
   const routing = el('div', 'project-field');
@@ -1310,7 +1309,7 @@ function newProjectChat(project) {
   // A user click (even on Default) owns both model and effort for this dialog.
   let explicitChoice = false;
   const updateRoute = () => {
-    if (busy || createdId || selectedBackend || needsModelChoice) return;
+    if (busy || createdId) return;
     const auto = mode.value === 'auto', manual = mode.value === 'manual';
     task.parentElement.style.display = manual ? 'none' : '';
     allowed.parentElement.style.display = auto ? '' : 'none';
@@ -1339,7 +1338,7 @@ function newProjectChat(project) {
   task.addEventListener('change', updateRoute);
   title.addEventListener('input', () => { if (mode.value !== 'manual') updateRoute(); });
   const syncChoices = (container, choices, selected, select) => {
-    const disabled = busy || !!createdId || !!selectedBackend;
+    const disabled = busy || !!createdId;
     const existing = Array.from(container.children);
     const focused = existing.includes(document.activeElement) ? document.activeElement.dataset.choice : null;
     if (existing.length !== choices.length || choices.some(([value], i) => existing[i].dataset.choice !== String(value))) {
@@ -1364,12 +1363,10 @@ function newProjectChat(project) {
     syncChoices(vpnChoices, [[null, t('network.reset')], [true, t('network.on')], [false, t('network.off')]], proxyEnabled,
       value => { proxyEnabled = value; chooseVpn(); });
   };
-  const chooseModel = (model, backend = null) => {
-    if (busy || createdId || (backend && !backends.includes(backend))) return;
+  const chooseModel = model => {
+    if (busy || createdId) return;
     explicitChoice = true;
-    selectedModel = model; selectedBackend = backend; thinking = 'default';
-    if (needsModelChoice) error.textContent = '';
-    needsModelChoice = false;
+    selectedModel = model; thinking = 'default';
     syncOptions(); updateRoute();
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus();
   };
@@ -1384,11 +1381,7 @@ function newProjectChat(project) {
       if (key === focused) nextFocus = b;
     };
     const defaultOption = button(t('projects.defaultModel'), () => chooseModel(null), 'project-model-option');
-    defaultOption.ariaPressed = String(!selectedModel && !selectedBackend); appendChoice(defaultOption, 'default');
-    for (const backend of backends.filter(b => b.label.toLowerCase().includes(query))) {
-      const b = button(backend.label, () => chooseModel(null, backend), 'project-model-option');
-      b.ariaPressed = String(selectedBackend === backend); appendChoice(b, `backend:${backend.id}`);
-    }
+    defaultOption.ariaPressed = String(!selectedModel); appendChoice(defaultOption, 'default');
     for (const model of catalog.filter(m => (m.id + ' ' + m.provider + ' ' + displayModel(m.id, m.provider)).toLowerCase().includes(query))) {
       const b = button('', () => chooseModel(model), 'project-model-option');
       b.append(el('span', '', displayModel(model.id, model.provider)), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model);
@@ -1417,40 +1410,12 @@ function newProjectChat(project) {
       if (view.node.open && !updateRoute()) { syncOptions(); drawModels(); }
     }
   };
-  const loadBackends = async () => {
-    // Fetch independently; a capability change supersedes any in-flight read.
-    backendRead?.abort();
-    const read = backendRead = new AbortController();
-    syncOptions();
-    let incoming = [];
-    try {
-      const data = await projectApi('/api/projects/session-backends', undefined, read.signal);
-      if (Array.isArray(data?.backends)) incoming = data.backends;
-    } catch { /* Older or unreachable hosts must not expose stale backends. */ }
-    if (!view.node.open || backendRead !== read || read.signal.aborted) return;
-    backendRead = null;
-    const ids = new Set();
-    backends = incoming.filter(b => {
-      if (typeof b?.id !== 'string' || !b.id.trim() || typeof b.label !== 'string' || !b.label.trim() || ids.has(b.id)) return false;
-      ids.add(b.id); return true;
-    });
-    if (selectedBackend) {
-      selectedBackend = backends.find(b => b.id === selectedBackend.id) ?? null;
-      if (!selectedBackend && !createdId) {
-        needsModelChoice = true;
-        error.textContent = t('projects.backendNoLongerAvailable');
-      }
-    }
-    syncOptions(); drawModels();
-  };
   modelSearch.addEventListener('input', drawModels);
   modelList.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus(); } });
   const field = el('div', 'project-field'); field.append(el('span', '', t('projects.rootDirectory')), el('p', 'project-directory', projectRoot));
   const option = el('label', 'project-option'), isolated = el('input'); isolated.type = 'checkbox'; isolated.checked = false;
   option.append(isolated, el('span', 'project-option-body', t('projects.independentDirectory')));
   const hint = el('p', 'project-note', t('projects.isolateHint')); hint.hidden = true;
-  const backendHint = el('p', 'project-note', t('projects.taskBackendHint'));
-  backendHint.id = 'project-task-backend-hint';
   const candidate = el('textarea', 'p-input');
   candidate.rows = 2; candidate.spellcheck = false; candidate.value = '';
   candidate.placeholder = t('projects.candidateFiles');
@@ -1459,24 +1424,14 @@ function newProjectChat(project) {
   isolated.addEventListener('change', () => syncOptions());
   const error = el('p', 'project-error'); error.setAttribute('role', 'alert');
   let busy = false, createdId = '';
-  const creationBlocked = () => needsModelChoice || (selectedBackend ? !!backendRead :
-    !explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading);
+  const creationBlocked = () => !explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading;
   const syncOptions = () => {
-    const external = !!selectedBackend;
-    modelToggle.textContent = selectedBackend?.label ?? (selectedModel ? displayModel(selectedModel.id, selectedModel.provider) + ' · ' + selectedModel.provider : t('projects.defaultModel'));
-    if (external) modelToggle.setAttribute('aria-describedby', backendHint.id);
-    else modelToggle.removeAttribute('aria-describedby');
+    modelToggle.textContent = selectedModel ? displayModel(selectedModel.id, selectedModel.provider) + ' · ' + selectedModel.provider : t('projects.defaultModel');
     create.disabled = busy || (!createdId && creationBlocked());
-    routing.style.display = external || needsModelChoice ? 'none' : '';
-    mode.disabled = task.disabled = busy || !!createdId || external || needsModelChoice;
+    mode.disabled = task.disabled = busy || !!createdId;
     allowed.disabled = mode.disabled || !catalogLoaded;
-    backendHint.hidden = !external;
-    setText(backendHint, t(selectedBackend?.taskProfile === 'inline-review' ? 'projects.inlineReviewHint' : 'projects.taskBackendHint'));
-    // These fields have explicit flex display rules, so hide them visually as well.
-    thinkingField.style.display = vpnField.style.display = external ? 'none' : '';
-    option.hidden = external;
-    hint.hidden = candidate.hidden = external || !isolated.checked;
-    isolated.disabled = busy || !!createdId || external;
+    hint.hidden = candidate.hidden = !isolated.checked;
+    isolated.disabled = busy || !!createdId;
     candidate.disabled = isolated.disabled || !isolated.checked;
     chooseLevel(); chooseVpn();
   };
@@ -1489,15 +1444,13 @@ function newProjectChat(project) {
     if (createdId) { openCreated(); return; }
     if (creationBlocked()) return;
     // Bind creation to the root displayed when this dialog opened.
-    const candidatePaths = isolated.checked && !selectedBackend ? candidate.value.split(/\r?\n/).filter(line => line.trim()) : [];
-    const body = { projectId: project.id, cwd: projectRoot,
+    const candidatePaths = isolated.checked ? candidate.value.split(/\r?\n/).filter(line => line.trim()) : [];
+    const body = { projectId: project.id, cwd: projectRoot, isolated: isolated.checked,
       ...(candidatePaths.length ? { candidatePaths } : {}),
       ...(title.value.trim() ? { title: title.value.trim() } : {}),
-      ...(selectedBackend ? { backend: selectedBackend.id } : {
-        isolated: isolated.checked,
-        ...(selectedModel ? { model: selectedModel.id, provider: selectedModel.provider, thinking } : {}),
-        ...(proxyEnabled !== null ? { proxyEnabled } : {})
-      }) };
+      ...(selectedModel ? { model: selectedModel.id, provider: selectedModel.provider, thinking } : {}),
+      ...(proxyEnabled !== null ? { proxyEnabled } : {})
+    };
     busy = true; error.textContent = ''; create.disabled = true;
     view.close.disabled = title.disabled = modelToggle.disabled = true;
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; syncOptions();
@@ -1526,21 +1479,13 @@ function newProjectChat(project) {
       if (!createdId && view.node.open) updateRoute();
     }
   }, 'project-button primary');
-  const refreshBackends = event => {
-    if (view.node.open && (!event.detail?.domains || event.detail.domains.includes('extensions'))) void loadBackends();
-  };
-  document.addEventListener('ash:host-state-changed', refreshBackends);
-  document.addEventListener('ash:integration-settings-changed', refreshBackends);
   document.addEventListener('codex-quota-change', updateRoute);
   view.node.addEventListener('close', () => {
-    backendRead?.abort();
     document.removeEventListener('codex-quota-change', updateRoute);
-    document.removeEventListener('ash:host-state-changed', refreshBackends);
-    document.removeEventListener('ash:integration-settings-changed', refreshBackends);
   }, { once: true });
   view.node.addEventListener('cancel', ev => { if (busy) ev.preventDefault(); });
-  view.content.append(titleField, routing, modelField, backendHint, thinkingField, vpnField, field, option, hint, candidate, error, create);
-  void loadModels(); void loadBackends(); title.focus();
+  view.content.append(titleField, routing, modelField, thinkingField, vpnField, field, option, hint, candidate, error, create);
+  void loadModels(); title.focus();
 }
 export function createProject() { edit(null); }
 
@@ -1579,7 +1524,7 @@ function edit(project) {
     if (ev.key === 'Enter' && !ev.isComposing) ev.preventDefault();
   });
   const picker = el("div", "project-picker");
-  const available = chats();
+  const available = chats().filter(s => s.projectWorker !== true);
   const initial = new Set(project?.sessionIds || []), selected = new Set(initial);
   const checkRows = [];
   for (const s of available) {

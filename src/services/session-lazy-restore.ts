@@ -233,7 +233,7 @@ export function installLazySessionRestore(
 
       checkRestore();
       if (session.backendUnavailable) throw new BackendUnavailable(session.backendUnavailable);
-      const ordinaryExternal = isExternalConversationKind(session.kind) && !session.projectWorker;
+      const ordinaryExternal = isExternalConversationKind(session.kind);
       if (ordinaryExternal && !session.firstTurnDone) {
         session.firstTurnDone = replayFirstTurnDone(session.replay, parseFrameName) ?? !!(
           registration && session.title && !session.userTitle &&
@@ -244,7 +244,7 @@ export function installLazySessionRestore(
       const storeRef = session.store;
       const leaf = storeRef?.getActiveLeaf(), revision = storeRef?.getRevision();
       const { messages: msgs, entryIds } = storeRef?.buildBranchWithIds() ?? {};
-      const b = opts.makeBridge({ sessionId: id, ...(session.projectWorker ? { projectWorker: true } : session.kind !== 'agent' ? {} : { conversationAccess: opts.conversationAccess?.(id), hostAccess: opts.hostAccess?.(id), imageResources: opts.imageResources?.(id), pluginConversation: (pluginId: string, keys: readonly string[]) => opts.pluginConversation?.(id, pluginId, keys) === true }), cwd: session.cwd, kind: session.kind, initialMessages: msgs, model: session.model, provider: session.provider, compactionStrategy, historyAccess: createHistoryReader(() => session.store ?? null), isRestored: true, restoreState: session.backendState, restoreBackend: session.backendId });
+      const b = opts.makeBridge({ sessionId: id, ...(session.kind !== 'agent' ? {} : { conversationAccess: opts.conversationAccess?.(id), hostAccess: opts.hostAccess?.(id), imageResources: opts.imageResources?.(id), pluginConversation: (pluginId: string, keys: readonly string[]) => opts.pluginConversation?.(id, pluginId, keys) === true }), cwd: session.cwd, kind: session.kind, initialMessages: msgs, model: session.model, provider: session.provider, compactionStrategy, historyAccess: createHistoryReader(() => session.store ?? null), isRestored: true, restoreState: session.backendState, restoreBackend: session.backendId });
       if (session.backendId && b.backendId && session.backendId !== b.backendId) {
         b.close();
         throw new Error("This session belongs to another backend; restart with its original backend.");
@@ -255,8 +255,6 @@ export function installLazySessionRestore(
       b.onClose(() => {
         if (isExternalConversationKind(session.kind) && session.bridge === b && !session._restorePromise
           && !session._closing && !session._closed) {
-          // The pending ACP prompt rejection owns task settlement here.
-          if (session.projectWorker) stopIdleWatchdog(session);
           session.bridge = null as unknown as Bridge;
           installLazySessionRestore(sessions, opts, session, treePath, compactionStrategy, adapters);
           return;

@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { LocalModelRequest } from '../../integrations.js';
-import { isRecord } from './mcp.js';
+import { isRecord } from './record.js';
 
 export type Block = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
 type Reply = (content: Block[], isError?: boolean) => void;

@@ -13,10 +13,8 @@ export function normalizeIteration(input, steps, structured) {
       !Number.isSafeInteger(input.confirmations) || input.confirmations < 1 || input.confirmations > maxRounds)
     throw Error('迭代轮次上限和连续达标次数须为正安全整数，连续达标次数不得超过轮次上限');
   const review = steps.find(s => s.id === input.reviewStep);
-  if (!review || review.executor || review.mode || !structured(review.criteria))
+  if (!review || review.executor || !structured(review.criteria))
     throw Error('迭代结算步骤须由普通成员提供结构化验证');
-  if (steps.some(s => s.autoReviewMaterial !== undefined))
-    throw Error('迭代计划不能重复派发预先授权的固定评审原文');
   const depends = new Set();
   const visit = s => {
     for (const id of s.dependsOn) if (!depends.has(id)) {

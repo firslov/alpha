@@ -8,8 +8,9 @@ import path from 'node:path';
 import { AcpBridge, type AcpBridgeExtra } from '../../bridges/acp.js';
 import type { LocalModelChunk as Chunk, LocalModelRequest as Request } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
+import { ImageReference } from '../../image-context.js';
 import { ANTIGRAVITY_SERVICE_URL, antigravityOptions } from './bridge.js';
-import { isRecord } from './mcp.js';
+import { isRecord } from './record.js';
 import { selectModel } from './models.js';
 import { openModelMcp, type Block } from './provider-mcp.js';
 
@@ -103,9 +104,11 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 // Compare the projected history, not entry IDs or the number of messages.
 // Retain only a digest while idle. Metadata and reasoning are not sent to agy.
 function history(messages: Request['messages'], skip = 0, assistant?: string, calls?: Offer[]) {
+  // A warm ACP session has already seen the image. Compare its identity
+  // across host projections without ever interpreting user text as a path.
   const rows = messages.map((m, i) => [m.role,
-    skip && i === messages.length - 1 && (typeof m.content === 'string' || Array.isArray(m.content))
-      ? m.content.slice(skip) : m.content ?? '',
+    Array.isArray(m.content) ? m.content.slice(i === messages.length - 1 ? skip : 0).map(ImageReference.historyPart)
+      : skip && i === messages.length - 1 && typeof m.content === 'string' ? m.content.slice(skip) : m.content ?? '',
     m.role === 'tool' ? m.tool_call_id : null,
     m.role === 'assistant' && m.tool_calls?.length ? m.tool_calls.map(c => c.type === 'function'
       ? [c.id, c.function.name, c.function.arguments] : [c.id]) : null]);

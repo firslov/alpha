@@ -11,7 +11,6 @@ interface SessionServiceOptions {
   busy(session: Session): boolean;
   thinking(session: Session): unknown;
   onTurnSettled?(id: string): void;
-  projectTaskAuthorized?(kind: Session['kind'], projectId: string): boolean;
   writeNetworkPolicy?: typeof writeNetworkPolicy;
 }
 
@@ -62,13 +61,6 @@ export class SessionService {
     this.events.publish('network', args[1]);
     return policy;
   };
-  private describeProjectWorker(s: Session, projectId?: string) {
-    if (!s.projectWorker) return {};
-    // A stored worker's read-only role is independent of whether new tasks
-    // can currently be dispatched. Ordinary Antigravity chats are not workers.
-    return { projectWorker: true as const, projectTaskProfile: 'inline-review' as const,
-      ...(projectId && this.options.projectTaskAuthorized ? { projectTaskAuthorized: !s.backendUnavailable && this.options.projectTaskAuthorized(s.kind, projectId) } : {}) };
-  }
   private availability(s: Session) {
     return { ...(s.backendUnavailable ? { backendUnavailable: s.backendUnavailable } : {}),
       readOnlyContext: !!s.backendUnavailable || isExternalConversationKind(s.kind) || (s.bridge?.readOnlyContext ?? (s.backendId === 'ash' ? false : !!s.backendState)) };
@@ -84,7 +76,7 @@ export class SessionService {
     projectId: string | null = groups.find(p => p.sessionIds.includes(s.id))?.id ?? null) => {
     return { id: s.id, title: s.title, cwd: s.cwd, provider: s.provider, model: s.model,
       thinking: this.options.thinking(s), proxyEnabled: network.sessions[s.id] ?? null,
-      ...this.describeProjectWorker(s, projectId ?? undefined), ...this.availability(s), ...this.describeProjectAccess(s, projectId ?? undefined),
+      ...this.availability(s), ...this.describeProjectAccess(s, projectId ?? undefined),
       projectId,
       busy: this.options.busy(s) || !!s._hostOperation };
   };
@@ -97,7 +89,7 @@ export class SessionService {
       .map(s => ({ instanceId: s.id, projectId: membership.get(s.id) ?? null,
         projectExternal: !!directories.get(membership.get(s.id) ?? '') && path.relative(directories.get(membership.get(s.id) ?? '')!, s.cwd) !== '',
         title: s.title, kind: s.kind, backendLabel: s.backendLabel, model: s.model, provider: s.provider, hasCustomTitle: !!s.userTitle,
-        ...this.describeProjectWorker(s, membership.get(s.id)), ...this.describeProjectAccess(s, membership.get(s.id)),
+        ...(s.projectWorker ? { projectWorker: true } : {}), ...this.describeProjectAccess(s, membership.get(s.id)),
         hasHistory: !!(s.firstQuery || s.firstTurnDone || (s.store && s.store.getActiveLeaf() !== s.store.getRootId())),
         thinkingLevel: this.options.thinking(s), cwd: s.cwd,
         ...this.availability(s),

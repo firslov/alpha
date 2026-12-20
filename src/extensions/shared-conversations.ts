@@ -3,12 +3,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openArtifact } from '../artifacts.js';
 import { sharedActivities } from '../services/plugin-activities.js';
-import { taskTerminal, type CollaborationTask } from '../collaboration.js';
+import type { CollaborationTask } from '../collaboration.js';
 
-type SharedSession = { instanceId: string; kind: string; cwd: string; projectWorker?: boolean; projectTaskProfile?: string };
+type SharedSession = { instanceId: string; kind: string; cwd: string; projectWorker?: boolean };
 type ProjectTaskRow = Omit<CollaborationTask, 'text' | 'query'> & { totalChars: number };
-const ordinary = (s: SharedSession) => s.kind === 'agent' && s.projectWorker !== true;
-const reviewer = (s: SharedSession) => s.projectWorker === true && s.projectTaskProfile === 'inline-review';
+const ordinary = (s: SharedSession) => s.kind === 'agent' && !s.projectWorker;
 
 export interface SharingInput { roots: string[] }
 type Grant = { pluginId: string; roots: string[] };
@@ -146,17 +145,11 @@ export class SharedConversations {
             current(); return r;
         };
         const json = async (route: string, body?: any, method?: string) => { const r = await fetchLocal(route, body, method); const text = await r.text(); current(); if (!r.ok) throw fail(text.slice(0, 400), r.status); try { return JSON.parse(text); } catch { return { ok: true }; } };
-        const scopedSessions = async () => (await json('/sessions') as SharedSession[]).filter(s => inside(s.cwd));
-        const sessions = async () => (await scopedSessions()).filter(ordinary);
-        // Reviewers share task receipts only, not their conversation or files.
+        const sessions = async () => (await json('/sessions') as SharedSession[]).filter(s => ordinary(s) && inside(s.cwd));
         const taskScope = async (projectId: string) => {
             const project = (await json('/api/projects') as { id: string; sessionIds: string[] }[]).find(p => p.id === projectId);
             const members = new Set(project?.sessionIds);
-            const scoped = (await scopedSessions()).filter(s => members.has(s.instanceId));
-            return {
-                agents: new Set(scoped.filter(ordinary).map(s => s.instanceId)),
-                reviewers: new Set(scoped.filter(reviewer).map(s => s.instanceId)),
-            };
+            return new Set((await sessions()).filter(s => members.has(s.instanceId)).map(s => s.instanceId));
         };
         const session = async (value: unknown) => { if (!sid(value)) throw fail('会话无效'); const s = (await sessions()).find((s: any) => s.instanceId === value); current(); if (!s) throw fail('会话不在授权目录内'); return s; };
         const groups = async () => { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json('/api/projects')).map((p: any) => ({ id:p.id, name:p.name, sessionIds: p.sessionIds.filter((s: string) => ids.has(s)), pinnedSessionIds: (p.pinnedSessionIds || []).filter((s: string) => ids.has(s)), activities: sharedActivities(p.activities || [], new Set<string>(p.sessionIds.filter((id: string) => ids.has(id)))) })).filter((p: any) => p.sessionIds.length); };
@@ -174,35 +167,23 @@ export class SharedConversations {
                 const projectId = u.searchParams.get('projectId');
                 if (!projectId) throw fail('项目未授权');
                 const scope = await taskScope(projectId);
-                if (!scope.agents.size) throw fail('项目未授权');
-                const includeReviews = u.searchParams.get('reviewTasks') === '1';
-                const visible = (s: typeof scope, t: ProjectTaskRow) => s.agents.has(t.sourceId) &&
-                    (s.agents.has(t.recipientId) || (includeReviews && s.reviewers.has(t.recipientId) && (!t.dispatch || t.dispatch.projectId === projectId)));
+                if (!scope.size) throw fail('项目未授权');
+                const visible = (agents: Set<string>, t: ProjectTaskRow) => agents.has(t.sourceId) && agents.has(t.recipientId);
                 const query = new URLSearchParams({ projectId });
                 const all = (await json('/api/projects/tasks?' + query) as ProjectTaskRow[]).filter(t => visible(scope, t));
                 const task = u.searchParams.get('taskId');
                 if (task === null) {
                     const latest = await taskScope(projectId);
-                    return all.filter(t => visible(latest, t) && scope.reviewers.has(t.recipientId) === latest.reviewers.has(t.recipientId))
-                        .map(t => scope.reviewers.has(t.recipientId)
-                            ? { id: t.id, sourceId: t.sourceId, recipientId: t.recipientId, state: t.state, taskProfile: 'inline-review' }
-                            : t);
+                    return all.filter(t => visible(latest, t));
                 }
                 const selected = all.find(t => t.id === task);
                 if (!selected) throw fail('任务未授权');
                 const offset = Number(u.searchParams.get('offset') ?? 0);
                 if (!Number.isSafeInteger(offset) || offset < 0) throw fail('读取位置无效', 400);
-                const review = scope.reviewers.has(selected.recipientId);
                 query.set('taskId', task); query.set('offset', String(offset));
-                if (review && offset !== 0) throw fail('评审结果不支持分页', 400);
-                const result = review ? {
-                    taskProfile: 'inline-review', state: selected.state, terminal: taskTerminal(selected.state),
-                    ...(selected.state === 'completed' && selected.delivery ? {
-                        review: { summary: selected.delivery.summary, unresolved: selected.delivery.unresolved },
-                    } : {}),
-                } : await json('/api/projects/tasks?' + query);
+                const result = await json('/api/projects/tasks?' + query);
                 const latest = await taskScope(projectId);
-                if (!visible(latest, selected) || latest.reviewers.has(selected.recipientId) !== review) throw fail('任务授权已变更');
+                if (!visible(latest, selected)) throw fail('任务授权已变更');
                 return result;
             }
             if (['/api/plugin-conversations', '/api/plugin-resource-catalog'].includes(route) && method === 'GET') { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json(route)).filter((e: any) => ids.has(e.sessionId)); }

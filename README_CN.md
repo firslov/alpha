@@ -1,17 +1,19 @@
 # <img src="web/assets/brand/icon.svg" width="36" alt=""> alpha
 
-桌面端与远控端首次打开时跟随系统，在象牙白和石墨灰之间选择。点击主题按钮可循环切换至靛蓝，选择会保存在当前设备。
+在电脑上运行 AI 智能体，在手机上跟进任务、处理授权、分享回复。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/assets/brand/graphite.jpg">
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.1 源码](https://github.com/firslov/alpha/tree/v0.1.1)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.2 源码](https://github.com/firslov/alpha/tree/v0.1.2)
 
-**0.1.0 更新**：支持选择 Google Antigravity 模型、在远控端分享回复长图，以及在个人助手中按需查看个人档案。[更新日志](CHANGELOG.md)
+**0.1.2 更新**：改进长对话中的工作流接续和进度显示。项目成员可直接选择 Antigravity 模型，旧版专用评审对话保留为只读历史。[更新日志](CHANGELOG.md)
 
-**Codex 余量**：启用「余额查询」后，点击模型旁的 Codex 余量可查看剩余百分比、重置时间和可用的 Credits。手机端请连接已升级的电脑，在输入框上方点按余量。此版本还优化了项目分组、移动端长标题和任务列表吸顶显示。
+**额度查询**：在桌面端启用「余额查询」后，点击模型旁的 Codex 或 Google Antigravity 余量，查看剩余比例和重置时间。Codex 还会显示账号提供的 Credits。
+
+**外观**：桌面端可切换象牙白、石墨灰和靛蓝。远控端自动跟随系统的浅色或深色模式。
 
 [English](README.md) · 简体中文
 
@@ -44,15 +46,15 @@ npm start
 
 ## 使用智能体
 
-1. 配置 API 凭据、登录 Codex，或使用 [Antigravity](#antigravity实验性)。新建会话，选择模型和工作目录。费用与额度由提供商决定。
+1. 配置 API 凭据、登录 Codex，或使用 [Antigravity](#antigravity)。新建会话，选择模型和工作目录。费用与额度由提供商决定。
 2. 先让智能体检查一个文件。你可以查看流式回复、展开工具调用、预览文件并处理审批请求。后续消息可以排队，也可以在当前轮次执行中补充指令。需要继续工作时，搜索并重新打开历史会话。
 3. 需要并行处理时，将多个会话加入同一项目，分配不同任务并核对各成员的交付结果。需要在会话内复用特定角色时，可配置[自定义子代理](docs/custom-subagents.md)。
 
 扩展可提供定时任务、语音输入、浏览器自动化和个人记忆等功能。实际可用性取决于安装情况、配置与系统权限。启用第三方代码前请阅读[插件安装指南](docs/plugin-installation.md)。
 
-### Antigravity（实验性）
+### Antigravity
 
-安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在「插件 → 内置组件」启用 **Google Antigravity**，然后在普通对话的模型菜单中选择账号支持的模型和思考强度。**antigravity-auto** 仍跟随 CLI 默认设置。普通项目成员和子代理预设可单独配置。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话和仅限文字审查的项目成员仍使用独立通道。
+安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在「插件 → 内置组件」启用 **Google Antigravity**，然后在普通对话的模型菜单中选择账号支持的模型和思考强度。新对话默认选择 CLI 当前模型，旧对话仍兼容 `antigravity-auto`。项目成员和子代理预设可单独选择模型。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话与项目协作分开，旧版专用评审对话仅供查看历史。
 
 alpha 会将本轮所需的对话历史、图片和工具结果交给 CLI，并通过临时 MCP 服务提供当前智能体可用的工具。这些调用仍由 alpha 执行和审批。CLI 在临时目录中以沙盒模式启动，但不能保证其自带工具全部停用，请只使用可信的 CLI。若 CLI 未连接会话的 MCP 服务，alpha 会报错，不会自动改用其他提供商。
 
@@ -61,6 +63,9 @@ alpha 会将本轮所需的对话历史、图片和工具结果交给 CLI，并�
 ### 手机远控
 
 在桌面端打开**移动访问**，注册或登录账号，为电脑命名，只授权需要访问的目录。退出前请保存恢复码。在手机上打开 <https://alpha.aihao.world/mobile/>，用同一账号登录，选择电脑和会话。任务仍由电脑执行，文件也保存在电脑上。请保持电脑唤醒、联网，并让 alpha 持续运行。
+
+- **查看额度**：在支持的会话中，点按输入框上方的余量，查看 Codex 或 Google Antigravity 的额度详情。
+- **分享回复**：点按模型回复下方的分享图标，预览并保存长图。图片只包含选中的回复，分享前请检查是否含有敏感信息。
 
 ## 开发检查与测试
 

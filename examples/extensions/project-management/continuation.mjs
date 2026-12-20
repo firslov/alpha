@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { normalizePlan, recordPlan, ensurePlanTables, isUnguardedWorkDispatching, isWorkDispatching, isWorkLocalRunning, stopWorkLocal, recordDispatchTask, validWriteDirectory, verifiedDispatchTask, writeDutyConflict } from './work.mjs';
+import { normalizePlan, retiredStep, recordPlan, planBlock, readySteps, ensurePlanTables, isUnguardedWorkDispatching, isWorkDispatching, isWorkLocalRunning, stopWorkLocal, recordDispatchTask, validWriteDirectory, verifiedDispatchTask, writeDutyConflict } from './work.mjs';
 import { currentRound, defaultMaxRounds, iterationLimit, iterationStreak, iterationTerminal, iterationView, planClosure, planEndState as endState } from './iteration.mjs';
 
 function eligibleCoordinator(s) {
@@ -10,8 +10,7 @@ function eligibleCoordinator(s) {
 }
 function availableWorkflowMember(member) {
   if (member.backendUnavailable) return false;
-  if (member.projectTaskProfile === 'inline-review') return member.projectWorker === true && member.projectTaskAuthorized === true;
-  return !member.projectWorker && !member.readOnlyContext && (!member.kind || member.kind === 'agent');
+  return !member.projectWorker && !member.projectTaskProfile && !member.readOnlyContext && (!member.kind || member.kind === 'agent');
 }
 
 const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -103,6 +102,7 @@ function taskStatus(w, progress, localSteps, locale) {
   if(progress.queued)return t('成员任务排队中','Member task queued');
   if(progress.review?.some(s=>s.reviewable))return stateLabel('ready',locale);
   if(progress.review?.length)return t('任务结果待核对','Task result needs review');
+  if(progress.ready.some(s=>s.review==='revise'))return t('等待返工','Revision needed');
   if(progress.ready.length)return t('待派发','Ready to dispatch');
   if(progress.prepared)return stateLabel('prepared',locale);
   return progress.problem?.status??localSteps[0]?.status??t('当前计划','Current workflow');
@@ -115,12 +115,14 @@ function stepSummary(progress, fact, status, locale) {
   const queued=progress.memberSteps?.filter(s=>s.taskState==='queued').length??0;
   const review=progress.review.filter(s=>s.reviewable).length;
   const check=progress.review.length-review;
-  const ready=progress.ready.length;
+  const revisions=progress.ready.filter(s=>s.review==='revise').length;
+  const ready=progress.ready.length-revisions;
   const items=[
     [running,t('成员正在执行','Member working'),t(`${running} 项成员正在执行`,`${running} member ${running===1?'task':'tasks'} running`)],
     [queued,t('成员任务排队中','Member task queued'),t(`${queued} 项成员任务排队中`,`${queued} member ${queued===1?'task':'tasks'} queued`)],
     [review,stateLabel('ready',locale),t(`${review} 项待协调验收`,`${review} awaiting coordinator review`)],
     [check,t('任务结果待核对','Task result needs review'),t(`${check} 项任务结果待核对`,`${check} task ${check===1?'result':'results'} to check`)],
+    [revisions,t('等待返工','Revision needed'),t(`${revisions} 项等待返工`,`${revisions} awaiting revision`)],
     [ready,t('待派发','Ready to dispatch'),t(`${ready} 项待派发`,`${ready} ready to dispatch`)],
   ].filter(([n])=>n);
   // A lone fact is already visible as the headline; parallel work needs its
@@ -161,7 +163,7 @@ function localProgress(plan,locale,approvalSteps) {
   return plan.steps.flatMap(step=>{
     if(!step.executor||!step.dependsOn.every(id=>plan.steps.find(s=>s.id===id)?.attempts.at(-1)?.review?.decision==='accepted'))return [];
     const attempt=step.attempts.at(-1), decision=attempt?.review?.decision;
-    if(decision==='accepted')return [];
+    if(decision==='accepted'||(!attempt&&planBlock(plan)))return [];
     if(attempt&&!attempt.review&&!attempt.localReceipt&&isWorkLocalRunning(attempt.id)) {
       const hint=approvalSteps?.has(step.id)
         ? t('请打开原审批请求核对。','Open the original approval request to review it.')
@@ -175,7 +177,7 @@ function localProgress(plan,locale,approvalSteps) {
 }
 export class Continuation {
   constructor(services,{now=Date.now,delay=10000}={}) {
-    this.s=services;this.now=now;this.delay=delay;this.stopped=false;this.fault=null;this.reviewInFlight=null;
+    this.s=services;this.now=now;this.delay=delay;this.stopped=false;this.fault=null;
     fs.mkdirSync(services.dataDirectory,{recursive:true,mode:0o700});
     this.db=new DatabaseSync(path.join(services.dataDirectory,'work.sqlite'));
     this.db.exec('PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS continuation (id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, attempt TEXT NOT NULL)');
@@ -244,15 +246,12 @@ export class Continuation {
       const membersValid=plan.steps.every(s=>{
         if(s.executor)return true;
         const member=sessions.get(s.member);
-        return project.sessionIds.includes(s.member)&&member&&availableWorkflowMember(member)&&
-          (s.mode!=='inline-review'||member.projectTaskProfile==='inline-review')&&
-          (!plan.iteration||(s.mode==='inline-review')===(member.projectTaskProfile==='inline-review'));
+        return !retiredStep(s)&&project.sessionIds.includes(s.member)&&member&&availableWorkflowMember(member);
       });
       const writeScopeValid=plan.steps.every(s=>s.attempts.at(-1)?.review?.decision==='accepted'||
         (!writeDutyConflict(s,sessions.get(s.member),project.cwd,plan.spec.writeRoot)&&
           (!s.writePaths?.length||validWriteDirectory(project.cwd,sessions.get(s.member)?.cwd,plan.spec.writeRoot))));
-      return [{...row,plan,id,ownerInfo:owner,projectName:project.name,membersValid,writeScopeValid,
-        busyMembers:new Set(plan.steps.map(s=>s.member).filter(id=>sessions.get(id)?.isProcessing))}];
+      return [{...row,plan,id,ownerInfo:owner,projectName:project.name,membersValid,writeScopeValid}];
     });
   }
   attachDispatch(w, step, attempt, receipt) {
@@ -284,8 +283,7 @@ export class Continuation {
     if(!prior||prior.attempt===attempt.id)return taskId;
   }
   dispatchProgress(w,step,attempt,recover=true) {
-    const live=isWorkDispatching(attempt.id)||
-      (this.reviewInFlight?.work===w.id&&this.reviewInFlight.attempt===attempt.id);
+    const live=isWorkDispatching(attempt.id);
     const lookup=this.s.collaboration.lookupDispatchReceipt;
     if(attempt.requestKey&&lookup&&w.membersValid&&!this.fault) {
       const result=lookup({owner:w.owner,projectId:w.project,requestKey:attempt.requestKey});
@@ -309,94 +307,60 @@ export class Continuation {
     const t=wording(locale), dispatches=new Map();
     for(const s of w.plan.steps) {
       const a=s.attempts.at(-1);
-      if(!s.executor&&a&&!a.taskId&&!a.review)dispatches.set(s.id,this.dispatchProgress(w,s,a,recover));
+      if(!s.executor&&a&&!a.taskId&&!a.review&&!retiredStep(s))dispatches.set(s.id,this.dispatchProgress(w,s,a,recover));
     }
-    const hasTask=w.plan.steps.some(s=>s.attempts.at(-1)?.taskId&&!s.attempts.at(-1).review)||
+    // Receipt recovery above can replace w.plan. Project the refreshed steps.
+    const liveSteps=w.plan.steps.filter(s=>!retiredStep(s));
+    const hasTask=liveSteps.some(s=>s.attempts.at(-1)?.taskId&&!s.attempts.at(-1).review)||
       [...dispatches.values()].some(d=>d.taskId);
     if(hasTask&&!taskSnapshots.has(w.owner))taskSnapshots.set(w.owner,new Map(this.s.collaboration.snapshot(w.owner).map(t=>[t.id,t])));
     const tasks=hasTask?taskSnapshots.get(w.owner):undefined;
-    const steps=w.plan.steps.map(s=>{
+    const steps=liveSteps.map(s=>{
       const a=s.attempts.at(-1),confirmedId=dispatches.get(s.id)?.taskId;
       const t=tasks?.get(a?.taskId??confirmedId);
       const task=t?.sourceId===w.owner&&t?.recipientId===s.member?t:undefined;
       // Use the exact host task as presentation evidence, not as a ledger link.
       return {id:s.id,member:s.member,local:s.executor?.kind,dependsOn:s.dependsOn,attempt:a?.id,taskId:a?.taskId,
+        ...(terminal(task?.state)&&task.receiptPersisted===false?{unsaved:true}:{}),
         review:a?.review?.decision,taskState:task?.state,revision:task?.revision,reviewable:reviewable(task)};
     });
-    const blocked=steps.find(s=>s.review==='blocked');
+    // Legacy/unspecified blocks remain plan-wide. Only an explicit step scope
+    // can leave independent work active. Never ignore a receipt problem.
+    const blocks=w.plan.steps.filter(s=>s.attempts.at(-1)?.review?.decision==='blocked');
+    const globalBlock=planBlock(w.plan);
+    const readyIds=new Set(readySteps(w.plan).map(s=>s.id));
+    const ready=steps.filter(s=>!s.local&&readyIds.has(s.id));
+    const review=steps.filter(s=>!s.local&&!s.review&&terminal(s.taskState));
+    const memberSteps=steps.filter(s=>!s.local&&!s.review&&['running','queued'].includes(s.taskState));
+    const dispatching=steps.some(s=>!s.taskId&&dispatches.get(s.id)==='dispatching');
     const missing=steps.find(s=>(s.taskId||dispatches.get(s.id)?.taskId)&&!s.review&&!s.taskState);
     const unconfirmed=steps.find(s=>!s.taskId&&['unavailable','unconfirmed','mismatch'].includes(dispatches.get(s.id)));
     const issue=unconfirmed&&dispatches.get(unconfirmed.id);
+    const blocked=globalBlock??(!missing&&!unconfirmed&&!ready.length&&!review.length&&!memberSteps.length&&!dispatching?blocks[0]:undefined);
+    const partial=blocks.length&&!blocked?t(`${blocks.length} 项局部阻塞，仅继续独立步骤`,`${blocks.length} locally blocked; only independent steps continue`):undefined;
     const problem=blocked?{kind:'blocked',status:t('验收阻塞','Review blocked'),reason:t(`步骤 ${blocked.id} 的验收标记为阻塞，请查看验收意见`,`Step ${blocked.id} was marked blocked. See the review notes.`)}
       :missing?{kind:'receipt',status:t('回执待核对','Receipt needs review'),reason:t(`步骤 ${missing.id} 的已登记回执不可用，请核对原任务`,`The recorded receipt for step ${missing.id} is unavailable. Check the original task.`)}
       :unconfirmed?{kind:'dispatch',status:t('派发待核对','Dispatch needs review'),reason:t(
         `步骤 ${unconfirmed.id} 的派发${issue==='unavailable'?'回执不可读取':issue==='mismatch'?'回执不匹配':'结果未确认'}；请核对原回执，不会自动重发`,
         `Step ${unconfirmed.id}: ${issue==='unavailable'?'dispatch receipt unavailable':issue==='mismatch'?'dispatch receipt does not match':'dispatch not confirmed'}. Check the original receipt; no dispatch will be repeated automatically.`)}:null;
-    const ready=steps.filter(s=>!s.local&&(!s.attempt||s.review==='revise')).filter(s=>s.dependsOn.every(id=>steps.find(p=>p.id===id)?.review==='accepted'));
-    const review=steps.filter(s=>!s.local&&!s.review&&terminal(s.taskState));
     // Preparing or looking up a dispatch does not make transient host changes
     // a new coordination checkpoint. The bound task changes the fingerprint.
-    const checkpoint=steps.map(({reviewable:_reviewable,...step})=>step);
-    // A running member can replace its draft. That revision alone is not
-    // progress; retain task transitions, reviews and terminal revisions.
+    // Draft revisions, queue transitions and unsaved outcomes are not new
+    // evidence. Keep old checkpoint formats comparable across an upgrade.
+    const checkpoint=steps.map(({reviewable:_reviewable,unsaved,...step})=>
+      unsaved ? {...step,taskState:'running',revision:undefined} : step);
+    const stable=step=>terminal(step.taskState)?step:{...step,revision:undefined};
     const fingerprint=w.plan.iteration ? hash([currentRound(w.plan),iterationTerminal(w.plan),
       checkpoint.map(({revision:_revision,taskState,...step})=>({...step,terminalState:terminal(taskState)?taskState:undefined}))])
-      : hash(checkpoint.map(step=>terminal(step.taskState)?step:{...step,revision:undefined}));
-    const legacyMatch=!w.plan.iteration && pendingFingerprint && pendingFingerprint!==fingerprint && pendingFingerprint===hash(checkpoint);
-    const memberSteps=steps.filter(s=>!s.local&&!s.review&&['running','queued'].includes(s.taskState));
-    return {fingerprint,legacyMatch,ready,review,problem,memberSteps,
+      : hash(checkpoint.map(step=>stable(step.taskState==='queued'?{...step,taskState:'running'}:step)));
+    const legacyMatch=!w.plan.iteration && pendingFingerprint && pendingFingerprint!==fingerprint &&
+      (pendingFingerprint===hash(checkpoint)||pendingFingerprint===hash(checkpoint.map(stable)));
+    return {fingerprint,legacyMatch,ready,review,problem,partial,memberSteps,
       started:steps.some(s=>s.taskId||dispatches.get(s.id)?.taskId)||!!w.plan.iteration?.history?.length,
-      dispatching:steps.some(s=>!s.taskId&&dispatches.get(s.id)==='dispatching'),
+      dispatching,
       prepared:steps.some(s=>!s.taskId&&dispatches.get(s.id)==='prepared'),
       running:steps.some(s=>!s.review&&s.taskState==='running'),
       queued:steps.some(s=>!s.review&&s.taskState==='queued')};
-  }
-  autoReviews(w) {
-    if (typeof this.s.collaboration.dispatchInlineReview !== 'function') return [];
-    return (w.plan.spec.steps ?? []).filter(s => s.mode === 'inline-review' && typeof s.autoReviewMaterial === 'string')
-      .filter(s => !w.plan.steps.find(step => step.id === s.id)?.attempts.length)
-      .map(s => ({ step: s.id, recipientId: s.member,
-        requestKey: hash(['inline-review',w.id,s.id,...(w.plan.generation?[w.plan.generation]:[])]), message: s.autoReviewMaterial }));
-  }
-  startReview(w,r,review) {
-    const {step, ...request}=review;
-    const lookup=()=>this.db.prepare('SELECT data FROM work WHERE project=? AND owner=? AND name=?').get(w.project,w.owner,w.name);
-    const store=(row,plan)=>{
-      const saved=this.db.prepare('UPDATE work SET data=? WHERE project=? AND owner=? AND name=? AND data=?')
-        .run(JSON.stringify(plan),w.project,w.owner,w.name,row.data);
-      if(saved.changes!==1)throw Error('协作计划已变化');
-    };
-    const reviewStep=plan=>plan.steps.find(s=>s.id===step);
-    // Persist the original dispatch intent before calling the host. A restart
-    // treats an unlinked attempt as uncertain; only receipt lookup may follow.
-    const row=lookup(),plan=row&&JSON.parse(row.data),s=plan&&reviewStep(plan);
-    if(!s||plan.generation!==w.plan.generation||s.attempts.length||hash(plan.spec)!==r.spec)return;
-    const attempt={id:request.requestKey,requestKey:request.requestKey,message:request.message,dispatchPhase:'started',reviewOnly:true,autoReview:true};
-    s.attempts.push(attempt);
-    store(row,plan);
-    w.plan=plan;w.data=JSON.stringify(plan);w.progress=undefined;
-    const before=()=>{
-      if(this.stopped||this.fault)throw Error('自动接续已停止');
-      const live=this.records().find(item=>item.id===r.id);
-      if(!live?.enabled||live.epoch!==r.epoch)throw Error('自动接续授权已变化');
-      const p=JSON.parse(lookup().data),s=reviewStep(p),a=s?.attempts.at(-1);
-      if(hash(p.spec)!==r.spec||s?.member!==request.recipientId||a?.id!==request.requestKey||
-          a.message!==request.message||a.taskId||!s.dependsOn.every(id=>p.steps.find(d=>d.id===id)?.attempts.at(-1)?.review?.decision==='accepted'))
-        throw Error('评审范围、派发记录或前置验收已变化');
-    };
-    this.reviewInFlight={work:w.id,attempt:attempt.id};
-    void Promise.resolve().then(async()=>{
-      before();
-      const receipt=await this.s.collaboration.dispatchInlineReview({owner:w.owner,projectId:w.project,grantId:r.grantId,...request,before});
-      if(this.stopped||this.fault)return;
-      // Older hosts omit the two scope fields here; their authorized send is
-      // already scope-bound. Background lookup always requires both fields.
-      if((receipt?.sourceId===undefined||receipt.sourceId===w.owner)&&
-        (receipt?.projectId===undefined||receipt.projectId===w.project))this.attachDispatch(w,s,attempt,receipt);
-    }).catch(()=>{
-      // A thrown result can still have a durable receipt; inspect the original
-      // dispatch after this flight ends. Never invoke the send again here.
-    }).finally(()=>{this.reviewInFlight=null;if(!this.stopped)this.tick();});
   }
   revoke(r) {
     const grant=this.s.messages.authorization(r.grantId);
@@ -411,7 +375,7 @@ export class Continuation {
   }
   submit(r) {
     // A crash after crossing into the host must not look like an unstarted intent.
-    r.pending.submitting=true;this.save(r);
+    delete r.pending.unsent;r.pending.submitting=true;this.save(r);
     let receipt;
     try {
       receipt=this.s.messages.submit(r.pending.request);
@@ -461,7 +425,7 @@ export class Continuation {
       if(!policy.available||active.has(policy.owner))continue;
       const rows=query.all(policy.projectId,policy.owner,Math.max(policy.enabledAt,this.now()-7*86400000));
       for(const w of this.works(id=>!known.get(id),host,rows)) {
-        if(!w.membersValid||!w.writeScopeValid||endState(w.plan)||w.plan.steps.some(s=>s.executor||s.mode==='inline-review')||!w.plan.generation)continue;
+        if(!w.membersValid||!w.writeScopeValid||endState(w.plan)||w.plan.steps.some(s=>s.executor)||!w.plan.generation)continue;
         // A prepared key is a lookup candidate, not proof that work started.
         // The same original receipt checks also cover lost acknowledgement.
         const progress=this.inspect(w,taskSnapshots,false);
@@ -521,9 +485,12 @@ export class Continuation {
           }
           let receipt=this.s.messages.lookup(r.pending.key);
           const obsolete=current.fingerprint!==r.pending.fingerprint||current.dispatching;
-          // The exact submission is persisted before calling the host. Recovery may
-          // retry only this same key and payload; a running/uncertain turn is never replayed.
+          // Only a known unsent intent or a confirmed rate-limit rejection is retryable.
+          // A missing receipt after admission (including old checkpoints) is not a rejection.
           if(!receipt) {
+            if(!r.pending.unsent&&!r.pending.retryAt) {
+              this.pause(r,'error','未查到原接续回执，请核对协调对话后手动恢复');continue;
+            }
             if(grant.expiresAt<=this.now()||grant.used>=grant.maxRuns||r.pending.request.expiresAt<=this.now()) {
               this.pause(r,'paused','待发送通知或接续授权已到期，请核查后恢复');continue;
             }
@@ -555,20 +522,21 @@ export class Continuation {
         }
         if(grant.expiresAt<=this.now()||grant.used>=grant.maxRuns) {this.pause(r,'paused','本次接续授权已到期或达到次数上限');continue;}
         if(current.dispatching) {r.state='dispatching';r.observed=null;this.save(r);continue;}
-        const automatic=this.autoReviews(w).filter(s=>r.autoKeys?.includes(s.requestKey)&&current.ready.some(step=>step.id===s.step));
-        const candidate=automatic.find(s=>!w.busyMembers.has(s.recipientId));
-        if(candidate&&!this.reviewInFlight){this.startReview(w,r,candidate);continue;}
-        const manualReady=current.ready.filter(s=>!automatic.some(a=>a.step===s.id));
-        if(!manualReady.length&&!current.review.length) {r.state=current.prepared?'prepared':'waiting';r.observed=null;this.save(r);continue;}
+        // An in-memory terminal state is visible on the board, but is not a
+        // durable review opportunity. Its eventual save changes the checkpoint.
+        const review=current.review.filter(s=>!s.unsaved);
+        if(!current.ready.length&&!review.length) {r.state=current.prepared?'prepared':'waiting';r.observed=null;this.save(r);continue;}
         r.state='ready';
         if(w.ownerInfo.isProcessing) {r.observed=null;this.save(r);continue;}
         if(r.observed!==current.fingerprint) {r.observed=current.fingerprint;r.observedAt=this.now();this.save(r);continue;}
         if(this.now()-r.observedAt<this.delay||this.now()-(r.lastAt??0)<30000) {this.save(r);continue;}
         const key=`continue:${r.id}:${r.epoch}:${++r.seq}`;
         const round=currentRound(w.plan);
-        const changes=`${round===undefined?'':`第 ${round} 轮；`}${current.review.length} 项待验收（${[...new Set(current.review.map(s=>s.taskState))].join(',')||'无'}），${manualReady.length} 项 ready；详细任务与回执请查询工作流`;
+        const revisions=current.ready.filter(s=>s.review==='revise').length;
+        const changes=`${round===undefined?'':`第 ${round} 轮；`}${review.length} 项待验收（${[...new Set(review.map(s=>s.taskState))].join(',')||'无'}），${current.ready.length} 项 ready；`+
+          (revisions?`其中 ${revisions} 项返工，核对缺口后用 previousTaskId 单派；`:'')+(current.partial?`${current.partial}，不重试 blocked；`:'')+'详细任务与回执请查询工作流';
         const request={grantId:r.grantId,key,values:{changes},expiresAt:this.now()+86400000};
-        r.pending={key,request,fingerprint:current.fingerprint};r.lastAt=this.now();r.state='queued';this.save(r);
+        r.pending={key,request,fingerprint:current.fingerprint,unsent:true};r.lastAt=this.now();r.state='queued';this.save(r);
         this.submit(r);
       }
       // Read-only progress publication must not revoke otherwise valid grants.
@@ -591,7 +559,10 @@ export class Continuation {
         const state=this.s.messages.lookup(record.pending.key)?.state;
         if(state==='queued'||state==='running')wake=state;
       }catch{/* A stale or missing wake is not a live status. */}
-      const attempts=w.plan.steps.flatMap(step=>{const a=step.attempts.at(-1);return a&&!a.review?[{step,a}]:[];});
+      const attempts=w.plan.steps.flatMap(step=>{
+        const a=step.attempts.at(-1);
+        return a&&!a.review&&!retiredStep(step)?[{step,a}]:[];
+      });
       if(!attempts.length){if(wake)facts.set(w.id,{running:true,executing:true,wake});continue;}
       const group=JSON.stringify([w.project,w.owner]);
       if(!scoped.has(group)) {
@@ -818,7 +789,7 @@ export class Continuation {
     const viewRows=rows.map(w=>{
       const stored=records.get(w.id),r=this.visibleContinuation(stored),iteration=displayIteration(w.plan),outcome=endState(w.plan),state=outcome??liveState(r);
       const values={id:w.id,epoch:stored?.epoch??'',page:String(page)};
-      const scopeIssue=!w.membersValid?t('当前有成员不可用或文字评审未授权','A member or text-review authorization is unavailable.'):
+      const scopeIssue=!w.membersValid?t('当前有成员或步骤不可用','A member or step is unavailable.'):
         !w.writeScopeValid?t('项目根目录或成员工作目录已变化，请重新确认写入范围','A project or member directory changed. Reconfirm the write scope.'):undefined;
       const fact=facts.get(w.id),request=fact?.request;
       const localSteps=projectId&&!outcome?localProgress(w.plan,locale,fact?.approvalSteps):[];
@@ -851,7 +822,7 @@ export class Continuation {
         ...(outcome==='limited'?[status]:[]),
         ...iteration.history.filter(round=>count(round?.round)&&Object.hasOwn(roundOutcomes,round.outcome)).slice(-3).reverse().map(round=>t(`第 ${round.round} 轮：`,`Round ${round.round}: `)+
           (round.repeated?t('重复证据','Duplicate evidence'):roundOutcomes[round.outcome]))] : [];
-      const problem=scopeIssue??progress?.problem?.reason;
+      const problem=scopeIssue??progress?.problem?.reason??progress?.partial;
       // Keep the historical reason in the ledger, but do not ask the user to
       // resolve a blocker that has already cleared.
       const previousReason=r?.state==='blocked'?null:r?.reason;
@@ -921,7 +892,7 @@ export class Continuation {
     }
     const owner=input.owner;
     if(actionId!=='policy-confirm'||!members.some(s=>s.instanceId===owner))throw Error('请选择该项目当前可用的协调对话');
-    const template='工作流 {{work}} 有待处理状态。仅用 project_work_status 核对这个已经启动的计划；如果已停止或结束，不执行后续动作。按原权限独立核对交付及验收，再派发已经授权的普通成员后继。不要执行本地步骤、追加文字评审、运行其他工作流、自动批准任何操作或扩大原任务。\n{{changes}}';
+    const template='工作流 {{work}} 有待处理状态。仅用本次接续快照核对这个已经启动的计划，无快照或有疑问则查 project_work_status；如果已停止或结束，不执行后续动作。按原权限独立核对交付及验收，再派发已经授权的普通成员后继或返工。不得解除阻塞；仅明确局部阻塞时可继续独立步骤。不要执行本地步骤、运行其他工作流、自动批准任何操作或扩大原任务。\n{{changes}}';
     return {workflowPolicy:{projectId,owner,...(this.s.messages.workflowMessageTemplate?{template}:{})},preview:{title:en?'Enable project auto-continue':'为此项目开启自动接续',fields:[{label:en?'Project':'项目',value:p.name}]},
       execute:(grant,context)=>{
         const latest=choices();
@@ -1120,19 +1091,16 @@ export class Continuation {
     if(actionId==='pause')return {execute:(_grant,context)=>{const {r}=check();this.pause(r,'paused','用户暂停自动接续；当前执行不会被强行中断');return view(context);}};
     if(actionId!=='enable')throw Error('不支持的操作');
     const spec=hash(w.plan.spec),generation=w.plan.generation;
-    const selected=this.autoReviews(w);
-    const reviews=selected.map(({step:_step,...review})=>review);
-    const keys=selected.map(r=>r.requestKey);
-    const grant={...(reviews.length?{inlineReviews:reviews}:{}),targetId:w.owner,projectId:w.project,label:`项目接续 · ${w.name}`,template:`工作流 ${w.name} 有待处理状态。先用 project_work_status 核对最新状态，仅推进用户已授权的本工作流。读取实际成果后 review；完成回复不等于验收。失败或不确定结果先核查，不重复运行；存在必须由用户决定的阻塞时记录 blocked 并停止。不要扩大目标或自动新建工作流。\n变化提示（以工具读取为准）：\n{{changes}}`,variables:['changes'],minIntervalMs:30000,maxRuns:64,expiresAt:this.now()+7*86400000,pauseOnStop:true,recoverQueued:true};
+    const grant={targetId:w.owner,projectId:w.project,label:`项目接续 · ${w.name}`,template:`工作流 ${w.name} 有待处理状态。先用本次接续快照核对最新状态，无快照或有疑问则查 project_work_status，仅推进用户已授权的本工作流。读取实际成果后 review；完成回复不等于验收。可修复缺口用 revise；失败或不确定结果先核查，不重复运行。不得重试 blocked；仅明确局部阻塞时继续独立步骤，否则停止。不要扩大目标或自动新建工作流。\n变化提示（以工具读取为准）：\n{{changes}}`,variables:['changes'],minIntervalMs:30000,maxRuns:64,expiresAt:this.now()+7*86400000,pauseOnStop:true,recoverQueued:true};
     const t=wording(scope.locale);
     return {authorization:grant,preview:{title:t('开启工作流自动接续','Enable workflow auto-continue'),fields:[
       {label:t('工作目标','Goal'),value:w.plan.goal},
       {label:t('接续方式','How it works'),value:t('只在协调对话空闲时处理新交付或就绪步骤；最多64次，7天有效。无进展、运行异常或用户停止时暂停。不自动批准工具操作。','Nudge the coordinator when idle to review new deliveries or ready steps. Up to 64 reminders over 7 days. Pauses on no progress, errors or a user stop. Tool approvals do not change.')},
-      ...(reviews.length?[{label:t('自动派发文字评审','Automatic text review'),value:t(`依赖验收后直接向已授权的文字评审成员发送下列 ${reviews.length} 项原文，每项只发一次；不追加文件、历史或交付物，不自动验收。`,`After prerequisite reviews pass, each of the ${reviews.length} original texts below is sent once to its authorized reviewer. No files, history or results are attached, and nothing is accepted automatically.`)}]:[])]},execute:(grantId,context)=>{
-      const latest=check();if(latest.w.plan.generation!==generation||hash(latest.w.plan.spec)!==spec||(keys.length&&hash(this.autoReviews(latest.w).map(r=>r.requestKey))!==hash(keys)))throw Error('工作范围或文字评审步骤已变化，请重新确认');
+    ]},execute:(grantId,context)=>{
+      const latest=check();if(latest.w.plan.generation!==generation||hash(latest.w.plan.spec)!==spec)throw Error('工作范围已变化，请重新确认');
       if(latest.r?.pending&&this.s.messages.lookup(latest.r.pending.key)?.state==='running')throw Error('上一轮接续尚在运行，请稍后恢复');
       if(latest.r)this.s.messages.revoke(latest.r.grantId);
-      this.save({id:w.id,spec,enabled:true,grantId,epoch:randomUUID(),seq:0,state:'ready',reason:'',pending:null,autoKeys:keys});
+      this.save({id:w.id,spec,enabled:true,grantId,epoch:randomUUID(),seq:0,state:'ready',reason:'',pending:null});
       this.tick(); // An explicitly approved enable action, not a panel read.
       return view(context);
     }};
@@ -1160,9 +1128,12 @@ export class Continuation {
       const grant=row?this.visibleContinuation(JSON.parse(row.data)):null;
       if(grant?.enabled)recordsById.set(id,grant);
       const blocked=decisions.includes('blocked'), revising=decisions.includes('revise');
-      selected.push({work:{id,project,owner,plan:p},iteration:i,outcome,pending:!outcome&&!blocked&&!revising,row:{title:r.name,
+      const partial=blocked&&!planBlock(p)&&!outcome;
+      const ready=partial?readySteps(p).filter(s=>!s.executor):[];
+      const rework=ready.filter(s=>s.attempts.length).length;
+      selected.push({work:{id,project,owner,plan:p},iteration:i,outcome,pending:!outcome&&(partial||(!blocked&&!revising)),partial,rework,row:{title:r.name,
         status:endLabel(outcome,i)??(outcome==='limited'?limitReason(i):outcome==='stalled'?'迭代已停止，无新进展':
-          outcome==='completed'?'已完成':blocked?'验收阻塞':revising?'等待返工':'当前计划'),
+          outcome==='completed'?'已完成':ready.length?(rework?'等待返工':'待派发'):blocked?'验收阻塞':revising?'等待返工':'当前计划'),
         statusTone:outcome==='completed'?'success':outcome==='limited'||outcome==='stalled'||(!outcome&&(blocked||revising))?'attention':'neutral',
         detail:[`已验收步骤 ${decisions.filter(x=>x==='accepted').length}/${p.steps.length}`,!outcome&&`自动接续：${this.fault?'不可用':continuationStatus(grant)}`].filter(Boolean).join('\n'),actions:[]}});
     }
@@ -1172,7 +1143,7 @@ export class Continuation {
     if((page+1)*limit<count)actions.push(nav('下一页',list,page+1));
     actions.push(nav('刷新',list,page));
     const facts=this.fault?new Map():this.workflowFacts(selected.map(({work})=>work),new Map(),true,recordsById);
-    const rows=selected.map(({work,row,pending,iteration,outcome})=>{
+    const rows=selected.map(({work,row,pending,partial,rework,iteration,outcome})=>{
       const fact=facts.get(work.id);
       const progress=fact?.memberProgress;
       if(iteration)row.detail=[roundSummary(iteration,outcome,'zh',progress?.failed),row.detail].filter(Boolean).join('\n');
@@ -1193,6 +1164,8 @@ export class Continuation {
           else {row.status='进行中';row.statusTone='active';}
         }
       }
+      if(partial&&row.status!=='验收阻塞')row.detail+='\n局部阻塞，仅继续独立步骤';
+      if(rework&&row.status!=='等待返工')row.detail+=`\n${rework} 项等待返工`;
       if(progress) {
         const details=[[progress.running,'成员正在执行'],[progress.queued,'成员任务排队中'],
           [progress.review,'待协调验收'],[progress.check,'任务结果待核对']].filter(([n])=>n);

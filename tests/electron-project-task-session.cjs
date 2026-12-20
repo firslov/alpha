@@ -11,18 +11,17 @@ const watchdog = setTimeout(() => { console.error('Project task UI watchdog'); a
 
 app.whenReady().then(async () => {
   const coordinators = new Map(), direct = [];
-  let taskRuns = 0, cancellations = 0, win;
+  let win;
+  const fs=require('node:fs'),data=path.join(fixture.dir,'hub-sessions'),worker='aeae12';
+  const project={id:'old-project',name:'Fixture project',cwd:fixture.dir,sessionIds:[worker]};
+  fs.mkdirSync(data,{recursive:true});
+  fs.writeFileSync(path.join(data,`${worker}.meta.json`),JSON.stringify({kind:'antigravity',id:worker,title:'Historical review',cwd:fixture.dir,startedAt:1,projectWorker:true}));
+  fs.writeFileSync(path.join(data,`${worker}.replay.jsonl`),`id: 1\ndata: ${JSON.stringify({meta:{name:'agent:response-segment',source:worker,ts:1},payload:{text:'Fixture task history'}})}\n\n`);
+  fs.writeFileSync(path.join(data,'projects.json'),JSON.stringify([project]));
   const registry = await fixture.load('src/integrations.ts').createDesktopIntegrations(()=>assert.fail('No Google network'));
   const makeFakeAcp = opts => {
     const bridge=Object.assign(new Bridge(opts),{backendId:'acp',readOnlyContext:true});
     bridge.submit=async query=>{direct.push([opts.sessionId,query]);return Bridge.prototype.submit.call(bridge,query);};
-    bridge.submitTask=async turn=>{
-      taskRuns++;
-      assert.equal(turn.read().message,'Fixture project assignment');
-      bridge.emit('event',{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'Fixture task history'}]}});
-      await new Promise(resolve=>turn.signal.addEventListener('abort',()=>{cancellations++;resolve();},{once:true}));
-      return {stopReason:'cancelled'};
-    };
     return bridge;
   };
   const hub = fixture.hub().startHub({
@@ -39,8 +38,8 @@ app.whenReady().then(async () => {
       const raw=await res.text();assert(res.ok,`${route}: ${res.status} ${raw}`);return JSON.parse(raw);
     }
     const {instanceId:owner}=await api('/sessions',{cwd:fixture.dir});
+    await api('/api/projects',{action:'members',id:project.id,add:[owner]});
     const {instanceId:standalone}=await api('/sessions',{cwd:fixture.dir,kind:'antigravity'});
-    const [project]=await api('/api/projects',{action:'create',name:'Fixture project',cwd:fixture.dir,add:[owner]});
     win=new BrowserWindow({show:false,width:1180,height:850,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
     win.webContents.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(request,callback)=>callback({cancel:new URL(request.url).origin!==base}));
     win.webContents.on('console-message',event=>{if(event.level==='error')console.error('renderer:',event.message);});
@@ -53,27 +52,12 @@ app.whenReady().then(async () => {
     const turn=code=>js(`(() => {const q=document.getElementById('query');${code}})()`);
     const modelChip=()=>js(`(()=>{const chip=document.querySelector('session-view:not([hidden]) .usage-model-balance');return {label:chip.textContent,disabled:chip.disabled,hidden:chip.hidden}})()`);
     const antigravityChip={label:'Google Antigravity',disabled:true,hidden:false};
-    await win.loadURL(`${base}/${owner}/`);
-    await wait(active(owner));
-    await js(`window.projectCreationRenderer=true`);
-    await wait(`document.querySelector('#project-create').getClientRects().length > 0`);
-    await wait(`document.querySelector('.project-heading .project-more')`);
-    await js(`document.querySelector('.project-heading .project-more').click(); document.querySelector('.project-group .project-manage').click()`);
-    assert.equal(await js(`!!document.querySelector('dialog .project-review-policy')`),false);
-    await js(`document.querySelector('dialog .project-add-conversation').click()`);
-    await wait(`document.querySelector('dialog .project-model-toggle')`);
-    await js(`document.querySelector('dialog .project-model-toggle').click()`);
-    const backendOption=`[...document.querySelectorAll('dialog .project-model-option')].find(b=>b.textContent==='Google Antigravity (Experimental)')`;
-    await wait(backendOption);
-    await js(`${backendOption}.click(); document.querySelector('dialog .primary').click()`);
-    await wait(`!document.querySelector('dialog') && window.__ash.activeSessionId.peek()!==${JSON.stringify(owner)}`);
     const list=await api('/sessions');
-    const worker=list.find(s=>s.projectWorker)?.instanceId;
-    assert(worker,'project create action must create a worker');
-    assert.equal(list.find(s=>s.instanceId===worker)?.kind,'antigravity');
+    assert.match(list.find(s=>s.instanceId===worker).backendUnavailable,/read-only history/i);
+    await win.loadURL(`${base}/${owner}/`);await wait(active(owner));
+    await js(`window.__ash.openTab(${JSON.stringify(worker)})`);
     await wait(active(worker));
-    assert.equal(await js('window.projectCreationRenderer'),true,'creation must exercise same-renderer navigation');
-    assert.deepEqual(await modelChip(),antigravityChip,'the new worker should show its fixed backend without reloading');
+    assert.deepEqual(await modelChip(),antigravityChip);
     await js(`(()=>{const real=window.fetch;window.workerWrites=[];window.fetch=(url,opts)=>{if(opts?.method==='POST'&&['submit','command','pty-input','cancel'].some(action=>String(url)==='/${worker}/'+action))workerWrites.push(String(url));return real(url,opts);}})()`);
     const first=await js(`(()=>{const v=document.querySelector('session-view:not([hidden])'),q=document.getElementById('query'),b=document.getElementById('send-btn');return {title:v.querySelector('.welcome-title').textContent,description:v.querySelector('.welcome-description').textContent,key:v.querySelector('.welcome-description').getAttribute('data-i18n'),inputDisabled:q.disabled,sendHidden:b.hidden,promptHidden:v.querySelector('.stream-empty-prompt').hidden}})()`);
     await turn(`q.value='Fixture blocked direct text';q.dispatchEvent(new Event('input',{bubbles:true}));q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));document.querySelector('#form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));document.querySelector('session-view:not([hidden]) .hint-chip').click();`);
@@ -86,8 +70,8 @@ app.whenReady().then(async () => {
     assert.deepEqual(await js('workerWrites'),[]);
     assert.equal(await js(`['#send-btn','session-view:not([hidden]) .stream-empty-prompt','#composer-help .composer-keyboard'].every(selector=>getComputedStyle(document.querySelector(selector)).display==='none')`),true,'Direct-send controls must actually be hidden by layout');
     await js(`import('/js/i18n.js').then(({setLang})=>setLang('zh'))`);
-    assert.equal(await js(`document.querySelector('session-view:not([hidden]) .welcome-title').textContent`),'项目任务会话');
-    assert.match(await js(`document.getElementById('query').placeholder`),/等待项目任务派发/);
+    assert.equal(await js(`document.querySelector('session-view:not([hidden]) .welcome-title').textContent`),'历史评审（只读）');
+    assert.match(await js(`document.getElementById('query').placeholder`),/只能查看历史/);
     await js(`import('/js/i18n.js').then(({setLang})=>setLang('en'))`);
     // The synthetic test above assigned to the disabled textarea via JS;
     // clear that synthetic value before testing actual tab draft behavior.
@@ -111,23 +95,10 @@ app.whenReady().then(async () => {
     await wait(active(worker));
     assert.deepEqual(await modelChip(),antigravityChip,'switching back should keep the Antigravity label');
     assert.equal(await js('document.getElementById("query").value'),'');
-    await coordinators.get(owner).send(worker,'Fixture project assignment');
-    await wait(`document.getElementById('send-btn').classList.contains('busy') && !document.getElementById('send-btn').hidden && !document.getElementById('send-btn').disabled`);
-    await wait(`document.querySelector('session-view:not([hidden]) .session-stream').textContent.includes('Fixture task history')`);
-    assert.equal(await js(`document.getElementById('query').disabled`),true);
-    await toggle(false);
-    await wait(`!!window.__ash.sessions.get(${JSON.stringify(worker)}).backendUnavailable`);
-    await js(`window.__ash.switchTo(${JSON.stringify(standalone)})`);
-    await wait(active(standalone));
-    await js(`window.__ash.switchTo(${JSON.stringify(worker)})`);
-    await wait(active(worker));
-    assert.equal(await js(`document.getElementById('send-btn').hidden || document.getElementById('send-btn').disabled`),false,'Disabling new sends must not hide Stop for an already-running review');
-    await js(`document.getElementById('send-btn').click()`);
-    await wait(`!document.getElementById('send-btn').classList.contains('busy') && document.getElementById('send-btn').hidden`);
-    await toggle(true);
-    await wait(`!window.__ash.sessions.get(${JSON.stringify(worker)}).backendUnavailable`);
-    assert.equal(taskRuns,1);assert.equal(cancellations,1);
-    assert.deepEqual(await js('workerWrites'),[`/${worker}/cancel`]);
+    await assert.rejects(coordinators.get(owner).send(worker,'Do not start a review'),/unavailable or outside this project/);
+    await toggle(false);await toggle(true);
+    assert.match((await api('/sessions')).find(s=>s.instanceId===worker).backendUnavailable,/read-only history/i);
+    assert.deepEqual(await js('workerWrites'),[]);
     await js(`window.__ash.switchTo(${JSON.stringify(standalone)})`);
     await wait(active(standalone));
     assert.equal(await js('document.getElementById("query").value'),'Independent draft to keep');
@@ -161,6 +132,6 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.querySelector('#send-btn').hidden`),true);
     assert.deepEqual(await modelChip(),antigravityChip);
     console.log('PASS disabled worker retains read-only rendered history without a direct send control');
-    console.log('PASS task-only welcome and submit gating, real task cancellation and replay, independent Antigravity draft and send');
+    console.log('PASS retired history, no reactivation, independent Antigravity draft and send');
   } finally {win?.destroy();await hub.shutdown();}
 }).then(()=>{clearTimeout(watchdog);app.exit(0);},err=>{clearTimeout(watchdog);console.error(err);app.exit(1);});

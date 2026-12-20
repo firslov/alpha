@@ -1,6 +1,6 @@
 import type { AgentMessage, SessionStore } from "./session-store.js";
 import type { ToolDefinition } from "agent-sh";
-import { sourceText, textPage } from "./context-memory.js";
+import { recallableImage, sourceText, textPage } from "./context-memory.js";
 import { clipHeadTail } from "../unicode.js";
 import { recallToolResult } from './tool-result-preview.js';
 
@@ -42,7 +42,7 @@ export function createHistoryReader(getStore: () => SessionStore | null): Histor
         const part = images[args.imageIndex];
         const url = part?.image_url?.url;
         if (typeof url !== "string" || url.length > 28 * 1024 * 1024) throw new Error("Image is absent or too large for recall");
-        const data = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\r\n]+)$/.exec(url);
+        const data = recallableImage(url);
         if (!data) throw new Error("Only persisted inline images can be recalled; external URLs are not fetched");
         return { image: { type: "image", data: data[2]!, mimeType: data[1]! } satisfies HistoryImage };
       }

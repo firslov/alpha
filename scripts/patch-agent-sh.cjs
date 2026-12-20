@@ -53,6 +53,39 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     hunks.apply(kernel, require('./patches/model-stream-retry-owner.json'), 'model stream retry owner');
     hunks.apply(kernel, require('./patches/tool-cancel-settlement.json'), 'tool cancel settlement');
     hunks.apply(kernel, contextBudgetWithPrevious(), 'alpha native context budget');
+    // Only a recorded, solitary success is eligible. The host can echo a
+    // confirmed result as the final answer without a second provider request.
+    // Stay inside the normal loop so queued input, cancel and settlement win.
+    hunks.apply(kernel, { files: ['src/agent/agent-loop.ts', 'dist/agent/agent-loop.js'].map(path => {
+      const unit = path.endsWith('.ts') ? '  ' : '    ';
+      const pad = unit.repeat(3);
+      const before = `${pad}if (!signal.aborted && await options.shouldStop?.()) {`;
+      const hook = [
+        'if (!signal.aborted && !this.steerQueue.length && toolCalls.length === 1 && recordedResults.length === 1 &&',
+        '    !recordedResults[0].isError && this.handlers.hasBase?.("conversation:tool-final")) {',
+        '  const answer = this.handlers.call("conversation:tool-final", recordedResults[0], toolCalls[0].argumentsJson);',
+        '  if (typeof answer === "string" && answer && !signal.aborted && !this.steerQueue.length) {',
+        '    this.toolProtocol.recordAssistant(this.conversation, answer, []);',
+        '    runResult.text = fullResponseText += answer;',
+        '    runResult.finalText = answer;',
+        '    options.onMessage?.({ role: "assistant", content: answer });',
+        '    this.bus.emit("conversation:message-appended", { role: "assistant", content: answer });',
+        '    this.bus.emitTransform("agent:response-chunk", { blocks: [{ type: "text", text: answer }] });',
+        '    if (!this.steerQueue.length) break;',
+        '  }',
+        '}',
+      ].map(line => pad + line).join('\n');
+      const append = (line, extra) => ({ before: line, after: `${line}\n${extra}` });
+      const fixed = hook.replace('const answer = this.handlers.call("conversation:tool-final", recordedResults[0], toolCalls[0].argumentsJson);',
+        `let answer;\n${pad}  try { answer = this.handlers.call("conversation:tool-final", recordedResults[0], actualArgs); } catch { /* continue the normal loop */ }`);
+      return { path, hunks: [
+        append('define("agent:dispose", () => this.dispose());', `${unit.repeat(2)}define("agent:can-steer", () => !!this.abortController && !this.abortController.signal.aborted && this.acceptingSteer);`),
+        append('const batchTotal = toolCalls.length;', `${pad}let actualArgs;`),
+        append('args = normalizeToolArgs(args, tool.input_schema);', `${pad}${unit}if (batchTotal === 1) actualArgs = args;`),
+        { before, previous: `${hook}\n${before}`, after: `${fixed}\n${before}` },
+        { before: 'return fullResponseText;', after: `this.acceptingSteer = false;\n${unit.repeat(2)}return fullResponseText;` },
+      ] };
+    }) }, 'host-confirmed tool final');
     hunks.apply(kernel, require('./patches/shell-exit-cleanup.json'), 'Shell exit cleanup');
     hunks.apply(kernel, require('./patches/tool-call-codec.json'), 'provider tool-call codec');
     return count;

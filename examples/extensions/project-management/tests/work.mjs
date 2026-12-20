@@ -43,7 +43,10 @@ function fixture(t) {
       services: { dataDirectory: dir },
       agent: {
         registerTool: (t) => tools.set(t.name, t),
-        adviseTool: (name,cb) => advisors.set(name,cb),
+        adviseTool: (name,cb) => {
+          assert(!advisors.has(name),`duplicate tool hook: ${name}`);
+          advisors.set(name,cb);
+        },
         registerInstruction() {},
         getTools: () => [{name:'conversation_send'}],
       },
@@ -56,7 +59,7 @@ function fixture(t) {
           const taskId=`guarded-${guardedSends.size+1}`;
           const scope=()=>{const m=c.conversations.find(m=>m.id===p.id);return {taskId,projectId:c.currentProjectId,
             projectRoot:c.projects?.find(p=>p.id===c.currentProjectId)?.cwd,memberCwd:m?.cwd,memberProfile:m?.projectTaskProfile,readOnly:m?.projectAccess==='read-only'};};
-          await beforeGuard?.(p); p.before(scope(),false);
+          await beforeGuard?.(p); p.before(scope());
           guardedSends.set(taskId,p);
           tasks.set(taskId,{sourceId:c.currentId,recipientId:p.id,requestKey:p.requestKey,message:p.message,state:'running'});
           await afterGuard?.(taskId);
@@ -142,6 +145,69 @@ function fixture(t) {
   };
   return { c, dir, tasks, guardedSends, open, spec, ...open() };
 }
+
+test('scoped blocker keeps its original receipt and requires verified resolution before rework', async t=>{
+  const f=fixture(t), {work}=f.spec, base={work,step:'a'};
+  await f.run('plan', f.spec);
+  const {attempt,taskId}=await f.run('dispatch',base);
+  const host=f.tasks.get(taskId);
+  Object.assign(host,{terminal:true,state:'completed',receiptPersisted:false});
+  const block={scope:'step',resumeWhen:'original verified'}, review={...base,attempt,taskId,decision:'blocked',reason:'external evidence missing',block};
+  await assert.rejects(f.run('review',review),/未确认完成/);
+  await assert.rejects(f.run('review',{...review,block:undefined,decision:'revise'}),/持久确认/);
+  const {step:pending}=await f.run('status',base);
+  assert.equal(pending.receiptPersisted,false);assert.notEqual(pending.state,'awaiting_review');
+  assert.deepEqual((await f.run('status',{work,view:'evidence'})).ready,[]);
+  host.receiptPersisted=true;
+  await assert.rejects(f.run('review',{...review,block:undefined}),/block.resumeWhen/);
+  await assert.rejects(f.run('review',{...review,decision:'revise'}),/block/);
+  await assert.rejects(f.run('review',{...review,block:{scope:'step'}}),/resumeWhen/);
+  const result=await f.run('review',review);
+  assert.deepEqual(result.ready,[]);assert.deepEqual(result.block,block);
+  const r=f.open();
+  assert.deepEqual(await r.run('review',review),result);
+  assert.deepEqual((await r.run('status',{work,view:'handoff'})).steps[0].block,block);
+  assert.deepEqual((await r.run('status',{work,view:'evidence'})).ready,[]);
+  await assert.rejects(r.run('dispatch',{...base,previousTaskId:taskId}),/resolution/);
+  await assert.rejects(r.run('dispatch',{work,step:'b'}),/前置/);
+  assert.equal(f.guardedSends.size,1);
+  const resume={...base,previousTaskId:taskId,resolution:'checked original'};
+  const next=await r.run('dispatch',resume);
+  assert.notEqual(next.taskId,taskId);
+  assert.equal((await r.run('dispatch',resume)).taskId,next.taskId);
+  const {history}=await r.run('status',base);
+  assert.deepEqual(history.map(a=>a.taskId),[taskId,next.taskId]);
+  assert.deepEqual(history[0].review.block,block);
+  assert.equal(history[1].resolution,resume.resolution);
+  assert.equal(f.guardedSends.size,2);
+});
+
+test('a plan block stops independent, prepared and late member sends but preserves original receipts',async t=>{
+  const f=fixture(t), {work}=f.spec, base={work,step:'a'};
+  const peer=step=>({...f.spec.steps[0],id:step});
+  await f.run('plan',{...f.spec,steps:[...f.spec.steps,peer('ready'),peer('prepared'),peer('late'),peer('legacy')]});
+  const original=await f.run('dispatch',base);
+  Object.assign(f.tasks.get(original.taskId),{state:'completed',terminal:true});
+  const draft=await f.run('brief',{work,step:'prepared',compact:true});
+  const legacy=await f.run('brief',{work,step:'legacy'});
+  const review={...base,...original,decision:'blocked',reason:'approval required',block:{resumeWhen:'signed approval'}};
+  const other=f.open({beforeGuard:async()=>{
+    const blocked=await f.run('review',review);
+    assert.equal(blocked.block.scope,'plan');assert.deepEqual(blocked.ready,[]);
+  }});
+  const late=await other.run('dispatch',{work,step:'late'});
+  assert.equal(late.state,'receipt_pending');
+  const reopened=f.open();
+  assert.equal((await reopened.directSend(legacy.send,()=>assert.fail('first tool cannot replay'))).isError,true);
+  assert.deepEqual((await reopened.run('status',{work,view:'evidence'})).ready,[]);
+  assert.equal((await reopened.run('status',{work,step:'ready'})).step.state,'paused');
+  assert.equal((await reopened.run('status',base)).step.taskId,original.taskId);
+  await assert.rejects(reopened.run('dispatch',{work,step:'ready'}),/阻塞整份计划/);
+  await assert.rejects(reopened.run('dispatch',{work,step:'prepared',...draft}),/阻塞整份计划/);
+  for (const session of [f,reopened])
+    assert.equal((await session.directSend(legacy.send,()=>assert.fail('stale direct send'))).isError,true);
+  assert.equal(f.guardedSends.size,1);
+});
 
 function iterativeSpec(f, overrides) {
   return { ...f.spec, goal:'固定目标：独立检查两次', iteration:{reviewStep:'check',maxRounds:4,confirmations:2,...overrides},
@@ -234,6 +300,32 @@ test('reviewed result: no drafts or stale receipt versions, qualifications stay 
     assert.deepEqual(await r.run('result'),{results:[]}); assert.equal((await r.run('result',q)).state,'not_found');
   }
   await assert.rejects(f.open({catalog:()=>({...f.c,currentProjectId:null})}).run('result',q),/项目内/);
+});
+
+test('recovery distinguishes missing storage, scoped misses and I/O errors without replay or a new ledger',async t=>{
+  const f=fixture(t), file=path.join(f.dir,'work.sqlite'), {work}=f.spec, args={work,view:'handoff'};
+  assert.deepEqual(await f.run('status'),{works:[]});
+  f.tasks.set('active',{recipientId:'worker',sourceId:'lead',state:'running',message:'authorized assignment'});
+  const member=f.open({catalog:()=>({...f.c,currentId:'worker'})});
+  assert.equal((await member.run('assignment',{work,taskId:'active'})).state,'unavailable');
+  member.close();
+  await assert.rejects(f.run('status',args),/当前配置没有工作流账本/);
+  assert.equal(fs.existsSync(file),false);
+  await f.run('plan',f.spec);
+  const a=await f.run('dispatch',{work,step:'a'});
+  f.close();
+  const other=f.open({catalog:()=>({...f.c,currentId:'reviewer'})});
+  await assert.rejects(other.run('status',args),err=>/owner=reviewer/.test(err.message)&&!err.message.includes(a.taskId));
+  const reopened=f.open();
+  assert.equal((await reopened.run('status',args)).steps[0].taskId,a.taskId);
+  const db=new DatabaseSync(file);
+  try {db.prepare('DELETE FROM work WHERE project=? AND owner=? AND name=?').run('p','lead',work);} finally {db.close();}
+  await assert.rejects(reopened.run('status',args),/是否已删除.*不要据此/);
+  await assert.rejects(reopened.run('dispatch',{work,step:'a'}),/是否已删除/);
+  assert.equal(f.guardedSends.size,1);
+  other.close();reopened.close();
+  fs.writeFileSync(file,'corrupt fixture');
+  await assert.rejects(f.open().run('status',args),err=>/database/i.test(err.message)&&!err.message.includes('工作不存在'));
 });
 
 test('reviewed result: discovery on empty and legacy profiles does not create or migrate a ledger, storage errors are not misses',async t=>{
@@ -433,7 +525,7 @@ test('first-dispatch batch returns compact stable receipts, honors dependencies 
   ];
   await f.run('plan',{work,goal:'synthetic wave',steps});
   await assert.rejects(f.run('dispatch',{work, steps:['a0','a0']}),/不可重复/);
-  await assert.rejects(f.run('dispatch',{work, steps:['a0','a1'],reviewMaterial:'must not forward'}),/只接受/);
+  await assert.rejects(f.run('dispatch',{work, steps:['a0','a1'],extraField:'must not forward'}),/只接受/);
   assert.equal(f.guardedSends.size,0);
   const result=await f.run('dispatch',{work,steps:steps.map(s=>s.id)});
   assert.deepEqual(result.results.map(r=>r.state),['dispatched','dispatched','dispatched','dispatched','not_started']);
@@ -685,7 +777,7 @@ test('live streak matches project and mobile panels before review without changi
     await inspect(0);
   }
   assert.equal(stored(),before);
-  await f.run('review',{...args,taskId,attempt,taskRevision:3,decision:'blocked',reason:'checked failure'});
+  await f.run('review',{...args,taskId,attempt,taskRevision:3,decision:'blocked',reason:'checked failure',block:{resumeWhen:'verified recovery'}});
   await inspect(0);assert.equal(JSON.parse(stored()).iteration.streak,0);
 });
 
@@ -765,10 +857,10 @@ test('a failed prerequisite breaks the streak and retry cannot extend the round 
   await f.run('plan',spec);
   async function prepare(round,failed,previousTaskId) {
     const args={work,round,step:'prepare'};
-    const {attempt,taskId}=await f.run('dispatch',{...args,previousTaskId});
+    const {attempt,taskId}=await f.run('dispatch',{...args,previousTaskId,...(previousTaskId?{resolution:'verified recovery'}:{})});
     Object.assign(f.tasks.get(taskId),{state:failed?'failed':'completed',terminal:true,revision:3});
     if (failed) assert.equal((await f.run('status',{work})).iteration.streak,0);
-    return f.run('review',{...args,attempt,taskId,decision:failed?'blocked':'accepted',reason:'Inspected task outcome'});
+    return f.run('review',{...args,attempt,taskId,decision:failed?'blocked':'accepted',reason:'Inspected task outcome',...(failed?{block:{resumeWhen:'verified recovery'}}:{})});
   }
   await prepare(1,false);
   await f.run('review',await iterativeDelivery(f,f,spec,1,{outcome:'met'}));
@@ -908,7 +1000,7 @@ for (const final of ['revise','blocked','accepted']) test(`third ${final} review
     previousTaskId=taskId;
     assert.equal((await f.run('status',{work,step:'peer'})).step.state,'ready');
     Object.assign(f.tasks.get(taskId),{state:'completed',terminal:true,revision:2,deliverySubmitted:true});
-    detail=await f.run('review',{...base,attempt,taskId,decision,reason:'checked evidence',detail:true});
+    detail=await f.run('review',{...base,attempt,taskId,decision,reason:'checked evidence',detail:true,...(decision==='blocked'?{block:{resumeWhen:'external condition'}}:{})});
   }
   const expected=final==='accepted'?'ready':'limited';
   assert.equal(detail.steps[1].state,expected);
@@ -1135,7 +1227,7 @@ test('local status keeps host-call timing and measured usage from a failed attem
   assert.deepEqual(before.history[0].localReceipt, {state:'failed', usage:{requests:1, estimatedRequests:1}});
   assert.equal(before.timing.hostCallMs, before.timing.returnedAt - before.timing.requestedAt);
   assert.equal(before.timing.reviewWaitMs, undefined);
-  const review = {work,step,attempt:before.history[0].id,decision:'blocked',reason:'Host returned failure'};
+  const review = {work,step,attempt:before.history[0].id,decision:'blocked',reason:'Host returned failure',block:{resumeWhen:'manual inspection'}};
   await runtime.run('review', review);
   const after = await read();
   assert.equal(after.timing.reviewWaitMs, after.timing.reviewedAt - after.timing.returnedAt);
@@ -1547,7 +1639,16 @@ test('project catalog view is narrow on legacy hosts and invalidates on meaningf
   };
   f.c.projects=[{id:'p',name:'This project',cwd:f.dir},{id:'other',name:'another project',cwd:'/fixture'}];
   f.c.models=[{model:'not needed'}];
-  f.c.conversations.push({id:'other-member',projectId:'other'});
+  f.c.conversations.push({id:'other-member',projectId:'other'},
+    {id:'old',projectId:'p',projectWorker:true}, {id:'specialized',projectId:'p',projectTaskProfile:'inline-review'});
+  f.c.operations=['conversation.create','conversation.createProjectWorker'];
+  assert(!f.tools.has('project_management_create_worker'));
+  // Some previous hosts omit their backend list when the component is off.
+  const full=await run({});
+  assert.deepEqual(full.conversations.map(s=>s.id),['lead','worker','reviewer','other-member']);
+  assert.deepEqual(full.operations,['conversation.create']);
+  f.c.projectSessionBackends=[{id:'old',taskProfile:'inline-review'}];
+  assert.deepEqual(await run({}),full);
   const a=await run({view:'project'});
   assert.deepEqual(a.conversations.map(s=>s.id),['worker','reviewer']);
   assert.equal(a.models,undefined);assert.equal(a.projects.length,1);
@@ -1596,118 +1697,75 @@ test('published cross-module example: local approval cannot substitute for the u
       await assert.rejects(coordinator.run('review',signoff), /未通过或未验证/);
       const more = await coordinator.run('review',{...args,decision:'revise',reason:check.observation});
       assert.equal(more.completed,false);
+      assert.deepEqual(more.ready,[{step:path.step,previousTaskId:taskId}]);
+      const reopened=f.open();
+      const view=await reopened.run('status',{work,view:'evidence'});
+      assert.equal(view.ready[0].previousTaskId,taskId);
+      assert.equal(view.ready[0].readyAt,(await reopened.run('status',path)).timing.reviewedAt);
+      assert.equal((await reopened.run('dispatch',path)).state,'revise');
+      reopened.close();
     } else assert.equal((await coordinator.run('review',signoff)).completed,true);
     coordinator.close(); previousTaskId = taskId;
   }
 });
 
-test("inline review does not dispatch the plan, files or dependency evidence implicitly", async (t) => {
-  const f = fixture(t);
-  const [producer, review] = f.spec.steps;
-  const member = f.c.conversations.find(s => s.id === review.member);
-  member.projectTaskProfile = 'inline-review';
-  await assert.rejects(f.run('plan', f.spec), /仅审阅提供的文字/);
-  await assert.rejects(f.run('plan', { ...f.spec, steps: [{ ...producer, mode: 'inline-review' }] }), /未声明/);
-  await f.run('plan', { ...f.spec, steps: [producer, { ...review, mode: 'inline-review' }] });
-  const a = { work: 'paper', step: 'a' }, b = { work: 'paper', step: 'b' };
-  const prepared = await f.run('brief', a);
-  receipt(f, prepared);
-  f.tasks.set('task1', { sourceId: 'lead', recipientId: 'worker', state: 'completed', terminal: true,
-    delivery: { summary: 'done', unresolved: [], artifacts: [{ label: 'raw draft', path: '/fixture/private/draft.md' }] } });
-  await f.run('review', { ...a, attempt: prepared.attempt, taskId: 'task1', decision: 'accepted',
-    reason: 'Internal acceptance details', artifactIndexes: [1] });
-  const status = (await f.run('status', b)).step;
-  assert.equal(status.projectTaskProfile, 'inline-review');
-  assert.equal(status.mode, 'inline-review');
-  assert.equal((await f.run('brief', b)).state, 'review_material_required');
-  assert.deepEqual((await f.run('status', b)).history, []);
-  await assert.rejects(f.run('brief', { ...b, reviewMaterial: '\n' }), /reviewMaterial/);
-  await assert.rejects(f.run('brief', { ...b, reviewMaterial: 'x'.repeat(8001) }), /reviewMaterial/);
-  await assert.rejects(f.run('brief', { ...b, artifactSelection: [{ step: 'a', artifactIndexes: [1] }] }), /不接收产物引用/);
-  delete member.projectTaskProfile;
-  await assert.rejects(f.run('brief', { ...b, reviewMaterial: 'Text' }), /当前不可用/);
-  member.projectTaskProfile = 'inline-review';
-  const material = '请检查口径。\n摘录：样本 100，缺失 2。';
-  const ready = await f.run('brief', { ...b, reviewMaterial: material });
-  assert.deepEqual(ready.send, { id: review.member, requestKey: ready.attempt, message: material });
-  assert.equal((await f.run('brief', { ...b, reviewMaterial: 'changed' })).state, 'receipt_pending');
-  receipt(f, ready, 'review-task', review.member);
-  assert.equal((await f.run('status', b)).step.taskId, 'review-task');
+test('retired parameters cannot create or dispatch a tool-capable step', async t => {
+  const f=fixture(t), {work}=f.spec, [step]=f.spec.steps, base={work,step:step.id};
+  for (const stale of [{mode:'inline-review'},{autoReviewMaterial:'old text'}])
+    await assert.rejects(f.run('plan',{...f.spec,steps:[{...step,...stale}]}),/不再支持/);
+  const member=f.c.conversations.find(m=>m.id===step.member);
+  member.projectWorker=true;
+  await assert.rejects(f.run('plan',f.spec),/负责人/);
+  delete member.projectWorker;
+  await f.run('plan',f.spec);
+  for(const action of ['brief','dispatch'])
+    await assert.rejects(f.run(action,{...base,reviewMaterial:'excerpt'}),/不再支持/);
+  assert.equal(f.guardedSends.size,0);
+});
+test('cannot resurrect a prepared review through status, retry or batch dispatch',async t=>{
+  const f=fixture(t), {work}=f.spec, base={work,step:'a'};
+  await f.run('plan',f.spec);
+  const {attempt}=await f.run('brief',base);
+  f.close();
+  const db=new DatabaseSync(path.join(f.dir,'work.sqlite'));
+  try {
+    const plan=JSON.parse(db.prepare('SELECT data FROM work').get().data);
+    plan.steps[0].mode='inline-review';
+    Object.assign(plan.steps[0].attempts[0],{reviewOnly:true,message:'legacy material'});
+    db.prepare('UPDATE work SET data=?').run(JSON.stringify(plan));
+  } finally {db.close();}
+  const reopened=f.open();
+  const detail=await reopened.run('status',base);
+  assert.equal(detail.step.memberUnavailable,true);assert.equal(detail.history[0].message,undefined);
+  const evidence=await reopened.run('status',{work,view:'evidence'});
+  assert.equal(evidence.evidence[0].state,detail.step.state);
+  assert.equal(evidence.ready.some(s=>s.step===base.step),false);
+  await assert.rejects(reopened.run('brief',base),/停用/);
+  await assert.rejects(reopened.run('dispatch',{...base,attempt}),/停用/);
+  await assert.rejects(reopened.run('dispatch',{work,steps:['a','b']}),/普通成员/);
+  assert.equal(f.guardedSends.size,0);
 });
 
-test("structured acceptance of inline reviews does not append local criteria or rework evidence", async t => {
-  const f = fixture(t), base = { work: 'paper', step: 'a' };
-  const [step] = f.spec.steps;
-  f.c.conversations.find(s => s.id === step.member).projectTaskProfile = 'inline-review';
-  const criteria = [
-    { initialState: 'local draft', action: 'compare sample A', expected: 'A is explained' },
-    { initialState: 'local draft', action: 'compare sample B', expected: 'B is explained' },
-  ];
-  await f.run('plan', { ...f.spec, steps: [{ ...step, mode: 'inline-review', criteria }] });
-  assert.equal((await f.run('brief', base)).state, 'review_material_required');
-  const material = 'Review only these approved excerpts; report checks 1 and 2 as JSON.';
-  const first = await f.run('brief', { ...base, reviewMaterial: material });
-  assert.equal(first.send.message, material);
-  receipt(f, first);
-  const checks = criteria.map((_, i) => ({ criterion: i + 1, outcome: 'met', evidence: `excerpt line ${i + 1}` }));
-  const report = checks.map(check => ({ ...check, observation: 'Text confirmed' }));
-  const host = { sourceId: 'lead', recipientId: step.member, state: 'completed', terminal: true, revision: 7, deliverySubmitted: true,
-    delivery: { summary: JSON.stringify({ checks: [report[0]] }), artifacts: [], unresolved: [] } };
-  f.tasks.set('task1', host);
-  const review = { ...base, attempt: first.attempt, taskId: 'task1', taskRevision: 7, decision: 'accepted', checks, reason: 'Confirmed in local review' };
-  const status = await f.run('status', base);
-  assert.equal(status.report.state, 'incomplete');
-  assert.equal(status.report.checks[1].outcome, 'unverified');
-  await assert.rejects(f.run('review', review), /未验证/);
-  host.delivery.summary = JSON.stringify({ checks: [report[0], report[0]] });
-  assert.equal((await f.run('status', base)).report.state, 'invalid');
-  await assert.rejects(f.run('review', review), /未验证/);
-  await f.run('review', { ...review, decision: 'revise', reason: 'local-only finding' });
-  const rework = 'Review the newly approved fixture text only; submit both numbered checks.';
-  const second = await f.run('brief', { ...base, previousTaskId: 'task1', reviewMaterial: rework });
-  assert.equal(second.send.message, rework);
-  receipt(f, second, 'task2');
-  f.tasks.set('task2', { ...host, revision: 8, delivery: { ...host.delivery, summary: JSON.stringify({ checks: report }) } });
-  const nextReview = { ...review, attempt: second.attempt, taskId: 'task2' };
-  await assert.rejects(f.run('review', nextReview), /taskRevision/);
-  await f.run('review', { ...nextReview, taskRevision: 8 });
-  const detail = await f.run('status', base);
-  assert.equal(detail.step.state, 'accepted');
-  assert.equal(detail.history[0].review.reason, 'local-only finding');
-  assert.equal(detail.history[1].review.taskRevision, 8);
-});
-
-test("legacy plans acquire the current member profile and identical texts retain separate receipts", async (t) => {
-  const f = fixture(t);
-  const [one] = f.spec.steps;
-  const member = f.c.conversations.find(s => s.id === one.member);
-  await f.run('plan', { ...f.spec, steps: [one] });
-  member.projectTaskProfile = 'inline-review';
-  const another = { work: 'other', step: one.id };
-  await f.run('plan', { ...f.spec, work: 'other', steps: [{ ...one, mode: 'inline-review' }] });
-  const old = { work: 'paper', step: one.id };
-  assert.equal((await f.run('brief', old)).state, 'review_material_required');
-  const first = await f.run('brief', { ...old, reviewMaterial: 'same input' });
-  const second = await f.run('brief', { ...another, reviewMaterial: 'same input' });
-  assert.notEqual(first.send.requestKey, second.send.requestKey);
-  receipt(f, { send: { ...first.send, message: 'changed input' } }, 'wrong');
-  assert.equal((await f.run('status', old)).step.taskId, undefined);
-  receipt(f, first, 'first');
-  receipt(f, second, 'second');
-  assert.equal((await f.run('status', old)).step.taskId, 'first');
-  assert.equal((await f.run('status', another)).step.taskId, 'second');
-});
-
-test('an explicitly authorized single text review keeps legacy-plan compatibility under guarded dispatch', async t => {
-  const f=fixture(t), [step]=f.spec.steps, other={...f.spec.steps[1],dependsOn:[]};
-  await f.run('plan',{...f.spec,steps:[step,other]});
-  f.c.conversations.find(m=>m.id===step.member).projectTaskProfile='inline-review';
-  const work=f.spec.work, reviewMaterial='Only this approved excerpt.';
-  await assert.rejects(f.run('dispatch',{work,steps:[step.id,other.id]}),/文字评审/);
-  assert.equal(f.tasks.size,0);
-  const sent=await f.run('dispatch',{work,step:step.id,reviewMaterial});
-  assert.equal(f.guardedSends.get(sent.taskId).message,reviewMaterial);
-  assert.equal(f.tasks.size,1);
+test('retired receipts remain history, not live evidence even if the directory now lists a native member',async t=>{
+  const f=fixture(t), {work}=f.spec, base={work,step:'a'};
+  await f.run('plan',f.spec);
+  const {taskId}=await f.run('dispatch',base);
+  Object.assign(f.tasks.get(taskId),{state:'completed',terminal:true,revision:3,delivery:{summary:'retired text',artifacts:[],unresolved:[]}});
+  f.close();
+  const db=new DatabaseSync(path.join(f.dir,'work.sqlite'));
+  try {
+    const plan=JSON.parse(db.prepare('SELECT data FROM work').get().data);
+    plan.steps[0].attempts[0].reviewOnly=true;
+    db.prepare('UPDATE work SET data=?').run(JSON.stringify(plan));
+  } finally {db.close();}
+  let reads=0;
+  const reopened=f.open({beforeWait:()=>{ reads++; }});
+  const {evidence:[row]}=await reopened.run('status',{work,view:'evidence'});
+  const detail=await reopened.run('status',base);
+  assert.equal(reads,0);
+  assert.equal(row.state,'unavailable');assert.equal(row.material,undefined);
+  assert.equal(detail.step.state,'unavailable');assert.equal(detail.host,undefined);
+  assert.equal(detail.history[0].taskId,taskId);
 });
 
 test("multiple activations claim once; reopen lists plans and restores the exact unconfirmed brief", async (t) => {
@@ -1788,10 +1846,9 @@ test("recovery verifies exact dispatch, rejects same-member receipts and restore
 });
 test("manually linked brief releases its in-memory send observer", async (t) => {
   const f = fixture(t), [step] = f.spec.steps;
-  f.c.conversations.find(s => s.id === step.member).projectTaskProfile = 'inline-review';
-  await f.run('plan', { ...f.spec, steps: [{ ...step, mode: 'inline-review' }] });
+  await f.run('plan', { ...f.spec, steps: [step] });
   const base = { work: f.spec.work, step: step.id };
-  const brief = await f.run('brief', { ...base, reviewMaterial: 'Example excerpt for review' });
+  const brief = await f.run('brief', base);
   f.tasks.set('confirmed-task', { sourceId: 'lead', recipientId: step.member, state: 'completed', terminal: true,
     requestKey: brief.send.requestKey, message: brief.send.message });
   assert.deepEqual(await f.run('link', { ...base, attempt: brief.attempt }), { taskId: 'confirmed-task' });

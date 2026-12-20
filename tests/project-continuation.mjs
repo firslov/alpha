@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Continuation } from '../examples/extensions/project-management/continuation.mjs';
+import activate from '../examples/extensions/project-management/index.mjs';
 import { EventEmitter } from 'node:events';
 import { recordPlan, workflow } from '../examples/extensions/project-management/work.mjs';
 import { ExtensionMessages } from '../dist/services/extension-messages.js';
@@ -14,7 +15,6 @@ function fixture(t, projectPolicy=false) {
  const host={sessions:[{instanceId:'owner',kind:'agent',title:'Coordinator',isProcessing:false},{instanceId:'member',kind:'agent',title:'Member'}],projects:[{id:'p',name:'Project',sessionIds:['owner','member']}]};
  const tasks=[{id:'task',sourceId:'owner',recipientId:'member',state:'running',revision:1}];
  const messageFile=path.join(dir,'messages.json');const port={target:id=>id==='owner'?{title:'Coordinator',binding:'one',projectId:host.projects[0]?.id}:undefined,
- reviewTarget:(id,p)=>p==='p'&&host.sessions.find(s=>s.instanceId===id&&s.projectTaskAuthorized&&s.projectTaskProfile==='inline-review')?.reviewTarget,
  busy:()=>busy,dispatch:async(d,before,settled)=>{before();sent.push({d,settled});}};
  if(projectPolicy){
   port.canManageWorkflows=id=>id==='plugin';
@@ -38,6 +38,28 @@ function fixture(t, projectPolicy=false) {
  };
  return {get app(){return app},host,tasks,plan,save,authorize,advance,get messages(){return messages},get api(){return api},get signal(){return control.signal},services,messageFile,sent,hostRestart,get hints(){return hints},busy:v=>{busy=v;host.sessions[0].isProcessing=v},restart:()=>{app.stop();app=new Continuation(services,{now:()=>now,delay:100});app.tick();}};
 }
+test('only an approved current wake gets a fresh evidence snapshot; it never accepts a step',async t=>{
+ const f=fixture(t),dispose=[],handlers=new Map();
+ activate({services:f.services,bus:new EventEmitter(),onDispose:fn=>dispose.push(fn),define:(k,v)=>handlers.set(k,v),
+  agent:{registerInstruction(){},registerTool(){}},list:()=>['ashub:catalog','ashub:execute','ashub:collaboration:wait','ashub:collaboration:deliver'],
+  call:async(name,args)=>{
+   if(name==='ashub:catalog')return {currentId:'owner',currentProjectId:'p',conversations:[{id:'member',projectId:'p'}]};
+   assert.equal(name,'ashub:collaboration:wait');assert.equal(args.waitMs,0);
+   return {statuses:f.tasks,results:[{...f.tasks[0],delivery:{summary:'Evidence only',artifacts:[],unresolved:[]}}]};
+  }});
+ t.after(()=>dispose.forEach(fn=>fn()));
+ const load=handlers.get('project:continuation-snapshot');
+ f.authorize();Object.assign(f.tasks[0],{state:'completed',terminal:true,revision:2});f.advance();f.advance();await f.messages.pump();
+ const {d}=f.sent[0];
+ assert.equal(await load({...d,message:'工作流 work 有待处理状态。先用 project_work_status'}),undefined);
+ assert.equal(await load({...d,key:d.key+'x'}),undefined);
+ f.tasks[0].revision=3;
+ const result=await load(d);
+ assert.equal(result.evidence[0].taskRevision,3);assert.equal(result.evidence[0].material.summary,'Evidence only');
+ assert.deepEqual(result.ready,[]);assert.equal(f.plan.steps[0].attempts[0].review,undefined);
+ f.tasks[0].receiptPersisted=false;assert.equal(await load(d),undefined);
+ delete f.tasks[0].receiptPersisted;f.app.save({...f.app.records()[0],enabled:false});assert.equal(await load(d),undefined);
+});
 test('one confirmed project policy enrolls only a new started ordinary workflow and does not revive it after disabling',async t=>{
  const f=fixture(t,true),scope={projectId:'p'},board=()=>f.app.view(0,scope,false,true);
  const setup=board().actions.find(a=>a.id==='policy-setup');
@@ -314,109 +336,41 @@ test('existing workflows stay off; only user-confirmed grant enables continuatio
  const f=fixture(t);f.tasks[0].state='completed';f.advance();assert.equal(f.app.records().length,0);assert.equal(f.app.view().rows[0].status,'自动接续未开启');
  f.authorize();f.advance();assert.equal(f.app.records()[0].state,'queued');assert.equal(f.sent.length,0);
 });
-test('authorized inline review can continue; revoked review does not enable continuation', t => {
- const f=fixture(t), member=f.host.sessions.find(s=>s.instanceId==='member');
- Object.assign(member,{kind:'antigravity',projectWorker:true,projectTaskProfile:'inline-review',readOnlyContext:true,projectTaskAuthorized:true});
- f.plan.steps.forEach(s=>s.mode='inline-review');
- f.save();
- assert.equal(f.app.works()[0].membersValid,true);
- const grant=f.authorize();
- member.projectTaskAuthorized=false;
- f.advance();
+test('retired review steps cannot be continued, even if the member ID now appears native',async t=>{
+ const f=fixture(t);
+ f.host.sessions[1].projectTaskProfile='inline-review';
  assert.equal(f.app.works()[0].membersValid,false);
- assert.equal(f.api.authorization(grant).revoked,true);
+ delete f.host.sessions[1].projectTaskProfile;
+ assert.equal(f.app.works()[0].membersValid,true);
+ f.plan.steps[1].mode='inline-review';f.plan.steps[1].autoReviewMaterial='old material';f.save();
+ assert.equal(f.app.view().rows[0].actions.some(a=>a.id==='enable'),false);
+ f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,0);assert.equal(f.app.works()[0].plan.steps[1].attempts.length,0);
+ // A completed receipt for a retired channel is not a pending review.
+ f.plan.steps[0].attempts[0].reviewOnly=true;f.save();
+ const progress=f.app.inspect(f.app.works()[0]);
+ assert.deepEqual(progress.review,[]);assert.equal(progress.problem,null);
+ f.advance();
+ assert.deepEqual({badge:f.hints.find(h=>h.progress)?.progress,remote:f.app.mobileProgress('p','owner').rows[0].status},
+   {badge:undefined,remote:'当前计划'});
+ // An independent ordinary task still contributes its actual live status.
+ f.plan.steps.push({id:'live',member:'member',dependsOn:[],attempts:[{id:'ordinary',taskId:'live-task'}]});
+ f.tasks.push({id:'live-task',sourceId:'owner',recipientId:'member',state:'running'});f.save();f.advance();
+ const mobile=f.app.mobileProgress('p','owner').rows[0];
+ assert.equal(f.hints.find(h=>h.progress)?.progress.running,1);
+ assert.equal(mobile.status,'成员正在执行');assert.doesNotMatch(mobile.detail,/待协调验收/);
 });
-function reviewFixture(t) {
- const f=fixture(t),member=f.host.sessions[1],step=f.plan.steps[1];
- Object.assign(member,{kind:'reviewer',projectWorker:true,projectTaskProfile:'inline-review',projectTaskAuthorized:true,
-  reviewTarget:{title:'Text reviewer',binding:'review-grant-1'}});
- // Preserve a separate, ordinary upstream member.
- f.host.sessions.push({instanceId:'builder',kind:'agent'});f.host.projects[0].sessionIds.push('builder');
- f.plan.steps[0].member='builder'; f.tasks[0].recipientId='builder';
- Object.assign(step,{mode:'inline-review',autoReviewMaterial:'Assess this exact sample: 零。'});
- f.plan.spec.steps=[{...step}];f.save();
- const deliveries=[];
- const validate=({owner,projectId,grantId,recipientId,requestKey,message})=>f.messages.assertInlineReview('plugin',grantId,owner,projectId,
-  {recipientId,requestKey,message},f.signal);
- const send=request=>{
-  validate(request);request.before();deliveries.push(request);
-  f.tasks.push({id:'review-task',sourceId:'owner',recipientId:'member',state:'running'});
-  return {taskId:'review-task',recipientId:request.recipientId,requestKey:request.requestKey,
-   messageDigest:createHash('sha256').update(request.message).digest('hex')};
- };
- f.services.collaboration.dispatchInlineReview=async request=>send(request);
- const accept=()=>{f.tasks[0].state='completed';f.plan.steps[0].attempts[0].review={decision:'accepted'};f.save();};
- const flush=()=>new Promise(resolve=>setImmediate(resolve));
- return {f,step,member,deliveries,validate,send,accept,flush};
-}
-
-test('approved inline step waits for accepted dependency, dispatches once without coordinator, and still requires review',async t=>{
- const {f,step,deliveries,accept,flush}=reviewFixture(t);
- f.advance();await flush();assert.equal(deliveries.length,0);
- const button=f.app.view().rows[0].actions[0],plan=f.app.prepare(button.id,button.values);
- const preview=f.messages.prepare('plugin',plan.authorization);
- assert(preview.fields.some(field=>field.value===step.autoReviewMaterial&&field.label.includes('Text reviewer')));
- const grant=f.messages.approve('plugin',preview);plan.execute(grant);
- f.tasks[0].state='completed';f.advance();await flush();assert.equal(deliveries.length,0);
- accept();f.busy(true);f.advance();await flush();
- assert.equal(deliveries.length,1);assert.equal(deliveries[0].message,step.autoReviewMaterial);
- assert.equal(f.sent.length,0);assert.equal(f.app.works()[0].plan.steps[1].attempts[0].taskId,'review-task');
- f.restart();f.advance();await flush();assert.equal(deliveries.length,1);
- f.busy(false);f.tasks.at(-1).state='completed';f.advance();f.advance();await f.messages.pump();
- assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/1 项待验收/);
-});
-
-for(const change of ['stop','rotate grant','unknown receipt'])test(`automatic review is not replayed on ${change}`,async t=>{
- const {f,member,deliveries,validate,send,accept,flush}=reviewFixture(t);
- f.authorize();accept();
- let request;const gate=Promise.withResolvers();
- f.services.collaboration.dispatchInlineReview=async value=>{
-  validate(value);request=value;await gate.promise;
-  if(change==='unknown receipt'){send(value);throw Error('lost receipt');}
-  return send(value);
- };
- f.advance();await flush();assert(request);
- if(change==='stop')f.messages.stopTarget('owner');
- if(change==='rotate grant')member.reviewTarget.binding='review-grant-2';
- gate.resolve();await flush();
- assert.equal(deliveries.length,change==='unknown receipt'?1:0);
- assert.equal(f.app.records()[0].enabled,false);
- assert.equal(f.app.works()[0].plan.steps[1].attempts[0].taskId,undefined);
- f.restart();f.advance();await flush();assert.equal(deliveries.length,change==='unknown receipt'?1:0);
-});
-
-test('automatic text review recovers a lost reply by original receipt without a second send',async t=>{
- const {f,deliveries,send,accept,flush}=reviewFixture(t),grant=f.authorize();
- const started=Promise.withResolvers(),release=Promise.withResolvers();let original;
- f.services.collaboration.lookupDispatchReceipt=({owner,projectId,requestKey})=>{
-  assert.equal(owner,'owner');assert.equal(projectId,'p');
-  if(!original)return {state:'not_found'};
-  assert.equal(requestKey,original.requestKey);
-  return {state:'accepted',receipt:{...original,sourceId:'owner',projectId:'p'}};
- };
- f.services.collaboration.dispatchInlineReview=async request=>{
-  started.resolve();await release.promise;
-  original=send(request);throw Error('tool response lost after durable admission');
- };
- accept();f.advance();await started.promise;
- assert.equal(f.app.view(0,{projectId:'p'}).rows[0].status,'正在派发');
- assert.equal(f.api.authorization(grant).revoked,false);
- release.resolve();await flush();
- assert.equal(f.app.works()[0].plan.steps[1].attempts[0].taskId,'review-task');
- f.restart();f.advance();await flush();
- assert.equal(deliveries.length,1);assert.equal(f.app.records()[0].enabled,true);
- assert.equal(f.app.view(0,{projectId:'p'}).rows[0].status,'成员正在执行');
+test('combined review grants are rejected at preview and cancelled even after a clean restart',async t=>{
+ const f=fixture(t),a=f.app.view().rows[0].actions[0],p=f.app.prepare(a.id,a.values);
+ const inlineReviews=[{recipientId:'member',message:'legacy',requestKey:'legacy-key'}];
+ assert.throws(()=>f.messages.prepare('plugin',{...p.authorization,inlineReviews}));
+ const grant=f.authorize();f.tasks[0].state='completed';f.advance();f.advance();
+ const record=f.app.records()[0],key=record.pending.key,store=JSON.parse(fs.readFileSync(f.messageFile));
+ assert.equal(f.api.lookup(key).state,'queued');
+ store.cleanShutdown=true;store.grants[grant].inlineReviews=inlineReviews;
+ f.hostRestart({record,store:JSON.stringify(store)});await f.messages.pump();
+ assert.equal(f.api.authorization(grant).revoked,true);assert.equal(f.api.lookup(key).state,'cancelled');
  assert.equal(f.sent.length,0);
-});
-
-test('host rejects changed inline text, recipient, key, or reviewer binding after preview',t=>{
- const {f,member,validate}=reviewFixture(t);
- const a=f.app.view().rows[0].actions[0],p=f.app.prepare(a.id,a.values),preview=f.messages.prepare('plugin',p.authorization);
- const grantId=f.messages.approve('plugin',preview),input={owner:'owner',projectId:'p',grantId,...p.authorization.inlineReviews[0]};
- assert.doesNotThrow(()=>validate(input));
- for(const changed of [{message:'different'},{requestKey:'f'.repeat(64)},{recipientId:'builder'}])assert.throws(()=>validate({...input,...changed}),/approval/);
- member.reviewTarget.binding='changed';assert.throws(()=>f.messages.approve('plugin',preview),/changed/);
- assert.throws(()=>validate(input),/approval/);
 });
 
 test('project progress distinguishes a live local request from a lost sibling receipt and preserves approval priority',async t=>{
@@ -844,23 +798,21 @@ test('a legacy send entering admission after preview only delays deletion until 
  assert.equal(rejected.isError,true);
 });
 
-test('deleting and recreating the same name invalidates confirmations and inline review keys',t=>{
+test('deleting and recreating the same name invalidates confirmations',t=>{
  const f=fixture(t),db=f.app.db;
- const member=f.host.sessions[1];Object.assign(member,{kind:'antigravity',projectWorker:true,projectTaskProfile:'inline-review',projectTaskAuthorized:true});
- f.services.collaboration.dispatchInlineReview=()=>assert.fail('delete must not dispatch');
- const spec={goal:'Synthetic scope',steps:[{id:'inline',member:'member',mode:'inline-review',dependsOn:[],autoReviewMaterial:'Synthetic prompt'}]};
+ const member=f.host.sessions[1];
+ const spec={goal:'Synthetic scope',steps:[{id:'check',member:'member',dependsOn:[]}]};
  const scope=['p','owner','reused'],members=new Map([['member',member]]);
  recordPlan(db,scope,spec,members);
  const before=f.app.view(0,deletionScope),old=before.rows.find(r=>r.title==='reused');
  const {id,values}=old.actions[0],staleEnable=f.app.prepare(id,values,deletionScope);
  const staleDelete=deletePlan(f,before,'reused');
- const priorKey=staleEnable.authorization.inlineReviews[0].requestKey;
  staleDelete.execute(undefined,deletionScope);recordPlan(db,scope,spec,members);
  assert.throws(()=>staleDelete.execute(undefined,deletionScope),/已变化/);
  assert.throws(()=>staleEnable.execute('old-grant',deletionScope),/已变化/);
  const current=f.app.view(0,deletionScope).rows.find(r=>r.title==='reused');
  assert.notEqual(current.selectionKey,old.selectionKey);
- assert.notEqual(f.app.prepare(id,current.actions[0].values,deletionScope).authorization.inlineReviews[0].requestKey,priorKey);
+ assert(!('inlineReviews' in f.app.prepare(id,current.actions[0].values,deletionScope).authorization));
 });
 
 test('first-round attempt cap revokes the grant without treating three tries as settled rounds',t=>{
@@ -886,13 +838,11 @@ test('completed workflows have no enable or resume action, including after a sta
  assert.equal(f.app.records().length,0);
 });
 
-test('a pending pause can still revoke an enabled workflow after member authorization changes',async t=>{
+test('a pending pause can still revoke an enabled workflow after member availability changes',async t=>{
  const f=fixture(t),member=f.host.sessions[1];
- Object.assign(member,{kind:'antigravity',projectWorker:true,projectTaskProfile:'inline-review',readOnlyContext:true,projectTaskAuthorized:true});
- f.plan.steps.forEach(s=>s.mode='inline-review');f.save();
  const grant=f.authorize();f.tasks[0].state='completed';f.advance();f.advance();
  const key=f.app.records()[0].pending.key,a=f.app.view().rows[0].actions[0];
- member.projectTaskAuthorized=false;
+ member.backendUnavailable='Provider disabled';
  const paused=f.app.prepare(a.id,a.values).execute();
  assert.deepEqual(paused.rows[0].actions,[]);
  assert.equal(f.app.records()[0].state,'paused');assert.equal(f.api.authorization(grant).revoked,true);
@@ -1030,6 +980,17 @@ test('restart at an in-progress submit checkpoint pauses instead of replaying an
  assert.equal(f.api.authorization(grant).revoked,true);
  assert.equal(f.sent.length,0);
 });
+test('an admitted wake with a missing receipt is never submitted again after restart',t=>{
+ const f=fixture(t);f.tasks[0].state='completed';const grant=f.authorize();f.advance();
+ const key=f.app.records()[0].pending.key;
+ assert.equal(f.api.lookup(key).state,'queued');
+ let calls=0;
+ f.services.messages={...f.api,lookup:()=>undefined,submit:request=>{calls++;return f.api.submit(request);}};
+ f.restart();f.advance();
+ assert.equal(calls,0);assert.equal(f.app.records()[0].state,'error');
+ assert.equal(f.api.authorization(grant).revoked,true);
+});
+
 test('unchanged workflow after successful model turn pauses rather than looping',async t=>{
  const f=fixture(t);f.authorize();f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();f.sent[0].settled('completed');f.advance();assert.equal(f.app.records()[0].state,'stalled');f.advance();await f.messages.pump();assert.equal(f.sent.length,1);
 });
@@ -1063,6 +1024,13 @@ for(const upgrade of [false,true])test(`ordinary queued wake survives parallel d
  const next=f.authorize();assert.notEqual(next,grant);f.advance();f.advance();await f.messages.pump();
  assert.equal(f.sent.length,2);assert.match(f.sent[1].d.message,/2 项待验收/);
 });
+test('an unsaved parallel completion does not count as progress or repeat the same wake',async t=>{
+ const {f}=parallelWake(t);await f.messages.pump();assert.equal(f.sent.length,1);
+ Object.assign(f.tasks[1],{state:'completed',receiptPersisted:false,revision:2});
+ f.sent[0].settled('completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,1);assert.equal(f.app.records()[0].state,'stalled');
+});
+
 test('a legacy queued checkpoint must still yield to a real failure before restart',async t=>{
  const {f,record,legacy}=parallelWake(t);record.pending.fingerprint=legacy;f.app.save(record);
  f.tasks[1].state='failed';f.tasks[1].revision++;f.restart();
@@ -1141,7 +1109,6 @@ test('passive views show exact terminal tasks before the dispatch receipt is lin
   const changes=()=>f.app.db.prepare('SELECT total_changes() AS n').get().n;
   const before=changes();
   f.app.tick=()=>assert.fail('passive view must not run the scheduler');
-  f.services.collaboration.dispatchInlineReview=()=>assert.fail('passive view must not dispatch');
   const read=()=>f.app.readProjectView({projectId:'p',viewKey:'current-0',locale:'en'}).rows[0];
   const row=read();
   assert.equal(row.status,status);
@@ -1205,6 +1172,53 @@ test('a legacy pending attempt can recover its receipt after restart without res
  assert.doesNotMatch(row.detail,/回执缺失/);assert.equal(row.actions[0].label,'恢复接续');
  assert.equal(d.stored().taskId,d.receipt.taskId);assert.equal(f.api.authorization(grant).revoked,true);
  f.advance();await f.messages.pump();assert.equal(f.sent.length,0);assert.equal(f.app.records()[0].enabled,false);
+});
+
+test('unsaved terminal state stays visible but only wakes the coordinator once durable',async t=>{
+ const f=fixture(t),grant=f.authorize();
+ Object.assign(f.tasks[0],{state:'completed',receiptPersisted:false});
+ f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.app.view(0,{projectId:'p'}).rows[0].status,'任务结果待核对');
+ assert.equal(f.sent.length,0);assert.equal(f.api.authorization(grant).revoked,false);
+ delete f.tasks[0].receiptPersisted;
+ f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/1 项待验收/);
+});
+
+test('scoped block preserves an independent branch across restart, then pauses without retrying the block',async t=>{
+ const f=fixture(t),grant=f.authorize();
+ const hold={id:'external',member:'member',dependsOn:[],attempts:[{id:'ba',taskId:'bt',review:{decision:'blocked',block:{scope:'step',resumeWhen:'private detail'}}}]};
+ f.plan.steps.push(hold,{id:'dependent',member:'member',dependsOn:['external'],attempts:[]});f.save();
+ f.hostRestart();const row=()=>f.app.view(0,{projectId:'p'}).rows[0];
+ assert.match(row().detail,/局部阻塞/);assert.equal(f.api.authorization(grant).revoked,false);
+ const mobile=f.app.mobileProgress('p','owner').rows[0];
+ assert.equal(mobile.status,'成员正在执行');assert.match(mobile.detail,/局部阻塞/);
+ assert.doesNotMatch(JSON.stringify(mobile),/private detail/);
+ f.plan.steps.push({id:'redo',member:'member',dependsOn:[],attempts:[{id:'ra',taskId:'rt',review:{decision:'revise'}}]});f.save();
+ const mixed=f.app.mobileProgress('p','owner').rows[0];
+ assert.equal(mixed.status,'成员正在执行');assert.match(mixed.detail,/1 项等待返工/);
+ assert.match(row().detail,/1 项等待返工/);
+ f.plan.steps.pop();f.save();
+ f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/局部阻塞/);assert.doesNotMatch(f.sent[0].d.message,/private detail/);
+ f.plan.steps[0].attempts[0].review={decision:'revise',reason:'missing test'};f.save();
+ f.sent[0].settled('completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,2);assert.match(f.sent[1].d.message,/previousTaskId/);
+ f.plan.steps[0].attempts.push({id:'a2',taskId:'t2',review:{decision:'accepted'}});f.save();
+ f.sent[1].settled('completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,3);assert.match(f.sent[2].d.message,/1 项 ready/);
+ f.plan.steps[1].attempts=[{id:'a3',taskId:'t3',review:{decision:'accepted'}}];f.save();
+ f.sent[2].settled('completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,3);assert.equal(f.api.authorization(grant).revoked,true);assert.equal(row().status,'验收阻塞');
+});
+
+test('a missing sibling receipt takes priority over a step-only block on restart',t=>{
+ const f=fixture(t),grant=f.authorize();
+ f.plan.steps.push({id:'external',member:'member',dependsOn:[],attempts:[{id:'ba',taskId:'bt',review:{decision:'blocked',block:{scope:'step',resumeWhen:'manual'}}}]});
+ f.save();f.tasks.splice(0);f.restart();
+ assert.equal(f.api.authorization(grant).revoked,true);
+ assert.match(f.app.records()[0].reason,/已登记回执不可用/);
+ assert.equal(f.sent.length,0);
 });
 
 test('an explicit review block is still a task block, even with other members running',async t=>{

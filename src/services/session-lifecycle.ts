@@ -16,8 +16,8 @@ import { resolveProjectAccess } from './project-access.js';
 export class SessionLifecycle {
   constructor(private readonly adapters: SessionLifecycleAdapters) {}
   create(sessions: Map<string, Session>, options: SessionLifecycleOptions, cwd: string,
-    existing?: RestoredSession, kind: SessionKind = "agent", setup?: SessionSetup, projectWorker?: true): Promise<Session> {
-    return initializeSession(this.adapters, sessions, options, cwd, existing, kind, setup, projectWorker);
+    existing?: RestoredSession, kind: SessionKind = "agent", setup?: SessionSetup): Promise<Session> {
+    return initializeSession(this.adapters, sessions, options, cwd, existing, kind, setup);
   }
   restore(sessions: Map<string, Session>, options: SessionLifecycleOptions): Promise<void> {
     return restoreSavedSessions(this.adapters, sessions, options);
@@ -32,7 +32,6 @@ async function initializeSession(
   existing?: RestoredSession,
   spawnKind: SessionKind = "agent",
   setup?: SessionSetup,
-  worker?: true,
 ): Promise<Session> {
   const { directory: SESSIONS_DIR, metadataPath: sessionMetaPath, saveMetadata: saveSessionMeta, deleteFiles: deleteSessionFiles } = adapters.persistence;
   const { Store: SessionStore, createCapture, createCompactionStrategy, withContextLock, publishCompaction, synthesizeBranchFrames } = adapters.history;
@@ -45,7 +44,9 @@ async function initializeSession(
   if (setup?.instanceId && (!/^[a-f0-9]{12}$/.test(setup.instanceId) || sessions.has(id) || fs.existsSync(sessionMetaPath(id)) || fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`)))) throw Error("Reserved conversation ID already exists");
   while (!existing && (sessions.has(id) || fs.existsSync(sessionMetaPath(id)) || fs.existsSync(path.join(SESSIONS_DIR, `${id}.deleted`)))) id = randomBytes(3).toString("hex");
   const kind: SessionKind = existing?.kind ?? spawnKind;
-  const projectWorker = (existing ? existing.projectWorker === true : worker === true) ? true : undefined;
+  // Pre-provider review sessions are replay-only. Never create one or
+  // reinterpret its transcript as an interactive ACP conversation.
+  const projectWorker = existing?.projectWorker;
   const isAgent = kind === "agent";
   const external = isExternalConversationKind(kind);
   if (!isAgent && !external) throw Error('Invalid conversation backend');
@@ -101,7 +102,7 @@ async function initializeSession(
   try {
     if (typeof setup?.proxyEnabled === "boolean") writeNetworkPolicy(setup.proxyEnabled, id);
     bridge = isRestored ? null as unknown as Bridge
-      : opts.makeBridge({ sessionId: id, cwd, kind, initialMessages, compactionStrategy, historyAccess: isAgent ? createHistoryReader(() => session?.store ?? null) : undefined, ...bridgeSetup, ...(projectWorker ? { projectWorker } : external ? {} : { conversationAccess: opts.conversationAccess?.(id), hostAccess: opts.hostAccess?.(id), imageResources: opts.imageResources?.(id), pluginConversation: (pluginId: string, keys: readonly string[]) => opts.pluginConversation?.(id, pluginId, keys) === true }) });
+      : opts.makeBridge({ sessionId: id, cwd, kind, initialMessages, compactionStrategy, historyAccess: isAgent ? createHistoryReader(() => session?.store ?? null) : undefined, ...bridgeSetup, ...(external ? {} : { conversationAccess: opts.conversationAccess?.(id), hostAccess: opts.hostAccess?.(id), imageResources: opts.imageResources?.(id), pluginConversation: (pluginId: string, keys: readonly string[]) => opts.pluginConversation?.(id, pluginId, keys) === true }) });
   } catch (error) {
     if (typeof setup?.proxyEnabled === "boolean") { try { writeNetworkPolicy(null, id); } catch {} }
     await store?.seal();
@@ -186,9 +187,6 @@ async function initializeSession(
       bridge.onEvent((e) => { try { routeEvent(session, e); } catch (err) { console.error("[hub] routeEvent error:", err); } });
       bridge.onClose(() => {
         if (external && sessions.get(id) === session && !session._closing && !session._closed) {
-          // ACP rejects the pending prompt before emitting close. Let submit
-          // settle the task; stopSession would record an unexpected exit as Stop.
-          if (session.projectWorker) stopIdleWatchdog(session);
           session.bridge = null as unknown as Bridge;
           installLazySessionRestore(sessions, opts, session, treePath, compactionStrategy, adapters);
           return;

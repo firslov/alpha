@@ -219,6 +219,26 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
         assert.deepEqual(tree.getHistoryEntries()[1].message.reasoning_details[0].item,item);
       } finally { unregister(); }
     });
+    await t.test('image admission measures the same archived history the provider receives',async st=>{
+      const initial=Array.from({length:5},(_,i)=>[
+        {role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,'+Buffer.alloc(80,i).toString('base64')}}]},
+        {role:'assistant',content:'noted'},
+      ]).flat();
+      const {short,tree}=await openShort(st,8192,structuredClone(initial),false,true);
+      short.core.handlers.advise('agent:get-models',next=>next().map(m=>m.provider==='fixture' ? {...m,modalities:['text','image']} : m));
+      short.core.handlers.call('config:settings').setSessionOverlay({autoCompact:true});
+      const estimates=[];
+      short.core.handlers.advise('conversation:request-budget',(next,input)=>{
+        const result=next(input);estimates.push(result.estimate);return result;
+      });
+      handle=(data,res)=>data.tools?respond(res,'Reply kept'):summarize(data,res);
+      const at=requests.length;await short.submit('New turn');
+      assert.equal(requests.length-at,1,'archived images must not trigger unnecessary compaction');
+      const wire=requests[at], {requestBudget}=await import('../dist/history/compaction-strategy.js');
+      assert.equal(wire.messages.filter(m=>m.content?.[0]?.text?.includes('Historical image preserved')).length,5);
+      assert.equal(estimates.at(-1),requestBudget({messages:wire.messages,tools:wire.tools,contextWindow:8192,maxTokens:wire.max_tokens}).estimate);
+      assert.deepEqual(tree.getHistoryEntries().slice(0,10).map(e=>e.message),initial);
+    });
     await t.test('stable, recallable tool previews reduce wire input only when the native reader is visible',async st=>{
       const log='START '+('old fixture output 🧪\n'.repeat(1666))+'TAIL';
       const call={id:'log',type:'function',function:{name:'read_file',arguments:'{}'}};

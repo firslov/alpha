@@ -117,7 +117,7 @@ export interface AcpBridgeExtra {
   initializeTimeoutMessage?: string;
   formatRpcError?: (error: NonNullable<JsonRpcMessage["error"]>) => string;
   denyPermissions?: boolean;
-  /** Sequential provider prompts, never a restored session or a project reviewer. */
+  /** Sequential provider prompts, never a restored session. */
   modelTurn?: {
     update: (update: Record<string, unknown>) => void;
     model?: string | ((current: string | undefined, available: string[]) => string | undefined);
@@ -125,8 +125,6 @@ export interface AcpBridgeExtra {
     authorizeMcp?: (call: unknown) => boolean;
     permissionBlocked?: (reason: 'unrecognized' | 'no-once') => void;
   };
-  /** No restored context, MCP servers, or forwarded stream events. */
-  freshTextTurns?: boolean;
   /** @deprecated Compatibility for existing direct AcpBridge callers. */
   antigravity?: boolean;
 }
@@ -161,8 +159,6 @@ export class AcpBridge extends EventEmitter implements Bridge {
   private permissionsSealed = false;
   private config: Partial<AcpBridgeExtra>;
   private translator = new Translator();
-  private freshSessionIds = new Set<string>();
-  private readTurnText?: (text: string) => void;
 
   constructor(opts: BridgeOpts) {
     super();
@@ -227,7 +223,6 @@ export class AcpBridge extends EventEmitter implements Bridge {
     };
     signal.throwIfAborted();
     if (init.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`);
-    if (this.config.freshTextTurns) return;
     this.modelImages = init.agentCapabilities?.promptCapabilities?.image === true;
     if (this.config.modelTurn?.requiresImages && !this.modelImages) {
       throw new Error('This ACP server does not support images');
@@ -265,10 +260,6 @@ export class AcpBridge extends EventEmitter implements Bridge {
 
   ready(): Promise<void> { return this.initPromise; }
 
-  submit(text: string): Promise<{ stopReason: string }> {
-    return this.submitPrompt(text);
-  }
-
   async submitModelPrompt(prompt: readonly object[], signal: AbortSignal) {
     await this.ready();
     signal.throwIfAborted();
@@ -289,9 +280,8 @@ export class AcpBridge extends EventEmitter implements Bridge {
     } finally { seal(); }
   }
 
-  protected async submitPrompt(text: string, signal?: AbortSignal): Promise<{ stopReason: string }> {
+  async submit(text: string): Promise<{ stopReason: string }> {
     await this.initPromise;
-    signal?.throwIfAborted();
     if (!this.sessionId) throw new Error("session not initialized");
     if (this.processing) throw new Error("ACP turn already in progress");
 
@@ -317,39 +307,6 @@ export class AcpBridge extends EventEmitter implements Bridge {
       if (this.config.emitCancelledEvent && result?.stopReason === "cancelled") this.emit("event", { name: "agent:cancelled", payload: {} });
       return result;
     } finally { this.processing = false; }
-  }
-
-  protected async submitFreshTextPrompt(cwd: string, text: string, signal: AbortSignal, maxChars: number, beforePrompt: () => void) {
-    await this.initPromise;
-    signal.throwIfAborted();
-    if (!this.config.freshTextTurns || this.processing) throw new Error("ACP isolated text turn unavailable");
-    this.processing = true;
-    let response = "", oversized = false;
-    try {
-      const opened = await withTimeout(this.request("session/new", { cwd, mcpServers: [] }), INIT_TIMEOUT_MS, "ACP review session startup timed out") as { sessionId?: string };
-      signal.throwIfAborted();
-      if (typeof opened?.sessionId !== "string" || !opened.sessionId || this.freshSessionIds.has(opened.sessionId)) {
-        throw new Error("ACP did not create a fresh review session");
-      }
-      this.sessionId = opened.sessionId;
-      this.freshSessionIds.add(opened.sessionId);
-      beforePrompt();
-      this.readTurnText = chunk => {
-        if (oversized || signal.aborted) return;
-        if (response.length + chunk.length > maxChars) { response = ""; oversized = true; }
-        else response += chunk;
-      };
-      const result = await this.request("session/prompt", {
-        sessionId: this.sessionId, prompt: [{ type: "text", text }],
-      }, () => { this.readTurnText = undefined; }) as { stopReason?: string };
-      signal.throwIfAborted();
-      if (oversized) throw new Error("Antigravity review response exceeded the size limit");
-      return { stopReason: result?.stopReason, text: response };
-    } finally {
-      this.readTurnText = undefined;
-      this.sessionId = null;
-      this.processing = false;
-    }
   }
 
   cancel(): void {
@@ -450,13 +407,6 @@ export class AcpBridge extends EventEmitter implements Bridge {
       const params = msg.params as { sessionId?: string; update?: Record<string, unknown> };
       if (this.config.modelTurn) {
         if (this.processing && params?.sessionId === this.sessionId && params.update) this.config.modelTurn.update(params.update);
-        return;
-      }
-      if (this.config.freshTextTurns) {
-        const { update } = params ?? {};
-        const content = update?.content as { type?: string; text?: string } | undefined;
-        if (params?.sessionId === this.sessionId && update?.sessionUpdate === "agent_message_chunk" &&
-            content?.type === "text" && typeof content.text === "string") this.readTurnText?.(content.text);
         return;
       }
       if (params?.update) {

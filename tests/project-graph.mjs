@@ -45,6 +45,16 @@ test('graph joins only current, verified receipts and projects no work or task t
   assert.equal(graph.steps[0].title,'Build artifacts');
   assert.deepEqual(graph.timeline,[{round:1,outcome:'progress',reason:'Checked'}]);
   raw.iteration.history.pop(); delete steps[0].title;
+  // Old plans can contain a never-dispatched review and an unreviewed receipt.
+  steps.push({id:'old',member:'b',mode:'inline-review',attempts:[]});
+  retry.reviewOnly=true; save();
+  assert.deepEqual(read().plans[0].steps.map(s=>s.state),['unavailable','waiting','ready','unavailable']);
+  retry.review={decision:'accepted'}; save();
+  assert.deepEqual(read().plans[0].steps.map(s=>s.state),['accepted','ready','ready','unavailable']);
+  steps.at(-1).member='removed'; save();
+  const retired=read().plans[0].steps.at(-1);
+  assert.equal(retired.member,null); assert.equal(retired.state,'unavailable');
+  steps.pop(); delete retry.reviewOnly; delete retry.review;
   for (const state of ['timed_out', 'denied', 'unavailable']) {
     steps.at(-1).attempts = [{localReceipt:{state}}];
     save();
@@ -82,6 +92,13 @@ test('graph joins only current, verified receipts and projects no work or task t
   third.review = {decision:'revise'}; save();
   assert.deepEqual(read().plans[0].steps.map(s=>s.state),['revise','blocked','blocked']);
   steps[0].attempts.pop();
+  for (const scope of [undefined,'plan','step']) {
+    retry.review = {decision:'blocked',...(scope ? {block:{scope,resumeWhen:'SECRET'}} : {})}; save();
+    const projection=read();
+    assert.deepEqual(projection.plans[0].steps.map(s=>s.state),
+      scope==='step'?['blocked','waiting','ready']:['blocked','blocked','blocked']);
+    assert.ok(!JSON.stringify(projection).includes('SECRET'));
+  }
   retry.review = {decision:'accepted',reason:'SECRET'}; save();
   assert.deepEqual(read().plans[0].steps.map(s=>s.state),['accepted','ready','ready']);
   for (const patch of [{projectId:'other'},{sourceId:'b'},{recipientId:'a'},{dispatch:{projectId:'p',requestKey:'forgedKey'}}]) {

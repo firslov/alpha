@@ -79,7 +79,8 @@ app.whenReady().then(async () => {
     await js(`graphData.plans[0].steps[0].state='blocked'`);
     await wait(`dlg().innerText.includes('阻塞')`);
     assert.equal(await js(`calls.filter(([r])=>r==='usage').length`), 2);
-    await js(`usageData.members = [{id:'${one}', partial:true}, {id:'${two}', partial:false}];
+    await js(`Object.assign(graphData.plans[0].steps[0],{state:'unavailable',member:null});
+      usageData.members = [{id:'${one}', partial:true}, {id:'${two}', partial:false}];
       graphData.plans[0].steps[2].member = '${two}'; refreshGraph()`);
     await wait(`!dlg().querySelector('.project-button').disabled && dlg().innerText.includes('Token: 26')`);
     assert.equal(await js(`dlg().innerText.match(/Token: 未知/g)?.length`), 3);
@@ -96,10 +97,13 @@ app.whenReady().then(async () => {
     for (const theme of ['light', 'dark']) for (const lang of ['zh', 'en']) {
       await js(`document.documentElement.dataset.theme='${theme}'; language('${lang}')`);
       await wait(`dlg().querySelector('path.critical')?.getTotalLength()>40`);
+      assert.ok(await js(`dlg().querySelector('[data-state="unavailable"]')?.innerText.includes('${lang==='zh'?'已停用':'Unavailable'}')`));
+      assert.equal(await js(`dlg().querySelector('[data-state="unavailable"] .graph-step-head + div').textContent`), lang==='zh'?'未知':'Unknown');
       assert.ok(await js(`[dlg(),dlg().querySelector('.graph-body'),...dlg().querySelectorAll('.graph-step')].every(n=>n.scrollWidth<=n.clientWidth+1)`));
       assert.ok(await js(`getComputedStyle(dlg().querySelector('path.critical')).stroke !== 'none'`));
     }
-    await js(`window.scrolls = () => [...dlg().querySelectorAll('.graph-scroll')];
+    await js(`Object.assign(graphData.plans[0].steps[0],{state:'blocked',member:'${one}'});
+      window.scrolls = () => [...dlg().querySelectorAll('.graph-scroll')];
       graphData.plans.push({...graphData.plans[0], owner:'${one}'}, {...graphData.plans[0], work:'other'}); refreshGraph()`);
     await wait(`scrolls().length===3 && !dlg().querySelector('.project-button').disabled`);
     assert.deepEqual(await js(`scrolls().map((s,i)=>{ s.scrollLeft=i*20; return s.scrollLeft })`), [0,20,40]);

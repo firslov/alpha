@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-type InlineReview = { recipientId: string; requestKey: string; message: string };
 export interface MessageGrant {
     targetId: string;
     template: string;
@@ -14,8 +13,6 @@ export interface MessageGrant {
     pauseOnStop?: boolean;
     recoverQueued?: boolean;
     projectId?: string;
-    /** Optional exact, one-shot review dispatches approved alongside continuation. */
-    inlineReviews?: InlineReview[];
 }
 export interface Delivery {
     id: string;
@@ -45,7 +42,6 @@ interface Grant extends MessageGrant {
     revoked: boolean;
     used: number;
     lastAt?: number;
-    reviewBindings?: string[];
 }
 export interface DeliveryPort {
     activePlugin?(id: string): boolean;
@@ -54,7 +50,6 @@ export interface DeliveryPort {
         binding: string;
         projectId?: string | null;
     } | undefined;
-    reviewTarget?(id: string, projectId: string): { title: string; binding: string } | undefined;
     workflowTarget?(id: string, projectId: string): string | undefined;
     canManageWorkflows?(pluginId: string): boolean;
     interrupt?(delivery: Delivery): boolean;
@@ -106,8 +101,10 @@ export class ExtensionMessages {
                 // Persist a dirty marker before this host can admit work. If
                 // both ledgers later fail, recovery can still detect the gap.
                 const recover = this.state.cleanShutdown === true;
-                if (!recover) for (const grant of Object.values(this.state.grants))
-                    if (grant.recoverQueued) grant.revoked = true;
+                for (const grant of Object.values(this.state.grants)) {
+                    // Old combined grants must not resume even after a clean shutdown.
+                    if (Object.hasOwn(grant, 'inlineReviews') || (!recover && grant.recoverQueued)) grant.revoked = true;
+                }
                 for (const d of Object.values(this.state.deliveries)) {
                     const grant = this.state.grants[d.grantId];
                     if (d.state === 'queued' && grant?.recoverQueued) {
@@ -258,8 +255,8 @@ export class ExtensionMessages {
             'Only this project and coordinator. Reminders apply to started ordinary-member workflows registered after setup, when deliveries await review or steps are ready. Up to 64 times per plan over 7 days.':
             '仅此项目和此协调对话；仅在开启后登记并已经启动的普通成员工作流有待验收或下一步就绪时提醒。每计划最多 64 次、最长 7 天。'},
             {label:en?'Permissions that do not change':'不改变的权限',value:en?
-                'Does not authorize files, commands, external sends, fixed-text reviews or local runs. Does not accept steps. You can turn it off anytime. Re-enable it after an unexpected restart.':
-                '不批准文件、命令、外部发送、固定文字评审或本地执行；不自动验收。可随时关闭，异常重启后需重新开启。'}]};
+                'Does not authorize files, commands, external sends or local runs. Does not accept steps. You can turn it off anytime. Re-enable it after an unexpected restart.':
+                '不批准文件、命令、外部发送或本地执行；不自动验收。可随时关闭，异常重启后需重新开启。'}]};
     }
     /** Only a confirmed local resource action can create a standing policy. */
     approveWorkflowPolicy(pluginId:string, policy:ReturnType<ExtensionMessages['prepareWorkflowPolicy']>) {
@@ -292,21 +289,10 @@ export class ExtensionMessages {
         this.save();
         return id;
     }
-    assertInlineReview(pluginId: string, grantId: string, sender: string, projectId: string, review: InlineReview, signal: AbortSignal) {
-        signal.throwIfAborted(); this.guard(pluginId);
-        const g = this.state.grants[grantId];
-        const index = Array.isArray(g?.inlineReviews) ? g.inlineReviews.findIndex(r => r.requestKey === review.requestKey &&
-            r.recipientId === review.recipientId && r.message === review.message) : -1;
-        const source = this.port.target(sender), target = this.port.reviewTarget?.(review.recipientId, projectId);
-        if (this.active.get(pluginId) !== signal || this.suspended.has(signal) || this.port.activePlugin?.(pluginId) === false ||
-            !g || g.pluginId !== pluginId || g.revoked || (g.expiresAt ?? 0) <= this.now() || g.targetId !== sender ||
-            g.projectId !== projectId || source?.projectId !== projectId || source.binding !== g.binding ||
-            index < 0 || !target || target.binding !== g.reviewBindings?.[index]) throw Error('Inline review approval changed or unavailable');
-    }
     prepare(pluginId: string, input: MessageGrant, locale: 'zh' | 'en' = 'zh') {
         this.guard(pluginId);
         const spec = copy(input);
-        if (!spec || Object.hasOwn(spec,'workflowPolicy') || Object.hasOwn(spec,'workflowChild') || !text(spec.targetId, 100) || !text(spec.label, 120) || !text(spec.template, 8000) || !Number.isSafeInteger(spec.minIntervalMs) || spec.minIntervalMs < 0 || spec.minIntervalMs > 366 * 86400000
+        if (!spec || Object.hasOwn(spec,'inlineReviews') || Object.hasOwn(spec,'workflowPolicy') || Object.hasOwn(spec,'workflowChild') || !text(spec.targetId, 100) || !text(spec.label, 120) || !text(spec.template, 8000) || !Number.isSafeInteger(spec.minIntervalMs) || spec.minIntervalMs < 0 || spec.minIntervalMs > 366 * 86400000
             || (spec.maxRuns !== undefined && (!Number.isSafeInteger(spec.maxRuns) || spec.maxRuns < 1 || spec.maxRuns > 100000))
             || (spec.expiresAt !== undefined && (!Number.isSafeInteger(spec.expiresAt) || spec.expiresAt <= this.now())))
             throw Error('Invalid message authorization');
@@ -317,19 +303,8 @@ export class ExtensionMessages {
         const target = this.port.target(spec.targetId);
         if (!target || (spec.projectId !== undefined && target.projectId !== spec.projectId))
             throw Error('Target conversation unavailable or project changed');
-        const reviews = spec.inlineReviews;
-        if (reviews !== undefined && (!spec.projectId || !spec.pauseOnStop || spec.expiresAt === undefined ||
-            !Array.isArray(reviews) || reviews.length < 1 || reviews.length > 4 || reviews.some(r => !r ||
-                Object.keys(r).length !== 3 || !text(r.recipientId, 100) || r.recipientId === spec.targetId ||
-                !/^[a-f0-9]{64}$/.test(r.requestKey) || !text(r.message, 2000)) ||
-            new Set(reviews.map(r => r.requestKey)).size !== reviews.length)) throw Error('Invalid inline review authorization');
-        const reviewTargets = reviews?.map(r => {
-            const target = this.port.reviewTarget?.(r.recipientId, spec.projectId!);
-            if (!target) throw Error('Inline review target unavailable or not authorized');
-            return target;
-        });
         const t = (zh: string, en: string) => locale === 'en' ? en : zh;
-        return { spec, binding: target.binding, reviewBindings: reviewTargets?.map(r => r.binding),
+        return { spec, binding: target.binding,
             stopRevision: spec.pauseOnStop ? (this.stopRevisions.get(spec.targetId) ?? 0) : undefined, fields: [
                 { label: t('目标对话', 'Target conversation'), value: `${target.title} (${spec.targetId})` },
                 { label: t('任务内容', 'Exact message'), value: spec.template },
@@ -339,19 +314,17 @@ export class ExtensionMessages {
                 { label: t('最短提交间隔', 'Minimum interval'), value: `${spec.minIntervalMs / 1000}s` },
                 { label: t('最多提交', 'Maximum deliveries'), value: String(spec.maxRuns ?? t('持续有效，直到撤销', 'Until revoked')) },
                 ...(spec.expiresAt ? [{ label: t('授权截止', 'Expires at'), value: new Date(spec.expiresAt).toISOString() }] : []),
-                ...(reviews?.map((r, i) => ({ label: `${t('自动文字评审', 'Automatic text review')} ${i + 1} · ${reviewTargets![i].title} (${r.recipientId})`, value: r.message })) ?? []),
             ] };
     }
     /** Called only by host interactions after checking consent; not injected into plugins. */
     approve(pluginId: string, prepared: ReturnType<ExtensionMessages['prepare']>, extra?: Pick<Grant,'workflowPolicy'>) {
         const next = this.prepare(pluginId, prepared.spec);
-        if (next.binding !== prepared.binding || next.stopRevision !== prepared.stopRevision ||
-            JSON.stringify(next.reviewBindings) !== JSON.stringify(prepared.reviewBindings))
+        if (next.binding !== prepared.binding || next.stopRevision !== prepared.stopRevision)
             throw Error('Target conversation changed; review again');
         if (Object.keys(this.state.grants).length >= 20000)
             throw Error('Authorization store capacity reached');
         const id = randomUUID();
-        this.state.grants[id] = { ...next.spec, ...extra, id, pluginId, binding: next.binding, reviewBindings: next.reviewBindings, revoked: false, used: 0 };
+        this.state.grants[id] = { ...next.spec, ...extra, id, pluginId, binding: next.binding, revoked: false, used: 0 };
         this.save();
         return id;
     }

@@ -4,10 +4,11 @@ const fs = require('node:fs'), http = require('node:http'), path = require('node
 const { chromium, webkit } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.join(__dirname, 'public');
 const source = { sessionId: 'leader', resourceId: 'progress-alpha-leader', pluginId: 'fixture-plugin' };
-const group = { id: 'alpha', name: '隔离项目', sessionIds: ['leader'], activities:[{sessionId:'leader',state:'waiting',label:'隔离计划 · 等待成员交付'}] };
+const group = { id: 'alpha', name: '隔离项目', sessionIds: ['leader','worker'], activities:[{sessionId:'leader',state:'waiting',label:'隔离计划 · 等待成员交付'}] };
 const current = { view: { refresh: false, actions: [{ id:'browse', label:'已结束（1）', values:{list:'ended'} }], rows:[{ title:'当前计划', actions:[] }] } };
 const ended = { view: { refresh:false, actions:[], rows:[{title:'已结束的计划', actions:[]}] } };
-const review = { id:'review', sourceId:'leader', recipientId:'worker', taskProfile:'inline-review', state:'completed' };
+const task = { id:'task-1', sourceId:'leader', recipientId:'worker', message:'整理证据', state:'completed' };
+const taskPage = text => ({ text, nextOffset:text.length, hasMore:false, terminal:true });
 let online, postCount, statuses, pending, rejectTask, heldTask, expired, account;
 const types = { '.js':'text/javascript', '.css':'text/css', '.html':'text/html', '.woff2':'font/woff2', '.svg':'image/svg+xml' };
 const json = (res, data, status = 200) => { if (!res.destroyed && !res.writableEnded) { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(data)); } };
@@ -24,13 +25,13 @@ const server = http.createServer(async (req, res) => {
     const {op,args}=JSON.parse(body), legacy=route.includes('/legacy/');
     if (op==='capabilities') return json(res,{projects:true,tasks:true,pluginResources:!legacy});
     if (op==='project-groups') return json(res,[{...group,...(!legacy ? {progressSources:[source]} : {})}]);
-    if (op==='sessions') return json(res,[{instanceId:'leader',title:'协调对话',projectId:'alpha'}]);
+    if (op==='sessions') return json(res,[{instanceId:'leader',title:'协调对话',projectId:'alpha'},{instanceId:'worker',title:'执行对话',projectId:'alpha'}]);
     if (op==='plugin-entries') return json(res,[]);
     if (op==='project-tasks') {
-      if (!args.taskId) return json(res,[review]);
-      if (rejectTask) { rejectTask=false; return json(res,{error:'暂时无法读取评审'},503); }
+      if (!args.taskId) return json(res,[task]);
+      if (rejectTask) { rejectTask=false; return json(res,{error:'暂时无法读取任务'},503); }
       if (!heldTask) { heldTask=res; return; }
-      return json(res,{taskProfile:'inline-review',state:'completed',terminal:true,review:{summary:'最新评审 '+ 'W'.repeat(500),unresolved:['核查证据']}});
+      return json(res,{state:'completed',terminal:true,text:'最新任务 '+ 'W'.repeat(500)});
     }
     if (op==='plugin-resource') {
       if (args.receipt) return json(res,ended);
@@ -111,30 +112,30 @@ async function test(engine, base) {
     assert.equal(postCount,3); assert.equal(statuses.length,3);
     await page.locator('#modal-close').tap();
     await tasks.tap(); await modal.getByRole('button',{name:'已结束的任务（1）'}).tap();
-    await modal.getByRole('button',{name:/只读评审/}).tap(); await waitFor(()=>heldTask);
-    await modal.getByRole('button',{name:'返回任务列表'}).tap(); await modal.getByRole('button',{name:/只读评审/}).waitFor();
-    json(heldTask,{taskProfile:'inline-review',state:'completed',terminal:true,review:{summary:'过期评审正文'}});
-    rejectTask=true; await modal.getByRole('button',{name:/只读评审/}).tap();
-    await modal.getByText('暂时无法读取评审').waitFor();
-    await modal.getByRole('button',{name:'重试读取'}).tap(); await modal.getByText(/最新评审/).waitFor();
-    assert.equal(await page.getByText('过期评审正文',{exact:true}).count(),0);
-    assert(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth+1),'long review wraps at mobile width');
+    await modal.getByRole('button',{name:/整理证据/}).tap(); await waitFor(()=>heldTask);
+    await modal.getByRole('button',{name:'返回任务列表'}).tap(); await modal.getByRole('button',{name:/整理证据/}).waitFor();
+    json(heldTask,{state:'completed',terminal:true,text:'过期任务正文'});
+    rejectTask=true; await modal.getByRole('button',{name:/整理证据/}).tap();
+    await modal.getByText('暂时无法读取任务').waitFor();
+    await modal.getByRole('button',{name:'重试读取'}).tap(); await modal.getByText(/最新任务/).waitFor();
+    assert.equal(await page.getByText('过期任务正文',{exact:true}).count(),0);
+    assert(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth+1),'long task wraps at mobile width');
     await page.locator('#modal-close').tap();
     await page.locator('#devices').selectOption('legacy');
     await page.waitForFunction(()=>groups[0]?.id==='alpha' && device==='legacy');
     if (await project.locator('.nav-group-toggle').getAttribute('aria-expanded')==='false') await project.locator('.nav-group-toggle').tap();
     await tasks.waitFor(); assert.equal(await progress.count(),0,'old device continues to expose only tasks');
     heldTask=null; await tasks.tap(); await modal.getByRole('button',{name:'已结束的任务（1）'}).tap();
-    await modal.getByRole('button',{name:/只读评审/}).tap(); await waitFor(()=>heldTask);
+    await modal.getByRole('button',{name:/整理证据/}).tap(); await waitFor(()=>heldTask);
     expired=true; await page.evaluate(()=>refreshDevices());
     await page.locator('#auth').waitFor(); await modal.waitFor({state:'hidden'});
-    json(heldTask,{taskProfile:'inline-review',state:'completed',terminal:true,review:{summary:'上一账号的迟到正文'}});
+    json(heldTask,{state:'completed',terminal:true,text:'上一账号的迟到正文'});
     assert.equal(await page.getByText('上一账号的迟到正文',{exact:true}).count(),0);
     expired=false; account='fixture-next'; await page.reload();
     await page.waitForFunction(()=>user==='fixture-next' && device==='legacy');
     assert.equal(await page.getByText('上一账号的迟到正文',{exact:true}).count(),0);
     assert.deepEqual(errors,[]);
-    console.log(`PASS ${engine} ${width}px: close/offline stop read-only browse polling; reconnect, task return/retry, long review, old-device navigation and expired-account isolation`);
+    console.log(`PASS ${engine} ${width}px: close/offline stop read-only browse polling; reconnect, task return/retry, long task, old-device navigation and expired-account isolation`);
   } finally { await browser.close(); }
 }
 server.listen(0,'127.0.0.1',async()=>{

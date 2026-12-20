@@ -19,12 +19,12 @@ test('project-only catalog resolves live duties and busy status without loading 
  Object.assign(sessions.get('worker'),{kind:'antigravity',projectWorker:true});sessions.get('closed')._closed=true;
  const host=createHostAccess('lead',{sessions,projects:{list:()=>[one,two]},version:()=>({epoch:'fixture',revision:1}),describe(s,groups){
   descriptions.push(s.id);return {...s,projectId:groups.find(p=>p.sessionIds.includes(s.id))?.id,busy:s.id==='read',
-   ...(s.id==='read'?{projectAccess:'read-only'}:{projectTaskProfile:'inline-review',projectWorker:true,projectTaskAuthorized:false})};
+   ...(s.id==='read'?{projectAccess:'read-only'}:{})};
  }});
  const narrow=await host.catalog(undefined,'project');
- assert.deepEqual(plain(narrow.conversations.map(s=>s.id)),['read','worker']);
- assert.deepEqual(descriptions,['read','worker']);assert.equal(narrow.conversations[0].projectAccess,'read-only');
- assert.equal(narrow.conversations[0].busy,true);assert.equal(narrow.conversations[1].projectTaskAuthorized,false);
+ assert.deepEqual(plain(narrow.conversations.map(s=>s.id)),['read']);
+ assert.deepEqual(descriptions,['read']);assert.equal(narrow.conversations[0].projectAccess,'read-only');
+ assert.equal(narrow.conversations[0].busy,true);
  assert.equal(narrow.models,undefined);assert.equal(modelReads,0);
  const full=await host.catalog();assert.equal(full.models.length,1);assert.equal(modelReads,1);
  assert(full.conversations.some(s=>s.id==='outside'));
