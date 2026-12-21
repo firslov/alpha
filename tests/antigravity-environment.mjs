@@ -33,6 +33,30 @@ test('Antigravity quota exposes only valid fractions and future resets, with ind
   now=12000;assert.equal((await query()).is_available,false);assert.equal(reads,4);
 });
 
+test('Antigravity keeps family quotas separate through shared cache and scoped HTTP reads', async t => {
+  const {normalizeUsage} = await import('../dist/builtin-plugins/google-antigravity/quota.js');
+  const {createProviderBalanceService} = await import('../dist/services/provider-balance.js');
+  let now=1000, reads=0;
+  const group=(name,h,w)=>({name,description:'private',buckets:[{window:'5h',remaining_fraction:h,reset_time:new Date(3000).toISOString()},{window:'weekly',remaining_fraction:w}]});
+  const gem=group('Gemini Models',.49,.62), other=group('Claude and GPT models',0,.07);
+  const parse=(...groups)=>normalizeUsage({status:'SUCCESS',command:{data:{groups}}},now);
+  assert.deepEqual(parse(gem,other),parse(other,gem));
+  assert.equal(parse(other).pools.gemini,undefined);
+  assert.equal(parse(gem,gem).is_available,false);
+  assert.equal(parse(group('Gemini',1,.67)).pools.gemini[0].remaining,100);
+  assert.equal(parse({ ...gem,buckets:[{window:'five_hour',remaining_fraction:0}] }).pools.gemini[0].seconds,18000);
+  const service=createProviderBalanceService({now:()=>now,localQuota:async()=>{reads++;return parse(gem,other);}});
+  t.after(()=>service.close());
+  const read=async model=>{
+    let data;
+    await service.getBalance({url:'/api/balance?provider=antigravity&model='+encodeURIComponent(model)},{writeHead(){},end(text){data=JSON.parse(text);}});
+    assert(!data.pools && !JSON.stringify(data).includes('private'));
+    return data.windows?.map(w=>w.remaining);
+  };
+  assert.deepEqual(await Promise.all(['antigravity/gemini-4-neon','claude-opus-5-5','antigravity/gpt-oss','antigravity-auto'].map(read)),[[49,62],[0,7],[0,7],undefined]);
+  assert.equal(reads,1); now=3000; assert.deepEqual(await read('gemini'),[62]); assert.equal(reads,2);
+});
+
 async function proxyFixture(t, beforeCleanup) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ashub-agy-env-test-'));
   const report = path.join(dir, 'environment.jsonl');

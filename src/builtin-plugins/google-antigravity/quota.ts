@@ -6,30 +6,44 @@ import { antigravityOptions, ANTIGRAVITY_SERVICE_URL } from './bridge.js';
 import { isRecord } from './record.js';
 
 const unavailable = { is_available: false, error: 'unavailable' };
-const periods = new Map([['weekly', 604800], ['daily', 86400], ['hourly', 3600], ['five_hour', 18000]]);
+const periods = new Map([['weekly', 604800], ['daily', 86400], ['hourly', 3600], ['five_hour', 18000], ['5h', 18000]]);
 
 // No account identity, free text, URLs, or raw CLI output leaves this component.
 export function normalizeUsage(value: unknown, updatedAt: number) {
   if (!isRecord(value) || value.status !== 'SUCCESS' || !isRecord(value.command) ||
       !isRecord(value.command.data) || !Array.isArray(value.command.data.groups)) return unavailable;
-  const windows: { seconds: number; remaining: number; resetAt: number | null }[] = [];
-  for (const group of value.command.data.groups) {
+  type Row = { seconds: number; remaining: number; resetAt: number | null };
+  const groups = value.command.data.groups;
+  const pools: Record<string, Row[]> = {};
+  for (const group of groups) {
     if (!isRecord(group) || !Array.isArray(group.buckets)) continue;
-    for (const bucket of group.buckets) {
-      if (!isRecord(bucket) || typeof bucket.window !== 'string') continue;
-      const seconds = periods.get(bucket.window), remaining = bucket.remaining_fraction;
-      if (!seconds || typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
-      const resetAt = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : null;
-      if (bucket.reset_time != null && !(resetAt && resetAt > updatedAt)) continue;
-      windows.push({ seconds, remaining: Math.round(remaining * 10000) / 100, resetAt });
+    const name = typeof group.name === 'string' ? group.name.trim().toLowerCase() : '';
+    const families = name.match(/\b(?:gemini|claude|gpt)\b/g) ?? [];
+    const rows = normalizeBuckets(group.buckets, updatedAt);
+    if (!families.length && groups.length === 1 && rows.length) {
+      // Older CLI versions reported one account-wide quota.
+      return { is_available: true, windows: rows, updatedAt, credits: null };
     }
+    // Multiple groups claiming a family cannot be attributed unambiguously.
+    for (const family of new Set(families)) pools[family] = pools[family] ? [] : rows;
   }
-  // Multiple pools with the same period cannot be attributed to a model here.
-  // Show the most constrained pool, not an invented aggregate percentage.
+  return Object.values(pools).some(rows => rows.length)
+    ? { is_available: true, windows: [], pools, updatedAt, credits: null } : unavailable;
+}
+
+function normalizeBuckets(buckets: unknown[], updatedAt: number) {
+  const windows: { seconds: number; remaining: number; resetAt: number | null }[] = [];
+  for (const bucket of buckets) {
+    if (!isRecord(bucket) || typeof bucket.window !== 'string') continue;
+    const seconds = periods.get(bucket.window), remaining = bucket.remaining_fraction;
+    if (!seconds || typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
+    const resetAt = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : null;
+    if (bucket.reset_time != null && !(resetAt && resetAt > updatedAt)) continue;
+    windows.push({ seconds, remaining: Math.round(remaining * 10000) / 100, resetAt });
+  }
   windows.sort((a,b) => a.seconds - b.seconds || a.remaining - b.remaining);
-  const rows = windows.filter((w,i) => !i || windows[i-1].seconds !== w.seconds)
+  return windows.filter((w,i) => !i || windows[i-1].seconds !== w.seconds)
     .sort((a,b) => a.remaining - b.remaining).slice(0,2).sort((a,b) => a.seconds - b.seconds);
-  return rows.length ? { is_available: true, windows: rows, updatedAt, credits: null } : unavailable;
 }
 
 export const readQuota: NonNullable<IntegrationModule['readQuota']> = async (resolveProxy, signal) => {

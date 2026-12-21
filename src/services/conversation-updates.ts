@@ -39,12 +39,14 @@ export function supplementTask(session: Session, store: CollaborationTasks, id: 
     store.prepareSupplement(id, { requestKey, message, text, queueId, mode: "steer", state: "pending" });
     const item = { id: queueId, query: text, delivery: "steer" as const, queuedAt: Date.now() };
     (session.queuedItems ??= new Map()).set(queueId, item); (session.queuedQueries ??= []).push(text);
-    let accepted;
+    let accepted: boolean | undefined;
     try { accepted = session.bridge.steer(text, queueId); }
-    catch { return store.uncertainSupplement(id, requestKey); }
+    catch { accepted = undefined; } // Keep the receipt for late acknowledgement, not a phantom queue entry.
     if (!accepted) {
-      session.queuedItems.delete(queueId);
-      const index = session.queuedQueries.indexOf(text); if (index >= 0) session.queuedQueries.splice(index, 1);
+      if (session.queuedItems.delete(queueId)) {
+        const index = session.queuedQueries.indexOf(text); if (index >= 0) session.queuedQueries.splice(index, 1);
+      }
+      if (accepted === undefined) return store.uncertainSupplement(id, requestKey);
       store.rejectSupplement(id, requestKey); return store.supplementReceipt(id, requestKey);
     }
     // A backend may consume synchronously. Never resurrect an already consumed item.

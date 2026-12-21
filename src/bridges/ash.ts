@@ -3336,6 +3336,9 @@ export class AshBridge extends EventEmitter implements Bridge {
     this.resourceCalls.abort();
     this.resourceCalls = new AbortController();
     this.explicitApprovals?.cancel();
+    // Between settlement and the scheduled drain there is no kernel turn
+    // to acknowledge cancel. Discard the waiting work before it can start.
+    if (!this.pendingTurn && this.queryQueue.length) this.dropQueued();
     // A preparing turn has not reached the kernel, which cannot cancel it.
     // Settle it now; the asynchronous preparation checks its identity before
     // dispatching, so it also cannot interfere with a newer submission.

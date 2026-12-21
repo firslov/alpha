@@ -7,9 +7,9 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.2 源码](https://github.com/firslov/alpha/tree/v0.1.2)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.3 源码](https://github.com/firslov/alpha/tree/v0.1.3)
 
-**0.1.2 更新**：改进长对话中的工作流接续和进度显示。项目成员可直接选择 Antigravity 模型，旧版专用评审对话保留为只读历史。[更新日志](CHANGELOG.md)
+**0.1.3 更新**：Antigravity 按当前模型显示剩余额度。修复队列停止失效、协作消息投递异常后持续忙碌和回执损坏时远控请求重复执行的问题。[更新日志](CHANGELOG.md)
 
 **额度查询**：在桌面端启用「余额查询」后，点击模型旁的 Codex 或 Google Antigravity 余量，查看剩余比例和重置时间。Codex 还会显示账号提供的 Credits。
 

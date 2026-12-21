@@ -7,9 +7,9 @@ Run AI agents on your computer. Follow tasks, review permission requests and sha
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.2 source](https://github.com/firslov/alpha/tree/v0.1.2)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.3 source](https://github.com/firslov/alpha/tree/v0.1.3)
 
-**New in 0.1.2:** Improved workflow recovery and progress tracking in long conversations. Select Antigravity models directly for project members. Legacy review conversations remain available as read-only history. [Release notes](CHANGELOG.md)
+**New in 0.1.3:** Antigravity quota follows the selected model. Fixes cover queue cancellation, interrupted collaboration messages and duplicate remote requests after receipt corruption. [Release notes](CHANGELOG.md)
 
 **Usage limits:** Enable Provider balance on the desktop, then click the Codex or Google Antigravity quota beside the model to see the percentage remaining and reset time. Codex also shows credits when available.
 

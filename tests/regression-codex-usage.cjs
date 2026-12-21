@@ -129,6 +129,7 @@ test('desktop quotas share requests by provider and ignore late results after sw
  doc.documentElement.lang='en';
  doc.addEventListener('codex-quota-change',event=>changes.push(event.type));
  e.context.fetch=(url,{signal})=>new Promise(resolve=>pending.push({url,signal,
+  grouped:pools=>resolve({ok:true,json:()=>({is_available:true,updatedAt:now,windows:[],pools})}),
   reply:(remaining,updatedAt=now,resetAt=null)=>resolve({ok:true,json:()=>({is_available:true,updatedAt,credits:null,windows:[{seconds:604800,remaining,resetAt}]})})
  }));
  const {syncQuota,cachedQuotaWindows,invalidateQuota}=e.load('web/js/extensions/codex-quota.js');
@@ -164,7 +165,16 @@ test('desktop quotas share requests by provider and ignore late results after sw
  pending[4].reply(32,now-500,now);await tick();
  assert.equal(a.button.textContent,'Quota —');assert.equal(delay,60000);
  refresh.onclick();
- invalidateQuota();assert(pending[5].signal.aborted);pending[5].reply(99);await tick();
+ a.agentInfo.model='antigravity/gemini-4-neon';syncQuota(a);
+ b.agentInfo.model='antigravity/claude-opus-5-5';syncQuota(b);
+ const rows=(h,w)=>[{seconds:18000,remaining:h},{seconds:604800,remaining:w}];
+ pending[5].grouped({gemini:rows(49,62),claude:rows(0,7),gpt:rows(0,7)});await tick();
+ assert.equal(a.button.textContent,'5h 49% · 7d 62%');assert.equal(b.button.textContent,'5h 0% · 7d 7%');
+ a.agentInfo.model='antigravity/gpt-oss';syncQuota(a);assert.equal(a.button.textContent,b.button.textContent);
+ assert.equal(cachedQuotaWindows('antigravity','gemini-4-neon'),'5h 49% · 7d 62%');
+ a.agentInfo.model='antigravity-auto';syncQuota(a);assert.equal(a.button.textContent,'Quota —');assert.equal(pending.length,6);
+ refresh.onclick();
+ invalidateQuota();assert(pending[6].signal.aborted);pending[6].reply(99);await tick();
  assert.equal(cachedQuotaWindows('antigravity'),'');assert.equal(cachedQuotaWindows(),'');assert(changes.length>0);
 });
 

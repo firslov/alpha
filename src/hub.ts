@@ -1835,13 +1835,7 @@ export function startHub(opts: HubOpts): {
         const wasProcessing = !!turn || (session.bridge.isProcessing?.() ?? false);
         // A bridge may reject rather than emit a cancellation event. Bind the
         // user's stop to this submission, not to later turns in the session.
-        if (!turn?.stopRequested && !turn?.cancellationSent) {
-          if (turn) turn.stopRequested = true;
-          try { session.bridge?.cancel?.(); } catch (err) {
-            if (turn) turn.stopRequested = false;
-            console.error("[hub] cancel:", err);
-          }
-        }
+        requestTurnStop(session, turn);
         // An idle/restored bridge may have no terminal event for a dangling
         // reply. Use the ordinary boundary, without replaying an existing stop.
         if (!wasProcessing && (!session._cancelled || session.isProcessing || session.segmentText)) {
@@ -2552,10 +2546,23 @@ function usageBinding(session: Session) {
 function stopBoundTurn(session: Session, turn?: DirectTurn): boolean {
   if (session._closed || session._closing || !session.isProcessing || session.queuedItems?.size || session.queuedQueries?.length ||
       (turn && directTurns.get(session)!==turn) || !session.bridge?.cancel) return false;
-  if (turn?.stopRequested || turn?.cancellationSent) return true;
-  if (turn) turn.stopRequested=true;
+  return requestTurnStop(session, turn);
+}
+
+// Queued turns have no outstanding submit promise. Their watchdog token
+// bounds the stop barrier until the bridge acknowledges or times out.
+const stoppingQueued = new WeakSet<Session>();
+function requestTurnStop(session: Session, turn?: DirectTurn): boolean {
+  if (turn?.stopRequested || turn?.cancellationSent || stoppingQueued.has(session)) return true;
+  if (turn) turn.stopRequested = true;
+  else if (session._queuedWdToken !== undefined) stoppingQueued.add(session);
   try { session.bridge?.cancel?.(); return true; }
-  catch (error) { if (turn) turn.stopRequested=false; console.error('[hub] workflow stop:',error); return false; }
+  catch (error) {
+    if (turn) turn.stopRequested = false;
+    stoppingQueued.delete(session);
+    console.error('[hub] cancel:', error);
+    return false;
+  }
 }
 
 function startIdleWatchdog(session: Session, onStuck: (err: Error) => void): number {
@@ -2732,6 +2739,8 @@ function routeEvent(session: Session, e: BusEvent): void {
     // a tokenless stop would also kill a newer turn's watchdog if the
     // queued-done arrives after the user already submitted again.
     const queuedToken = startIdleWatchdog(session, (err) => {
+      stoppingQueued.delete(session);
+      session._queuedWdToken = undefined;
       // Flush any in-flight text before the error card so the stuck turn's
       // partial output survives replay and never contaminates the next turn.
       flushSegment(session);
@@ -2775,13 +2784,14 @@ function routeEvent(session: Session, e: BusEvent): void {
     // arrives after the user already submitted the next message.
     stopIdleWatchdog(session, session._queuedWdToken);
     session._queuedWdToken = undefined;
+    stoppingQueued.delete(session);
     flushSegment(session);
     session.isProcessing = false;
     // Only mark unread if no one is watching (no active SSE client).
     session.hasUnread = session.sseClients.size === 0;
     // Generate a fresh meta so the frame carries its own ts/id — mirroring
     // the non-queued path in submit().
-    pushFrame(session, "agent:processing-done", sseFrame({
+    if (!session._cancelled) pushFrame(session, "agent:processing-done", sseFrame({
       source: session.id,
       ts: Date.now(),
       id: `hub:${session.id}:agent:processing-done`,
@@ -2834,7 +2844,10 @@ function routeEvent(session: Session, e: BusEvent): void {
     flushSegment(session);
     // For a direct submit its settlement clears the watchdog. A terminal
     // event alone must not leave a never-settling bridge holding admission.
-    if (!turn) stopIdleWatchdog(session);
+    if (!turn) {
+      stoppingQueued.delete(session);
+      stopIdleWatchdog(session);
+    }
     session.isProcessing = false;
     session._cancelled = true;
     session.toolsRunning = 0;
@@ -2850,6 +2863,7 @@ function routeEvent(session: Session, e: BusEvent): void {
     flushSegment(session);
     stopIdleWatchdog(session, session._queuedWdToken);
     session._queuedWdToken = undefined;
+    stoppingQueued.delete(session);
   }
 
   // After cancel, drop tool events from still-running subagents.
@@ -4039,7 +4053,7 @@ async function submitQuery(session: Session, query: string,
     // Do not admit a direct OR queued message into that gap (cancel can also
     // discard the bridge's queue). No task receipt or new query has been made.
     const previous = directTurns.get(session);
-    if (previous?.stopRequested || previous?.cancellationSent) throw new Error("Previous reply is stopping; retry when it finishes.");
+    if (previous?.stopRequested || previous?.cancellationSent || stoppingQueued.has(session)) throw new Error("Previous reply is stopping; retry when it finishes.");
     beforeSubmit?.();
     if (session._closed || session._closing) { throw new Error("session closed"); }
     if (session._contextBroken) { throw new Error("context recovery required; restart alpha before continuing this session"); }

@@ -1005,6 +1005,7 @@ test('uncertain dispatch never retries automatically and can later acknowledge c
  const f=await supplementFixture(t);let attempt;
  f.b.bridge.steer=(text,queueId)=>{attempt={text,queueId};throw Error('Transport result unknown');};
  assert.equal((await f.access.supplement(f.id,'update-001','Check')).state,'uncertain');
+ assert.deepEqual([f.b.queuedItems.size,f.b.queuedQueries.length],[0,0]);
  f.b.bridge.steer=()=>{throw Error('A retry must not send');};
  assert.equal((await f.access.supplement(f.id,'update-001','Check')).state,'uncertain');
  f.routeEvent(f.b,{name:'agent:steer-submit',payload:{queueId:attempt.queueId,query:attempt.text}});
@@ -1080,7 +1081,10 @@ test('notification rejected, uncertain, edited, dropped and restarted receipts n
   if(action==='throw')f.a.bridge.steer=()=>{throw Error('ambiguous')};
   const first=await f.child.signal(f.id,'blocker-001','Issue');
   if(action==='reject'){assert.equal(first.state,'rejected');assert.equal(f.a.queuedItems.size,0);}
-  if(action==='throw')assert.equal(first.state,'uncertain');
+  if(action==='throw'){
+   assert.equal(first.state,'uncertain');
+   assert.deepEqual([f.a.queuedItems.size,f.a.queuedQueries.length],[0,0]);
+  }
   if(action==='edit'||action==='drop'){
    const n=f.notices[0];f.routeEvent(f.a,{name:action==='edit'?'agent:steer-submit':'agent:queued-done',payload:{queueId:n.queueId,query:action==='edit'?'Changed by user':n.text,...(action==='drop'?{dropped:true}:{})}});
    assert.equal((await f.child.signal(f.id,'blocker-001')).state,action==='edit'?'modified':'dropped');

@@ -835,8 +835,8 @@ function modelPrices(container, { provider, model, input, cached, output }) {
   container.append(estimate, settings);
 }
 
-function quotaCaption(provider) {
-  return usageText('subscription') + ' · ' + (cachedQuotaWindows(provider) || usageText('notFetched'));
+function quotaCaption(provider, model) {
+  return usageText('subscription') + ' · ' + (cachedQuotaWindows(provider, model) || usageText('notFetched'));
 }
 
 function usageFold(title, render, count) {
@@ -875,8 +875,9 @@ function usageModels(models) {
       if (!attributed) card.append(el('p', 'usage-note', usageText('noEstimate')));
       else if (['codex','antigravity'].includes(provider.trim().toLowerCase())) {
         const key = provider.trim().toLowerCase();
-        const note = el('p', 'usage-note usage-quota', quotaCaption(key));
+        const note = el('p', 'usage-note usage-quota', quotaCaption(key, model.trim()));
         note.dataset.provider = key;
+        note.dataset.model = model.trim();
         card.append(note);
       }
       else modelPrices(card, row);
@@ -982,7 +983,7 @@ async function openProjectUsage({ id, sessionIds }) {
     for (const [key, node] of bindings) setText(node, usageMemberTitle(names.get(key), key));
   });
   document.addEventListener('codex-quota-change', () => {
-    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption(note.dataset.provider));
+    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption(note.dataset.provider, note.dataset.model));
   }, { signal: controller.signal });
   function draw(snapshotOnly = false) {
     if (!view.node.open) return;

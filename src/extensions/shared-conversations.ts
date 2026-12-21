@@ -203,13 +203,15 @@ export class SharedConversations {
             if ((match[2] === '/codex-quota' || match[2] === '/antigravity-quota') && method === 'GET') {
                 const provider = match[2] === '/codex-quota' ? 'codex' : 'antigravity';
                 const check = async () => {
-                    const info = await json(`/${match[1]}/thinking`) as { provider?: string };
+                    const info = await json(`/${match[1]}/thinking`) as { provider?: string; model?: string };
                     await session(match[1]); current();
                     if (info.provider !== provider) throw fail('当前对话提供商不匹配');
+                    return provider === 'antigravity' ? info.model : undefined;
                 };
-                await check();
-                const value = await json(`/api/balance?provider=${provider}` + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
-                await check();
+                const model = await check();
+                const value = await json(`/api/balance?provider=${provider}` + (model ? `&model=${encodeURIComponent(model)}` : '') + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
+                if (await check() !== model) throw fail('当前对话模型已更改');
+                if (value?.pools) return { is_available: false };
                 return value;
             }
             if ((match[2] === '/composer-inputs' && method === 'GET') || (/^\/composer-inputs\/[a-f0-9]{32}\/[a-f0-9-]{36}$/.test(match[2]!) && ['GET','POST','DELETE'].includes(method))) return json(route, body, method);

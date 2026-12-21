@@ -80,6 +80,29 @@ test('abnormal SSE exits release local HTTP streams on every retry', async t => 
   mode='normal'; const running=connector.subscribe(ws,'normal','abcdef'); await waitFor(()=>active===1);
   connector.close(); await running; await waitFor(()=>active===0); assert.equal(connector.streams.size,0);
 });
+test('invalid remote receipt journal blocks effects across restarts without overwriting history', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'alpha-invalid-receipts-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file = path.join(dir,'remote-requests.json');
+  const config = {deviceId:'desktop',username:'test',roots:[fs.realpathSync(dir)]};
+  for (const content of ['[]','{','{"desktop:prior":false}']) {
+    fs.writeFileSync(file,content);
+    let effects=0;
+    for (let i=0;i<2;i++) {
+      const c = new RemoteConnector({dataDir:dir,store:{read:()=>JSON.stringify(config)}});
+      c.connect=()=>{};
+      c.local=async route=>route==='/sessions' ? [{instanceId:'abcdef',kind:'agent',cwd:dir}] : ++effects;
+      c.start(1);
+      try {
+        await c.execute('submit',{session:'abcdef',requestId:'same-request-1234',query:'test'}).catch(e=>assert.equal(e.status,403));
+        await c.drain();
+      } finally { c.close(); }
+    }
+    assert.equal(effects,0,`effects despite unreadable journal: ${content}`);
+    assert.equal(fs.readFileSync(file,'utf8'),content);
+  }
+});
+
 test('disabled saved identity cannot reconnect or execute after restart', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-disabled-'));
   const config={deviceId:'old-device',deviceToken:'old-token',username:'alice',deviceName:'Computer',roots:[dir],enabled:false};

@@ -102,6 +102,35 @@ async function nativeQueue(t) {
   return {...fixture,bridge,sent,submit,settle};
 }
 
+test('native queue: stop between turns prevents the scheduled drain from executing pending work', async t=>{
+  const {s,id,bridge,submit,settle,post,load,sent}=await nativeQueue(t);
+  const ash=load('src/bridges/ash.ts').AshBridge.prototype;
+  Object.assign(bridge,{cancel:ash.cancel,dropQueued:ash.dropQueued,resourceCalls:new AbortController(),pendingPermissions:new Map()});
+  await submit('first');await submit('queued');await submit('also queued');await settle();
+  assert.equal(bridge.pendingTurn,null);
+  assert.equal((await post(`/${id}/cancel`,{})).status,200);
+  bridge.drainQueue();
+  assert.deepEqual(sent.map(p=>p.query),['first']);
+  assert.equal(s.queuedItems.size,0);assert.equal(bridge.isProcessing(),false);
+  await submit('new');await settle();
+  assert.deepEqual(sent.map(p=>p.query),['first','new']);
+});
+
+test('native queue: delayed cancellation blocks admission until settled without a second terminal frame', async t=>{
+  const {s,id,bridge,submit,settle,post,load}=await nativeQueue(t);
+  await submit('first');await submit('queued');await settle();bridge.drainQueue();
+  bridge.cancel=()=>{}; // The kernel acknowledges the stop asynchronously.
+  assert.equal((await post(`/${id}/cancel`,{})).status,200);
+  const during=await post(`/${id}/submit`,{query:'during stop'});
+  const start=s.replay.length;
+  bridge.emit('event',{name:'agent:cancelled',payload:{}});
+  const turn=bridge.pendingTurn;bridge.pendingTurn=null;turn.resolve({stopReason:'cancelled'});
+  load('src/bridges/ash.ts').AshBridge.prototype.dropQueued.call(bridge);
+  const names=s.replay.slice(start).map(f=>JSON.parse(f.split('\ndata: ')[1]).meta.name);
+  assert.deepEqual([during.status,...names.filter(n=>['agent:cancelled','agent:processing-done','agent:queued-done'].includes(n))],[409,'agent:cancelled']);
+  await submit('after stop');await settle();
+});
+
 test('native queue: a withdrawn draft never replaces the first turn in the title request or metadata', async t=>{
   const {s,id,post,bridge,submit,settle,connect,sent}=await nativeQueue(t);
   const live=await connect('all');await live(replayEnding);

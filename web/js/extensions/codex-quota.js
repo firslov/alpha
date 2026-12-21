@@ -22,15 +22,20 @@ const quotas = new Map(['codex','antigravity'].map(provider => [provider, {
 }]));
 const buttons = new Set();
 const windowText = rows => rows.map(w => `${period(w.seconds,true)} ${w.remaining}%`).join(' · ');
-export function cachedQuotaWindows(provider = 'codex') {
+function modelRows(data, model) {
+  if (!data?.pools) return data?.windows || [];
+  const family = model?.toLowerCase().match(/^(?:antigravity\/)?(gemini|claude|gpt)(?:-|$)/)?.[1];
+  return family ? data.pools[family] || [] : [];
+}
+export function cachedQuotaWindows(provider = 'codex', model = '') {
   const state = quotas.get(provider);
   return state?.snapshot?.is_available && featureEnabled('provider-balance') && Date.now() < state.expires
-    ? windowText(state.snapshot.windows) : '';
+    ? windowText(modelRows(state.snapshot, model)) : '';
 }
 function paint(button) {
   const { snapshot: data, expires, request, name } = quotas.get(button.dataset.provider);
   const snapshot = Date.now() < expires ? data : null;
-  const rows = snapshot?.windows || [];
+  const rows = modelRows(snapshot, button.dataset.model);
   const text = windowText(rows);
   const title = label(`${name} 剩余额度`,`${name} remaining quota`);
   button.textContent = text || (snapshot?.credits != null ? `${amount(snapshot.credits)} Credits` : label('额度','Quota') + (request ? ' …' : ' —'));
@@ -43,7 +48,8 @@ function paint(button) {
   content.replaceChildren();
   const head = node('header',title);
   content.append(head);
-  if (!snapshot?.is_available) content.append(node('p',request ? label('正在查询…','Checking…') : snapshot?.error === 'login' ? label(`请登录 ${name} 后重试`,`Sign in to ${name} to retry`) : label('暂时无法获取额度','Quota unavailable')));
+  if (snapshot?.pools && !rows.length) content.append(node('p',label('未获取当前模型额度','No quota for this model')));
+  else if (!snapshot?.is_available) content.append(node('p',request ? label('正在查询…','Checking…') : snapshot?.error === 'login' ? label(`请登录 ${name} 后重试`,`Sign in to ${name} to retry`) : label('暂时无法获取额度','Quota unavailable')));
   for (const w of rows) {
     const section = node('section');
     section.dataset.level = level(w.remaining);
@@ -93,7 +99,8 @@ function load(provider, force = false) {
       if (state.request !== controller) return;
       state.request = null;
       const now = Date.now();
-      const expires = data?.is_available ? Math.min((data.updatedAt ?? now)+300000,...data.windows.map(w=>w.resetAt ?? Infinity)) : now+60000;
+      const rows = data?.pools ? Object.values(data.pools).flat() : data?.windows || [];
+      const expires = data?.is_available ? Math.min((data.updatedAt ?? now)+300000,...rows.map(w=>w.resetAt ?? Infinity)) : now+60000;
       state.snapshot = expires > now ? data : null;
       state.expires = expires > now ? expires : now+60000;
       state.timer = setTimeout(()=>load(provider), state.expires-now);
@@ -130,6 +137,7 @@ export function syncQuota(session) {
     panel.ontoggle = () => { if (panel.matches(':popover-open')) { load(provider); paint(button); } };
     picker.after(button,panel);
   }
+  button.dataset.model = session.agentInfo?.model || '';
   buttons.add(button); paint(button); requestAnimationFrame(()=>load(provider));
 }
 if (typeof window !== 'undefined') {

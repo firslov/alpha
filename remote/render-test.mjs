@@ -1118,6 +1118,13 @@ test('Antigravity quota requires its own capability and ignores refresh after sw
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(r.calls.at(-1).op,'antigravity-quota');
   assert.equal(r.$('codex-quota').textContent,'7d 76.5%');
+  const late = deferred(); r.action(()=>late.promise);
+  r.run('void readQuota(quotaView,true)');
+  r.action(async()=>data(0));
+  r.send('agent:info',{model:'antigravity/claude-opus-5-5',provider:'antigravity'});
+  late.resolve(data(62));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.$('codex-quota').textContent,'7d 0%');
   const pending = deferred(); r.action(()=>pending.promise);
   r.run('void readQuota(quotaView,true)');
   assert.equal(r.calls.at(-1).args.refresh,true);

@@ -137,7 +137,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     if (local?.generation === generation && (local.until === Infinity || (!force && local.until > now()))) return local.task;
     const entry = { generation, until: Infinity, task: cancellable(() => dependencies.localQuota!('antigravity', signal), signal)
       .then(data => {
-        const rows = Array.isArray(data.windows) ? data.windows : [];
+        const rows = data.pools ? Object.values(data.pools).flat() : Array.isArray(data.windows) ? data.windows : [];
         const until = Math.min(now() + 300_000, ...rows.map(w => w.resetAt ?? Infinity));
         entry.until = data.is_available && Number.isFinite(until) ? until : 0;
         return data;
@@ -173,7 +173,8 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
       res.end(JSON.stringify({ error: "Provider balance service is closed" }));
       return;
     }
-    const provider = new URLSearchParams((req.url ?? "").split("?")[1] ?? "").get("provider") ?? "";
+    const params = new URLSearchParams(req.url?.split('?')[1]);
+    const provider = params.get('provider') ?? '';
     if (!provider) {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "missing provider" }));
@@ -182,9 +183,16 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     let body: ProviderBalance;
     while (true) {
       const currentGeneration = generation;
-      body = await query(provider, new URLSearchParams(req.url?.split('?')[1]).get('refresh') === '1');
+      body = await query(provider, params.get('refresh') === '1');
       if (closed) { body = unavailable(lifecycle.signal.reason); break; }
       if (currentGeneration === generation) break;
+    }
+    // A scoped device request only receives the active model's windows.
+    if (provider === 'antigravity' && body.pools && params.has('model')) {
+      const family = params.get('model')?.toLowerCase().match(/^(?:antigravity\/)?(gemini|claude|gpt)(?:-|$)/)?.[1];
+      const windows = family && (body.pools as Record<string, unknown>)[family];
+      body = Array.isArray(windows) && windows.length
+        ? { is_available: true, windows, updatedAt: body.updatedAt, credits: null } : { is_available: false };
     }
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(body));

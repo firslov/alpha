@@ -35,13 +35,14 @@ export async function notifyTaskSource(coordinator: Session, store: Collaboratio
     if (!busy) { dispatch=notice; return null; }
     const item = {id:queueId,query:text,delivery:'steer' as const,queuedAt:notice.createdAt};
     (coordinator.queuedItems ??= new Map()).set(queueId,item);(coordinator.queuedQueries ??= []).push(text);
-    let accepted;
+    let accepted: boolean | undefined;
     try { accepted=coordinator.bridge.steer!(text,queueId); }
-    catch { return store.updateSignal(id,requestKey,{state:'uncertain'}); }
+    catch { accepted=undefined; }
     if (!accepted) {
-      coordinator.queuedItems.delete(queueId);
-      const index=coordinator.queuedQueries.indexOf(text);if(index>=0)coordinator.queuedQueries.splice(index,1);
-      return store.updateSignal(id,requestKey,{state:'rejected'});
+      if (coordinator.queuedItems.delete(queueId)) {
+        const index=coordinator.queuedQueries.indexOf(text);if(index>=0)coordinator.queuedQueries.splice(index,1);
+      }
+      return store.updateSignal(id,requestKey,{state:accepted===undefined?'uncertain':'rejected'});
     }
     if (coordinator.queuedItems.has(queueId)) runtime.publishQueue(coordinator,'agent:queued',{...item,queueId});
     // Release a conversation_wait tool so the next model request can consume the steer.

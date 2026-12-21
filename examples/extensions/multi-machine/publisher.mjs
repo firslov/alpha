@@ -67,11 +67,19 @@ export class DevicePublisher {
                 const saved = this.opts.store?.read();
                 this.config = saved ? JSON.parse(saved) : null;
                 try {
-                    this.entries = JSON.parse(fs.readFileSync(this.journal, 'utf8'));
-                    for (const e of Object.values(this.entries))
-                        if (e.state === 'pending')
+                    const entries = JSON.parse(fs.readFileSync(this.journal, 'utf8'));
+                    // Arrays silently drop device:request keys when serialized.
+                    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw Error('Invalid device receipts');
+                    let recovered = false;
+                    for (const e of Object.values(entries)) {
+                        if (typeof e?.digest !== 'string' || !['pending','unknown','done'].includes(e.state)) throw Error('Invalid device receipt');
+                        if (e.state === 'pending') {
                             e.state = 'unknown';
-                    this.saveJournal();
+                            recovered = true;
+                        }
+                    }
+                    this.entries = entries;
+                    if (recovered) this.saveJournal();
                 }
                 catch (e) {
                     if (e.code !== 'ENOENT')
@@ -89,8 +97,12 @@ export class DevicePublisher {
             this.connect();
         }
         catch {
+            if (!this.initialized) {
+                this.accepting = false;
+                this.stopped = true;
+            }
             this.statusText = 'error';
-            this.lastError = '无法读取移动访问凭证或发送记录，请在桌面重新绑定';
+            this.lastError = '无法读取移动访问凭证或发送记录，请检查本地数据后重启';
         }
     }
     status() {
@@ -689,15 +701,20 @@ export class DevicePublisher {
             const check = async () => {
                 this.current(epoch);
                 // Scoped routes also verify the provider inside the host grant.
-                if ((!this.opts.access || provider === 'antigravity') && (await this.local(`/${id}/thinking`))?.provider !== provider)
-                    throw error('当前对话提供商不匹配', 403);
+                let model;
+                if (!this.opts.access || provider === 'antigravity') {
+                    const info = await this.local(`/${id}/thinking`);
+                    if (info?.provider !== provider) throw error('当前对话提供商不匹配', 403);
+                    if (provider === 'antigravity') model = info.model;
+                }
                 await this.session(id); this.current(epoch);
+                return model;
             };
-            await check();
+            const model = await check();
             const refresh = args.refresh === true;
             const data = await this.local(this.opts.access ? `/${id}/${op}${refresh ? '?refresh=1' : ''}`
-                : `/api/balance?provider=${provider}` + (refresh ? '&refresh=1' : ''));
-            await check();
+                : `/api/balance?provider=${provider}` + (model ? `&model=${encodeURIComponent(model)}` : '') + (refresh ? '&refresh=1' : ''));
+            if (await check() !== model) throw error('当前对话模型已更改', 409);
             if (data?.is_available !== true) return { is_available: false };
             const windows = (Array.isArray(data.windows) ? data.windows : []).slice(0,2)
                 .filter(w => Number.isSafeInteger(w?.seconds) && w.seconds > 0 && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100)

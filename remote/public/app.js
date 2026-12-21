@@ -2263,9 +2263,10 @@ async function readQuota(view, refresh = false) {
 function syncQuota() {
   const provider = quotaProvider();
   if (!provider || !session || !device) return clearQuota();
-  if (quotaView?.g === generation && quotaView.sid === session && quotaView.did === device && quotaView.provider === provider) return;
+  const model = provider === 'antigravity' ? modelInfo.model : undefined;
+  if (quotaView?.g === generation && quotaView.sid === session && quotaView.did === device && quotaView.provider === provider && quotaView.model === model) return;
   clearQuota();
-  quotaView = {g:generation,sid:session,did:device,provider,label:provider === 'codex' ? 'Codex' : 'Antigravity'};
+  quotaView = {g:generation,sid:session,did:device,provider,model,label:provider === 'codex' ? 'Codex' : 'Antigravity'};
   void readQuota(quotaView);
 }
 $('codex-quota').onclick = () => {
