@@ -59,13 +59,15 @@ app.whenReady().then(async () => {
     await js(`(async () => {
       (await import('/js/i18n.js')).setLang('zh');
       const original = window.fetch;
-      window.ordinaryEnabled = true;
       const catalog = () => ({providers:[{name:'gemini',models:[{id:'gemini-fixture'}]},
-        ...(window.ordinaryEnabled ? [window.discoveryFailed ? {name:'antigravity',models:[],unavailable:true} :
+        window.discoveryFailed ? {name:'antigravity',models:[],unavailable:true} :
           {name:'antigravity',defaultModel:'antigravity/gemini-flash',models:[
             {id:'antigravity/gemini-4-hydrogen',modalities:['text','image'],thinkingLevels:['low','medium','high','xhigh']},
-            {id:'antigravity/gemini-flash',modalities:['text','image']}]}] : [])]});
+            {id:'antigravity/gemini-flash',modalities:['text','image']}]}]});
+      window.retiredRequests = [];
       window.fetch = (url, options) => {
+        const path = new URL(url.url ?? url, location.href).pathname;
+        if (/[/]sa-(types|model|budget|custom)([/]|$)/.test(path)) window.retiredRequests.push(path);
         if (url === '/api/models?refresh=1') window.discoveryFailed = false;
         else if (url !== '/api/models') return original(url, options);
         return Promise.resolve(Response.json(catalog()));
@@ -197,35 +199,6 @@ app.whenReady().then(async () => {
     assert(await js(`document.querySelector('${picker} .model-recommended [data-model]') === document.querySelector('${agentModel}')`));
     assert(!await js(`!!document.querySelector('${legacy}')`));
     assert(await js(`(async () => (await import('/js/sse.js')).modelSupportsImages('antigravity-auto','antigravity'))()`));
-    await js(`(async()=>{
-      const original=fetch, initial=await (await original('/integrations')).json();
-      window.integrationReplies=[]; window.restoreIntegrationFetch=()=>window.fetch=original;
-      window.fetch=(url,options)=>url==='/integrations' ? new Promise(resolve=>{
-        integrationReplies.push(enabled=>resolve(Response.json(enabled?initial:{conversationBackends:[]})));
-      }) : original(url,options);
-      const search=document.querySelector('.model-search-input');search.value='acp';search.focus();search.setSelectionRange(0,1);
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-      document.querySelector('#query').value='Unsent ordinary draft';
-    })()`);
-    const refreshPicker=()=>js(`document.dispatchEvent(new Event('ash:integration-settings-changed'))`);
-    await js('window.ordinaryEnabled=false');
-    await refreshPicker();await wait('integrationReplies.length===1');
-    assert(!await js(shown(special)),'switch invalidates the ordinary backend immediately');
-    assert.equal(await searchStatus(), '', 'a pending backend refresh must not announce no results');
-    await refreshPicker();await wait('integrationReplies.length===2');
-    await js('integrationReplies[1](false);integrationReplies[0](true)');
-    await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-    assert(!await js(shown(special)),'a late enabled snapshot cannot resurrect the switched-off backend');
-    assert.equal(await searchStatus(), '未找到匹配的模型或后端。');
-    assert(!await js(`!!document.querySelector('${agentModel}')`), 'disabled model removed, not just filtered');
-    await js('window.ordinaryEnabled=true');
-    await refreshPicker();await wait('integrationReplies.length===3');await js('integrationReplies[2](true)');await wait(shown(special));
-    await wait(`!!document.querySelector('${agentModel}')`);
-    assert(!await js(shown(agentModel)), 'restored ordinary model respects the active ACP filter');
-    assert.equal(await searchStatus(), '', 'a visible backend is a result');
-    assert(await js(`(()=>{const s=document.querySelector('.model-search-input');return s===document.activeElement&&s.value==='acp'&&s.selectionEnd===1&&document.querySelector('#query').value==='Unsent ordinary draft'})()`));
-    await js(`restoreIntegrationFetch();document.querySelector('#query').value=''`);
-    console.log('PASS ordinary picker updates in place; late enabled reply does not restore backend; search focus and draft retained');
     await js(`
       const search = document.querySelector('.model-search-input');
       search.value = 'gemini-fixture';
@@ -359,22 +332,10 @@ app.whenReady().then(async () => {
     await wait(`!document.querySelector('${agentModel}').disabled`);
     console.log('PASS search by family label and switch ordinary model and thinking effort');
     assert.equal(starts, 0, 'ordinary selection never starts the independent backend');
-    await js(`(async () => {
-      const request = window.fetch;
-      window.fetch = (url, options) => {
-        if (url === '/${existing.instanceId}/sa-types') return Promise.resolve(Response.json([{type:'explore',tools:['ls'],reasoning:'high'}]));
-        if (url === '/${existing.instanceId}/sa-model') return Promise.resolve(Response.json({models:{explore:'gemini-fixture@gemini'}}));
-        return request(url,options);
-      };
-      (await import('/js/subagent-panel.js')).setSgOpen(true);
-    })()`);
-    const card = '#sa-types .sa-card[data-type=explore]';
-    await wait(`document.querySelector('${card} .sa-model-select')?.value === 'gemini-fixture@gemini'`);
-    assert(await js(`document.querySelector('${card} .sa-model-select option:checked').disabled`));
-    assert.match(await js(`document.querySelector('${card} .sa-model-select option:checked').textContent`),/提供商不匹配/);
-    assert(await js(`document.querySelector('${card} .sa-reasoning').disabled`));
-    await js(`(async () => { (await import('/js/subagent-panel.js')).setSgOpen(false); window.restoreModelFetch(); })()`);
-    console.log('PASS incompatible subagent preset remains visible without offering parent effort levels');
+    await js("window.restoreModelFetch()");
+    assert(!await js(`!!document.querySelector("#sa-toggle,#subagent-panel,#sa-custom")`));
+    assert.deepEqual(await js("window.retiredRequests"), []);
+    console.log("PASS no retired subagent controls or settings requests during model selection");
 
     await js(`window.__ash.switchTo('${empty.instanceId}'); document.getElementById('query').value = '保留这段草稿';`);
     await openPicker(empty.instanceId);

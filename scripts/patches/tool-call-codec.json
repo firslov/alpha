@@ -55,8 +55,8 @@
           "after": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id, provider: prev.provider,"
         },
         {
-          "before": "const stream = await raceAbort(() => this.llmClient.stream({",
-          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n    const stream = await raceAbort(() => this.llmClient.stream({"
+          "before": "let stream: Awaited<ReturnType<typeof this.llmClient.stream>>;",
+          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n    let stream: Awaited<ReturnType<typeof this.llmClient.stream>>;"
         },
         {
           "before": "const idx = tc.index;",
@@ -153,8 +153,8 @@
           "after": "this.llmClient.reconfigure({ apiKey: ep.apiKey, baseURL: ep.baseURL, model: prev.id, provider: prev.provider,"
         },
         {
-          "before": "const stream = await raceAbort(() => this.llmClient.stream({",
-          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n        const stream = await raceAbort(() => this.llmClient.stream({"
+          "before": "let stream;",
+          "after": "const decodeToolCall = this.llmClient.toolCallDecoder?.();\n        let stream;"
         },
         {
           "before": "const idx = tc.index;",

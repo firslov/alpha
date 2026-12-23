@@ -23,7 +23,7 @@ export function mobileReplayFrame(frame: string): string {
   const p = data.payload || {};
   data.payload = {
     name: p.name, title: p.title, toolName: p.toolName, toolCallId: p.toolCallId,
-    subagentId: p.subagentId, swarmId: p.swarmId,
+    subagentId: p.subagentId, resumeId: p.resumeId, swarmId: p.swarmId,
     // Preserve terminal states even when a long diagnostic is previewed.
     success: p.success, isError: p.isError, exitCode: p.exitCode,
     cancelled: p.cancelled === true ? true : undefined,

@@ -208,7 +208,7 @@ test('embedding gets live settlement of completed, cancelled and failed turns ev
 test('session-only app changes and approval revocation invalidate other windows', async () => {
   const f=await fixture();
   try {
-    const app=(await f.api('/api/plugins')).value.plugins.find(p=>p.bundled && p.manifest?.id==='ashub-kimi-coding-plan');
+    const app=(await f.api('/api/plugins')).value.plugins.find(p=>p.bundled && p.manifest?.id==='ashub-project-management');
     await f.subscribe();
     for(const change of [{enabled:true},{autoApprove:true},{autoApprove:false},{enabled:false}]) {
       const before=f.events.filter(e=>e.data.kind==='extensions').length;

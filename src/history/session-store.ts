@@ -451,15 +451,31 @@ export class SessionStore {
       const checkpoint = c.checkpoint;
       // Old journals stay readable. Invalid generated notes never become input.
       const memory = validateCheckpointMemory(checkpoint, new Set(sources.map(e => e.id)));
-      const summary = memory ? renderMemory(sources, memory, checkpoint!.mode)
-        : checkpoint ? renderMemory(sources, fallbackMemory(sources), "fallback") : renderEvictedSummary(branch, startIdx);
+      const summary = checkpoint ? renderMemory(sources, memory ?? fallbackMemory(sources),
+        memory ? checkpoint.mode : 'fallback', checkpoint.userQuotes) : renderEvictedSummary(branch, startIdx);
       messages.push({ role: "user", content: summary, ...(checkpoint ? { meta: { ashubCheckpoint: c.id } } : {}) });
       entryIds.push(null);
     }
     for (let i = startIdx; i < branch.length; i++) {
       const e = branch[i]!;
       if (e.type === "message") {
-        messages.push(e.message);
+        // A context edit can retain a *copy* of the old rendered fallback.
+        // Refresh that view from the same prefix, not the live tail. Only
+        // replace a generated note matching the saved checkpoint verbatim.
+        const marker = !messages.length && e.message.role === 'user' && e.message.meta?.ashubCheckpoint;
+        const saved = typeof marker === 'string' ? this.entries.get(marker) : undefined;
+        const cp = saved?.type === 'compaction' && saved.checkpoint;
+        let row = e.message;
+        if (cp && cp.mode === 'fallback' && typeof row.content === 'string' &&
+            row.content.startsWith('[Compacted conversation — ') && row.content.includes(`\n${JSON.stringify(cp.memory)}\n`)) {
+          const sources = this.expandHistorySources([e]);
+          const memory = validateCheckpointMemory(cp, new Set(sources.map(s => s.id)));
+          if (memory) {
+            const content = renderMemory(sources, memory, 'fallback', cp.userQuotes);
+            if (content !== row.content) row = { ...row, content };
+          }
+        }
+        messages.push(row);
         entryIds.push(e.id);
       }
     }

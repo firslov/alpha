@@ -72,6 +72,10 @@
 /* One timeline: readable prose, scan-friendly calls, inset technical output. */
 .execution-activity-count { color: var(--text-mid); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .execution-activity-count[hidden] { display: none; }
+.execution-activity-failures { color: var(--warning); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.execution-activity-content > .job-note { margin: 0; }
+.execution-activity-content > .job-note .job-summary { padding-block: 2px; }
+.execution-activity-head:has(.execution-activity-failures:not([hidden]))[aria-expanded="false"] .execution-activity-time { display: none; }
 .live-wrap .execution-activity-body {
   max-width: 760px;
   container: activity-log / inline-size;

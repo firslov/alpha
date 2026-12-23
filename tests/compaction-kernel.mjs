@@ -198,6 +198,41 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       assert(!requests[start+1].tools);
       assert.equal(run.tree.getBranch().filter(e=>e.type==='compaction').length,1);
     });
+    await t.test('a tool group total is metered once, never used as a prompt sample',async st=>{
+      const {short,tree}=await openShort(st,32768,shortHistory(32768,3),false);
+      const h=short.core.handlers, budgets=[], meters=[], usageGroup={};
+      short.onEvent(e=>{if(e.name==='agent:usage')meters.push(e.payload)});
+      h.advise('conversation:request-budget',(next,input)=>{
+        const budget=next(input);if(input.messages.length)budgets.push(budget);return budget;
+      });
+      const usage={prompt_tokens:926589,completion_tokens:10,total_tokens:926599,prompt_tokens_details:{cached_tokens:836005}};
+      let step=0;
+      st.mock.method(h.call('llm:get-client'),'stream',async options=>(async function*(){
+        if(!options.tools){yield {choices:[{delta:{content:'{}'},finish_reason:'stop'}]};return;}
+        if(++step===1){
+          const call={index:0,id:'list',type:'function',function:{name:'todolist',arguments:'{}'}};
+          yield {usageGroup,choices:[{index:0,delta:{tool_calls:[call]},finish_reason:'tool_calls'}]};return;
+        }
+        yield {choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],...(step===2?{usageGroup,usage}:{})};
+      })());
+      assert.equal((await short.submit('Query the list')).stopReason,'end_turn');
+      const last=budgets.at(-1),live=h.call('conversation:estimate-prompt-tokens');
+      assert.equal(step,2);assert.equal(meters.length,1);
+      const [meter]=meters;
+      assert.deepEqual([meter.prompt_tokens,meter.total_tokens,meter.prompt_cache_hit_tokens],[926589,926599,836005]);
+      assert(!('usageGroup' in meter));
+      h.call('config:settings').setSessionOverlay({autoCompact:true});
+      const start=budgets.length;
+      await short.submit('Continue');
+      const next=budgets[start];
+      assert.equal(next.scale,1,'the group total must not double the next prompt estimate');
+      assert(next.estimate<next.threshold && next.estimate*2>next.threshold);
+      assert.equal(tree.getBranch().filter(e=>e.type==='compaction').length,0);
+      assert.equal(meter.estimated_context_tokens,last.estimate);
+      assert(live>=last.estimate && live<last.estimate+100,'live prompt baseline should include only this request and its reply');
+      await short.submit(repeatTokens('Real growth ',next.threshold-next.estimate+500));
+      assert.equal(tree.getBranch().filter(e=>e.type==='compaction').length,1);
+    });
     await t.test('managed Codex counts opaque reasoning separately without stripping wire or journal fields',async st=>{
       const {registerCodexEndpoint}=await import('../dist/providers/codex-retry.js');
       const {requestBudget}=await import('../dist/history/compaction-strategy.js');
@@ -269,6 +304,24 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       hidden.core.bus.onPipe('agent:tools:visible',p=>({...p,tools:p.tools.filter(t=>t.name!=='conversation_history')}));
       await hidden.submit('No recall available');
       assert.equal(get(requests.at(-1)),log,'cannot advertise an unavailable recall tool');
+    });
+    await t.test('long user material is excerpted on the wire only with branch history available',async st=>{
+      const paste='Start: '+ 'a'.repeat(5000)+'internal-marker'+'b'.repeat(5000)+' end.';
+      const original=Array.from({length:10},(_,i)=>[{role:'user',content:paste+i},{role:'assistant',content:'ok'}]).flat();
+      const {short,tree,file}=await openShort(st,32768,original,false,true);
+      short.core.handlers.call('config:settings').setSessionOverlay({autoCompact:true});
+      handle=(data,res)=>data.tools?respond(res,'Done'):summarize(data,res);
+      await short.submit('Correction: no deployment.');
+      const first=tree.getHistoryEntries()[0].id;
+      const wire=JSON.stringify(requests.at(-1).messages);
+      assert.match(wire,/older records may be excerpts/);assert(wire.includes(first));assert.match(wire,/Correction: no deployment/);
+      const read=await short.core.handlers.call('tool:conversation_history',{id:first,offset:5007,limit:15});
+      assert.equal(JSON.parse(read.content).text,'internal-marker');
+      assert.equal(new SessionStore(file).getEntry(first).message.content,paste+'0');
+      const hidden=await openShort(st,32768,original,false,true);
+      hidden.short.core.bus.onPipe('agent:tools:visible',p=>({...p,tools:p.tools.filter(t=>t.name!=='conversation_history')}));
+      await hidden.short.compact({kind:'two-tier-pin',target:10000});
+      assert.equal(hidden.tree.getBranch().filter(e=>e.type==='compaction').length,0);
     });
     await t.test('a model can recall a large tool result before turn-end capture',async st=>{
       const {short,tree}=await openShort(st,32768,[],false,true);

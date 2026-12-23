@@ -32,7 +32,7 @@ export function compactReasoning(stream) {
   const children = Array.from(stream.children);
 
   // Skip children already scanned in previous calls.
-  // Streaming only appends, so we can safely resume from the last index.
+  // The queue at the tail is not part of the settled stream.
   const startIdx = Math.min(stream._compactedUntil || 0, children.length);
   if (startIdx >= children.length) return;
 
@@ -135,7 +135,12 @@ export function compactReasoning(stream) {
   // reasoning-phase containers shrank stream.children by (moved - 1) per
   // compacted run.  Resume from the POST-compaction length, otherwise the
   // cursor drifts ahead and unscanned nodes fall behind the window forever.
-  stream._compactedUntil = stream.children.length;
+  let end = stream.children.length;
+  while (end && stream.children[end - 1].classList?.contains('pending')) {
+    end--;
+    if (stream.children[end - 1]?.classList?.contains('turn-sep')) end--;
+  }
+  stream._compactedUntil = end;
 }
 
 // Refresh translated labels on language change

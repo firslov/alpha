@@ -2,9 +2,12 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { SUMMARY_VALIDATION_REASONS, type SummaryValidationReason } from "./context-memory.js";
 
+const reasons = ['below-target', 'unaligned-context', 'insufficient-savings', 'summary-invalid', 'summary-unavailable',
+  'summary-too-large', 'summary-timeout', 'summary-backoff', 'structured-history', 'read-only-history'] as const;
+
 export interface CompactionDiagnostic {
   outcome: "unchanged" | "applied" | "cancelled" | "stale" | "failed";
-  reason?: "below-target" | "unaligned-context" | "insufficient-savings" | "summary-invalid" | "summary-unavailable" | "summary-too-large" | "summary-timeout" | "summary-backoff" | "structured-history";
+  reason?: typeof reasons[number];
   summaryValidation?: SummaryValidationReason;
   mode?: "semantic" | "fallback";
   sourceLeaf?: string;
@@ -27,7 +30,7 @@ export interface CompactionDiagnostic {
 export function logCompaction(directory: string, sessionId: string, event: CompactionDiagnostic): void {
   if (!/^[\w-]{1,80}$/.test(sessionId) || !["unchanged", "applied", "cancelled", "stale", "failed"].includes(event.outcome)) return;
   const row: Record<string, unknown> = { ts: new Date().toISOString(), sessionId, outcome: event.outcome };
-  if (event.reason && ["below-target", "unaligned-context", "insufficient-savings", "summary-invalid", "summary-unavailable", "summary-too-large", "summary-timeout", "summary-backoff", "structured-history"].includes(event.reason)) row.reason = event.reason;
+  if (event.reason && reasons.includes(event.reason)) row.reason = event.reason;
   if (row.reason === "summary-invalid" && event.summaryValidation && SUMMARY_VALIDATION_REASONS.includes(event.summaryValidation)) {
     row.summaryValidation = event.summaryValidation;
   }

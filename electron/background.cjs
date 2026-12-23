@@ -37,6 +37,7 @@ function createBackgroundController({ app, Tray, Menu, nativeImage, dialog, powe
   }
   function refresh() {
     if (disposed) return;
+    if (!tray) { stopBlocker(); return; }
     let remote = {};
     try { remote = getRemoteStatus() || {}; } catch {}
     // A display may sleep; the machine must stay awake only with explicit opt-in
@@ -45,7 +46,6 @@ function createBackgroundController({ app, Tray, Menu, nativeImage, dialog, powe
       && ['online', 'connecting'].includes(remote.status) && !isQuitting();
     if (awake && blocker === null) blocker = powerSaveBlocker.start('prevent-app-suspension');
     else if (!awake) stopBlocker();
-    if (!tray) return;
     const status = !remote.enabled ? text('远控未开启', 'Remote access off')
       : remote.status === 'online' ? text('远控已连接', 'Remote connected')
       : remote.status === 'connecting' ? text('远控正在连接', 'Remote connecting')
@@ -73,8 +73,12 @@ function createBackgroundController({ app, Tray, Menu, nativeImage, dialog, powe
     tray.on('click', restoreWindows);
     menuKey = '';
     refresh();
+    timer = setInterval(refresh, 5000);
+    timer.unref?.();
   }
   function destroyTray() {
+    clearInterval(timer);
+    timer = null;
     if (tray) tray.destroy();
     tray = null; menuKey = '';
   }
@@ -130,6 +134,7 @@ function createBackgroundController({ app, Tray, Menu, nativeImage, dialog, powe
     });
   }
   function start() {
+    if (disposed) return;
     if (settings.enabled) {
       try { createTray(); }
       catch {
@@ -137,11 +142,8 @@ function createBackgroundController({ app, Tray, Menu, nativeImage, dialog, powe
         dialog.showErrorBox('alpha', text('无法创建状态栏图标，本次启动已关闭后台运行', 'Could not create a tray icon. Background mode is off for this launch.'));
       }
     }
-    refresh();
-    timer = setInterval(refresh, 5000);
-    timer.unref?.();
   }
-  function dispose() { disposed = true; pendingCloseWindows.clear(); clearInterval(timer); destroyTray(); stopBlocker(); }
+  function dispose() { disposed = true; pendingCloseWindows.clear(); destroyTray(); stopBlocker(); }
   return { start, update, snapshot, trackWindow, shouldHide, refresh, dispose };
 }
 

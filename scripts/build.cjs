@@ -35,10 +35,13 @@ for (const file of program.getSourceFiles()) {
   }
 }
 check(ts.getPreEmitDiagnostics(program));
+const buildNative = require('./build-native-subagents.cjs');
+if (noEmit) buildNative(projectRoot, parsed.options.outDir, true);
 if (!noEmit) {
   // Remove stale outputs, including modules moved out of the core since the last build.
   fs.rmSync(parsed.options.outDir, { recursive: true, force: true });
   check(program.emit().diagnostics);
+  buildNative(projectRoot, parsed.options.outDir, false);
   for (const asset of ['workflows/debug-workflow.py', 'workflows/python-workflow.py', 'workflows/metric-citations.py', 'workflows/evidence-check.py']) {
     const destination = path.join(parsed.options.outDir, asset);
     fs.mkdirSync(path.dirname(destination), { recursive: true });

@@ -32,6 +32,57 @@ function fixture(t, options = {}) {
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test('desktop TypeScript grace is lazy and shared across sessions and restarts', async t => {
+  const { desktopServices } = require('../electron/host-services.cjs');
+  const { args: { app } } = fixture(t);
+  let waits = 0;
+  t.mock.method(global, 'setTimeout', fn => { waits++; fn(); });
+  const services = desktopServices({ app, safeStorage: { isEncryptionAvailable: () => false } }, {});
+  assert.equal(waits, 0);
+  await Promise.all([services.beforeTypeScript(), services.beforeTypeScript()]);
+  await services.beforeTypeScript();
+  assert.equal(waits, 1);
+});
+
+test('desktop credentials keep both layouts and never fall back to plaintext', t => {
+  const { secretStores } = require('../electron/host-services.cjs');
+  const { dir } = fixture(t);
+  const storage = {
+    isEncryptionAvailable: () => true, getSelectedStorageBackend: () => 'basic_text',
+    encryptString: value => Buffer.from('fixture:' + value),
+    decryptString: bytes => { assert.match(bytes.toString(), /^fixture:/); return bytes.toString().slice(8); },
+  };
+  assert.deepEqual(secretStores(dir, storage, 'linux'), {});
+  assert.deepEqual(secretStores(dir, { isEncryptionAvailable: () => false }, 'win32'), {});
+  const key = 'a'.repeat(64), { remoteSecretStore, pluginSecretStore } = secretStores(dir, storage, 'darwin');
+  fs.writeFileSync(path.join(dir, 'mobile-access.bin'), storage.encryptString('old'));
+  assert.equal(remoteSecretStore.read(), 'old');
+  remoteSecretStore.write('updated'); pluginSecretStore.write(key, 'one');
+  assert.equal(fs.readFileSync(path.join(dir, 'plugin-secrets', key + '.bin'), 'utf8'), 'fixture:one');
+  assert.throws(() => pluginSecretStore.write('../invalid', 'one'), /Invalid credential key/);
+  storage.encryptString = () => { throw Error('unavailable'); };
+  assert.throws(() => pluginSecretStore.write(key, 'two'), /unavailable/);
+  assert.equal(pluginSecretStore.read(key), 'one'); assert.equal(remoteSecretStore.read(), 'updated');
+  pluginSecretStore.write(key, null); remoteSecretStore.write(null);
+  assert.equal(pluginSecretStore.read(key), null); assert.equal(remoteSecretStore.read(), null);
+});
+
+test('background polling belongs to a working tray only', t => {
+  const pending = new Set();
+  t.mock.method(global, 'setInterval', fn => { pending.add(fn); return fn; });
+  t.mock.method(global, 'clearInterval', fn => pending.delete(fn));
+  const {controller, state} = fixture(t);
+  controller.start(); assert.equal(pending.size, 0);
+  state.trayFails = true;
+  assert.equal(controller.update({enabled:true}).ok, false); assert.equal(pending.size, 0);
+  state.trayFails = false;
+  controller.update({enabled:true}); controller.update({language:'en'});
+  assert.equal(pending.size, 1);
+  controller.update({enabled:false}); assert.equal(pending.size, 0);
+  controller.update({enabled:true}); assert.equal(pending.size, 1);
+  controller.dispose(); assert.equal(pending.size, 0);
+});
+
 test('default close exits normally; opting in hides without destroying; quitting bypasses hiding', async t => {
   const f = fixture(t); f.controller.start();
   assert.deepEqual(f.controller.snapshot(), { enabled: false, preventSleep: false });
@@ -134,10 +185,17 @@ test('installer bypass is active before quitAndInstall and is cleared on failed 
   let handler, restarts = 0;
   const app = new EventEmitter();
   const context = { ipcMain: { handle: (_, f) => handler = f }, app, hasDownloadedUpdate: () => true, isAdhocSigned: false,
-    prepareShutdown: async () => {}, _installOnQuit: false, restartHubRef: () => restarts++,
+    prepareShutdown: () => context.shutdownPromise ??= Promise.resolve(), _installOnQuit: false, restartHubRef: () => restarts++,
     autoUpdater: { quitAndInstall: () => { assert.equal(context._installOnQuit, true); } }, console: { log() {}, error() {} }, setTimeout: cb => cb() };
   vm.runInNewContext(block, context); const result = await handler();
   assert.equal(result.ok, false); assert.equal(context._installOnQuit, false); assert.equal(restarts, 1);
+  context.shutdownPromise = Promise.resolve();
+  context.restartHubRef = () => { restarts++; throw Error('failed to launch'); };
+  const failed = await handler();
+  assert.equal(failed.ok, false); assert.equal(restarts, 2, 'never repeat a failed launch');
+  context.autoUpdater.quitAndInstall = () => { throw Error('installer unavailable'); };
+  assert.equal((await handler()).ok, false);
+  assert.equal(restarts, 3); assert.equal(app.listenerCount('will-quit'), 0);
 });
 
 for (const [platform, asset] of [['darwin', 'trayTemplate.png'], ['win32', 'tray.ico'], ['linux', 'tray.png']]) {

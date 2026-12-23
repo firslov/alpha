@@ -48,13 +48,17 @@ For the desktop app, run `npm run electron:dev` instead of `npm start`. It build
 
 1. Configure an API provider, use Codex sign-in, or select [Antigravity](#antigravity). Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
 2. Ask the agent to inspect a file. Follow streaming replies, expand tool calls, preview files and review approval requests. Queue follow-ups or steer an active turn. Search or reopen previous conversations to resume work.
-3. For parallel work, group conversations in a project. Give members distinct tasks and review their deliveries. Use [custom subagents](docs/custom-subagents.md) for reusable roles within a session.
+3. For work that needs separate conversations, group them in a project. Give members distinct tasks and review their deliveries.
+
+Within a conversation, the main model decides whether to delegate, which roles and scopes to use, and when to run tasks in parallel or resume them. Native `spawn_agent` roles (`plan`, `explore`, `reviewer`, `research`, `worker`) inherit the conversation’s model and supported reasoning options. There is no separate subagent menu. The model can use a [custom role](docs/custom-subagents.md) temporarily; saving it or preauthorizing writes to specific files requires your explicit request and manual approval.
+
+Use `/background [toolCallId]` to move running tools to the background. Jobs do not wake the conversation: list them with `/jobs`, then use `/jobs output <id>` or `/jobs cancel <id>`. Preview bundled workflows with `/workflow dry-run review-loop` or `/workflow dry-run research --question "Which tests cover retries?"`.
 
 Extensions can add scheduled tasks, voice input, browser automation and personal memory. Availability depends on installation, configuration and platform permissions. Review the [installation guide](docs/plugin-installation.md) before enabling third-party code.
 
 ### Antigravity
 
-Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Enable **Google Antigravity** in Plugins and choose an account model and thinking level from the ordinary conversation's model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members and subagent presets can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. Choose a listed provider model for project collaboration. Standalone Google chat is separate. Former text-only project reviews remain available as read-only history.
+Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Choose an available model and thinking level under **Google Antigravity** in the conversation’s model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. Choose a listed provider model for project collaboration. Standalone Google chat is separate. Former text-only project reviews remain available as read-only history.
 
 alpha sends the current conversation, including relevant history, images and tool results, to the CLI. It exposes the tools available to this agent via a per-turn MCP server. Calls through that server use alpha's normal permissions and workflow limits. The CLI starts in a temporary directory with its sandbox enabled, but it is still an external agent: its native tools are not guaranteed to be disabled. Use only with a trusted CLI. If your CLI cannot connect to session MCP servers, alpha reports the error instead of silently switching providers.
 

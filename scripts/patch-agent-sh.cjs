@@ -5,23 +5,6 @@ const path = require('node:path');
 const hunks = require('./patch-kernel-hunks.cjs');
 const patch = require('./patches/codex-windows-login.json');
 const contextBudget = require('./patches/ashub-context-budget.json');
-// Match complete earlier hunks when updating an already patched install.
-function contextBudgetWithPrevious() {
-  return { files: contextBudget.files.map(entry => ({ ...entry, hunks: entry.hunks.map(hunk => {
-    const previous = hunk.after.replace(/^ +(?:const recoveringOverflow = preparedRetry !== undefined;|if \(recoveringOverflow\) throw e;)\n/gm, '');
-    if (previous !== hunk.after) return { ...hunk, previous };
-    if (!hunk.after.includes('private prepareModelRequest(') && !hunk.after.includes('    prepareModelRequest(systemPrompt, dynamicContext) {')) return hunk;
-    const typed = entry.path.endsWith('.ts');
-    const after = hunk.after
-      .replace(typed ? 'maxTokens: number):' : 'contextBudget(messages, tools, maxTokens)',
-        typed ? 'maxTokens: number, availableTools?: ToolDefinition[]):' : 'contextBudget(messages, tools, maxTokens, availableTools)')
-      .replace('messages, tools, maxTokens, modelMaxTokens:', 'messages, tools, availableTools, baseURL: this.activeEndpoint?.baseURL, maxTokens, modelMaxTokens:')
-      .replace(/^( +)const rawMessages = \[/m, (_, space) => `${space}const history = this.conversation.forLLM();\n${space}const projected = this.handlers.hasBase?.("conversation:request-history")\n${space}  ? this.handlers.call("conversation:request-history", history, toolView) : history;\n${space}const rawMessages = [`)
-      .replace('wrapTrailingWithDynamicContext(this.conversation.forLLM(),', 'wrapTrailingWithDynamicContext(projected,')
-      .replace('this.contextBudget(messages, apiTools, requestParams.max_tokens)', 'this.contextBudget(messages, apiTools, requestParams.max_tokens, toolView)');
-    return { ...hunk, previous: hunk.after, after };
-  }) })) };
-}
 function apply(root = path.resolve(__dirname, '../node_modules/agent-sh'), spec = patch, label = 'Codex Windows login') {
   // Validate every target before touching any file. Unknown upstream code must
   // fail the build instead of silently shipping an unpatched authentication path.
@@ -52,7 +35,18 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     hunks.apply(kernel, require('./patches/subagent-request-retry.json'), 'subagent request retry');
     hunks.apply(kernel, require('./patches/model-stream-retry-owner.json'), 'model stream retry owner');
     hunks.apply(kernel, require('./patches/tool-cancel-settlement.json'), 'tool cancel settlement');
-    hunks.apply(kernel, contextBudgetWithPrevious(), 'alpha native context budget');
+    hunks.apply(kernel, contextBudget, 'alpha native context budget');
+    // Host policy is specific to foreground requests; standalone runs retain their own options.
+    hunks.apply(kernel, { files: ['src/agent/agent-loop.ts', 'dist/agent/agent-loop.js'].map(path => {
+      const pad = path.endsWith('.ts') ? '    ' : '        ';
+      return { path, hunks: [
+        { before: 'let first = true;', after: 'let first = true, iteratorDone = false;' },
+        { before: 'define("agent:dispose", () => this.dispose());',
+          after: `define("agent:reasoning-cut", () => this.reasoningCut);\n${pad}define("agent:dispose", () => this.dispose());` },
+        { before: 'const firstByteMs = this.runState?.options.firstByteTimeoutMs ?? 0;',
+          after: 'const firstByteMs = this.runState?.options.firstByteTimeoutMs ?? this.handlers.call("agent:first-byte-timeout", this.activeModel) ?? 0;' },
+      ] };
+    }) }, 'host request policy');
     // Only a recorded, solitary success is eligible. The host can echo a
     // confirmed result as the final answer without a second provider request.
     // Stay inside the normal loop so queued input, cancel and settlement win.
@@ -78,15 +72,31 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
       const append = (line, extra) => ({ before: line, after: `${line}\n${extra}` });
       const fixed = hook.replace('const answer = this.handlers.call("conversation:tool-final", recordedResults[0], toolCalls[0].argumentsJson);',
         `let answer;\n${pad}  try { answer = this.handlers.call("conversation:tool-final", recordedResults[0], actualArgs); } catch { /* continue the normal loop */ }`);
+      // Only this host-confirmed echo is a delivery. Persist its type in
+      // private metadata and emit it on the same chunk, never on model text.
+      const marked = fixed.replace('recordAssistant(this.conversation, answer, []);',
+        'recordAssistant(this.conversation, answer, [], { meta: { ashubDelivery: true } });')
+        .replace('{ blocks: [{ type: "text", text: answer }]', '{ delivery: true, blocks: [{ type: "text", text: answer }]');
       return { path, hunks: [
         append('define("agent:dispose", () => this.dispose());', `${unit.repeat(2)}define("agent:can-steer", () => !!this.abortController && !this.abortController.signal.aborted && this.acceptingSteer);`),
+        // Match receipts and file-resolution telemetry by call ID. A name
+        // match would attribute every parallel read to the first file.
+        ...[4, 5, 6].map(depth => {
+          const before = `\n${unit.repeat(depth)}const tc = toolCalls.find(t => t.id === r.callId || t.name === r.toolName);`;
+          return { before, after: before.replace(' || t.name === r.toolName', '') };
+        }),
         append('const batchTotal = toolCalls.length;', `${pad}let actualArgs;`),
         append('args = normalizeToolArgs(args, tool.input_schema);', `${pad}${unit}if (batchTotal === 1) actualArgs = args;`),
-        { before, previous: `${hook}\n${before}`, after: `${fixed}\n${before}` },
+        { before, previous: `${hook}\n${before}`, after: `${fixed}\n${before}`, compatibleAfter: `${marked}\n${before}` },
+        { before: fixed, after: marked },
         { before: 'return fullResponseText;', after: `this.acceptingSteer = false;\n${unit.repeat(2)}return fullResponseText;` },
       ] };
     }) }, 'host-confirmed tool final');
     hunks.apply(kernel, require('./patches/shell-exit-cleanup.json'), 'Shell exit cleanup');
+    // A hub can have hundreds of live bridges. Share one exit hook between
+    // active job tables; idle conversations must not retain process listeners.
+    hunks.apply(kernel, require('./patches/background-job-lifetime.json'), 'background job lifetime');
+    hunks.apply(kernel, require('./patches/background-job-cancellation.json'), 'background job cancellation');
     hunks.apply(kernel, require('./patches/tool-call-codec.json'), 'provider tool-call codec');
     return count;
   });

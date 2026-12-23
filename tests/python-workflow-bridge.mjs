@@ -269,13 +269,13 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
   assert.equal(approvals.length, 8); // Neither initial catalog failure reached approval.
 
   await planLocal('slot-refusal');
-  const { SubagentSlots } = await import('../dist/subagent-slots.js');
-  const originalSlotAcquire = SubagentSlots.prototype.acquire;
-  SubagentSlots.prototype.acquire = async () => undefined;
+  const { Semaphore } = await import('../dist/native-subagents/semaphore.js');
+  const originalSlotAcquire = Semaphore.prototype.acquire;
+  Semaphore.prototype.acquire = async () => { throw Error('native admission unavailable'); };
   try {
     await invoke('run_local', { work: 'slot-refusal', step: 'draft' });
     await assertEarly('slot-refusal', 'preflight');
-  } finally { SubagentSlots.prototype.acquire = originalSlotAcquire; }
+  } finally { Semaphore.prototype.acquire = originalSlotAcquire; }
 
   await planLocal('dispatched-cancel');
   const dispatchedAbort = new AbortController();

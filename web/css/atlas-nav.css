@@ -13,7 +13,16 @@
 .sidebar .sidebar-head { padding: 4px var(--nav-edge); gap: 4px; }
 .sidebar .projects-head > span, .sidebar #ordinary-toggle { padding-inline-start: 6px; gap: 6px; }
 .sidebar :is(#project-create,#sidebar-create,#sidebar-search-toggle) { border-radius: 8px; }
-.sidebar :is(#project-create,#sidebar-create):not(:hover):not(:disabled) { color: var(--accent-dim); background: var(--accent-soft); }
+.sidebar .sidebar-head .sidebar-icon-btn svg { width: 16px; height: 16px; stroke-width: 1.6; }
+.sidebar :is(#project-create,#sidebar-create):not(:hover,:disabled,:focus-visible) { background: transparent; color: var(--text-mid); }
+.sidebar :is(#project-create,#sidebar-create):focus-visible { color: var(--accent-dim); }
+.sidebar #ordinary-toggle::after { width: 6px; height: 6px; }
+.sidebar #ordinary-toggle[aria-expanded="true"]::after { border-color: var(--accent-dim); }
+@container (max-width: 214px) {
+  .sidebar .sidebar-head { padding-inline: 6px; gap: 2px; }
+  .sidebar #ordinary-toggle { padding-inline-start: 3px; gap: 4px; }
+  .sidebar .projects-head > span { padding-inline-start: 3px; gap: 4px; }
+}
 .sidebar #projects { padding-inline: clamp(0px, 50% - 85px, var(--nav-edge)); }
 @container project-list (max-width: 180px) {
   .sidebar #projects .project-details { margin-inline-start: 0; border-inline-start: 1px solid transparent; }
@@ -25,6 +34,7 @@
   padding: 0 var(--nav-edge) 4px calc(var(--nav-edge) + var(--nav-step));
   border-inline-start: 0;
 }
+.sidebar #ordinary-group #sessions:has(> .side-empty) { padding-inline-start: var(--nav-edge); }
 .sidebar #sessions .session-group-head { padding: 4px 8px; }
 .sidebar .project-details { margin-inline-start: var(--nav-step); padding-inline-start: 0; border-inline-start: 0; }
 .sidebar #projects :is(.project-toggle,.project-chat,.project-other-toggle) {
@@ -32,7 +42,10 @@
   font: 450 var(--nav-size)/1.5 var(--font-sans);
   border-radius: 8px;
 }
-.sidebar .project-heading .project-toggle { padding-inline-start: 6px; gap: 8px; }
+.sidebar .project-heading .project-toggle { padding-inline-start: 6px; gap: 6px; }
+/* Center both chevrons in the existing 12px track without changing rotation. */
+.sidebar :is(.project-caret,.project-other-caret) { place-content: center; }
+.sidebar :is(.project-caret,.project-other-caret) svg { width: 14px; height: 14px; stroke-width: 1.6; }
 /* A disclosure is a section heading, not another conversation. */
 .sidebar #projects .project-other-toggle {
   margin-block: 6px 0;
@@ -61,7 +74,8 @@
   .sidebar #projects .project-other-toggle { min-height: 36px; }
 }
 .sidebar .project-name { font-weight: 550; }
-.sidebar .project-details .project-chat { padding-inline-start: 5px; gap: 6px; }
+/* Match the 20px label inset of the nested disclosure (3 + 12 + 5). */
+.sidebar .project-details .project-chat { padding-inline-start: 6px; gap: 8px; }
 .sidebar .project-details .project-directory { padding: 3px 8px 5px; gap: 6px; }
 .sidebar #ordinary-group #sessions li:not(.current) .session-title,
 .sidebar .project-details .project-chat:not(.current) .project-chat-name { font-weight: 450; }
@@ -119,10 +133,6 @@
   font-size: var(--fs-xs);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
-}
-.sidebar #sidebar-create:not(:hover):not(:disabled) {
-  color: var(--accent-dim);
-  background-color: var(--accent-soft);
 }
 .sidebar .project-details, #ordinary-group #sessions { border-inline-start-color: transparent; }
 .sidebar .projects-head { background-image: none; margin-block-start: 6px; }
@@ -196,15 +206,22 @@
 .p-drawer :is(.p-icon-btn, .p-btn, .p-btn-primary, .p-btn-danger, .p-input, .p-select, .p-row, .p-card, .p-seg, .p-seg-item) {
   border-radius: 8px;
 }
-[data-tool-labels] #toolbar > .toolbar-btn[title]:not(.rail-labels-toggle, .rail-more)::after,
+/* Soften utility glyphs without shifting the label column or hit targets. */
+#toolbar > :is(.rail-labels-toggle, #export-btn, #lang-toggle, #theme-toggle) > svg {
+  box-sizing: border-box;
+  padding: 1px;
+}
+[data-tool-labels] #toolbar > .toolbar-btn[title]:not(.rail-labels-toggle, .rail-more)::after {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
 .rail-tool-menu > div > button:first-child,
 .p-drawer :is(.p-title, .p-row-main, .p-seg-item, .p-btn, .p-btn-primary, .p-btn-danger),
 #files-panel .files-row.dir .p-row-main,
 #archive-panel :is(.archive-title, #archive-preview-title),
 #skills-overlay .sk-name,
 #prompt-overlay .prompt-name,
-#subagent-panel .sa-name,
-#plugins-overlay :is(.plugin-name, .plugin-panel-name, .plugin-group-title, .feature-group-title),
+#plugins-overlay :is(.plugin-name, .plugin-panel-name),
 #config-overlay :is(.config-label, .config-toggle-label),
 #plugins-overlay .plugin-config-label,
 #plugins-overlay .plugin-config-disclosure > summary,
@@ -216,7 +233,6 @@
 #archive-panel .archive-meta,
 #skills-overlay :is(.sk-desc, .sk-meta),
 #prompt-overlay .prompt-preview,
-#subagent-panel :is(.sa-desc, .sa-meta, .sa-model-label),
 #plugins-overlay :is(.plugins-note, .plugin-description, .plugin-config-section-title),
 #config-overlay .config-hint {
   font-size: var(--fs-xs);
@@ -227,7 +243,7 @@
   background-color: var(--accent-soft);
   color: var(--accent-dim);
 }
-#plugins-overlay :is(.plugin-config-disclosure, .builtin-components)[open] > summary,
+#plugins-overlay .plugin-config-disclosure[open] > summary,
 #config-overlay .desktop-background[open] > summary {
   color: var(--accent-dim);
 }

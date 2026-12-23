@@ -32,6 +32,7 @@ async function previewKeyboard(win) {
  const afterToggle = await js('({tag:document.activeElement.tagName,title:document.activeElement.title})');
  assert.deepEqual(afterToggle,{tag:'BUTTON',title:'Page preview'},'keyboard view switch retains focus on its action');
  key('Tab');
+ await wait(`document.activeElement!==document.querySelector('.artifact-preview button[title="Page preview"]')`);
  assert(await js(`document.activeElement!==document.querySelector('.artifact-preview button[title="Page preview"]')`),'Tab still traverses natively');
  await js(`document.querySelector('.artifact-preview button[title="Show in folder"]').focus()`);
  key('Enter');

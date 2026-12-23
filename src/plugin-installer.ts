@@ -149,9 +149,11 @@ export class PluginInstaller {
   private closing?: Promise<void>;
   private controller = new AbortController();
   private base: string;
-  constructor(private settingsFile: string, private run = runPluginSetup, private platform: string = process.platform, private inUse: (target: string) => boolean = () => false,
+  private readonly host: { platform: string; capabilities?: readonly string[] };
+  constructor(private settingsFile: string, private run = runPluginSetup, host: string | { platform?: string; capabilities?: readonly string[] } = {}, private inUse: (target: string) => boolean = () => false,
     private onInstalled?: (notice: PluginInstalledNotice) => void | Promise<void>, private notificationTimeoutMs = 10_000,
     private runtimes: RuntimeProvider = new RuntimeEnvironment()) {
+    this.host = typeof host === 'string' ? { platform: host } : { platform: host.platform ?? process.platform, capabilities: host.capabilities };
     if (!Number.isFinite(notificationTimeoutMs) || notificationTimeoutMs <= 0) throw new Error('Invalid installation notification timeout');
     this.base = path.join(path.dirname(settingsFile), 'plugin-install');
   }
@@ -159,9 +161,10 @@ export class PluginInstaller {
     for (const [token, p] of this.plans) if (p.expiresAt < Date.now() && this.jobs.get(token)?.state !== 'running') this.removePlan(token);
   }
   private target(id: string, packageName: string): string {
+    if (id === 'ashub-kimi-coding-plan' || packageName === 'ashub-kimi-coding-plan') throw Error('Kimi Coding Plan is built into alpha. Use /kimi-login instead.');
     const root = path.join(path.dirname(this.settingsFile), 'extensions');
     const candidates = new Set<string>();
-    for (const p of pluginCatalog(this.settingsFile)) {
+    for (const p of pluginCatalog(this.settingsFile, this.host)) {
       if (p.bundled) continue;
       if (p.damagedAppId === packageName && p.packageName !== packageName) throw Error('Repair or remove the damaged manual installation before updating');
       const dir = p.packageRoot ?? path.dirname(p.source);
@@ -179,19 +182,19 @@ export class PluginInstaller {
   }
   private staticChecks(p: Plan): Check[] {
     const m = p.manifest, checks: Check[] = [];
-    const included = p.previous ? undefined : pluginCatalog(this.settingsFile).find(app => app.bundled && app.packageName === p.id);
+    const included = p.previous ? undefined : pluginCatalog(this.settingsFile, this.host).find(app => app.bundled && app.packageName === p.id);
     const previousSource = p.previous ? p.target : included?.packageRoot;
     if (previousSource) checks.push({ label: 'inUse', ok: !this.inUse(previousSource), detail: 'Finish active tasks using this plugin before upgrading' });
-    checks.push({ label: 'platform', ok: !m?.platforms || m.platforms.includes(this.platform), detail: m?.platforms?.join(', ') ?? 'Any' });
+    checks.push({ label: 'platform', ok: !m?.platforms || m.platforms.includes(this.host.platform), detail: m?.platforms?.join(', ') ?? 'Any' });
     checks.push({ label: 'node', ok: atLeast(process.versions.node, m?.minNode ?? '22.12.0') && (!p.nodeRange || satisfies(process.versions.node, p.nodeRange)), detail: `Node ${process.versions.node} / ${p.nodeRange ?? '>= ' + (m?.minNode ?? '22.12.0')}` });
     if (m) {
-      const compatibility = pluginCompatibility(m, { platform: this.platform, nodeRange: p.nodeRange, packageOs: p.packageOs, packageCpu: p.packageCpu });
+      const compatibility = pluginCompatibility(m, { ...this.host, nodeRange: p.nodeRange, packageOs: p.packageOs, packageCpu: p.packageCpu });
       checks.push({ label: 'host', ok: compatibility.compatible, detail: compatibility.errors.join('; ') || 'Host API and requested capabilities supported' });
     } else if (p.packageOs !== undefined || p.packageCpu !== undefined) {
-      const compatibility = packageMetadataCompatibility({ platform: this.platform, packageOs: p.packageOs, packageCpu: p.packageCpu });
+      const compatibility = packageMetadataCompatibility({ platform: this.host.platform, packageOs: p.packageOs, packageCpu: p.packageCpu });
       checks.push({ label: 'host', ok: compatibility.compatible, detail: compatibility.errors.join('; ') || 'Package platform requirements supported' });
     }
-    const installed = m?.dependencies.length ? pluginCatalog(this.settingsFile, { platform: this.platform }) : [];
+    const installed = m?.dependencies.length ? pluginCatalog(this.settingsFile, this.host) : [];
     for (const dep of m?.dependencies ?? []) {
       let ok = false, found = '';
       const entries = installed.filter(entry => {
@@ -216,7 +219,7 @@ export class PluginInstaller {
       if (npm.ok && npm.path) setupEnv.ASHUB_NPM_CLI = npm.path;
       runtimes.push(['npm', npm.path, npm.version]);
     }
-    if (p.manifest?.system?.minMacOS && this.platform === 'darwin') {
+    if (p.manifest?.system?.minMacOS && this.host.platform === 'darwin') {
       const system = await abortable(this.runtimes.probeMacOS(p.manifest.system.minMacOS,signal),signal);
       checks.push({ label: 'system', ok: system.ok, detail: system.detail });
     }
@@ -326,7 +329,7 @@ export class PluginInstaller {
     const { checks, revision: environmentRevision } = p.environment;
     return { token, requestId: p.requestId, name: p.name, version: p.version, target: p.target, previousVersion: p.previous ? json(path.join(p.target, 'package.json')).version : null,
       legacy: !p.manifest, checks, environmentRevision, canInstall: checks.every(c => c.ok), npm: p.npm, setup: p.manifest?.setup ?? null,
-      manifest: p.manifest, compatibility: p.manifest ? pluginCompatibility(p.manifest, { platform: this.platform, nodeRange: p.nodeRange, packageOs: p.packageOs, packageCpu: p.packageCpu }) : undefined,
+      manifest: p.manifest, compatibility: p.manifest ? pluginCompatibility(p.manifest, { ...this.host, nodeRange: p.nodeRange, packageOs: p.packageOs, packageCpu: p.packageCpu }) : undefined,
       permissions: p.manifest?.permissions ?? [], defaults: p.manifest?.defaults ?? {}, expiresAt: p.expiresAt };
   }
   async listPreviews(requestId: string) {
@@ -366,7 +369,7 @@ export class PluginInstaller {
   restore(id: string): void {
     this.controller.signal.throwIfAborted();
     if (this.active) throw Error('A plugin installation is in progress');
-    if (!restorableApps(this.settingsFile, undefined, this.platform).some(app => app.id === id)) throw Error('This included extension is not available to reinstall');
+    if (!restorableApps(this.settingsFile, undefined, this.host.platform).some(app => app.id === id)) throw Error('This included extension is not available to reinstall');
     const pluginId = bundledPluginId(id);
     updateSettingsFile(this.settingsFile, settings => {
       settings[BUNDLED_REMOVED] = settings[BUNDLED_REMOVED].filter((name: string) => name !== id);
@@ -379,7 +382,7 @@ export class PluginInstaller {
   uninstall(id: string): void {
     this.controller.signal.throwIfAborted();
     if (this.active) throw Error('A plugin installation is in progress');
-    const catalog = pluginCatalog(this.settingsFile);
+    const catalog = pluginCatalog(this.settingsFile, this.host);
     const entry = catalog.find(plugin => plugin.id === id);
     if (!entry) throw Error('Plugin no longer installed');
     let target: string | undefined, backup: string | undefined;
@@ -470,7 +473,7 @@ export class PluginInstaller {
       } else if (fs.existsSync(path.join(p.packageRoot, 'ashub-plugin.json')) || PLUGIN_ENTRY_FILES.find(n => fs.existsSync(path.join(p.packageRoot, n))) !== p.entry) throw Error('Plugin entry or manifest changed during setup');
       if (fingerprint(p.target) !== p.previous) throw Error('Installed plugin changed during final runtime checks');
       if (!this.staticChecks(p).every(c => c.ok)) throw Error('A plugin dependency or active task changed during final runtime checks');
-      const replacedBundle = !p.previous && pluginCatalog(this.settingsFile).find(app => app.bundled && app.packageName === p.id);
+      const replacedBundle = !p.previous && pluginCatalog(this.settingsFile, this.host).find(app => app.bundled && app.packageName === p.id);
       fs.mkdirSync(path.dirname(p.target), { recursive: true });
       if (p.previous) {
         backup = path.join(this.base, 'backups', p.id + '-' + p.token); fs.mkdirSync(path.dirname(backup), { recursive: true });
@@ -481,7 +484,7 @@ export class PluginInstaller {
       const replacesIncluded = !!replacedBundle || (!p.previous && (readPluginSettings(this.settingsFile)[BUNDLED_REMOVED] ?? []).includes(p.id));
       if (p.manifest?.defaults || replacesIncluded) updateSettingsFile(this.settingsFile, settings => {
         if (replacesIncluded) {
-          const installed = pluginCatalog(this.settingsFile).find(plugin => plugin.packageRoot === p.target);
+          const installed = pluginCatalog(this.settingsFile, this.host).find(plugin => plugin.packageRoot === p.target);
           if (!installed) throw Error('Cannot identify the installed extension');
           if (!replacedBundle || !replacedBundle.enabled) settings[PLUGIN_DISABLED] = [...new Set([...(settings[PLUGIN_DISABLED] ?? []), installed.id])];
           // The new copy owns its own consent. Keep the replaced resource off

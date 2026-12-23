@@ -22,6 +22,15 @@ test('untrusted senders, malformed requests and executable associations cannot l
    const h=host();await assert.rejects(performFileAction(h.api,{}, {session:'aaaaaa',path:name,action:'open'}));assert.equal(h.calls.length,1,name);
  }
 });
+test('dedicated web launch requires both the requested and resolved HTML suffix',async()=>{
+ const req={session:'aaaaaa',path:'报告 1.HTM',action:'openWeb'};
+ const h=host();await performFileAction(h.api,{},req);
+ assert.deepEqual(h.calls.at(-1),['open','/workspace/报告 1.HTM']);
+ for (const [name,target] of [['a.html','script.sh'],['file.txt','page.html'],['a.html.exe','a.html.exe']]) {
+  const bad=host({resolve:async()=>'/workspace/'+target});
+  await assert.rejects(performFileAction(bad.api,{}, {...req,path:name}),/HTML/);assert.equal(bad.calls.length,0);
+ }
+});
 test('native capability lookup and opening use the same resolved file policy',async()=>{
  for(const [resolved,allowed] of [['chart.SVG',false],['index.html',false],['result.PDF',true]]) {
    const effects=[];const h=host({resolve:async()=>'/workspace/'+resolved,shell:{openPath:async p=>{effects.push(p);return '';},showItemInFolder:()=>effects.push('reveal')}});

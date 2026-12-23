@@ -19,7 +19,11 @@ function thinkingView(){
 function handler(ctx,name){
  const sf=ts.createSourceFile('sse.js',fs.readFileSync(path.join(root,'web/js/sse.js'),'utf8'),ts.ScriptTarget.Latest,true);let method;
  function walk(n){if(ts.isMethodDeclaration(n)&&n.name?.text===name)method=n;ts.forEachChild(n,walk);}walk(sf);
- return vm.runInContext('({'+method.getText(sf)+'})['+JSON.stringify(name)+']',ctx);
+ // Isolated handlers also need the real module-local task linkage helpers.
+ const helpers = name.startsWith('subagent:') ? sf.statements.filter(s =>
+  ts.isVariableStatement(s) && ['taskKey','nativeTasks','rememberTask','taskRunning','renderTask','linkTask'].includes(s.declarationList.declarations[0].name.getText(sf))
+ ).map(s => s.getText(sf)).join('\n') : '';
+ return vm.runInContext(`(()=>{${helpers}\nreturn ({${method.getText(sf)}})[${JSON.stringify(name)}]})()`,ctx);
 }
 (async()=>{
  await check('Stream nested phase remains naturally sized after repeated disclosure changes',()=>{
@@ -141,19 +145,51 @@ function handler(ctx,name){
   const x=setup(),old=x.addGroup();x.groups.closeToolGroup(x.session);const current=x.addGroup(),row=old.querySelector('.tool-row');row.classList.add('err');x.groups.refreshToolSummaries(row);
   assert(old.querySelector('.activity-error')?.textContent.includes('1'));assert(!current.querySelector('.activity-error'));assert(old.classList.contains('collapsed')&&old.querySelector('.tool-group-body').inert,'refresh opened the group');
  });
- await check('Final reply follows the copy button and cancellation stamp only when pinned',()=>{
+ await check('Stale frames and throttle timers cannot parse the next delivery or consume its successor’s frame',()=>{
+  for(const throttled of [false,true]){
+   const parsed=[],timers=[];
+   const x=setup({modules:{'../links.js':{},'../utils.js':{stripAnsi:String,mdToHtml:text=>{parsed.push(text);return '';},highlightWithin(){},renderMathIn(){}}},
+    globals:{performance:{now:()=>1000},setTimeout:cb=>timers.push(cb)}});
+   const api=x.e.load('web/js/stream/reply.js'),s=x.session;
+   s.state.replaying=false;s.scroll={stickToBottom:false};s.reply={text:''};
+   const append=(text,delivery=false)=>{
+    api.appendReplyChunk(s,text,delivery);
+    s.reply.current.replaceChildren=()=>{};
+   };
+   append('first');
+   if(throttled){x.raf.shift()();append(' tail');x.raf.shift()();}
+   const stale=(throttled?timers:x.raf).shift();
+   assert(typeof stale==='function','missing deferred flush');
+   api.closeReply(s);
+   const count=parsed.length;
+   append('{"checks":[]}',true);
+   stale();
+   assert(parsed.length===count&&!s.reply.pendingChunkRender,'old flush touched confirmed JSON');
+   api.closeReply(s);
+   append('next');
+   stale();
+   assert(s.reply.pendingChunkRender,'old callback consumed new frame');
+   x.raf.shift()();
+   assert(!s.reply.pendingChunkRender&&parsed.at(-1)==='next','new frame must still render');
+  }
+ });
+ await check('Only final replies get actions; pinned scrolling follows actions or cancellation stamps',()=>{
   const x=setup({modules:{'../links.js':{},'../utils.js':{escape:String,mdToHtml:()=>'<span class="body">answer</span>',highlightWithin(){},renderMathIn(){}}},globals:{performance}});
   const api=x.e.load('web/js/stream/reply.js');
-  for(const cancel of [false,true])for(const pinned of [false,true])for(const replaying of [false,true]){
+  for(const mode of ['intermediate','final','cancel','blank'])for(const pinned of [false,true])for(const replaying of [false,true]){
    const streamEl=new Node(),current=new Node(),writes=[];
    current.replaceChildren=(...nodes)=>current.append(...nodes);streamEl.append(current);
    Object.defineProperties(streamEl,{
     scrollHeight:{get:()=>1000+(current.querySelector('.reply-copy-btn')?44:0)+(current.querySelector('.cancelled-stamp')?30:0)},
     scrollTop:{set:value=>writes.push(value)},
    });
-   const session={streamEl,scroll:{stickToBottom:pinned},state:{replaying},reply:{current,text:'answer'}};
-   (cancel?api.cancelReply:api.closeReply)(session);
-   assert(current.querySelector('.reply-copy-btn')&&!!current.querySelector('.cancelled-stamp')===cancel,'final actions missing');
+   const session={streamEl,scroll:{stickToBottom:pinned},state:{replaying},reply:{current,text:mode==='blank'?'  ':'answer'}};
+   if(mode==='cancel')api.cancelReply(session);
+   else api.closeReply(session,mode!=='intermediate');
+   for(const cls of ['reply-actions','reply-copy-btn','reply-quote-btn','reply-share-btn']){
+    assert(current.querySelectorAll('.'+cls).length===(mode==='final'?1:0),mode+': unexpected '+cls+' count');
+   }
+   assert(!!current.querySelector('.cancelled-stamp')===(mode==='cancel'),mode+': incorrect cancellation stamp');
    assert(writes.join()===(!replaying&&pinned?String(streamEl.scrollHeight):''),'scroll must follow final layout once, never while reading history or replaying');
   }
  });

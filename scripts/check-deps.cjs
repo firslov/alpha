@@ -55,6 +55,15 @@ for (const [name, spec] of Object.entries(declared)) {
         problems.push(`${name}: installed Git commit is missing or stale (expected ${commit.slice(0, 7)})`);
       }
     }
+    if (spec.startsWith('file:') && spec.endsWith('.tgz')) {
+      const entry = `node_modules/${name}`;
+      const pin = (...parts) => JSON.parse(readFileSync(join(root, ...parts), 'utf8')).packages[entry];
+      try {
+        const wanted = pin('package-lock.json'), actual = pin('node_modules', '.package-lock.json');
+        if (wanted.version !== installed || wanted.resolved !== spec || !wanted.integrity || actual.integrity !== wanted.integrity)
+          problems.push(`${name}: stale local archive (expected ${spec})`);
+      } catch { problems.push(`${name}: local archive install record missing`); }
+    }
     if (name === "typescript") {
       const launcher = process.platform === "win32" ? "tsc.cmd" : "tsc";
       try {

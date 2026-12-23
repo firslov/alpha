@@ -81,7 +81,8 @@ test('focused questions converge by evidence and rounds, not number of files', (
   const { ReadProgress } = load('src/read-progress.ts');
   const question = '请分析本项目的“桌面控制”插件的实现，判断是否有功能设计缺陷，是否可以很好的适应windows';
   const p = new ReadProgress(question);
-  assert.match(p.opening(true), /read_files/);
+  assert.match(p.opening, /Locate the entry point/);
+  assert.doesNotMatch(p.opening, /read_files?/, 'the focused hint must not re-weight file readers');
   const updates=[];
   for(let round=0;round<13;round++) {
     assert.equal(p.finish,false);
@@ -113,6 +114,41 @@ test('batch evidence uses actual content, ordered ranges and explicit defaults, 
   record([...files].reverse(),'two'); assert.equal(p.hint,'');
   p.record('edit_file',{},'ok',false);
   record(files,'two'); assert.equal(p.hint,'');
+});
+
+test('paths-only searches and overlapping excerpts get advice, not an access restriction', () => {
+  const { ReadProgress } = load('src/read-progress.ts');
+  const p = new ReadProgress('跨会话任务：请复审');
+  p.record('grep',{pattern:'entry'},'a\nb\n',false);
+  assert.match(p.hint,/output_mode:"content"/);
+  p.sent(); assert.equal(p.hint,'');
+  p.record('grep',{pattern:'entry',output_mode:'content'},'a:1:entry\nb:2:entry',false);
+  assert.equal(p.hint,''); p.sent();
+  const lines = (from,count,s='code') => Array.from({length:count},(_,i)=>`${from+i}\t${s}`).join('\n');
+  const batch = (limit, text) => p.record('read_files',{files:[{path:'a',limit},{path:'b',limit}]},
+    JSON.stringify(['a','b'].map(path=>({path,ok:true,text}))),false);
+  batch(120,lines(1,65)+'\n[Excerpt truncated; continue at offset=66 if needed.]');
+  assert.equal(p.hint,''); p.sent();
+  batch(60,lines(1,60)); assert.match(p.hint,/match earlier reads/); p.sent();
+  p.record('read_file',{path:'a',offset:10,limit:40},lines(10,40),false);
+  assert.match(p.hint,/match earlier reads/); p.sent();
+  p.record('read_file',{path:'a',offset:66,limit:40},lines(66,40),false);
+  assert.equal(p.hint,'','undelivered lines are new'); p.sent();
+  batch(40,lines(1,40,'changed')); assert.equal(p.hint,''); p.sent();
+  p.record('edit_file',{},'ok',false);
+  batch(39,lines(1,39,'changed')); assert.equal(p.hint,''); p.sent();
+  for(let i=38;i>=10;i--) { batch(i,lines(1,i,'changed')); p.sent(); }
+  assert.equal(p.finish,false,'overlap alone cannot remove tools or prevent delivery');
+});
+
+test('batch truncation identifies the first missing line and preserves Unicode', async () => {
+  const { readFiles } = load('src/read-files.ts');
+  const first='55\t'+'a'.repeat(4200);
+  const tool=readFiles(async ({path})=>({content:path==='a' ? first+'\n56\t'+'b'.repeat(800) : '1\t'+'x'.repeat(4797)+'🟢more'}));
+  const result=await tool.execute({files:[{path:'a',offset:55},{path:'b'}]},undefined,{signal:new AbortController().signal});
+  const [a,b]=JSON.parse(result.content);
+  assert(a.text.startsWith(first+'\n[')); assert.match(a.text,/offset=56/);
+  assert.match(b.text,/truncated within a line/); assert.doesNotMatch(b.text,/[\uD800-\uDFFF]/u);
 });
 
 test('batch reads validate before dispatch, preserve order, cap excerpts and propagate cancellation', async () => {
@@ -404,6 +440,37 @@ test('only the active user request gets a hint, with the exact visible tools and
   const call = (name, args = {}) => ({tool_calls:[{index:0,id:`c${requests.length}`,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
   const register = (subject,name) => subject.extCtx.agent.registerTool({name,description:'inert local fixture',
     input_schema:{type:'object',properties:{}},execute:async()=>({content:'{}',exitCode:0,isError:false})});
+  await t.test('a stalled assignment retains only host recall and delivery without resurrecting archived work',async()=>{
+    const prior='RETIRED_TASK';
+    const initialMessages=[{role:'user',content:prior},{role:'assistant',content:null,tool_calls:[{id:'prev',type:'function',function:{name:'read_file',arguments:'{}'}}]},
+      {role:'tool',tool_call_id:'prev',content:'OLD_RESULT'+'x'.repeat(48000)},{role:'assistant',content:'Earlier findings'}];
+    const conversationAccess={assignmentContext:()=>({id:'new-id',corrected:true,previous:msg=>msg===prior?'past-id':undefined}),
+      deliver:async id=>({id,submitted:true})};
+    const worker=new AshBridge({cwd:home,provider:'fixture',model:'fixture-model',sessionId:'paused',initialMessages,
+      historyAccess:()=>({text:'original'}),conversationAccess});
+    t.after(()=>worker.close());await worker.ready();
+    fs.writeFileSync(path.join(home,'stalled.txt'),'one\ntwo\n');
+    const start=requests.length;
+    let n=0;
+    answer=()=>{
+      if (++n<=12) return call('read_file',{path:'stalled.txt'});
+      if(n===13)return call('conversation_history',{id:'old-evidence'});
+      if(n===14)return call('conversation_deliver',{id:'new-id',summary:'evidence',artifacts:[],unresolved:[]});
+      return {content:'finished'};
+    };
+    await worker.submit('Review local files');
+    const sent=requests.slice(start);
+    assert.equal(sent.length,15);
+    for(const body of sent){
+      const raw=JSON.stringify(body.messages);
+      assert.doesNotMatch(raw,/RETIRED_TASK|OLD_RESULT|past-id/);
+      assert.match(raw,/Active assignment: new-id/);assert.match(raw,/Correction to new-id/);
+    }
+    for(const body of sent.slice(12))assert.deepEqual(body.tools.map(t=>t.function.name).sort(),['conversation_deliver','conversation_history']);
+    assert.match(sent[12].messages.at(-1).content,/conversation_deliver/);
+    assert(JSON.stringify(sent.at(-1).messages).includes('submitted'));
+    assert(JSON.stringify((await worker.snapshot()).messages).includes('OLD_RESULT'));
+  });
   const {SessionStore} = await import('../dist/history/session-store.js');
   const {createCapture} = await import('../dist/history/capture.js');
   const {createCompactionStrategy} = await import('../dist/history/compaction-strategy.js');
@@ -428,6 +495,22 @@ test('only the active user request gets a hint, with the exact visible tools and
     assert.equal(i, steps.length + 1);
     return requests.slice(before).filter(body=>body.tools).map(body=>body.messages.at(-1));
   };
+  await t.test('parallel reads of identical text in different files keep their own arguments and coverage', async () => {
+    const paths = ['left.txt','right.txt'];
+    for (const file of paths) fs.writeFileSync(path.join(home,file),'same line\n'.repeat(20));
+    const receipts = [];
+    const record = e => { if (e.toolName === 'read_file') receipts.push([e.toolArgs.path, !!e.isError]); };
+    subject.core.bus.on('conversation:message-appended',record);
+    try {
+      const batch = {tool_calls:paths.map((path,index)=>({index,id:`read-${index}`,type:'function',
+        function:{name:'read_file',arguments:JSON.stringify({path,limit:18})}}))};
+      const replies = await scenario('只读检查两份文件', [batch,call('read_file',{path:paths[1],limit:10})]);
+      assert.deepEqual(receipts,[[paths[0],false],[paths[1],false],[paths[1],false]]);
+      assert.doesNotMatch(replies[1].content,/Same read and result|match earlier reads/);
+      assert.match(replies[2].content,/match earlier reads/);
+      assert.doesNotMatch(JSON.stringify((await subject.snapshot()).messages),/match earlier reads/);
+    } finally { subject.core.bus.off('conversation:message-appended',record); }
+  });
   await t.test('unplanned member sends get one advisory, not another model request or an automatic resend', async () => {
     const replies = await scenario(example, [call('conversation_send'),call('conversation_send'),call('probe')]);
     assert.match(replies[0].content, /project_work_plan/);

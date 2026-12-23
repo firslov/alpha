@@ -45,7 +45,7 @@ app.whenReady().then(async () => {
         const strong = target.querySelector('strong')?.textContent;
         let copied = '';
         Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { copied = text; } } });
-        addReplyCopyBtn(target, raw); target.querySelector('button').click(); await Promise.resolve();
+        addReplyCopyBtn(target, raw); target.querySelector('.reply-copy-btn').click(); await Promise.resolve();
         target.innerHTML = mdToHtml('$x^2$ ' + raw); renderMathIn(target);
         const math = !!target.querySelector('.katex');
         const mathBold = target.querySelector('strong')?.textContent;

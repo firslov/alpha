@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-test("desktop Antigravity uses the selected system proxy route", async () => {
+test("desktop Antigravity uses the selected system proxy route", { skip: process.env.ASHUB_TEST_EXCLUDED === '1' }, async () => {
   const { antigravityProxyUrl } = await import("../dist/builtin-plugins/google-antigravity/bridge.js");
   assert.equal(antigravityProxyUrl("PROXY 127.0.0.1:7897; DIRECT"), "http://127.0.0.1:7897/");
   assert.equal(antigravityProxyUrl("SOCKS5 [::1]:7897"), "socks5://[::1]:7897");
@@ -97,7 +97,12 @@ async function fixtureCli() {
           assert((await rpc('initialize',{protocolVersion:'2025-06-18'})).result.capabilities.tools);
           tools = (await rpc('tools/list',{})).result.tools.map(tool => tool.name);
         }
-        return ack({sessionId,models:{currentModelId,availableModels:ids.map(modelId=>({modelId}))}});
+        ack({sessionId,models:{currentModelId,availableModels:ids.map(modelId=>({modelId}))}});
+        // agy reports the current family's size separately, even in a prompt-free catalog session.
+        const usage=(id,size)=>write({method:'session/update',params:{sessionId:id,update:{sessionUpdate:'usage_update',used:0,size}}});
+        usage('unrelated',123456);usage(sessionId,-1);
+        if (!ids.includes('gemini-4-neon-low')) usage(sessionId,262144);
+        return;
       }
       if (method === 'session/set_model') {
         assert.equal(params.sessionId,sessionId); assert(ids.includes(params.modelId));
@@ -111,6 +116,8 @@ async function fixtureCli() {
       const header = raw.split('\n',1)[0];
       if (tools && prompts === 0) assert(header.includes(`Exact ToolName values: ${JSON.stringify(tools)}.`));
       else assert(!header.includes('Exact ToolName values:'));
+      // Routing may name every tool once, but must not recommend a subset on cold or warm turns.
+      assert.doesNotMatch(header.replace(JSON.stringify(tools), ''), /\b(?:ls|grep|glob|read_files?)\b/);
       const transcript = JSON.parse(raw.slice(raw.indexOf('\n') + 1));
       const task = transcript.at(-1).content;
       prompts++;
@@ -123,6 +130,11 @@ async function fixtureCli() {
           if (i===3) assert.match(result,/State the strongest finding/);
         }
         assert.match(await call('read_file',{path:'example.txt'}),/sample-value/);
+        const batch = limit => call('read_files',{files:[{path:'large.txt',limit},{path:'example.txt'}]});
+        assert.match(await batch(120),/Excerpt truncated; continue at offset=31/);
+        const overlap = await batch(20);
+        assert.match(overlap,/match earlier reads/);
+        assert.match(overlap,/sample-value/,'advice must not replace the MCP tool result');
         emit('preview resumed');
       } else if (task.includes('LOOP_PROBE')) {
         let warned=false;
@@ -136,17 +148,21 @@ async function fixtureCli() {
         assert.equal(await call('fixture_lookup',{key:'hold'}),'answer:hold');
         if (task.includes('HOLD_AFTER_RECEIPT')) { emit('waiting'); return; }
         emit(`${currentModelId}:${prompts}`);
-      } else if (task.includes('SWARM_ROUTE')) {
-        emit(await call('agentswarm',{type:'explore',items:['a','b'],prompt_template:'MODEL_PROBE {{item}}'}));
+      } else if (task.includes('PARALLEL_ROUTE')) {
+        const tasks = ['a','b'].map(item => ({agent:'explore',task:`MODEL_PROBE ${item}`}));
+        emit(await call('spawn_agent',{tasks}));
       } else if (task.includes('CHILD_ROUTE')) {
-        const reply = await call('explore',{task:'MODEL_PROBE'});
-        const id = reply.match(/Subagent id: (\S+) —/)?.[1];
-        if (id && task.includes('RESUME')) {
-          const {resumable} = JSON.parse(await call('subagent_resume',{id}));
-          emit(`resumable=${resumable}; ` + await call('subagent_resume',{id,task:'MODEL_PROBE'}));
+        const reply = await call('spawn_agent',{agent:'explore',task:'MODEL_PROBE'});
+        if (task.includes('RESUME')) {
+          const resume = reply.match(/\[subagent (s\d+)\]$/)?.[1];
+          assert(resume,reply);
+          assert.equal(await call('spawn_agent',{resume}),reply);
+          const continued = await call('spawn_agent',{resume,task:'MODEL_PROBE CONTINUED'});
+          assert(continued.endsWith(`[subagent ${resume}]`),continued);
+          emit(continued);
         } else emit(reply);
       } else if (task.includes('MODEL_PROBE')) {
-        emit(`${currentModelId}:${prompts}`);
+        emit(`${currentModelId}:${prompts}` + (task.includes('MODEL_PROBE CONTINUED') ? ' continued' : ''));
       } else if (task.includes('REUSE_PROBE')) {
         if (task.includes('DROP_ACTIVE')) return process.exit(0);
         emit(JSON.stringify({cwd:process.cwd(), prompts, count:transcript.length, serverName}));
@@ -229,9 +245,12 @@ async function fixtureCli() {
         assert.equal(delivery.delivery.summary,file);
         const review = await call('project_work_review',{work,step,attempt,taskId,decision:'accepted',reason:'Both reads match'});
         assert.equal(JSON.parse(review).completed,true,review);
+        const next = JSON.parse(await call('conversation_send',{id:receipt.results[0].instanceId,message:'FOLLOW_UP: verify the latest read.'}));
+        const follow = JSON.parse(await call('conversation_wait',{targets:[{id:next.taskId}],waitMs:8000}));
+        assert.equal(follow.results[0]?.delivery?.summary,'scope checked',JSON.stringify(follow).slice(0,400));
         await call('workflow_debug',{action:'status'});
         assert.match(await call('subagent_custom',{action:'run',role:'reader',task:'READER_ONLY'}),/child answer/);
-        assert.match(await call('explore',{task:'MODEL_PROBE'}),/gemini-4-hydrogen-xhigh:1/);
+        assert.match(await call('spawn_agent',{agent:'explore',task:'MODEL_PROBE'}),/sample-model-low:1\s+\[subagent s\d+\]$/);
         if (process.platform === 'darwin') {
           const receipt = await call('workflow_python',{script:'check.py',input:'TEXT_WORKFLOW',roles:[{role:'reader'}]});
           assert.match(receipt,/workflow answer/);
@@ -240,9 +259,29 @@ async function fixtureCli() {
           assert.equal(JSON.parse(debug).state,'clean',debug);
         }
         emit('Tools '); emit('verified');
+      } else if (task.includes('Task supplement') && task.includes('CHECK_NEW_EVIDENCE')) {
+        const id = task.match(/^Task: (\S+)/m)[1];
+        assert.equal(prompts,1,'steering after a tool requires a clean ACP projection');
+        assert(transcript[0].content.includes('Active assignment: '+id));
+        assert(task.includes('superseded'));
+        assert(raw.includes('FOLLOW_UP') && !raw.includes('Read example.txt and report its value.'));
+        assert(transcript.some(m=>m.role==='tool' && m.content.includes('answer:latest')));
+        assert.equal(transcript.findLast(m=>m.role==='tool').isError,false,'preserve the last receipt on cold steer');
+        await call('conversation_deliver',{id,summary:'scope checked',artifacts:[],unresolved:[],finish:true});
+        return;
       } else if (task.includes('Cross-conversation message')) {
         assert.equal(currentModelId,base+'-medium','member has an independent effort');
         const id = task.match(/^Task: (\S+)/m)[1];
+        assert(transcript[0].content.includes('Active assignment: '+id));
+        if (task.includes('FOLLOW_UP')) {
+          assert.equal(prompts,1,'a new assignment cannot inherit a CLI transcript with stale calls');
+          assert(!raw.includes('Read example.txt and report its value.'));
+          assert(!raw.includes('"name":"conversation_deliver"'));
+          assert(raw.includes('member done'),'retain the prior conclusion as history');
+          assert.equal(await call('fixture_lookup',{key:'latest'}),'answer:latest');
+          await call('conversation_deliver',{id,summary:'superseded fixture',artifacts:[],unresolved:[],finish:true});
+          return; // The host consumes an update before the solo delivery can end the turn.
+        }
         const summary = await call('read_file',{path:'example.txt'});
         assert.match(summary,/sample-value/);
         await call('conversation_deliver',{id,summary,artifacts:[],unresolved:[]});
@@ -298,6 +337,9 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   t.after(async () => {
     restored?.close(); await hub?.shutdown(); process.env = previous;
     await fs.rm(root,{recursive:true,force:true});
+    // The kernel caches the selected provider across hubs in this process.
+    // The following ACP fixture must not inherit this now-deleted CLI.
+    (await import('agent-sh/settings')).reloadSettings();
   });
   await fs.mkdir(home); await fs.mkdir(cwd);
   await fs.writeFile(path.join(root,'agy'), `#!${process.execPath}\n(${fixtureCli.toString()})();\n`,{mode:0o755});
@@ -306,7 +348,9 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   await fs.writeFile(path.join(cwd,'src/status.mjs'),`export const status='sample-value';`);
   await fs.writeFile(path.join(cwd,'tests/status.test.mjs'),`import {test} from 'node:test';import assert from 'node:assert/strict';import {status} from '../src/status.mjs';test('status',()=>assert.equal(status,'sample-value'));`);
   await fs.writeFile(path.join(cwd,'check.py'),'def main(input):\n    return run("reader",input)["result"]\n');
-  await fs.writeFile(path.join(home,'settings.json'),JSON.stringify({disabledBuiltins:['codex-provider','rolling-history'],startupBanner:false}));
+  await fs.writeFile(path.join(home,'settings.json'),JSON.stringify({disabledBuiltins:['codex-provider','rolling-history'],startupBanner:false,
+    'ashub.integrations.disabled':['google-antigravity'],
+    subagentModels:{explore:'other-model@other'},subagentBudgets:{explore:{reasoning:'high',maxIterations:1,budgetTokens:256}}}));
   await fs.cp(new URL('../examples/extensions/project-management/',import.meta.url),path.join(home,'extensions','project-management'),{recursive:true});
   await fs.writeFile(path.join(home,'extensions','fixture.mjs'), `export default ctx=>ctx.agent.registerTool({
     name:'fixture_lookup', description:'Lookup', input_schema:{type:'object', properties:{ key:{type:'string'},
@@ -319,10 +363,25 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   const {AshBridge} = await import('../dist/bridges/ash.js');
   const {startHub} = await import('../dist/hub.js');
   const role = { id:'00000000-0000-4000-8000-000000000002',name:'reader',systemPrompt:'Read test material.',tools:['read_file'],maxIterations:4,budgetTokens:1000 };
+  const memberMeters=[];
   let projectId;
   hub = startHub({host:'127.0.0.1',port:0,webRoot:'./web', desktopIntegrations:await createDesktopIntegrations(async()=> 'DIRECT'),
     makeBridge:opts=>{
       const instance = new AshBridge({...opts,customSubagents:()=>({projectId,profiles:[role]})});
+      if (active && opts.conversationAccess) {
+        instance.onEvent(e=>{if (e.name==='agent:usage' || e.name==='agent:usage-unreported') memberMeters.push(e)});
+        // Deterministically put a correction in the steer queue between a
+        // successful submission and the kernel's solo-finish check.
+        instance.ready().then(()=>instance.core.handlers.advise('tool:execute',async(next,ctx)=>{
+          const result = await next(ctx);
+          if (ctx.name==='conversation_deliver' && ctx.args.summary==='superseded fixture') {
+            assert.equal(JSON.parse(result.content).submitted,true);
+            const update=await active.opts.conversationAccess.supplement(ctx.args.id,'acp-correction','CHECK_NEW_EVIDENCE');
+            assert.equal(update.state,'pending');
+          }
+          return result;
+        }));
+      }
       active ??= instance;
       return instance;
     }});
@@ -344,6 +403,22 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
     [hydrogen,['low','medium','high','xhigh']],['antigravity/sample-model',['low','high']],['antigravity/text-model',[]],
   ]);
   const readCatalog = async () => (await (await api('/api/models?refresh=1')).json()).providers.find(p=>p.name===provider);
+  const neon='antigravity/gemini-4-neon';
+  const inspectWindow = async (model, expected, listed) => {
+    const bridge=new AshBridge({cwd,provider,model,isRestored:true});
+    try {
+      await bridge.ready();
+      assert.equal(bridge.core.handlers.call('agent:get-model').contextWindow,expected,model);
+      assert.equal((await bridge.snapshot({skipTokens:true})).contextWindow,expected);
+      assert.equal((await bridge.getModels()).models.some(m=>m.model===model),listed);
+    } finally { bridge.close(); }
+  };
+  await inspectWindow(hydrogen,262144,true); // The CLI report takes precedence over the family default.
+  await inspectWindow(model,60000,true); // No inherited limit from the current model.
+  await fs.writeFile(path.join(home,'neon-cli'),'');
+  await readCatalog();
+  await inspectWindow(neon,1048576,true);
+  await fs.unlink(path.join(home,'neon-cli'));
   const cli = path.join(root,'agy');
   await fs.rename(cli,cli+'.paused');
   await fs.writeFile(cli,`#!${process.execPath}\nprocess.exit(1);\n`,{mode:0o755});
@@ -351,6 +426,7 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   assert.equal(offline.unavailable,true);
   assert.deepEqual(offline.models,[]);
   assert.equal(offline.defaultModel,undefined);
+  await inspectWindow(neon,1048576,false); // Preserve a saved family without publishing it as selectable.
   await fs.rename(cli+'.paused',cli);
   assert.equal((await readCatalog()).defaultModel,hydrogen);
   const {instanceId}=await (await api('/sessions',{cwd})).json();
@@ -419,13 +495,20 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   const loopBridge = new AshBridge({cwd,provider,model});
   t.after(()=>loopBridge.close());
   await loopBridge.ready();
+  let unbudgeted;
+  const loopMeters=[];
+  loopBridge.onEvent(e=>{
+    if(e.name==='agent:usage')unbudgeted=e.payload;
+    if(e.name.startsWith('agent:usage'))loopMeters.push(e.name);
+  });
   await loopBridge.submit('LOOP_PROBE');
+  assert.deepEqual(loopMeters,['agent:usage-unreported','agent:usage'],'retire the paused MCP run before a no-tool final');
+  assert.equal(unbudgeted?.estimated_context_tokens,null,'no request budget: do not present the ACP total as context');
   const loop = (await loopBridge.snapshot({skipTokens:true})).messages;
   assert.equal(loop.at(-1).content,'bounded report');
   assert.equal(loop.flatMap(m=>m.tool_calls??[]).filter(c=>c.function.name==='read_file').length,12);
   events.length = 0;
-  assert.equal((await api(`/${instanceId}/sa-model`,{type:'explore',model:hydrogen+'@'+provider},'PUT')).status,200);
-  assert.equal((await api(`/${instanceId}/sa-budget`,{type:'explore',reasoning:'xhigh'},'PUT')).status,200);
+  assert.equal((await api(`/${instanceId}/thinking`,{provider,model,level:'low'})).status,200);
   await active.submit(JSON.stringify({query:'PROVIDER_MAIN',images:[{data:'AA==',mimeType:'image/png'}]}));
   // Compare every kernel definition, including project-only and optional tools,
   // without executing them. The stdio peer is the same one used by agy.
@@ -451,10 +534,13 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   } finally {mcp.close();peer.kill();}
   const snap=await active.snapshot({skipTokens:true});
   assert.equal(snap.messages.at(-1).content,'Tools verified');
+  assert.deepEqual(memberMeters.map(e=>e.name),['agent:usage','agent:usage-unreported','agent:usage-unreported'],
+    'one streamed report, no invented counts for the replaced prompt or the fast final');
   assert(events.some(e=>e.name==='agent:todo'));
   assert(events.some(e=>e.name==='permission:request' && e.payload.kind==='file-write'));
   const meter=events.find(e=>e.name==='agent:usage' && e.payload.prompt_tokens===111)?.payload;
   assert.deepEqual([meter?.completion_tokens,meter?.total_tokens,meter?.prompt_cache_hit_tokens,meter?.prompt_cache_miss_tokens,meter?.cache_write_tokens,meter?.reasoning_tokens], [12,123,31,80,5,7]);
+  assert(meter.estimated_context_tokens>111,'even small ACP totals must not replace the assembled request estimate');
   const reader=events.find(e=>e.name==='subagent:done'&&e.payload.task==='READER_ONLY')?.payload;
   assert.deepEqual([reader?.usage?.input,reader?.usage?.output,reader?.usage?.cached,reader?.usage?.cacheWrite,reader?.usage?.reasoning,reader?.usage?.estimatedRequests,reader?.cacheReported], [111,12,31,5,7,0,true]);
   await assert.rejects(fs.stat(path.join(cwd,'denied.txt')),{code:'ENOENT'});
@@ -486,19 +572,14 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   await assert.rejects(restored.submit('PROVIDER_BLOCKED'),/tool permission blocked: .*alpha MCP tool/i);
   await assert.rejects(restored.submit('PROVIDER_BLOCKED_NO_ONCE'),/tool permission blocked: .*one-time approval/i);
   assert.equal(await active.backgroundCompleteSpecified([{role:'user',content:'BACKGROUND'}],AbortSignal.timeout(4000),{provider,model}),'summary');
-  // Another session may choose an API default. Revocation must not redirect
+  // Another session may choose an API default. Cancellation must not redirect
   // our next turn, even when that default has both a model and credentials.
   const { updateSettings } = await import('agent-sh/settings');
   updateSettings({defaultProvider:'other',providers:{other:{models:['other-model'],defaultModel:'other-model',apiKey:'fixture',baseURL:'https://other.invalid'}}});
   await active.reloadProviders();
   assert((await active.getModels()).models.some(m=>m.provider==='other'));
-  // Pin a different family and a non-default variant while both are listed.
-  const setChild = async name => {
-    assert.equal((await api(`/${instanceId}/sa-model`,{type:'explore',model:name},'PUT')).status,200);
-  };
-  await setChild('antigravity/sample-model@antigravity');
-  assert.equal((await api(`/${instanceId}/sa-budget`,{type:'explore',reasoning:'high'},'PUT')).status,200);
-  const checkChild = async (expected = /sample-model-high:1/) => {
+  // Stale cross-provider preferences must not redirect even a cold child.
+  const checkChild = async (expected = /gemini-4-hydrogen-xhigh:1/) => {
     await active.submit('CHILD_ROUTE');
     assert.match((await active.snapshot({skipTokens:true})).messages.at(-1).content,expected);
   };
@@ -507,40 +588,36 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   active.onEvent(e=>{if(e.name==='agent:response-chunk')started.resolve()});
   const waiting=active.submit('PROVIDER_WAIT');
   await started.promise;
-  const setEnabled=enabled=>api('/api/plugins',{id:'builtin:integration:google-antigravity',enabled},'PUT');
-  const failed=assert.rejects(waiting,/integration changed/i);
-  assert.equal((await setEnabled(false)).status,200); await failed;
-  const owner = async () => (await (await api('/sessions')).json()).find(s => s.instanceId === instanceId);
+  active.cancel();
+  assert.equal((await waiting).stopReason,'cancelled');
+  const owner = (await (await api('/sessions')).json()).find(s => s.instanceId === instanceId);
   assert.equal(active.getThinking().provider,provider);
-  assert.equal((await owner()).provider,provider);
-  assert((await owner()).backendUnavailable);
-  assert(!(await active.getModels()).models.some(m=>m.provider===provider));
-  assert.equal((await api('/api/models/antigravity')).status,404);
-  assert.equal((await setEnabled(true)).status,200);
-  assert(!(await owner()).backendUnavailable);
-  // A new enable cycle starts without an account catalog. Don't silently lose
-  // an explicit setting or inherit the kernel's unrelated global preference.
+  assert.equal(owner.provider,provider);
+  assert(!owner.backendUnavailable);
+  assert((await active.getModels()).models.some(m=>m.provider===provider && m.model===hydrogen));
   assert.equal(active.getThinking().level, 'xhigh');
   await probe('gemini-4-hydrogen-xhigh');
-  await checkChild(); // No menu refresh: the same pinned preset must still reach ACP.
-  const swarm = async () => {
-    await active.submit('SWARM_ROUTE');
+  await checkChild();
+  const parallel = async () => {
+    await active.submit('PARALLEL_ROUTE');
     return (await active.snapshot({skipTokens:true})).messages.at(-1).content;
   };
-  assert.equal((await swarm()).match(/sample-model-high:1/g)?.length,2);
+  const batch = await parallel();
+  const children = [...batch.matchAll(/^## \[(\d+)\] explore · (s\d+)\s+gemini-4-hydrogen-xhigh:1$/gm)];
+  assert.deepEqual(children.map(match=>match[1]),['1','2'],batch);
+  assert.notEqual(children[0][2],children[1][2]);
   await active.submit('CHILD_ROUTE RESUME');
-  assert.match((await active.snapshot({skipTokens:true})).messages.at(-1).content,/resumable=true; sample-model-high:1/);
-  await setChild('antigravity/text-model@antigravity');
-  await checkChild(/text-model:1/); // no effort variants on this family
-  await setChild('antigravity/retired@antigravity');
-  await checkChild(/model is not available: antigravity\/retired/);
+  assert.match((await active.snapshot({skipTokens:true})).messages.at(-1).content,/gemini-4-hydrogen-xhigh:1 continued\s+\[subagent s\d+\]$/);
   assert.equal((await api('/api/models/antigravity')).status,200);
-  await checkChild(/model is not available: antigravity\/retired/);
-  await setChild('other-model@other');
-  await checkChild(/subagent model.*provider.*inherit/i);
-  assert.match(await swarm(),/subagent model.*provider.*inherit/i);
-  await setChild('inherit');
-  await checkChild(/gemini-4-hydrogen-high:1/);
+  assert.equal((await api(`/${instanceId}/model`,{model:'antigravity/text-model',provider},'PUT')).status,200);
+  await checkChild(/text-model:1/); // no effort variants on this family
+  assert.equal((await api(`/${instanceId}/model`,{model:hydrogen,provider},'PUT')).status,200);
+  await checkChild();
+  // Host integrations may still name a model; they cannot cross providers or
+  // silently fall back if that family has been retired.
+  const runChild = model => active.core.handlers.call('subagent:run',{type:'explore',task:'MODEL_PROBE',model});
+  await assert.rejects(runChild('antigravity/retired@antigravity'),/model is not available: antigravity\/retired/);
+  await assert.rejects(runChild('other-model@other'),/subagent model.*provider/i);
   assert.equal(active.getThinking().level,'xhigh');
   hold = true;
   const writing = active.submit('PROVIDER_PENDING');
@@ -550,11 +627,10 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   const switchWhileBusy = await api(`/${instanceId}/model`,{model,provider},'PUT');
   assert.equal(switchWhileBusy.status,409,await switchWhileBusy.text());
   assert.equal(active.getThinking().model,hydrogen);
-  assert.equal((await setEnabled(false)).status,200);
+  active.cancel();
   assert.equal((await writing).stopReason,'cancelled');
   active.decidePermission(late,'approved');
   await assert.rejects(fs.stat(path.join(cwd,'late.txt')),{code:'ENOENT'});
-  assert.equal((await setEnabled(true)).status,200);
 });
 
 test('Antigravity warm sessions require matching host history, routing and scope; failed prompts are not replayed', {
@@ -570,12 +646,11 @@ test('Antigravity warm sessions require matching host history, routing and scope
   await fs.writeFile(path.join(root,'agy'),`#!${process.execPath}\n(${fixtureCli.toString()})();\n`,{mode:0o755});
   process.env={ALPHA_AGY_LEAN:'1',PATH:root+path.delimiter+prev.PATH,HOME:root,TMPDIR:root,AGENT_SH_HOME:root};
   const {streamModel} = await import('../dist/builtin-plugins/google-antigravity/provider.js');
-  const integration = new AbortController();
   const base=[{role:'system',content:'host'},{role:'user',content:'REUSE_PROBE'}];
   const tools=[{type:'function',function:{name:'fixture_lookup',parameters:{type:'object'}}}];
   async function send(owner, messages, changes={}) {
     const request={run:{},signal:AbortSignal.timeout(4000),sessionId:'aba123',model:'antigravity-auto',messages,tools,
-      conversation:{scope:owner.signal, integration:integration.signal,dynamicPrefix:0},...changes};
+      conversation:{scope:owner.signal, dynamicPrefix:0},...changes};
     let answer='';
     for await (const c of streamModel(request)) answer+=c.choices[0].delta.content??'';
     return {...JSON.parse(answer), next:[...messages,{role:'assistant',content:answer},base[1]]};
@@ -651,7 +726,7 @@ test('Antigravity warm sessions require matching host history, routing and scope
   const parts=[{type:'text',text:prefix},{type:'text',text:'REUSE_PROBE'},
     {type:'image_url',image_url:{url:'data:image/png;base64,AA=='}}];
   const photo=await send(a,[base[0],{role:'user',content:[{type:'text',text:prefix},...parts]}],{
-    conversation:{scope:a.signal,integration:integration.signal,dynamicPrefix:1}});
+    conversation:{scope:a.signal,dynamicPrefix:1}});
   photo.next[1]={role:'user',content:parts};
   const follow=await send(a,photo.next);
   assert.equal(follow.count,1); assert.equal(follow.prompts,2);
@@ -670,7 +745,7 @@ test('Antigravity warm sessions require matching host history, routing and scope
   editedImage[1].content.at(-1).image_url.url='data:image/png;base64,AQ==';
   assert.equal((await send(a,project(editedImage))).prompts,1,'changed image must rebuild the session');
   const first = await send(a,[base[0],{role:'user',content:prefix+base[1].content}],{
-    conversation:{scope:a.signal,integration:integration.signal,dynamicPrefix:prefix.length}});
+    conversation:{scope:a.signal,dynamicPrefix:prefix.length}});
   first.next[1]=base[1];
   const other = await send(b,first.next);
   assert.notEqual(other.cwd,first.cwd); assert.equal(other.count,4);
@@ -701,7 +776,7 @@ test('Antigravity warm sessions require matching host history, routing and scope
   const fresh=await send(a,lost.next,{tools:[]}); assert.equal(fresh.count,lost.next.length);
   for(const scope of owners.slice(2)) await send(scope,base,{tools:[]});
   await missing(fresh.cwd); // bounded idle cache evicts the least recent conversation
-  integration.abort();
+  for (const owner of owners) owner.abort();
   assert(!(await fs.readdir(root)).some(name=>name.startsWith('alpha-model-')));
 });
 

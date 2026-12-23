@@ -233,6 +233,7 @@ function closeArtifactDownload() {
 let workflowReturnFocus=null;
 $('modal').addEventListener?.('close', () => {
   if ($('modal').open) return;
+  if (liveTaskList?.mounted) liveTaskList = null;
   closeArtifactDownload();pluginResourceDispose?.();pluginResourceDispose=null;
   const restore=workflowReturnFocus;workflowReturnFocus=null;
   if(!document.activeElement || document.activeElement===document.body || $('modal').contains(document.activeElement))restore?.();
@@ -1037,7 +1038,11 @@ async function showTask(project, task, history=false) {
       if (!valid()) return;
       if (!ordinaryTask(page)) throw Error('任务结果不可用，请返回任务列表刷新。');
       text += page.text; offset = page.nextOffset; error.textContent = page.error || '';
-      renderMarkdown(article, text || '暂时没有输出', task.recipientId, did);
+      const summary = page.delivery?.summary, presentation = globalThis.AsHubConversationPresentation;
+      const prefix = page.hasMore ? undefined : presentation.deliveryPreamble?.(text, summary);
+      if (prefix !== undefined && presentation.renderDelivery?.(article, summary, 'zh', true)) {
+        if (prefix) article.prepend(el('p', prefix));
+      } else renderMarkdown(article, text || '暂时没有输出', task.recipientId, did);
       // The current end of a running task is not the end of its eventual output.
       more.hidden = !page.hasMore && page.terminal !== false;
       more.textContent = page.hasMore ? '继续读取' : '刷新进度';
@@ -1468,7 +1473,11 @@ function resolvePermission(requestId, outcome) {
   }
   card?.remove();
 }
+const responseWatermarks = new Map();
+const pendingDiagnostics = [];
 function resetMessages({ preserveHistory = false } = {}) {
+  responseWatermarks.clear();
+  pendingDiagnostics.length = 0;
   // Each replay chooses its own protocol from the frames it receives.
   pagedHistory = false;
   if (preserveHistory && conversationHistory) {
@@ -1809,15 +1818,25 @@ function renderMarkdown(target, text, owner = session, did = device) {
 function renderReply() {
   if (!reply || reply.renderedText === reply.text) return;
   const near = nearBottom();
-  renderMarkdown(reply.el, reply.text);
+  if (!globalThis.AsHubConversationPresentation.renderDelivery?.(reply.el, reply.text, 'zh', reply.delivery))
+    renderMarkdown(reply.el, reply.text);
   reply.renderedText = reply.text;
   scroll(near);
 }
-function chunk(text) { if (!text) return; requestPhase = ''; replayRequestPhase = null; responseStreaming = true; if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails(); refreshProgress(); if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); } reply.text += text; if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100); }
+function chunk(text, delivery) {
+  if (!text) return;
+  requestPhase = ''; replayRequestPhase = null; responseStreaming = true;
+  if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails();
+  refreshProgress();
+  if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); }
+  reply.delivery = !reply.text && delivery === true;
+  reply.text += text;
+  if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100);
+}
 // A render boundary (tool, command, interruption) need not be a completed answer.
 function finishReply(complete = false) {
   clearTimeout(renderTimer); renderTimer = null; renderReply();
-  if (reply?.text.trim()) addReplyActions(reply.el, reply.text, undefined, complete ? turnQuestion : null);
+  if (complete && reply?.text.trim()) addReplyActions(reply.el, reply.text, undefined, turnQuestion);
   reply = null;
 }
 // Paged history has no reliable turn binding; never inherit the live question.
@@ -2102,6 +2121,7 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
     const replyAnchor = summaryEvent && reply?.el?.parentNode === $('messages') ? reply.el : null;
     box.append(summary, body);
     if (replyAnchor) $('messages').insertBefore(box, replyAnchor); else $('messages').append(box);
+    if (conversationHistory && !streamReady && !replyAnchor) pendingDiagnostics.push(box);
     details = { box, summary, body, replyAnchor, done: !activity, outcome: turnOutcome, pending: [], sealed: false, tools: new Map(), agents: new Set() }; phases.add(details); box._recordPhase = details; phaseLabel(details);
     const created = details;
     box.ontoggle = () => {
@@ -2164,15 +2184,19 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   // competing with actual operations in the primary detail list.
   diagnosticTrace(phase, name, payload);
 }
-function renderTodo(payload) {
+function renderTodo(payload, owner) {
+  if (owner && todo?.dataset.planOwner !== owner) todo = null;
   recordsDirty = true;
   const items = (Array.isArray(payload.todos) ? payload.todos : []).filter(t => t && typeof t.title === 'string');
   if (!items.length) { todo?.remove(); todo = null; return; }
   if (!todo) {
     // Match the desktop's content boundary: subsequent activity belongs below
     // the new plan. Later task updates keep both the plan and activity in place.
+    finishReply(); liveSegment = false;
     sealDetails();
-    todo = el('details', undefined, 'plan'); todo.open = true; $('messages').append(todo);
+    todo = el('details', undefined, 'plan'); todo.open = true;
+    if (owner && conversationHistory?.attachPlan(owner, todo)) todo.dataset.planOwner = owner;
+    else $('messages').append(todo);
   }
   const summary = el('summary', `任务进度 · ${items.filter(t => t.status === 'done').length}/${items.length}`);
   const list = el('ul'); for (const item of items) { const li = el('li', item.title); li.dataset.state = item.status; list.append(li); }
@@ -2283,7 +2307,7 @@ function renderUsage(p) {
   const bits = [`${(metrics.total / 1000).toFixed(1)}k tokens`];
   if (!metrics.cacheReported) bits.push('缓存未提供');
   else if (metrics.hasCache) bits.push(`缓存 ${metrics.cachePercent}%`);
-  if (metrics.contextPercent !== null) bits.push(`上下文 ${metrics.contextPercent}%`);
+  if (metrics.contextPercent !== null) bits.push(`上下文 ${metrics.contextEstimated ? '≈' : ''}${metrics.contextPercent}%`);
   $('usage').textContent = bits.join(' · ');
 }
 function renderImage(target, img, g, sid, did) {
@@ -2311,6 +2335,16 @@ function applyRequestPhase(phase) {
   if (requestPhase) responseStreaming = false;
 }
 function frame(data) {
+  if (data.meta?.name === 'hub:task-sync' || data.meta?.name === 'agent:task-update') {
+    if (data.meta.source && data.meta.source !== session) return;
+    if (data.meta.name === 'hub:task-sync') {
+      if (taskListBinding?.epoch !== data.payload.epoch) taskListBinding = null;
+      if (liveTaskList?.valid()) liveTaskList.report.sync(data.payload);
+    } else if (liveTaskList?.valid()) liveTaskList.report.update(data.payload);
+    return;
+  }
+  const order = globalThis.AsHubConversationPresentation.consumeResponse(responseWatermarks, data.meta, data.payload ?? {});
+  if (order === 'duplicate' || order === 'empty') return;
   activityEventTime = activityTimestamp(data.meta);
   const name = data.meta?.name, p = data.payload || {}, near = nearBottom();
   globalThis.AsHubConversationPresentation.observeCompaction($('messages'), name, p);
@@ -2339,6 +2373,7 @@ function frame(data) {
     renderConnectionStatus(); return;
   }
   if (name === 'hub:replay-done') {
+    pendingDiagnostics.length = 0;
     // A compaction rebuild can close the rendered turn while it is still
     // running. Older servers omit activity; keep the reconstructed state then.
     const phase = replayRequestPhase;
@@ -2356,6 +2391,15 @@ function frame(data) {
     if (!activity) settleStop();
     scheduleQueue(); refreshProgress(true); controls(); return;
   }
+  if (name === 'hub:compaction-gap') {
+    if (p.query) todo = null;
+    // An unbound reply still ends the group. Never lend it to the next reply.
+    sealDetails();
+    if (p.replyId) conversationHistory?.attachDiagnostics(p.replyId, pendingDiagnostics);
+    pendingDiagnostics.length = 0;
+  } else if (name === 'agent:query' || name === 'agent:response-chunk' || name === 'agent:response-segment' || lifecycle || name === 'hub:branch-switched') {
+    pendingDiagnostics.length = 0;
+  }
   if (name === 'agent:query') {
     if (streamReady) scheduleQueue();
     finishReply();
@@ -2368,8 +2412,8 @@ function frame(data) {
     else { settlePhases(turnOutcome); phases.clear(); toolSteps.clear(); turnOutcome = ''; todo = null; liveSegment = false; details = null; }
     const article = el('article', p.query || '', 'message user'); $('messages').append(article);
     for (const img of p.images || []) renderImage(article, img, generation, session, device);
-  } else if (name === 'agent:response-chunk') { chunk((p.blocks || []).filter(b => b.type === 'text').map(b => b.text || '').join('')); liveSegment = true; }
-  else if (name === 'agent:response-segment') { if (!liveSegment) chunk(p.text || ''); liveSegment = false; }
+  } else if (name === 'agent:response-chunk') { chunk(globalThis.AsHubConversationPresentation.responseText(p), p.delivery); liveSegment = true; }
+  else if (name === 'agent:response-segment') { if (order === 'new' || !liveSegment) chunk(p.text || '', p.delivery); liveSegment = false; }
   // Hub segments are authoritative: a mid-turn replay flush may precede response-done,
   // while the remaining segment follows it. The full response would duplicate that tail.
   else if (name === 'agent:response-done') renderReply();
@@ -2458,12 +2502,19 @@ function frame(data) {
   else if (name === 'subagent:usage') return;
   // Storage/restore warnings matter remotely too, but do not end the model turn.
   else if (name === 'ui:error') notice(p.message || '操作未完成，请在电脑端检查');
-  else if (name === 'agent:todo') renderTodo(p);
+  else if (name === 'agent:todo') renderTodo(p, data.meta.planOwner);
   else if (name === 'hub:compaction-marker' || name === 'ui:info') {
     const presentation = globalThis.AsHubConversationPresentation, root = $('messages');
     const ts = presentation.activityTimestamp(data.meta)?.iso;
-    if (name === 'hub:compaction-marker') presentation.appendCompaction(root, root, p, 'zh', p.compactedAt ?? ts);
-    else presentation.applyCompactionNotice(root, root, p.message, 'zh', ts);
+    const insert = node => {
+      root.append(node);
+      if (conversationHistory && !streamReady) pendingDiagnostics.push(node);
+    };
+    if (name === 'hub:compaction-marker') presentation.appendCompaction(root, root, p, 'zh', p.compactedAt ?? ts, insert);
+    else if (!presentation.applyCompactionNotice(root, root, p.message, 'zh', ts, insert)) {
+      const job = presentation.backgroundJob?.(p.message, 'zh');
+      if (job) insert(job);
+    }
   }
   else if (name?.includes('tool-') || name?.startsWith('subagent:') || name === 'agent:thinking' || name === 'agent:thinking-chunk') diagnostic(name, p);
   refreshProgress(name?.startsWith('permission:')); scroll(near);
@@ -2612,8 +2663,38 @@ async function checkPending(id, g, pendingKey) {
   } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { sendNotice('无法确认发送状态，恢复连接后再检查'); setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 15000); } }
   finally { if (pendingChecks.get(pendingKey) === check && !storage.get(pendingKey)) pendingChecks.delete(pendingKey); if (g === generation && !newerPending(pendingKey, id)) { sending = !!storage.get(pendingKey); if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); } controls(); } }
 }
+// Only task-specific RPCs. Never send a command to the model or retry a mutation.
+let taskListBinding, liveTaskList;
+async function nativeTaskCommand(raw) {
+  const args = raw.trim().slice(6).trim(), sid = session, g = generation, did = device;
+  const valid = () => session === sid && g === generation && did === device;
+  const list = !args || args === 'list';
+  const change = /^(cancel|steer) /.test(args);
+  if (images.length) return sendNotice('任务命令不支持附件');
+  const binding = taskListBinding;
+  if (!list && !binding?.valid()) return sendNotice('请先输入 /tasks 查看当前会话的任务');
+  if (change && !window.confirm(`确认对当前会话的 ${args.split(' ')[1]} ${args.startsWith('cancel') ? '取消执行' : '发送补充指令'}？`)) return;
+  if (!valid()) return;
+  const payload = {session:sid, args, ...(!list && {epoch:binding.epoch}), ...(change && {confirm:true,requestId:crypto.randomUUID()})};
+  const ticket = ++taskView;
+  const report = list ? globalThis.AsHubConversationPresentation.taskReport(true) : null;
+  liveTaskList = report ? {report, valid} : null;
+  $('query').value = ''; saveDraft(); controls();
+  try {
+    const result = await rpc('native-tasks',payload);
+    if (!valid() || ticket !== taskView) return;
+    const text = el('div',result.message,'native-task-report');
+    if (report) taskListBinding = report.mount(text,result) ? {valid, epoch:result.epoch} : null;
+    modal('子代理任务',[text]);
+    if (report) liveTaskList = {report, mounted:true, valid:()=>valid() && text.isConnected && $('modal').open};
+  } catch (e) {
+    if (liveTaskList?.report === report) liveTaskList = null;
+    if (valid() && ticket === taskView) sendNotice(e.message + (change ? '；请用 /tasks 核对，不要重复提交' : ''));
+  }
+}
 $('composer').onsubmit = async e => {
   e.preventDefault(); if (sendBlocked() || !streamReady || (!$('query').value.trim() && !images.length)) return;
+  if (/^\/tasks(?:\s|$)/.test($('query').value.trim())) return nativeTaskCommand($('query').value);
   const requestId = crypto.randomUUID(), g = generation, k = key('pending'), query = $('query').value, submittedImages = [...images]; pendingSend = { id: requestId, key: k, images: submittedImages }; sending = true; storage.set(k, requestId); storage.set(k + ':draft', query); controls();
   const transfer = { id: requestId }; inFlightSends.set(k, transfer);
   pendingImageSends.set(k, { id: requestId, images: submittedImages }); storage.set(k + ':images', JSON.stringify(submittedImages.filter(img => img.id).map(img => img.id)));

@@ -66,10 +66,62 @@ app.whenReady().then(async()=>{try{
  const expectedResult={heading:'结果曲线',links:[['逐日净值 CSV',`/${id}/artifacts`,resultPath],['高清图',`/${id}/artifacts`,'实验报告/曲线.png']],inert:true,encoded:false};
  assert.deepEqual(await resultInfo(),expectedResult,'replayed assistant prose must retain headings and readable session-bound file links');
  const shortCopy=`[data-history-id="${ids[49]}"] .reply-copy-btn`;
+ await js(`document.querySelector('${historyResult}').scrollIntoView({block:'end'})`);
+ await wait(`document.querySelector('${shortCopy}')`);
  assert.deepEqual(await js(`(()=>{const btn=document.querySelector(${JSON.stringify(shortCopy)});return [btn.title,btn.getAttribute('aria-label')];})()`),
   ['复制整条回复','复制整条回复'],'complete saved reply identifies whole-reply copy by tooltip and accessible name');
  await js(`document.querySelector(${JSON.stringify(shortCopy)}).click()`);
  assert.deepEqual(await js('fixtureCopies'),[data[49].content],'copy uses the original Markdown, not rendered HTML or time');
+ const actions = `[data-history-id="${ids[49]}"] .reply-actions`;
+ assert.equal(await js(`document.querySelector('${actions}').querySelectorAll('button').length`),3);
+ assert.equal(await js(`(()=>{const q=document.getElementById('query');q.value='草稿';document.querySelector('${actions} .reply-quote-btn').click();return q.value})()`),'草稿\n\n'+data[49].content.split('\n').map(s=>'> '+s).join('\n')+'\n\n');
+ const usersVisible = `(()=>{const rows=[...document.querySelectorAll('session-view:not([hidden]) .agent-box:not(.pending) .q-text')];return rows.filter(n=>n.textContent.trim()&&n.getBoundingClientRect().height>0&&n.checkVisibility({opacityProperty:true,visibilityProperty:true})).length})()`;
+ const originalUsers = await js(usersVisible);
+ assert(originalUsers>0,'history must show user messages');
+ await js(`document.querySelector('${actions} .reply-share-btn').click()`);
+ await wait(`document.querySelector('.reply-preview img')?.naturalWidth===1080`);
+ assert(await js(`document.querySelector('.reply-preview a').href.startsWith('blob:')`));
+ const position=await js(`(()=>{const r=document.querySelector('.reply-preview').getBoundingClientRect();return [r.x+r.width/2-innerWidth/2,r.y+r.height/2-innerHeight/2,r.top]})()`);
+ assert(Math.abs(position[0])<1 && Math.abs(position[1])<1 && position[2]>=32,`preview offset and top: ${position}`);
+ await js(`document.querySelector('.reply-preview header button').click()`);
+ await wait(`!document.querySelector('.reply-preview')`);
+ assert.equal(await js(usersVisible),originalUsers,'sharing must preserve user messages');
+ // Hidden BrowserWindows otherwise suppress native focusout on blur().
+ win.webContents.debugger.attach();
+ await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+ const lifecycle=await js(`(async()=>{
+   const {ConversationHistory}=await import('/js/conversation-history.js');
+   const host=document.createElement('div');host.className='live-wrap session-stream';
+   host.style.cssText='position:fixed;inset:0 auto auto 0;width:360px;height:250px;overflow:auto;z-index:99999';document.body.append(host);
+   const h=new ConversationHistory({id:'test',streamEl:host},{});host.append(h.root);
+   const settle=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+   try {
+     h.addMessages([{id:'deadbeef',role:'assistant',text:'Start of answer. '+ 'long reply text '.repeat(320)}]);
+     const bar=host.querySelector('.conversation-history-copy'); await settle();
+     const lazy=!bar.querySelector('.reply-actions');
+     const text=host.querySelector('.agent-reply p').firstChild;
+     getSelection().setBaseAndExtent(text,0,text,5);await settle();
+     const excerpt=bar.querySelector('.reply-excerpt-btn')?.style.visibility==='visible';getSelection().removeAllRanges();
+     host.scrollTop=host.scrollHeight;await settle();
+     const btn=bar.querySelector('.reply-copy-btn');btn.focus();host.scrollTop=0;await settle();
+     const retained=document.activeElement===btn&&btn.isConnected;
+     btn.blur();await settle();const released=!btn.isConnected;
+     host.scrollTop=host.scrollHeight;await settle();
+     return {lazy,excerpt,retained,released,buttons:bar.querySelectorAll('.reply-actions button').length};
+   }finally{h.dispose();host.remove();}
+ })()`);
+ win.webContents.debugger.detach();
+ assert.deepEqual(lifecycle,{lazy:true,excerpt:true,retained:true,released:true,buttons:3});
+ assert(await js(`(async()=>{
+   const body=document.createElement('article'),img=new Image(),c=document.createElement('canvas');
+   body.className='agent-reply';img.setAttribute('role','button');body.append(img);
+   const g=c.getContext('2d');g.fillStyle='#ff00ff';g.fillRect(0,0,c.width,c.height);
+   img.src=c.toDataURL();await img.decode();
+   const [png]=await window.renderReplyPages(body);
+   const bitmap=await createImageBitmap(png);g.clearRect(0,0,c.width,c.height);g.drawImage(bitmap,0,0,300,150);bitmap.close();
+   const pixels=g.getImageData(0,0,300,150).data;
+   return pixels.some((r,i)=>i%4===0&&r===255&&pixels[i+1]===0&&pixels[i+2]===255);
+ })()`),'clickable reply image must appear in the exported pixels');
  assert.equal(await withinReply("row.querySelectorAll('.reply-copy-btn').length"),0,'partial prose must not expose whole-reply copy');
  const opened=await js(`(()=>{let captured;const old=globalThis.AsHubFilePreview;try{globalThis.AsHubFilePreview={open:x=>{captured=x.url}};document.querySelector(${JSON.stringify(historyResult+' a')}).click();return captured?new URL(captured).searchParams.get('path'):null}finally{globalThis.AsHubFilePreview=old}})()`);
  assert.equal(opened,resultPath,'activating a saved result uses the ordinary file preview');
@@ -104,6 +156,8 @@ app.whenReady().then(async()=>{try{
    'expanded history renders prose math and formatted file references, not code or raw HTML');
  assert.equal(await withinReply("getComputedStyle(button).display"),'none');
  assert(await withinReply('document.activeElement === row'),'the completed disclosure moves focus to its reply');
+ await withinReply("row.querySelector('.conversation-history-copy').scrollIntoView({block:'center'})");
+ await wait(`document.querySelector('[data-history-id="${ids[51]}"] .reply-copy-btn')`);
  assert.equal(await withinReply("row.querySelectorAll('.reply-copy-btn').length"),1,'the complete reply adds exactly one copy control');
  await withinReply("row.querySelector('.reply-copy-btn').click()");
  assert.deepEqual(await js('fixtureCopies'),[data[49].content,data[51].content],'expanded copy includes every original Markdown chunk');
@@ -308,6 +362,9 @@ app.whenReady().then(async()=>{try{
      ...calls.map(call=>({role:'tool',tool_call_id:call.id,content:'原始结果 '+n+' '+call.id})),{role:'assistant',content:'相同回复'}]);
    answers.push(stored.at(-1));
    fire('agent:query',{query:'相同提问',entryId:stored[0]});fire('agent:processing-start');
+   for(const status of ['pending','in_progress']) fire('agent:todo',{todos:[{title:`任务${n}`,status}]});
+   await wait(`${orderView}.streamEl.querySelector('.todo-block:not(.settled) .is-active')?.textContent==='任务${n}'`);
+   assert.deepEqual(await js(`[...${orderView}.streamEl.querySelectorAll('.agent-box,.todo-block')].map(el=>el.matches('.agent-box')?'user':el.querySelector('.todo-text').textContent+':'+getComputedStyle(el).position)`),n===117?['user','任务117:sticky']:['user','任务117:relative','user','任务3:sticky']);
    for (const [i,call] of calls.entries()) {
      const name=call.function.name;
      fire('agent:tool-started',{name,kind:'execute',toolCallId:call.id,rawInput:{}});
@@ -321,10 +378,13 @@ app.whenReady().then(async()=>{try{
  const topOrder=`[...${orderView}.streamEl.querySelectorAll('.execution-activity-head,.history-activity-title,.agent-reply')].map(n=>n.matches('.agent-reply')?'reply':'activity')`;
  const expectedOrder=['activity','reply','activity','reply'];
  assert.deepEqual(await js(topOrder),expectedOrder,'live order');
+ assert.equal(await js(usersVisible),2,'both live prompts visible');
  const replayOrder=async()=>{
    const token=await js(`${orderView}._replayInsertToken`);await reconnect();
    await wait(`${orderView}._replayInsertToken>${token} && ${orderView}._replayWireDone && !${orderView}.state.replaying && ${orderView}.streamEl.querySelectorAll('.history-assistant').length===2`);
    assert.deepEqual(await js(topOrder),expectedOrder,'only one activity before each saved reply, none after');
+   assert.equal(await js(usersVisible),2,'both replayed prompts visible');
+   assert.deepEqual(await js(`[...${orderView}.streamEl.querySelectorAll('.history-user,.todo-block,.history-assistant')].map(n=>n.matches('.todo-block')?n.querySelector('.todo-text').textContent:n.matches('.history-user')?'user':'reply')`),['user','任务117','reply','user','任务3','reply'],'replayed plans belong to their own prompts');
  };
  await replayOrder();
  for (const [j,n] of [117,3].entries()) {
@@ -346,6 +406,7 @@ app.whenReady().then(async()=>{try{
  await replayOrder();
  assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.diff-path').length`),2,'reconnect does not duplicate loaded details');
  assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.history-original').length`),15,'reused history preserves both loaded pages');
+ assert.deepEqual(await js(`(()=>{const v=${orderView};const emit=(name,payload)=>v.receiveFrame({meta:{name},payload});emit('hub:compaction-gap',{query:true});emit('agent:todo',{todos:[{title:'下一轮',status:'in_progress'}]});return [...v.streamEl.querySelectorAll('.todo-text')].map(n=>n.textContent)})()`),['任务117','任务3','下一轮']);
  // Advance the journal but keep the older diagnostic frames. They must not
  // attach to later answers, or merge while waiting for the earlier page.
  const later=await orderSession.store.appendMessages(Array.from({length:24},(_,i)=>({role:i%2?'assistant':'user',content:`later ${i}`})));
@@ -357,5 +418,49 @@ app.whenReady().then(async()=>{try{
  assert.deepEqual(await js(topOrder),[...expectedOrder,...Array(12).fill('reply')]);
  console.log('PASS saved tool activity before replies: 117 calls, failure, diff, child, reused IDs, repeated reconnect, 440/1100px and older pages');
  console.log('PASS desktop history: bounded transcript, paging/focus, queue, stop and rewind, inert resources, math, code literals, session-owned result links, recall and late submit focus');
+ // Seed old, untagged reply frames directly so changes to live capture cannot
+ // hide a regression when reopening an existing journal.
+ const {instanceId:legacyId}=await post('/sessions',{cwd:e.dir,kind:'agent'});
+ const legacy=h.owners.get(legacyId), legacyView=`document.querySelector('session-view[session-id="${legacyId}"]')`;
+ const retain=(name,payload={})=>legacy.replay.push(h.sseFrame({source:legacyId,name,ts:Date.now()},payload));
+ const prompt='普通旧版提问', answer='普通旧版回复';
+ const [u1,a1]=await legacy.store.appendMessages([{role:'user',content:prompt},{role:'assistant',content:answer}]);
+ retain('agent:query',{query:prompt,entryId:u1});retain('agent:processing-start');
+ retain('agent:response-done',{response:answer});retain('agent:response-segment',{text:answer+'\n'});retain('agent:processing-done');
+ const snapshots=[], expected=[[u1,prompt],[a1,answer]];
+ const snapshot=async(token,last)=>{
+   await wait(`${legacyView}?._replayInsertToken>${token} && ${legacyView}._replayWireDone && !${legacyView}.state.replaying && !!${legacyView}.streamEl.querySelector('[data-history-id="${last}"]')`);
+   // Include non-history bubbles too: checking durable IDs alone misses duplicates.
+   snapshots.push(await js(`[...${legacyView}.streamEl.querySelectorAll('.q-text,.agent-reply')].map(n=>{
+     const body=n.cloneNode(true);body.querySelectorAll('.reply-actions,.cancelled-stamp').forEach(el=>el.remove());
+     return [n.closest('[data-history-id]')?.dataset.historyId??null,body.textContent.trim()];
+   })`));
+ };
+ await js(`import('/js/session-manager.js').then(m=>{m.setSessionKind('${legacyId}','agent');m.openTab('${legacyId}')})`);
+ await snapshot(-1,a1);
+ // The first segment falls outside the diagnostic window. The second is
+ // saved too, but the interrupted suffix after the last tool is not.
+ const question='跨工具提问', first='已保存第一段', second='已保存第二段', tail='仅在回放中的尾段';
+ const batch=Array.from({length:1000},(_,i)=>({...call,id:`batch-${i}`}));
+ const finalTool={...call,id:'after-second'};
+ const records=calls=>[{role:'assistant',tool_calls:calls},...calls.map(c=>({role:'tool',tool_call_id:c.id,content:'ok'}))];
+ const savedIds=await legacy.store.appendMessages([{role:'user',content:question},{role:'assistant',content:first},
+   ...records(batch),{role:'assistant',content:second},...records([finalTool])]);
+ const a2=savedIds.at(-3);
+ const retainTool=c=>{
+   const tool={name:c.function.name,kind:'execute',toolCallId:c.id};
+   retain('agent:tool-started',{...tool,rawInput:{path:'fixture.txt'}});
+   retain('agent:tool-completed',{...tool,exitCode:0,rawOutput:'ok'});
+ };
+ retain('agent:query',{query:question,entryId:savedIds[0]});retain('agent:processing-start');
+ retain('agent:response-segment',{text:first});batch.forEach(retainTool);
+ retain('agent:response-segment',{text:second});retainTool(finalTool);
+ retain('agent:response-segment',{text:tail});retain('agent:cancelled');retain('agent:processing-done');
+ const full=[...expected,[savedIds[0],question],[savedIds[1],first],[a2,second],[null,tail]];
+ for(let i=0;i<2;i++){
+   const token=await js(`${legacyView}._replayInsertToken`);await reconnect();await snapshot(token,a2);
+ }
+ assert.deepEqual(await js(`[...document.querySelectorAll('session-view .history-assistant')].filter(n=>['${savedIds[1]}','${a2}'].includes(n.dataset.historyId)).map(n=>getComputedStyle(n.querySelector('.reply-actions')).display!=='none')`),[false,true]);
+ assert.deepEqual(snapshots,[expected,full,full],'legacy LF and 1000-tool replay: each message once, in order, including the unsaved tail');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

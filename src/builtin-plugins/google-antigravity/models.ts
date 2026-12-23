@@ -2,6 +2,7 @@ import { mkdtempSync, realpathSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AcpBridge, type AcpBridgeExtra } from '../../bridges/acp.js';
 import type { IntegrationModel, IntegrationModule } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
@@ -36,6 +37,8 @@ export const readModels: NonNullable<IntegrationModule['readModels']> = async (r
   const options = antigravityOptions(true, () => resolveProxy(ANTIGRAVITY_SERVICE_URL), !readNetworkPolicy().proxyEnabled);
   const cwd = mkdtempSync(path.join(realpathSync(tmpdir()), 'alpha-agy-catalog-'));
   let models: IntegrationModel[] = [];
+  let reportWindow!: (size: number) => void;
+  const initialWindow = new Promise<number>(resolve => { reportWindow = resolve; });
   let bridge: AcpBridge | undefined;
   const stop = () => bridge?.terminate();
   try {
@@ -45,6 +48,7 @@ export const readModels: NonNullable<IntegrationModule['readModels']> = async (r
       denyPermissions: true, mcpServers: [],
       modelTurn: {
         update: () => {},
+        initialContextWindow: reportWindow,
         model(current, available) {
           models = groupModels(available, current);
           return undefined;
@@ -55,6 +59,13 @@ export const readModels: NonNullable<IntegrationModule['readModels']> = async (r
     await bridge.ready();
     signal.throwIfAborted();
     if (!models.length) throw Error('Antigravity did not report any available models.');
+    // agy sends usage_update just after session/new, not in availableModels.
+    // Wait only on this shared lookup, never on an interactive model request.
+    const active = models.find(model => model.current);
+    if (active) {
+      const size = await Promise.race([initialWindow, delay(150, undefined, { signal, ref: false })]);
+      if (size) active.contextWindow = size;
+    }
     return models;
   } catch (error) {
     signal.throwIfAborted();

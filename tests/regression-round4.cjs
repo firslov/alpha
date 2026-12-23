@@ -7,7 +7,7 @@ function find(sf,p){let out;function walk(n){if(!out&&p(n))out=n;if(!out)ts.forE
 function variable(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isVariableDeclaration(n)&&n.name?.text===name);return vm.runInContext('('+n.initializer.getText(sf)+')',ctx)}
 function method(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text===name);return vm.runInContext(ts.transpileModule('({'+n.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx)}
 function callback(file,expression,event,ctx){const sf=ast(file),n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)===expression&&n.arguments[0]?.text===event);return vm.runInContext(ts.transpileModule('('+n.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx)}
-function hub(e){return e.load('src/hub.ts','export const audit={decidePermission,rewindToTurn,startHub,createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,setSubagentModel,setSubagentBudget,loadArchivedSessions,listSessions,restoreSessions,_writeLocks};').audit}
+function hub(e){return e.load('src/hub.ts','export const audit={decidePermission,rewindToTurn,startHub,createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,loadArchivedSessions,listSessions,restoreSessions,_writeLocks};').audit}
 async function create(extra={}){const e=env(extra),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir);return{e,h,ss,s}}
 const frame=f=>JSON.parse(f.split('data: ')[1]);
 async function check(id,fn){try{const detail=await fn();findings.push({id,passed:true,detail});console.log('PASS',id,JSON.stringify(detail))}catch(e){findings.push({id,passed:false,error:e.stack});console.log('FAIL',id,e.stack)}}
@@ -47,8 +47,14 @@ await check('U06 shutdown prevents late startup listening',async()=>{
 await check('U07 failed unarchive rolls back and can retry',async()=>{
  let fail=false;const real=require('fs'),{e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,rename:async(from,to)=>{if(fail&&String(to).includes('archived'))throw Error('EACCES');return real.promises.rename(from,to)}}}}});await h.archiveSession(req({id:s.id}),new Res(),ss);fail=true;const r=new Res();await h.unarchiveSession(req({id:s.id}),r,ss,{makeBridge:o=>new Bridge(o)});assert(r.statusCode===500&&!ss.has(s.id)&&(await h.loadArchivedSessions()).has(s.id),'unarchive rollback missing');fail=false;const retry=new Res();await h.unarchiveSession(req({id:s.id}),retry,ss,{makeBridge:o=>new Bridge(o)});assert(retry.statusCode===200&&ss.has(s.id)&&!(await h.loadArchivedSessions()).has(s.id),'retry failed');return{firstStatus:r.statusCode,retryStatus:retry.statusCode,activeAndArchived:false};
 });
-await check('U08 failed subagent settings return failure',async()=>{
- const {e,h,s}=await create();Object.assign(e.context,{path,CONFIG_DIR:e.dir,updateSettingsFile:()=>{throw Error('ENOSPC')},reloadSettings(){},SUBAGENT_TYPES:{implement:{}},REASONING_LEVELS:new Set(['high'])});const handler=callback('src/bridges/ash.ts','core.handlers.define','subagent:set-budget',e.context);s.bridge.execCommand=(name,args)=>handler(JSON.parse(args));const r=new Res();await h.setSubagentBudget(req({type:'implement',budgetTokens:10000}),r,s);assert(r.statusCode===500&&!fs.existsSync(path.join(e.dir,'settings.json')),'write failure hidden');return{status:r.statusCode,fileExists:false};
+await check('U08 manual subagent routes, commands and settings handlers are absent',async()=>{
+ for(const file of ['src/hub.ts','src/bridges/ash.ts']){
+  function visit(node){
+   if(ts.isStringLiteralLike(node))assert(!/^(?:\/sa-(?:model|budget|types)|subagent:(?:get|set)-(?:models?|budgets?|types))$/.test(node.text),file+' exposes '+node.text);
+   ts.forEachChild(node,visit);
+  }
+  visit(ast(file));
+ }
 });
 await check('U09 ACP image requests are explicitly rejected',async()=>{
  const {e,A,calls}=acp(),h=hub(e),s=await h.createSession(new Map(),{makeBridge:o=>new A({...o,extra:{command:'fake'}})},e.dir),r=new Res();await h.submit(req({query:'describe image',images:[{data:'YQ==',mimeType:'image/png'}]}),r,s);await tick();const prompt=calls.find(c=>c.method==='session/prompt');assert(r.statusCode===409&&!prompt,'images silently dropped');return{status:r.statusCode,remotePrompt:prompt};
@@ -91,9 +97,6 @@ await check('U02 failed truncation refuses queued and subsequent writes',async()
 });
 await check('U04 transport failure rejects pending and future ACP requests',async()=>{
  const {A,child}=acp(),b=new A({extra:{command:'fake'}});await b.ready();child.stdin.write=()=>{};const pending=b.submit('waiting').then(()=>false,()=>true);await tick();child.stdin.emit('error',Error('EPIPE'));assert(await pending,'pending request hung');assert(await b.submit('later').then(()=>false,()=>true),'future request accepted');
-});
-await check('U08 actual command dispatch propagates both settings failures',async()=>{
- const {e,h,s}=await create();Object.assign(e.context,{path,CONFIG_DIR:e.dir,updateSettingsFile:()=>{throw Error('ENOSPC')},reloadSettings(){},SUBAGENT_TYPES:{implement:{}},REASONING_LEVELS:new Set(['high'])});const handlers={};for(const event of ['subagent:set-model','subagent:set-budget'])handlers[event]=callback('src/bridges/ash.ts','core.handlers.define',event,e.context);s.bridge.core={handlers:{call:(name,arg)=>handlers[name](arg)}};s.bridge.execCommand=method('src/bridges/ash.ts','execCommand',e.context);for(const [fn,body] of [[h.setSubagentModel,{type:'implement',model:'test'}],[h.setSubagentBudget,{type:'implement',budgetTokens:100}]]){const r=new Res();await fn(req(body),r,s);assert(r.statusCode===500,'command dispatcher swallowed settings error');}
 });
 await check('U09 direct ACP image submission rejects without sending prompt',async()=>{
  const {A,calls}=acp(),b=new A({extra:{command:'fake'}});await b.ready();const rejected=await b.submit(JSON.stringify({query:'image',images:[{data:'YQ==',mimeType:'image/png'}]})).then(()=>false,()=>true);assert(rejected&&!calls.some(c=>c.method==='session/prompt'),'direct submit lost images');await b.submit('ordinary text');assert(calls.at(-1).params.prompt[0].text==='ordinary text','text submit broken');

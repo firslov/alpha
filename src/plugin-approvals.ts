@@ -16,11 +16,11 @@ export function pluginAutoApprovalIds(file: string): string[] {
   const value = readPluginSettings(file)[PLUGIN_AUTO_APPROVE];
   return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
 }
-export function canAutoApprovePlugin(file: string, id?: string): boolean {
+export function canAutoApprovePlugin(file: string, id?: string, host?: import('./extensions/manifest.js').PluginHostEnvironment): boolean {
   if (!id) return false;
   try {
     return pluginAutoApprovalIds(file).includes(id)
-      && pluginCatalog(file).some(plugin => plugin.id === id && plugin.enabled && !plugin.compatibilityError);
+      && pluginCatalog(file, host).some(plugin => plugin.id === id && plugin.enabled && !plugin.compatibilityError);
   } catch { return false; }
 }
 export function setPluginAutoApproval(file: string, id: string, enabled: boolean): void {

@@ -22,7 +22,8 @@ function fixture() {
   document.append(s.streamEl); activity.resetActivity(s);
   const noop = ()=>{};
   Object.assign(e.context,group,{ t, closeReply:noop, finalizeThinking:noop, startNewSegment:noop,
-    TODO_TOOL_NAME:'todolist',SWARM_TOOL_NAME:'agentswarm',SUBAGENT_TOOL_NAMES:{},saIdFromToolId:()=>'',
+    TODO_TOOL_NAME:'todolist',SWARM_TOOL_NAME:'agentswarm',SUBAGENT_TOOL_NAMES:{},
+    saIdFromToolId:id=>id?.split('-tool-')[0]??'',
     appendLiveOutputChunk:noop, maybeScroll:noop, absorbAsToolBody:()=>false,
     buildToolRow(p) {const row=new Node();row.className='tool-row';row.dataset.toolName=p.name;row.dataset.callId=p.toolCallId;return row;},
     trackToolRow(session,row) {session.liveOutput.rows.set(row.dataset.callId,row);} });
@@ -158,8 +159,10 @@ test('real debug phase belongs only to its live tool; terminal frames and reset 
 test('replay and nested tools do not invent progress; turns and sessions are independent',()=>{
   const x=fixture(), y=fixture();x.s.state.replaying=true;x.fire('agent:processing-start');x.start('a','project_work_plan');
   x.start('b');x.start('c');assert.equal(x.lines().length,0);x.fire('agent:processing-done');x.s.state.replaying=false;
-  x.fire('agent:processing-start');x.s._subagent=new Node();x.start('n','workflow_debug');x.s._subagent=null;
+  x.fire('agent:processing-start');x.s._subagent=new Node();x.s._saBlocksBySaId=new Map([['s3',x.s._subagent]]);
+  x.start('s3-tool-1','workflow_debug');x.start(undefined,'workflow_debug');
   x.start('d');x.start('e');assert.equal(x.lines().length,0);x.start('f');assert.equal(x.lines().length,1);
+  x.s._subagent=null;
   y.fire('agent:processing-start');y.fire('agent:todo');y.start('w','workflow_debug');assert.equal(y.lines().length,0);
   assert.equal(x.lines().length,1);x.fire('agent:processing-start');assert.equal(x.lines().length,0);
 });

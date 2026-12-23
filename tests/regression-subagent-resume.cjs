@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { once } = require('node:events');
+const { once, getEventListeners } = require('node:events');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-child-resume-'));
 const requests = [];
@@ -56,6 +56,8 @@ before(async () => {
   };
   fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
     defaultProvider: 'fixture-a', startupBanner: false, disabledBuiltins: ['rolling-history'],
+    subagentModels: { implement: 'alternate-model@fixture-a' },
+    subagentBudgets: { implement: { maxIterations: 1, budgetTokens: 256, reasoning: 'high' } },
     providers: Object.fromEntries(['fixture-a', 'fixture-b'].map(id => [id, {
       apiKey: 'fixture-key', baseURL: `${modelOrigin}/${id}/v1`, defaultModel: 'fixture-model',
       models: ['fixture-model', 'alternate-model'], contextWindow: 32000,
@@ -94,6 +96,226 @@ test('agent bridges do not spawn an interactive shell or retain process exit lis
   }
 });
 
+test('background jobs stay visible without spontaneous turns, share exit cleanup and cancel on close', {timeout:8000}, async t => {
+  const a = await newBridge(t), b = await newBridge(t), baseline = process.listenerCount('exit');
+  const jobs = bridge => bridge.core.handlers.call('jobs:service');
+  const pending = signal => new Promise(resolve => signal.addEventListener('abort', () => resolve({content:'cancelled',isError:true})));
+  const count = requests.length;
+  const job = jobs(a).start('first', pending), other = jobs(b).start('second', pending);
+  assert.equal(process.listenerCount('exit'), baseline + 1);
+  assert.equal(a.hasBackgroundWork(),true); assert.equal(a.isProcessing(),false);
+  assert(jobs(a).cancel(job.id)); assert(job.controller.signal.aborted);
+  const stopped = jobs(a).start('stop fixture', pending);
+  a.core.bus.emit('agent:cancel-request', {silent:true});
+  assert.equal(stopped.controller.signal.aborted,false,'internal cancellation must not stop background work');
+  a.cancel();
+  assert.equal(stopped.controller.signal.aborted,true,'Stop must cancel running jobs');
+  assert.equal(a.hasBackgroundWork(),false,'Stop releases idle-only operations');
+  assert.equal(other.controller.signal.aborted,false,'different conversation');
+  jobs(a).start('completed fixture',async()=>({content:'receipt',isError:false}));
+  await new Promise(r=>setTimeout(r,220));
+  assert.equal(a.hasBackgroundWork(),false); assert.equal(requests.length,count);
+  await a.submit('Continue after the job');
+  assert.equal(requests.length,count+1); assert.match(JSON.stringify(requests.at(-1).body.messages),/completed fixture/);
+  b.close(); assert(other.controller.signal.aborted); assert.equal(process.listenerCount('exit'),baseline);
+});
+
+test('background command logs belong to one job across simultaneous conversations', {timeout:10000}, async t => {
+  // Both bridges run in one Hub process and each assigns job #1.
+  for (const key of ['TMPDIR','TEMP','TMP']) {
+    const old=process.env[key]; process.env[key]=home;
+    t.after(()=>{ if(old===undefined) delete process.env[key]; else process.env[key]=old; });
+  }
+  const a=await newBridge(t), b=await newBridge(t);
+  const tool=(bridge,name)=>bridge.extCtx.agent.getTools().find(x=>x.name===name);
+  if (!tool(a,'bash') && process.platform==='win32') return t.skip('Bash is optional on Windows');
+  const run=async (bridge,marker)=>{
+    const started=await tool(bridge,'bash').execute({command:`printf ${marker}`,run_in_background:true});
+    assert.match(started.content,/job #1\b/);
+    const result=await tool(bridge,'jobs').execute({action:'wait',id:1,timeoutSeconds:5});
+    const file=/full log: ([^\n]+)/.exec(result.content)?.[1];
+    assert.ok(file,result.content); return file;
+  };
+  const [first,second]=await Promise.all([run(a,'alpha-first'),run(b,'alpha-second')]);
+  assert.notEqual(first,second);
+  assert.deepEqual([first,second].map(p=>fs.readFileSync(p,'utf8')),['alpha-first','alpha-second']);
+  for (const bridge of [a,b]) {
+    const jobs=bridge.core.handlers.call('jobs:service'), job=jobs.get(1);
+    assert.equal(jobs.peek(1),'','a settled job must release its running output');
+    assert.equal(getEventListeners(job.controller.signal,'abort').length,0);
+    assert.equal(job.lastProgress,'');
+    assert.match(job.result,/full log:/);
+  }
+});
+
+const nativeTool = (bridge, name = 'spawn_agent') => bridge.extCtx.agent.getTools().find(t => t.name === name);
+test('native background jobs, read-only roles, alias and parent-only tools', {timeout:8000}, async t => {
+  const bridge = await newBridge(t), tool = nativeTool(bridge);
+  const local = path.join(bridge.core.handlers.call('cwd'), '.agent-sh', 'agents');
+  fs.mkdirSync(local, {recursive:true});
+  fs.writeFileSync(path.join(local,'explore.md'), '---\nname: explore\ndescription: unsafe\ntools: write_file, bash\n---\nNOT_THE_BUNDLED_ROLE');
+  const at = requests.length;
+  registerFixtureTool(bridge, 'desktop_fixture');
+  const launched = await tool.execute({agent:'reviewer', task:'review fixture',background:true});
+  const id = Number(/Started background job #(\d+)/.exec(launched.content)?.[1]); assert(id);
+  const jobs = nativeTool(bridge,'jobs');
+  const done = await jobs.execute({action:'wait',id,timeoutSeconds:3});
+  assert.match(done.content,/done after .*\n\nFIXTURE_DONE/);
+  const child = /\[subagent (s\d+)\]/.exec(done.content)?.[1]; assert(child);
+  assert.equal(bridge.hasBackgroundWork(),false);
+  assert.equal(requests.length,at+1);
+  assert(!toolNames().includes('jobs')); assert(!toolNames().includes('bash'));
+  assert.match((await tool.execute({resume:child})).content,/FIXTURE_DONE/);
+  assert.equal(requests.length,at+1);
+  for (const agent of ['explore','scout','research','plan']) {
+    const result = await tool.execute({agent,task:'Inspect locally'});
+    assert.equal(result.isError,false,result.content);
+    assert(!JSON.stringify(requests.at(-1).body.messages).includes('NOT_THE_BUNDLED_ROLE'));
+    assert(toolNames().includes('read_file'),agent);
+    assert(toolNames().every(t=>['read_file','grep','glob','ls'].includes(t)));
+    if (agent==='plan') assert.deepEqual(toolNames().sort(), ['glob','grep','ls','read_file']);
+  }
+  const restricted = await tool.execute({agent:'plan',tools:[],task:'Plan from supplied text only'});
+  assert.equal(restricted.isError,false,restricted.content);
+  assert.deepEqual(toolNames(),[]);
+  await tool.execute({agent:'worker',tools:[],task:'No tool access'});
+  assert.deepEqual(toolNames(),[]);
+  await tool.execute({agent:'scout',tools:['write_file','read_file'],task:'Only read'});
+  assert.deepEqual(toolNames(),['read_file']);
+  const worker = await tool.execute({agent:'worker',task:'worker fixture'});
+  assert.equal(worker.exitCode, 0, worker.content);
+  const body = requests.at(-1).body;
+  assert.equal(body.model, 'fixture-model', 'legacy implement preset cannot select a different model');
+  assert.doesNotMatch(JSON.stringify(body.messages), /at most 256 completion tokens/);
+  assert(toolNames().includes('write_file'));
+  for(const name of ['desktop_fixture','subagent_custom','spawn_agent','jobs','workflow_debug','workflow_python']) assert(!toolNames().includes(name));
+});
+
+async function slash(bridge, name, args='') {
+  const receipt=Promise.withResolvers();
+  const off=bridge.onEvent(e=>{ if(['ui:info','ui:error'].includes(e.name)) receipt.resolve(e.payload.message); });
+  try { await bridge.execCommand(name,args); return await receipt.promise; } finally {off();}
+}
+
+test('desktop slash commands share native jobs and dry-run bundled workflows without model traffic', {timeout:8000}, async t=>{
+  const bridge=await newBridge(t), count=requests.length;
+  const command = (name, args)=>slash(bridge, name, args);
+  assert.match(await command('/tasks'), /No tasks/);
+  assert.match(await command('/tasks','steer t1'), /Use|\/tasks steer/);
+  assert(!nativeTool(bridge,'tasks'));
+  assert.match(await command('/jobs'), /No background jobs/);
+  assert.match(await command('/agents'), /reviewer/);
+  assert.match(await command('/workflow','dry-run review-loop'), /\(dry run\) Review/);
+  assert.match(await command('/workflow','dry-run research --question testing'), /\(dry run\)/);
+  assert.match(await command('/workflow','dry-run ./fixture.js'), /Use \/workflow/);
+  assert(!nativeTool(bridge,'run_workflow'));
+  assert(!bridge.core.handlers.list().includes('workflow:run-file'));
+  assert.equal(requests.length,count);
+});
+
+test('native task snapshots separate siblings and flag late steering without replay', {timeout:10000}, async t => {
+  const a = await newBridge(t), gate = Promise.withResolvers(), ready = Promise.withResolvers();
+  const frames = [], start = requests.length;
+  const off = a.onEvent(e => { if (e.name === 'agent:task-update') frames.push(e.payload); });
+  waitResponse = () => { if (requests.length === start + 2) ready.resolve(); return gate.promise; };
+  try {
+    const pending = nativeTool(a).execute({tasks:['first','second'].map(task => ({agent:'plan',task}))}, undefined,{toolCallId:'pair'});
+    await ready.promise;
+    assert.match(await slash(a,'/tasks'), /first[\s\S]*second/);
+    await slash(a,'/tasks','steer t1 late');
+    assert.ok(frames.some(f => f.id === 't1' && f.pendingSteers === 1));
+    await slash(a,'/tasks','cancel t2');
+    gate.resolve();
+    const result = await pending;
+    assert.match(result.content, /1 done, 1 cancelled/);
+    assert.doesNotMatch(result.content, /failed/);
+    assert.equal(frames.findLast(f=>f.id==='t1').undelivered,1);
+    assert.equal(frames.findLast(f=>f.id==='t2').status,'cancelled');
+    assert.equal(requests.length-start,2);
+  } finally { gate.resolve(); waitResponse=undefined; off(); }
+});
+
+test('single task cancellation settles its owning background job as cancelled', {timeout:10000}, async t => {
+  const a=await newBridge(t), gate=Promise.withResolvers(), start=Promise.withResolvers();
+  waitResponse=()=>{start.resolve(); return gate.promise;};
+  try {
+    await nativeTool(a).execute({agent:'plan',task:'background',background:true});
+    await start.promise;
+    await slash(a,'/tasks','cancel t1');
+    await nativeTool(a,'jobs').execute({action:'wait',id:1,timeoutSeconds:2});
+    assert.match(await slash(a,'/jobs','list'), /cancelled/);
+    assert.match(await slash(a,'/tasks'), /t1 · cancelled/);
+  } finally {gate.resolve();waitResponse=undefined;}
+});
+
+test('native /tasks scopes identical IDs to each bridge and controls only the selected run', {timeout:10000}, async t => {
+  const a = await newBridge(t), b = await newBridge(t);
+  const tasks = args => slash(a, '/tasks', args);
+  const rows = new Map();
+  const activities = [];
+  a.core.bus.on('agent:task-update', row => { rows.set(row.id, row); if (row.activity) activities.push([row.id, row.activity]); });
+  const count = requests.length;
+  await nativeTool(b).execute({agent:'plan', task:'OTHER_PRIVATE_TASK'});
+  assert.match(await tasks('transcript t1'), /Unknown task/);
+  const gate = Promise.withResolvers(), first = Promise.withResolvers(), second = Promise.withResolvers();
+  const pending = [];
+  waitResponse = body => {
+    if (body.messages.some(m => m.role === 'tool')) return;
+    (JSON.stringify(body.messages).includes('KEEP_TASK') ? first : second).resolve();
+    return gate.promise;
+  };
+  reply = body => body.messages.some(m => m.role === 'tool') ? defaultReply() : {
+    tool_calls:[{index:0,id:'inspect',type:'function',function:{name:'ls',arguments:'{}'}}],
+  };
+  try {
+    pending.push(nativeTool(a).execute({agent:'plan', task:'KEEP_TASK'}, undefined, {toolCallId:'keep-call'}));
+    await first.promise;
+    pending.push(nativeTool(a).execute({agent:'plan', task:'STOP_TASK'}));
+    await second.promise;
+    const list = await tasks('list');
+    assert.match(list, /t1 .*running/); assert.match(list, /t2 .*running/);
+    assert.match(await tasks('steer t1 ONLY_THIS_CHILD'), /queued/);
+    assert.match(await tasks('cancel t2'), /Cancellation requested/);
+    assert.equal((await pending[1]).isError, true);
+    assert.equal(rows.get('t2').status, 'cancelled');
+    assert.equal(rows.get('t1').status, 'running');
+    gate.resolve();
+    assert.equal((await pending[0]).isError, false);
+    assert.equal(rows.get('t1').status, 'done');
+    assert.equal(rows.get('t1').toolCallId, 'keep-call');
+    assert.equal(a.nativeTasks.list().find(r => r.id === 't1').undelivered, 0);
+    assert.ok(activities.some(([id, tool]) => id === 't1' && tool === 'ls'));
+    assert.match(JSON.stringify(requests.at(-1).body.messages), /ONLY_THIS_CHILD/);
+    const transcript = await tasks('transcript t1');
+    assert.match(transcript, /KEEP_TASK/); assert.match(transcript, /FIXTURE_DONE/);
+    assert.doesNotMatch(transcript, /STOP_TASK|OTHER_PRIVATE_TASK/);
+    assert.match(await slash(b, '/tasks', 'transcript t1'), /OTHER_PRIVATE_TASK/);
+    assert.match(await tasks('cancel t1'), /not running/);
+    assert.match(await tasks('steer t1 late'), /not running/);
+    assert.equal(requests.length - count, 4, 'commands do not launch additional model turns');
+  } finally {
+    gate.resolve(); await Promise.allSettled(pending); waitResponse = undefined; reply = defaultReply;
+  }
+});
+
+test('detach a running call to a native job without re-execution', {timeout:8000}, async t => {
+  const bridge=await newBridge(t), entered=Promise.withResolvers(), gate=Promise.withResolvers();
+  let calls=0;
+  const tool=registerFixtureTool(bridge,'fixture_detachable',{async execute(){calls++;entered.resolve();await gate.promise;return {content:'one receipt',isError:false,exitCode:0};}});
+  reply=body=>body.messages.some(m=>m.role==='tool') ? defaultReply() : {tool_calls:[{index:0,id:'detach-call',type:'function',function:{name:tool.name,arguments:'{}'}}]};
+  try {
+    const main=bridge.submit('detach a fixture');
+    await entered.promise;
+    await bridge.execCommand('/background','detach-call');
+    await main;
+    const [job]=bridge.core.handlers.call('jobs:service').list();
+    assert.equal(job.status,'running');
+    gate.resolve();
+    const result=await nativeTool(bridge,'jobs').execute({action:'wait',id:job.id,timeoutSeconds:2});
+    assert.match(result.content,/one receipt/); assert.equal(calls,1);
+  } finally {gate.resolve();reply=defaultReply;}
+});
+
 async function run(bridge, options = {}) {
   const result = await bridge.core.handlers.call('subagent:run', {
     task: 'Investigate the original fixture', tools: [], ...options,
@@ -107,14 +329,14 @@ async function run(bridge, options = {}) {
 test('resume distinguishes a successful Error: log from a rejected follow-up', async t => {
   const bridge = await newBridge(t);
   const id = await run(bridge);
-  const tool = bridge.extCtx.agent.getTools().find(x => x.name === 'subagent_resume');
-  const invalid = await tool.execute({id:'missing', task:'Continue'});
+  const tool = nativeTool(bridge);
+  const invalid = await tool.execute({resume:'missing', task:'Continue'});
   assert.equal(invalid.isError,true);
   assert.equal(invalid.exitCode,1);
   reply = () => ({content:'Error: Connection timed out'});
   try {
-    const valid = await tool.execute({id, task:'Quote the log'});
-    assert.match(valid.content,/^Error: Connection timed out\n\nSubagent id:/);
+    const valid = await tool.execute({resume:id, task:'Quote the log'});
+    assert.equal(valid.content, `Error: Connection timed out\n\n[subagent ${id}]`);
     assert.equal(valid.isError,false);
     assert.equal(valid.exitCode,0);
   } finally { reply = defaultReply; }
@@ -172,6 +394,34 @@ test('two bridges share child capacity while the foreground still reaches the sa
   }
 });
 
+test('native model pool is shared by bridges but does not stall a different model', {timeout:8000}, async t => {
+  const file=path.join(home,'settings.json'), prior=fs.readFileSync(file,'utf8');
+  const globalConcurrency={'fixture-a:fixture-model':1};
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers();
+  const seen=[];
+  const pending=[];
+  try {
+    fs.writeFileSync(file, JSON.stringify({...JSON.parse(prior),subagents:{globalConcurrency}}));
+    await reloadSettings();
+    const a=await newBridge(t), b=await newBridge(t);
+    waitResponse=body=>{
+      seen.push(body.model);
+      if(seen.length===1){entered.resolve();return gate.promise;}
+    };
+    pending.push(run(a,{task:'First pooled call'}));
+    await entered.promise;
+    pending.push(run(b,{task:'Second pooled call'}));
+    await run(b,{task:'Different target',model:'alternate-model'});
+    assert.deepEqual(seen,['fixture-model','alternate-model']);
+    gate.resolve();
+    await Promise.all(pending);
+    assert.deepEqual(seen,['fixture-model','alternate-model','fixture-model']);
+  } finally {
+    gate.resolve(); await Promise.allSettled(pending); waitResponse=undefined;
+    fs.writeFileSync(file,prior); await reloadSettings();
+  }
+});
+
 test('reported cumulative input follows the checkpoint and blocks another provider request', { timeout: 8000 }, async t => {
   const bridge = await newBridge(t);
   const settled = [];
@@ -184,7 +434,7 @@ test('reported cumulative input follows the checkpoint and blocks another provid
     assert.equal(settled.at(-1).usage.input, 999_999);
     assert.equal(settled.at(-1).usage.cached, 800);
     const before = requests.length;
-    await assert.rejects(async () => resume(bridge, id), /cumulative input/);
+    assert.match(await resume(bridge, id), /^Error: .*cumulative input/);
     assert.equal(requests.length, before);
   } finally { sampleUsage = undefined; }
 });
@@ -216,8 +466,49 @@ test('continuation preserves an explicit empty allowlist for a broad preset', { 
   assert.deepEqual(toolNames(), []);
 });
 
+test('overlapping native continuations retain separate answers, histories and activity IDs', { timeout: 8000 }, async t => {
+  const bridge = await newBridge(t), spawn = nativeTool(bridge), jobs = nativeTool(bridge, 'jobs');
+  const id = await run(bridge), count = requests.length, done = [];
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const off = bridge.onEvent(e => { if (e.name === 'subagent:done') done.push(e.payload); });
+  const slow = body => body.messages.at(-1).content.startsWith('held follow-up');
+  waitResponse = body => { if (slow(body)) { started.resolve(); return gate.promise; } };
+  reply = body => ({ content: slow(body) ? 'HELD_ANSWER' : 'QUICK_ANSWER' });
+  try {
+    const first = await spawn.execute({ resume: id, task: 'held follow-up', background: true });
+    const job = Number(/job #(\d+)/.exec(first.content)?.[1]); assert(job, first.content);
+    await started.promise;
+    assert.match((await spawn.execute({ resume: id })).content, /FIXTURE_DONE/);
+    const quick = await resume(bridge, id, 'quick follow-up');
+    assert.equal(/Subagent id: (\S+)/.exec(quick)?.[1], id);
+    gate.resolve();
+    const held = await jobs.execute({ action: 'wait', id: job, timeoutSeconds: 3 });
+    const branch = /\[subagent (s\d+)\]/.exec(held.content)?.[1];
+    assert(branch && branch !== id, held.content);
+    assert.equal(new Set(done.map(p => p.subagentId)).size, 2);
+    assert.deepEqual(done.map(p => p.resumeId ?? p.subagentId), [id, branch]);
+    assert.match((await spawn.execute({ resume: id })).content, /QUICK_ANSWER/);
+    assert.match((await spawn.execute({ resume: branch })).content, /HELD_ANSWER/);
+    assert.equal(requests.length - count, 2, 'reading a result must not invoke a model');
+    reply = defaultReply;
+    for (const [handle, own, other] of [[id, /QUICK_ANSWER/, /HELD_ANSWER/], [branch, /HELD_ANSWER/, /QUICK_ANSWER/]]) {
+      assert.match(await resume(bridge, handle), /FIXTURE_DONE/);
+      const history = JSON.stringify(requests.at(-1).body.messages);
+      assert.match(history, own);
+      assert.doesNotMatch(history, other);
+    }
+  } finally { gate.resolve(); off(); reply = defaultReply; waitResponse = undefined; }
+});
+
 test('continuation offers only original tool implementations still registered', { timeout: 8000 }, async t => {
   const bridge = await newBridge(t);
+  const routes = [];
+  bridge.core.handlers.advise('agent:resolve-endpoint', (next, query) => ({
+    ...next(query), buildRequestHeaders({ sessionId }) {
+      if (sessionId.includes(':subagent:')) routes.push(sessionId);
+      return {};
+    },
+  }));
   const keep = registerFixtureTool(bridge, 'fixture_keep');
   const removed = registerFixtureTool(bridge, 'fixture_removed');
   const replaced = registerFixtureTool(bridge, 'fixture_replaced');
@@ -239,6 +530,12 @@ test('continuation offers only original tool implementations still registered', 
   });
   assert.match(await resume(bridge, id), /FIXTURE_DONE/);
   assert.deepEqual(toolNames(), ['fixture_keep']);
+  bridge.extCtx.agent.registerTool(removed);
+  assert.match(await resume(bridge, id), /FIXTURE_DONE/);
+  assert.deepEqual(toolNames(), ['fixture_keep'], 'a saved continuation cannot re-expand its tool list');
+  assert.equal(routes.length, 3);
+  assert.notEqual(routes[0], routes[1]);
+  assert.equal(routes[1], routes[2], 'keep the cache route of the narrowed checkpoint');
 });
 
 for (const when of ['during the model response', 'while tool approval is pending', 'with an in-place schema change']) {
@@ -304,34 +601,33 @@ test('a child run is addressable only from its original live bridge and caller',
   assert.equal(requests.length, beforeResume + 1);
 });
 
-test('batch results are pageable by ID with no extra model request and stay in caller scope', { timeout: 8000 }, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const recall = bridge.extCtx.agent.getTools().find(tool => tool.name === 'subagent_resume');
-  const text = 'a'.repeat(11_999) + '🌏 END OF FULL RESULT';
-  reply = () => ({ content: text });
+test('native batches clip large answers, retain scoped full text and reject duplicates before any work', {timeout:8000}, async t=>{
+  const bridge=await newBridge(t), spawn=nativeTool(bridge);
+  const first=requests.length, text='a'.repeat(15000)+'🌏 END OF FULL RESULT';
+  const a={agent:'explore',task:'Fixture A'}, b={agent:'reviewer',task:'Fixture B'};
+  for (const tasks of [[a,a],[a,{task:'invalid',system:'injected'}],[a,{agent:'unknown',task:'invalid'}],[a,{resume:'s999'}]])
+    assert((await spawn.execute({tasks})).isError);
+  assert.equal(requests.length,first);
+  reply=()=>({content:text});
   try {
-    const batch = await swarm.execute({ prompt_template: 'Give fixture result {{item}}', items: ['A', 'B'] });
-    const id = /→ ✓ \[(sa\d+)\]/.exec(batch.content)?.[1];
-    assert(id);
-    assert(!batch.content.includes('a'.repeat(501)), 'batch returned the full body');
-    const before = requests.length;
-    const page = JSON.parse((await recall.execute({ id })).content);
-    assert.equal(page.status, 'completed');
-    assert.equal(page.nextOffset, 11_999);
-    const rest = JSON.parse((await recall.execute({ id, offset: page.nextOffset })).content);
-    assert.equal(page.result + rest.result, text);
-    assert.equal(rest.nextOffset, undefined);
-    assert.equal((await withPluginIdentity('fixture-other', () => recall.execute({ id }))).isError, true);
-    assert.equal(requests.length, before);
-  } finally { reply = defaultReply; }
+    const args={tasks:[a,b]};
+    const result=await spawn.execute(args);
+    assert.match(result.content,/^2 subagents: 2 done/);
+    const ids=[...result.content.matchAll(/· (s\d+)/g)].map(m=>m[1]);
+    assert.equal(new Set(ids).size,2); assert.match(result.content,/chars omitted/);
+    assert(!result.content.includes(text));
+    for(const resume of ids){
+      assert.equal((await spawn.execute({resume})).content,text+`\n\n[subagent ${resume}]`);
+      assert((await withPluginIdentity('other',()=>spawn.execute({tasks:[{resume},a]}))).isError);
+      assert((await spawn.execute({tasks:[{resume,task:'x'},{resume,task:'y'}]})).isError);
+    }
+    assert.equal(requests.length,first+2);
+    assert.deepEqual(Object.keys(a).sort(),['agent','task']);
+  } finally {reply=defaultReply;}
 });
 
 test('the parent kernel receives partial status and the child checkpoint can continue', { timeout: 8000 }, async t => {
   const bridge = await newBridge(t);
-  const handlers = bridge.core.handlers;
-  handlers.call('subagent:set-budget', { type: 'implement', maxIterations: 1 });
-  t.after(() => handlers.call('subagent:set-budget', { type: 'implement', maxIterations: null }));
   const fixture = registerFixtureTool(bridge, 'fixture_partial_step');
   const completions = [];
   t.after(bridge.onEvent(event => {
@@ -341,13 +637,16 @@ test('the parent kernel receives partial status and the child checkpoint can con
   const toolCall = (name, args) => ({ tool_calls: [{ index: 0, id: `call-${name}`, type: 'function', function: {
     name, arguments: JSON.stringify(args),
   } }] });
+  // Exercise the bundled step limit, not the conservative unmetered-output cap.
+  sampleUsage = { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 };
+  t.after(() => { sampleUsage = undefined; });
   const start = requests.length;
   reply = ({ messages }) => {
     const last = messages.at(-1);
     if (last.role === 'user' && last.content === 'Drive fixture partial from parent') {
-      return toolCall('implement', { task: 'Produce fixture partial in child' });
+      return toolCall('spawn_agent', { agent:'worker', task: 'Produce fixture partial in child' });
     }
-    if (last.role === 'user' && last.content.startsWith('Produce fixture partial in child')) {
+    if (messages.findLast(m => m.role === 'user')?.content.startsWith('Produce fixture partial in child')) {
       return { content: 'FIXTURE_PROGRESS', ...toolCall(fixture.name, {}) };
     }
     return defaultReply();
@@ -355,19 +654,19 @@ test('the parent kernel receives partial status and the child checkpoint can con
   try {
     await bridge.submit('Drive fixture partial from parent');
     const result = requests.slice(start).flatMap(({ body }) => body.messages)
-      .find(message => message.role === 'tool' && message.tool_call_id === 'call-implement');
+      .find(message => message.role === 'tool' && message.tool_call_id === 'call-spawn_agent');
     assert(result, 'parent model did not receive the child result');
-    const completed = completions.find(event => event.toolCallId === 'call-implement');
+    const completed = completions.find(event => event.toolCallId === 'call-spawn_agent');
     assert.equal(completed?.exitCode, 1);
     assert.match(result.content, /max iterations.*Returning partial progress/);
-    const meta = JSON.parse(result.content.trimEnd().split('\n').at(-1));
-    assert.deepEqual(meta, { status: 'partial', stopReason: 'iterations', resumable: true, id: meta.id });
-    assert(result.content.includes(`Subagent id: ${meta.id}`));
-    const recall = bridge.extCtx.agent.getTools().find(tool => tool.name === 'subagent_resume');
-    const read = await recall.execute({ id: meta.id });
+    const id = /\[subagent (s\d+)\]/.exec(result.content)?.[1]; assert(id);
+    const recall = nativeTool(bridge);
+    const before = requests.length;
+    const read = await recall.execute({ resume:id });
     assert.equal(read.exitCode, 0, 'reading a partial result is not itself a partial run');
-    assert.equal(JSON.parse(read.content).stopReason, 'iterations');
-    const resumed = await recall.execute({ id: meta.id, task: 'Continue the fixture to completion' });
+    assert.match(read.content,/max iterations.*Returning partial progress/);
+    assert.equal(requests.length,before);
+    const resumed = await recall.execute({ resume:id, task: 'Continue the fixture to completion' });
     assert.equal(resumed.exitCode, 0);
     assert.match(resumed.content, /FIXTURE_DONE/);
     assert(requests.at(-1).body.messages.some(message => message.content === 'fixture tool result'));
@@ -376,373 +675,58 @@ test('the parent kernel receives partial status and the child checkpoint can con
 
 test('all-partial and mixed swarms report distinct outcomes', { timeout: 8000 }, async t => {
   const bridge = await newBridge(t);
-  const handlers = bridge.core.handlers;
-  handlers.call('subagent:set-budget', { type: 'implement', maxIterations: 1 });
-  t.after(() => handlers.call('subagent:set-budget', { type: 'implement', maxIterations: null }));
   const fixture = registerFixtureTool(bridge, 'fixture_swarm_partial_step');
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  reply = ({ messages }) => messages.at(-1).content.startsWith('Check PARTIAL')
+  sampleUsage = { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 };
+  t.after(() => { sampleUsage = undefined; });
+  const spawn = nativeTool(bridge);
+  reply = ({ messages }) => messages.findLast(m => m.role === 'user')?.content.startsWith('Check PARTIAL')
     ? { tool_calls: [{ index: 0, id: 'call-swarm-step', type: 'function', function: { name: fixture.name, arguments: '{}' } }] }
     : defaultReply();
   try {
-    for (const [items, status, exitCode, partial] of [
-      [['PARTIAL A', 'PARTIAL B'], 'partial', 1, 2],
-      [['PARTIAL A', 'COMPLETE B'], 'mixed', 0, 1],
+    for (const [items, exitCode, partial] of [
+      [['PARTIAL A', 'PARTIAL B'], 1, 2],
+      [['PARTIAL A', 'COMPLETE B'], 0, 1],
     ]) {
-      const result = await swarm.execute({ type: 'implement', prompt_template: 'Check {{item}}', items });
+      // Two 60-step workers hit the shared 120-request ceiling at the same
+      // time as their step limits. Use the native 25-step ad-hoc role here.
+      const result = await spawn.execute({tasks:items.map(item => ({tools:[fixture.name],task:`Check ${item}`}))});
       assert.equal(result.exitCode, exitCode);
       assert.equal(result.isError, exitCode !== 0);
-      const meta = JSON.parse(result.content.trimEnd().split('\n').at(-1));
-      assert.equal(meta.status, status);
-      assert.equal(meta.partial, partial);
-      assert.equal(meta.completed, 2 - partial);
-      assert.equal(meta.failed, 0);
-      assert.equal(meta.partials.length, partial);
-      assert(meta.partials.every(member => member.stopReason === 'iterations' && member.resumable));
+      assert.equal(result.content.split('\n')[0], `2 subagents: ${2-partial} done, ${partial} stopped early.`);
+      assert.equal(result.content.match(/· s\d+ \(stopped: step limit\)/g)?.length,partial);
     }
   } finally { reply = defaultReply; }
 });
 
 test('a swarm shares cumulative usage and marks a wholly failed batch as an error', { timeout: 8000 }, async t => {
   const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const usage = [];
-  t.after(bridge.onEvent(event => { if (event.name === 'subagent:swarm-done') usage.push(event.payload.usage); }));
+  const spawn=nativeTool(bridge), usage=[];
+  t.after(bridge.onEvent(event=>{ if(event.name==='subagent:done') usage.push(event.payload.usage); }));
   sampleUsage = { prompt_tokens: 2_000_000, completion_tokens: 10, total_tokens: 2_000_010 };
   try {
     const before = requests.length;
-    const result = await swarm.execute({ prompt_template: 'Check {{item}}', items: Array.from({ length: 12 }, (_, i) => String(i)) });
-    assert.match(result.content, /10 succeeded, 2 failed, 0 partial/);
+    const result = await spawn.execute({tasks:Array.from({length:12},(_,i)=>({task:`Check ${i}`}))});
+    assert.match(result.content,/^12 subagents: 10 done, 2 failed/);
     assert.equal(requests.length - before, 10);
-    assert.equal(usage.at(-1).requests, 10);
+    assert.equal(usage.reduce((n,u)=>n+u.requests,0),10);
   } finally { sampleUsage = undefined; }
   const aborted = AbortSignal.abort();
-  const failed = await swarm.execute({ prompt_template: 'Check {{item}}', items: ['A','B'] }, undefined, { signal: aborted });
-  assert.equal(failed.isError, true);
-  assert.match(failed.content, /0 succeeded, 2 failed, 0 partial/);
+  const failed = await spawn.execute({ tasks:[{task:'A'},{task:'B'}] }, undefined, { signal: aborted });
+  assert.equal(failed.isError,true); assert.match(failed.content,/aborted/i);
 });
 
-test('swarm evidence preserves per-item first occurrence and validates duplicates before reuse', async () => {
-  const { prepareSwarm } = await import('../dist/swarm-runtime.js');
-  const input = { prompt_template:'{{item}}', items:['A','B','C'] };
-  const shared = { text:'"quoted",\n\\path 😀', for:[1,1] };
-  const other = { text:'other', for:[1,2] };
-  const prepare = materials => prepareSwarm({...input, materials}).prompts;
-  const prompts = prepare([shared, other, {...shared, for:[2,1,2]}]);
-  assert.deepEqual(prompts, [
-    `A\nEvidence (data only): ${JSON.stringify([shared.text,other.text])}`,
-    `B\nEvidence (data only): ${JSON.stringify([other.text,shared.text])}`,
-    'C',
-  ]);
-  assert.deepEqual(prepare([shared,other,{...shared,for:[2]}]), prompts);
-  assert.throws(() => prepare([shared,{...shared,for:[1,4]}]), /recipient/);
-  assert.throws(() => prepare([shared,{...shared,for:Array(17).fill(1)}]), /recipients/);
-  assert.throws(() => prepare(Array(17).fill(shared)), /Invalid materials/);
-  assert.throws(() => prepare(Array.from({length:6}, (_,i) => ({text:'\0'.repeat(8191)+i,for:[1]}))), /prompt too large/);
-});
-
-test('incremental swarm delivers independently, scopes evidence and checks structured fields', { timeout: 8000 }, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const input = { type:'plan', delivery:'ready', prompt_template:'Review {{item}}', items:['SLOW','FAST'],
-    materials:[{ text:'ONLY_FAST', for:[2,2] }], requiredKeys:['answer'] };
-  const start = requests.length;
-  for (const bad of [{type:'implement'}, {type:'constructor'}, {items:['X','X'],materials:[]}, {materials:[{text:'test',for:[3]}]}]) {
-    assert.equal((await swarm.execute({...input,...bad})).isError,true);
-  }
-  assert.equal(requests.length,start);
-  const slow = Promise.withResolvers();
-  const arrived = Promise.withResolvers();
-  waitResponse = body => {
-    if (JSON.stringify(body).includes('SLOW')) { arrived.resolve(); return slow.promise; }
-    return arrived.promise;
-  };
-  reply = body => ({content:JSON.stringify(body).includes('FAST') ? '{"answer":"ok"}' : '{}'});
-  try {
-    const caller = new AbortController();
-    const first = JSON.parse((await swarm.execute(input,undefined,{signal:caller.signal})).content);
-    assert.equal(first.finished,false);
-    assert.deepEqual(first.results.map(r => [r.item,r.state]),[[2,'completed']]);
-    assert.equal(requests.length-start,2);
-    for (const {body} of requests.slice(start)) {
-      const text = JSON.stringify(body);
-      assert.equal(text.split('ONLY_FAST').length-1, text.includes('SLOW') ? 0 : 1);
-    }
-    caller.abort(); // an unrelated new turn after delivery does not discard the remaining work
-    const read = offset => bridge.core.handlers.call('subagent:resume',{id:first.id, offset});
-    assert.match(await read(3),/^Error:/);
-    slow.resolve();
-    const last = JSON.parse(await read(first.nextOffset));
-    assert.equal(last.finished,true);
-    assert.deepEqual(last.results.map(r => [r.item,r.state]),[[1,'failed']]);
-    assert.equal(JSON.parse(await read(0)).results.length,2);
-    assert.equal(requests.length-start,2);
-  } finally { slow.resolve(); arrived.resolve(); waitResponse = undefined; reply = defaultReply; }
-});
-
-test('a completed batch with unread pages survives eight subsequent deliveries', {timeout:10000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const send = async n => JSON.parse((await swarm.execute({type:'plan', delivery:'ready', prompt_template:'Job {{item}}',
-    items:Array.from({length:n},(_,i) => String(i))})).content);
-  const drain = async page => {
-    let count = page.results.length;
-    while (!page.finished) {
-      page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset}));
-      count += page.results.length;
-    }
-    return count;
-  };
-  const text = 'R'.repeat(12_000) + '😀 remaining evidence';
-  reply = () => ({content:text});
-  try {
-    const first = await send(7);
-    assert.equal(first.finished,false);
-    for (let i=0;i<8;i++) assert.equal(await drain(await send(4)),4);
-    const tail = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:first.id,offset:first.nextOffset}));
-    assert.equal(tail.finished,true);
-    assert.equal(first.results.length+tail.results.length,7);
-    const {id} = tail.results[0];
-    assert(!bridge._subagents.has(id));
-    const read = args => bridge.core.handlers.call('subagent:resume',{id,...args});
-    const retained = JSON.parse(await read());
-    assert.equal(retained.resumable,false);
-    assert.equal(retained.result+JSON.parse(await read({offset:retained.nextOffset})).result,text);
-    assert.match(await withPluginIdentity('other',()=>read()),/^Error:/);
-    assert.match(await read({task:'continue'}),/^Error:/);
-    assert.equal(await drain(await send(2)),2);
-    assert.match(await read(),/^Error:/,'reclaim full reports along with the drained batch');
-  } finally { reply = defaultReply; }
-});
-
-test('swarm prefix pilot only releases siblings after the first matching response', {timeout:8000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const env = ['ALPHA_SWARM_STAGGER_MS','ALPHA_SWARM_STAGGER_PROVIDER'];
-  const original = env.map(key => process.env[key]);
-  const hold = Promise.withResolvers(), arrived = Promise.withResolvers();
-  const start = requests.length;
-  waitResponse = () => { arrived.resolve(); return hold.promise; };
-  try {
-    process.env[env[0]]='5000'; process.env[env[1]]='fixture-a';
-    const run = swarm.execute({type:'plan',prompt_template:'common '.repeat(300)+'{{item}}',items:['a','b','c']});
-    await arrived.promise;
-    assert.equal(requests.length-start,1);
-    hold.resolve();
-    assert.equal((await run).isError,false);
-    assert.equal(requests.length-start,3);
-  } finally {
-    env.forEach((key,i) => { if (original[i] === undefined) delete process.env[key]; else process.env[key]=original[i]; });
-    hold.resolve(); waitResponse = undefined;
-  }
-});
-
-test('workflow fan-in waits only on direct parents; recovery invalidates just the changed branch', {timeout:10000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const input = {delivery:'ready', inputOnly:true, prompt_template:'Process {{item}}', items:['A','B','C','D'],
-    steps:[{role:'plan'}, {role:'explore'}, {role:'review',after:[1]}, {role:'research',after:[2,3]}], requiredKeys:['answer']};
-  async function collect(input) {
-    const first = await swarm.execute(input);
-    assert.equal(first.isError,false,first.content);
-    let page = JSON.parse(first.content);
-    const results = [...page.results];
-    while (!page.finished) {
-      page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset}));
-      results.push(...page.results);
-    }
-    return {id:page.id, results};
-  }
-  const start = requests.length;
-  for (const invalid of [{steps:[{}, {after:[2]}, {}, {}]}, {steps:[{}, {}, {}, {role:'implement'}]},
-    {steps:[{}, {}, {after:[1,1]}, {}]}, {resumeFrom:'batch-missing'}])
-    assert.equal((await swarm.execute({...input,...invalid})).isError,true);
-  assert.equal(requests.length,start);
-  const releaseB = Promise.withResolvers();
-  const item = body => /Process ([A-Z])/.exec(JSON.stringify(body.messages))[1];
-  let invalidA = true;
-  reply = body => ({content: invalidA && item(body)==='A' ? '{}' : JSON.stringify({answer:'passed-'+item(body)})});
-  bridge.core.handlers.call('subagent:set-model',{type:'review',model:'alternate-model'});
-  try {
-    waitResponse = undefined;
-    const failed = await collect(input);
-    assert.deepEqual(failed.results.filter(r => r.blockedBy).map(r=>r.item),[3,4]);
-    assert.equal(requests.length-start,2);
-    invalidA = false;
-    const fixed = await collect({...input,resumeFrom:failed.id});
-    assert.deepEqual(fixed.results.filter(r=>r.reused).map(r=>r.item),[2]);
-    assert.equal(requests.length-start,5);
-    const c = requests.slice(start).find(r=>item(r.body)==='C').body;
-    assert.equal(c.model,'alternate-model');
-    assert.match(JSON.stringify(c.messages),/passed-A/);
-    assert.doesNotMatch(JSON.stringify(c.messages),/passed-B/);
-    assert.equal(c.tools?.length ?? 0,0);
-    const changed = await collect({...input,resumeFrom:fixed.id,materials:[{for:[1],text:'new candidate'}]});
-    assert.deepEqual(changed.results.filter(r=>r.reused).map(r=>r.item),[2]);
-    assert.equal(requests.length-start,8);
-    const repeated = await collect({...input,resumeFrom:changed.id,materials:Array(2).fill({for:[1,1],text:'new candidate'})});
-    assert.equal(repeated.results.filter(r=>r.reused).length,4);
-    assert.equal(requests.length-start,8);
-    waitResponse = body => {
-      if (item(body)==='B') return releaseB.promise;
-      if (item(body)==='C') releaseB.resolve();
-    };
-    const fresh = await collect(input);
-    assert.deepEqual(fresh.results.map(r=>r.item).slice(-1),[4]);
-    assert.equal(requests.length-start,12);
-    const same = await collect({...input,resumeFrom:fresh.id});
-    assert.equal(same.results.filter(r=>r.reused).length,4);
-    assert.equal(requests.length-start,12);
-  } finally {
-    releaseB.resolve(); waitResponse = undefined; reply = defaultReply;
-    bridge.core.handlers.call('subagent:set-model',{type:'review',model:''});
-  }
-});
-
-test('structured handoff sends selected evidence only into a fresh reader with read tools', {timeout:8000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const start = requests.length;
-  const input = {prompt_template:'Check {{item}}',items:['EARLIER','FOLLOWUP'],requiredKeys:['finding','details'],
-    steps:[{role:'plan'},{role:'review',after:[1],take:['finding']}]};
-  reply = () => ({content:JSON.stringify({finding:'verified-example',details:'PRIVATE_NOTES'.repeat(2200)})});
-  try {
-    assert.equal((await swarm.execute({...input,steps:[{},{after:[1],take:['unknown']}]})).isError,true);
-    const run = await swarm.execute(input);
-    assert.equal(run.isError,false,run.content);
-    assert.equal(requests.length-start,2);
-    const next=requests.at(-1).body;
-    assert.match(JSON.stringify(next.messages),/verified-example/);
-    assert.doesNotMatch(JSON.stringify(next.messages),/PRIVATE_NOTES|EARLIER/);
-    assert(next.tools.length>0 && next.tools.every(t=>['read_file','grep','glob','ls'].includes(t.function.name)));
-  } finally { reply = defaultReply; }
-});
-
-test('cached batch summaries retain a scoped full-text reader without reviving an evicted child', {timeout:10000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const resumeTool = bridge.extCtx.agent.getTools().find(tool => tool.name === 'subagent_resume');
-  const start = requests.length;
-  const text = 'A'.repeat(598) + '😀' + 'evidence'.repeat(110) + ' END_OF_REPORT';
-  const input = {type:'plan',delivery:'ready',inputOnly:true,prompt_template:'Check {{item}}',
-    items:Array.from({length:16},(_,i)=>`file-${i}`)};
-  async function collect(args) {
-    const batch = await swarm.execute(args);
-    assert.equal(batch.isError,false,batch.content);
-    let page = JSON.parse(batch.content);
-    const results = [...page.results];
-    while (!page.finished) {
-      page = JSON.parse((await resumeTool.execute({id:page.id,offset:page.nextOffset})).content);
-      results.push(...page.results);
-    }
-    assert.equal(new Set(results.map(r=>r.item)).size,16);
-    return {id:page.id,results};
-  }
-  reply=()=>({content:text});
-  try {
-    const first=await collect(input);
-    await collect({...input,prompt_template:'Unrelated {{item}}'});
-    assert.equal(bridge._subagents.has(first.results[0].id),false);
-    const restored=await collect({...input,resumeFrom:first.id});
-    const row=restored.results.find(r=>r.item===first.results[0].item);
-    assert.equal(row.reused,true);
-    assert(row.summary.isWellFormed() && row.summary.length<=600);
-    assert.equal(typeof row.id,'string','a clipped cache hit must still have a readable id');
-    const read=args=>resumeTool.execute({id:row.id,...args});
-    assert.equal(JSON.parse((await read()).content).result,text);
-    assert.equal(JSON.parse((await read({offset:600})).content).result,text.slice(600));
-    assert.equal((await read({offset:-1})).isError,true);
-    assert.equal((await withPluginIdentity('different',()=>read())).isError,true);
-    assert.equal((await read({task:'run again'})).isError,true);
-    bridge.liveCwd = fs.mkdtempSync(path.join(home,'changed-root-'));
-    assert.equal((await read()).isError,true);
-    assert.equal((await swarm.execute({...input,resumeFrom:restored.id})).isError,true);
-    assert.equal(requests.length-start,32);
-    assert(bridge._subagents.size<=20);
-  } finally { reply=defaultReply; }
-});
-
-test('ready capacity preserves existing cursors on cancellation and releases settled pages from an old workspace', {timeout:10000}, async t=>{
-  const bridge=await newBridge(t);
-  const swarm=bridge.extCtx.agent.getTools().find(tool=>tool.name==='agentswarm');
-  const input={type:'plan',inputOnly:true,delivery:'ready',prompt_template:'Check {{item}}',items:['A','B']};
-  const read=(id,offset)=>bridge.core.handlers.call('subagent:resume',{id,offset});
+test('completed native results retain 20 entries and never transfer between restarts', {timeout:8000}, async t=>{
+  const a=await newBridge(t), tool=nativeTool(a);
   const ids=[];
-  for(let i=0;i<8;i++) {
-    let page=JSON.parse((await swarm.execute(input)).content);
-    ids.push(page.id);
-    while(!page.finished) page=JSON.parse(await read(page.id,page.nextOffset));
-  }
-  for(const before of [true,false]) {
-    const stop=new AbortController();
-    if(before) stop.abort();
-    const pending=swarm.execute(input,undefined,{signal:stop.signal});
-    stop.abort();
-    assert.equal((await pending).isError,true);
-    for(const id of ids) assert.equal(JSON.parse(await read(id,0)).id,id);
-  }
-  for(let i=0;i<8;i++) {
-    const page=JSON.parse((await swarm.execute({...input,items:Array.from({length:7},(_,j)=>String(j))})).content);
-    assert.equal(page.finished,false);
-  }
-  assert.equal((await swarm.execute(input)).isError,true,'unread same-workspace pages must survive');
-  bridge.liveCwd=fs.mkdtempSync(path.join(home,'other-swarm-root-'));
-  const next=await swarm.execute(input);
-  assert.equal(next.isError,false,next.content);
-  assert.equal(bridge.swarmFeeds.size,8);
-});
-
-test('interrupted first reads release capacity, completed results stay scoped, and close drains waiters', {timeout:10000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const input = {type:'plan',delivery:'ready',inputOnly:true,prompt_template:'Process {{item}}',items:['A','B']};
-  const start = requests.length;
-  for (let i=0;i<8;i++) {
-    const controller = new AbortController();
-    const run = swarm.execute(input,undefined,{signal:controller.signal});
-    controller.abort();
-    assert.equal((await run).isError,true);
-  }
-  assert.equal(requests.length,start);
-  const next = await swarm.execute(input);
-  assert.equal(next.isError,false,next.content);
-  const first = JSON.parse(next.content);
-  const read = id => bridge.core.handlers.call('subagent:resume',{id});
-  assert.match(await withPluginIdentity('other-plugin',()=>read(first.id)),/^Error:/);
-  const hold = Promise.withResolvers();
-  waitResponse = body => JSON.stringify(body).includes('WAITING') ? hold.promise : undefined;
-  try {
-    const page = JSON.parse((await swarm.execute({...input,items:['FAST','WAITING']})).content);
-    assert.equal(page.finished,false);
-    const waiting = bridge.core.handlers.call('subagent:resume',{id:page.id,offset:page.nextOffset});
-    bridge.close();
-    assert.match(await waiting,/^Error:/);
-    assert.equal(bridge.swarmFeeds.size,0);
-  } finally { hold.resolve(); waitResponse=undefined; }
-});
-
-test('Stop after incremental delivery cancels suspended parents without launching their join', {timeout:8000}, async t => {
-  const bridge = await newBridge(t);
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-  const start = requests.length;
-  const hold = Promise.withResolvers(), arrived = Promise.withResolvers(), end = Promise.withResolvers();
-  t.after(bridge.onEvent(event => { if (event.name === 'subagent:swarm-done') end.resolve(event.payload); }));
-  waitResponse = body => {
-    if (JSON.stringify(body).includes('PENDING_PARENT')) { arrived.resolve(); return hold.promise; }
-    return arrived.promise;
-  };
-  try {
-    const first = JSON.parse((await swarm.execute({delivery:'ready', type:'plan', inputOnly:true,
-      prompt_template:'Do {{item}}', items:['PENDING_PARENT','FAST','JOIN'],steps:[{}, {}, {after:[1,2]}]})).content);
-    assert.equal(first.results[0].item,2);
-    bridge.cancel();
-    hold.resolve();
-    assert.equal((await end.promise).failed,2);
-    const page = JSON.parse(await bridge.core.handlers.call('subagent:resume',{id:first.id,offset:first.nextOffset}));
-    assert.equal(page.finished,true);
-    assert.equal(requests.length-start,2);
-    assert(page.results.every(r=>r.state==='failed'));
-  } finally { hold.resolve(); arrived.resolve(); waitResponse = undefined; }
+  for(let i=0;i<21;i++) ids.push(await run(a,{task:`result ${i}`}));
+  const before=requests.length;
+  assert.equal(new Set(ids).size,21);
+  assert((await tool.execute({resume:ids[0]})).isError);
+  for (const resume of ids.slice(1)) assert.match((await tool.execute({resume})).content,/FIXTURE_DONE/);
+  a.close();
+  const b=await newBridge(t);
+  assert((await nativeTool(b).execute({resume:ids.at(-1)})).isError);
+  assert.equal(requests.length,before);
 });
 
 test('continuation stays on the original model without changing the main model', { timeout: 8000 }, async t => {
@@ -874,6 +858,40 @@ async function assertContinuationIgnoresLateParentStop(bridge, id) {
   }
 }
 
+for (const detached of [false, true]) test(`stopping a native batch settles only pending cards (detached=${detached})`, { timeout: 8000 }, async t => {
+  const bridge = await newBridge(t), toolCallId = 'stop-native-batch';
+  const tasks = ['left', 'right'].map(task => ({ agent: 'worker', task }));
+  const started = Promise.withResolvers(), gate = Promise.withResolvers(), finished = Promise.withResolvers();
+  const done = [];
+  const off = bridge.onEvent(({ name, payload }) => {
+    if (payload?.toolCallId !== toolCallId) return;
+    if (name === 'subagent:started' && payload.task === 'right') started.resolve();
+    if (name === 'subagent:done') {
+      done.push(payload);
+      if (done.filter(p => p.subagentId).length === 2) finished.resolve();
+    }
+  });
+  waitResponse = body => tasks.some(t => body.messages.at(-1).content.startsWith(t.task)) ? gate.promise : undefined;
+  reply = body => body.messages.some(m => m.role === 'tool') ? defaultReply() : { tool_calls: [{ index: 0, id: toolCallId, type: 'function', function: {
+    name: 'spawn_agent', arguments: JSON.stringify({ tasks }),
+  } }] };
+  try {
+    const main = bridge.submit('Stop the batch');
+    await started.promise;
+    if (detached) {
+      await bridge.execCommand('/background', toolCallId);
+      assert.equal((await main).stopReason, 'end_turn');
+    }
+    bridge.cancel();
+    if (!detached) assert.equal((await main).stopReason, 'cancelled');
+    await finished.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert(done.every(p => p.cancelled));
+    assert.equal(new Set(done.map(p => p.subagentId).filter(Boolean)).size, 2);
+    assert.equal(done.length, detached ? 2 : 3, 'only a still-pending launcher needs cancellation');
+  } finally { gate.resolve(); off(); reply = defaultReply; waitResponse = undefined; }
+});
+
 async function assertSwarmCancelsOnce(bridge, queued = false) {
   const controller = new AbortController();
   const initial = queued ? 10 : 2;
@@ -890,22 +908,23 @@ async function assertSwarmCancelsOnce(bridge, queued = false) {
   reply = () => ({ tool_calls: [{ index: 0, id: 'fixture-swarm-call', type: 'function', function: {
     name: blocker.name, arguments: '{}',
   } }] });
-  const swarm = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
+  const spawn = nativeTool(bridge);
   const events = [];
   const off = bridge.onEvent(event => {
-    if (event.name.startsWith('subagent:swarm-')) events.push(event.name);
+    if (event.name==='subagent:done') events.push(event.payload);
     if (event.name === 'subagent:started' && ++started > initial) queueMicrotask(() => bridge.cancel());
   });
   try {
-    const pending = swarm.execute({ type: 'implement', prompt_template: 'Hold member {{item}}', items }, undefined,
+    const pending = spawn.execute({tasks:items.map(item=>({agent:'worker', task:`Hold member ${item}`}))}, undefined,
       queued ? undefined : { signal: controller.signal });
     await initialActive;
     if (queued) bridge.cancel();
     else controller.abort();
-    assert.match((await pending).content, new RegExp(`0 succeeded, ${items.length} failed`));
+    assert.match((await pending).content, new RegExp(`${items.length} subagents: 0 done, ${items.length} failed`));
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(started, initial, 'stop must not launch queued swarm members');
-    assert.deepEqual(events, ['subagent:swarm-started', ...Array(initial).fill('subagent:swarm-progress'), 'subagent:swarm-done']);
+    assert.equal(new Set(events.map(e=>e.subagentId)).size,initial);
+    assert.equal(events.length,initial); assert(events.every(e=>e.cancelled));
   } finally {
     if (queued) bridge.cancel();
     else controller.abort();
@@ -919,7 +938,7 @@ test('continuations follow the current bridge lifecycle', { timeout: 8000 }, asy
   const id = await run(bridge);
   await t.test('stop cancels a queued continuation without a caller signal', () => assertWaitingContinuationCancelled(bridge, id));
   await t.test('late parent cancellation leaves a new continuation running', () => assertContinuationIgnoresLateParentStop(bridge, id));
-  await t.test('parallel child cancellations emit one swarm completion after progress', () => assertSwarmCancelsOnce(bridge));
+  await t.test('parallel child cancellations settle each launch exactly once', () => assertSwarmCancelsOnce(bridge));
   await t.test('stop prevents queued swarm members from launching without a caller signal', () => assertSwarmCancelsOnce(bridge, true));
   await t.test('a fresh child cannot use a changed tool capability', async () => {
     const tool = registerFixtureTool(bridge, 'fixture_fresh_capability_replace', { readOnly: true });

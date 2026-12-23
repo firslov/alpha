@@ -138,7 +138,7 @@ export class ApplicationExtensionRegistry {
   /** Installed package identities include transitive dependents, even if the
    * selected dependency only contributes session tools rather than an app entry. */
   private affectedPluginIds(pluginId: string): Set<string> {
-    const catalog = pluginCatalog(this.options.settingsFile);
+    const catalog = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities });
     const affected = new Set([pluginId]);
     let expanded = true;
     while (expanded) {
@@ -172,11 +172,11 @@ export class ApplicationExtensionRegistry {
       if (this.closed) throw failure('Application is shutting down', 503);
       this.requireStartupPolicy();
       await this.reconcile();
-      const plugin = pluginCatalog(this.options.settingsFile).find(item => item.id === pluginId);
+      const plugin = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities }).find(item => item.id === pluginId);
       if (!plugin) throw failure('Installed plugin not found', 404);
       const dependents = [...this.affectedPluginIds(pluginId)].filter(id => id !== pluginId);
       if (dependents.length) {
-        const names = pluginCatalog(this.options.settingsFile).filter(item => dependents.includes(item.id)).map(item => item.name);
+        const names = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities }).filter(item => dependents.includes(item.id)).map(item => item.name);
         throw failure('Required by: ' + names.join(', '));
       }
       const entries = [...this.entries.values()].filter(entry => entry.definition.pluginId === pluginId);
@@ -203,7 +203,7 @@ export class ApplicationExtensionRegistry {
       if (typeof enabled !== 'boolean') throw failure('enabled must be a boolean', 400);
       this.requireStartupPolicy();
       await this.reconcile();
-      const plugin = pluginCatalog(this.options.settingsFile).find(plugin => plugin.id === pluginId);
+      const plugin = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities }).find(plugin => plugin.id === pluginId);
       if (!plugin) throw failure('Plugin no longer installed; refresh the list', 404);
       const affected = this.affectedPluginIds(pluginId);
       const entries = [...this.entries.values()].filter(entry => !!entry.definition.pluginId && affected.has(entry.definition.pluginId));
@@ -212,7 +212,7 @@ export class ApplicationExtensionRegistry {
       for (const entry of entries) entry.admissionBlocked = true;
       let persisted = false;
       try {
-        persistPluginEnabled(this.options.settingsFile, pluginId, enabled);
+        persistPluginEnabled(this.options.settingsFile, pluginId, enabled, { capabilities: this.options.capabilities });
         persisted = true;
         await this.reconcile();
         return this.snapshot();

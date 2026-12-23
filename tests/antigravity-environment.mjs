@@ -7,6 +7,22 @@ import { once } from 'node:events';
 
 const credentials = ['AGY_ADC_AUTH', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_CLOUD_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS'];
 
+test('agy probes preserve arguments in spaced Unicode paths and reject overflow', async t => {
+  const {probeAgy} = await import('../dist/builtin-plugins/google-antigravity/probe.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alpha 中文 CLI '));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  for (const ext of process.platform === 'win32' ? ['.cmd','.bat'] : ['']) {
+    const exe = path.join(dir, 'agy' + ext);
+    await fs.writeFile(exe, ext ? '@echo off\r\necho %*\r\n' : '#!/bin/sh\necho "$@"\n', {mode:0o755});
+    const opts = {cwd:dir,timeout:3000,maxBuffer:4096};
+    for (const args of [['--version'],['usage','--json']]) {
+      const r = await probeAgy(exe,args,opts);
+      assert.equal(r.ok,true); assert.equal(r.stdout.trim().replaceAll('"',''),args.join(' '));
+    }
+    assert.equal((await probeAgy(exe,['--version'],{...opts,maxBuffer:2})).ok,false);
+  }
+});
+
 const testOptions = {
   skip: process.platform === 'win32' ? 'The fake CLI uses a POSIX executable script' : false,
   timeout: 20000,

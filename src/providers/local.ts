@@ -1,14 +1,32 @@
 import type { LlmClient } from 'agent-sh';
-import { localEndpoint, localProvider, streamLocalModel, type LocalModelRequest } from '../integrations.js';
+import type { BusEvent } from '../bridges/types.js';
+import { localEndpoint, localProvider, streamLocalModel, type LocalModelChunk, type LocalModelRequest } from '../integrations.js';
+
+// The stream (and thus the kernel's normal usage event) may have ended on a
+// tool call. Never send an empty agent:usage: consumers interpret it as zero.
+function settlement(usage?: LocalModelChunk['usage']): BusEvent {
+  if (!usage) return { name: 'agent:usage-unreported', payload: {} };
+  const { prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details: input, completion_tokens_details: output } = usage;
+  const hit = input?.cached_tokens;
+  return { name: 'agent:usage', payload: {
+    prompt_tokens, completion_tokens, total_tokens, estimated_context_tokens: null,
+    cache_reported: hit !== undefined,
+    ...(hit !== undefined && { cached_prompt_tokens: hit, prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: prompt_tokens - hit }),
+    ...(input?.cache_write_tokens !== undefined && { cache_write_tokens: input.cache_write_tokens }),
+    ...(output && { reasoning_tokens: output.reasoning_tokens }),
+  } };
+}
 
 /** Bind below the ordinary message, image, budget and admission guards. A
  * provider never receives the kernel, the SDK credentials or a tool executor.
  * Like an SDK it can only produce tool-call deltas for the current agent loop. */
 export function bindLocalModels(client: LlmClient, sessionId: string | undefined, lifetime: AbortSignal, interrupt?: () => void,
-  mainPrefix?: (messages: LocalModelRequest['messages'], signal: AbortSignal) => number | undefined) {
+  mainPrefix?: (messages: LocalModelRequest['messages'], signal: AbortSignal) => number | undefined,
+  main?: { isAssignment: () => boolean; onEvent: (event: BusEvent) => void }) {
   let epoch: AbortController | undefined;
   let scope: AbortSignal | undefined;
   let compacted: AbortSignal | undefined;
+  const metered = new WeakSet<object>();
   const reset = () => {
     compacted = undefined;
     epoch?.abort();
@@ -23,7 +41,7 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
   // The kernel can stop immediately after a tool (submit_result, iteration
   // limit, etc.) without requesting another stream or aborting the run signal.
   // Only the tool-bearing loop owns this lease, never a simultaneous summary.
-  let lease: { signal: AbortSignal; controller: AbortController; receipts: NonNullable<LocalModelRequest['receipts']> } | undefined;
+  let lease: { controller: AbortController; receipts: NonNullable<LocalModelRequest['receipts']> } | undefined;
   const finish = () => {
     const current = lease;
     lease = undefined;
@@ -34,12 +52,16 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
     if (!provider || !localProvider(provider)) return;
     if (!apiKey || baseURL !== localEndpoint(provider)) throw Error(`Invalid local model endpoint: ${provider}`);
     const { signal, tools } = options;
-    if (tools?.length && signal && lease?.signal !== signal) {
-      finish();
-      lease = { signal, controller: new AbortController(), receipts: [] };
-    }
-    const owned = signal && lease?.signal === signal ? lease : undefined;
+    // 0.18 creates one signal per transport attempt. The bridge, not a
+    // request signal, owns the tool round until processing-done / child end.
     const dynamicPrefix = signal && mainPrefix?.(options.messages, signal);
+    // A final answer can have an empty tool list after a guarded read. Keep
+    // that request on the same lease so the provider retires the parked MCP
+    // call before starting it. A concurrent summary never has a main prefix.
+    const owned = tools?.length && signal
+      ? lease ??= { controller: new AbortController(), receipts: [] }
+      : dynamicPrefix !== undefined ? lease : undefined;
+    const run = owned?.controller.signal ?? signal;
     if (dynamicPrefix !== undefined && !scope) {
       epoch = new AbortController();
       scope = AbortSignal.any([lifetime, epoch.signal]);
@@ -49,14 +71,16 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
       ...(typeof effort === 'string' && { effort }),
       ...(typeof preferredEffort === 'string' && { preferredEffort }),
       conversation: scope && dynamicPrefix !== undefined ? { scope, dynamicPrefix,
-        ...(owned && compacted === owned.signal && { autoCompacted: true }) } : undefined,
-      run: signal ?? {}, sessionId, model: options.model ?? client.model, tools,
+        ...(main && { noReuse: main.isAssignment(), settleUsage: (usage, group) => {
+          if (!metered.has(group)) main.onEvent(settlement(usage));
+        } }),
+        ...(owned && compacted === run && { autoCompacted: true }) } : undefined,
+      run: run ?? {}, sessionId, model: options.model ?? client.model, tools,
       messages: options.messages, maxTokens: options.max_tokens,
       receipts: owned?.receipts.splice(0),
-      signal: owned ? AbortSignal.any([owned.signal, owned.controller.signal, lifetime])
-        : signal ? AbortSignal.any([signal, lifetime]) : lifetime,
+      signal: signal ? AbortSignal.any(owned ? [signal, owned.controller.signal, lifetime] : [signal, lifetime]) : lifetime,
       interruptTools: owned && (() => {
-        if (lease === owned && !owned.signal.aborted && !lifetime.aborted) interrupt?.();
+        if (lease === owned && !signal?.aborted && !lifetime.aborted) interrupt?.();
       }),
     };
     if (owned) compacted = undefined;
@@ -75,8 +99,12 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
   };
   return Object.assign(finish, {
     reset,
+    consumed(chunk: unknown) {
+      const sample = chunk as LocalModelChunk | undefined;
+      if (sample?.usage && sample.usageGroup && typeof sample.usageGroup === 'object') metered.add(sample.usageGroup);
+    },
     afterCompact(auto: boolean) {
-      if (auto && lease?.receipts.length && scope && !lease.signal.aborted) compacted = lease.signal;
+      if (auto && lease?.receipts.length && scope) compacted = lease.controller.signal;
       else reset();
     },
     record(event: { role: string; toolName?: string; isError?: boolean }) {

@@ -1,4 +1,19 @@
 import type { ToolDefinition } from 'agent-sh';
+import { unicodeSlice } from './unicode.js';
+
+// Do not make the model guess which part of the requested range it received.
+// Retain complete numbered lines, except when the very first line is too long.
+function excerpt(text: string): string {
+  if (text.length <= 4800) return text;
+  const end = text.lastIndexOf('\n', 4800);
+  if (end > 0) {
+    const rest = text.slice(end + 1);
+    const next = /^(\d+)\t/.exec(rest);
+    if (next) return `${text.slice(0, end)}\n[Excerpt truncated; continue at offset=${next[1]} if needed.]`;
+    if (/^\[\d+ more lines, use offset=\d+ to continue\]$/.test(rest)) return text;
+  }
+  return `${unicodeSlice(text, 0, 4800)}\n[Excerpt truncated within a line; use read_file for this line if needed.]`;
+}
 
 type Range = {path: string; offset: number; limit: number};
 type Read = (range: Range, signal: AbortSignal) => Promise<{content: unknown; isError?: boolean; exitCode?: number}>;
@@ -7,7 +22,7 @@ type Read = (range: Range, signal: AbortSignal) => Promise<{content: unknown; is
 export function readFiles(read: Read): ToolDefinition {
   return {
     name: 'read_files', readOnly: true,
-    description: 'Read 2–5 independent text excerpts in parallel, in input order. Prefer over serial read_file calls. Default 60 lines, max 120 per file. Use read_file for images or longer ranges.',
+    description: 'Read 2–5 already located, independent text ranges in parallel, in input order. Not for searching or paging through a file. Default 60 lines, max 120 per range. For a single range, longer text or images use read_file.',
     input_schema: { type:'object', additionalProperties:false, required:['files'], properties:{files:{type:'array', minItems:2, maxItems:5,
       items:{type:'object', additionalProperties:false, required:['path'], properties:{path:{type:'string',minLength:1,maxLength:4096}, offset:{type:'integer',minimum:1}, limit:{type:'integer',minimum:1,maximum:120}}}}} },
     async execute(args, _, context) {
@@ -31,8 +46,7 @@ export function readFiles(read: Read): ToolDefinition {
           const result = await read(range, signal);
           if (typeof result.content === 'string') {
             const text = result.content;
-            return {path:range.path, ok:!result.isError && !result.exitCode,
-              text:text.length > 4800 ? text.slice(0,4800)+'\n[Excerpt truncated; narrow the range.]' : text};
+            return {path:range.path, ok:!result.isError && !result.exitCode, text:excerpt(text)};
           }
         } catch { /* Do not expose dispatcher errors or retry. */ }
         return {path:range.path, ok:false, text:'No text returned.'};

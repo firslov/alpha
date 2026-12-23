@@ -80,7 +80,7 @@ try {
   modelOrigin = `http://127.0.0.1:${server.address().port}`;
   await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({
     defaultProvider: 'compat', providers: { deepseek: { apiKey: 'fake-deepseek-key', baseURL: modelOrigin + '/v1' }, compat: { apiKey: 'fake-test-key', baseURL: modelOrigin + '/v1', defaultModel: 'compat-model', models: ['compat-model'], contextWindow: 32000 } },
-    startupBanner: false, disabledBuiltins: ['rolling-history'],
+    startupBanner: false, disabledBuiltins: ['slash-commands'],
   }));
   await fs.writeFile(path.join(dir, 'AGENTS.md'), 'GLOBAL_PROMPT_RULE_PRESERVED');
   await fs.writeFile(path.join(dir, 'CLAUDE.md'), 'PROJECT_PROMPT_RULE_PRESERVED');
@@ -138,18 +138,11 @@ try {
     await assert.rejects(bridge.core.handlers.call('ashub:collaboration:signal',{id:'missing',requestKey:'notice-001',message:'No dispatch',signal:controller.signal}));
     await assert.rejects(bridge.core.handlers.call('ashub:collaboration:signal',{id:'missing',requestKey:'notice-001'}),/Task not found/);
   });
-  await check('built-in plugin status reflects live registrations without exposing credentials', async () => {
+  await check('built-ins load despite legacy preferences and stay out of user plugin status', async () => {
     const plugins = bridge.getPluginStatus();
-    assert.equal(plugins.find(p => p.id === 'builtin:agent').state, 'loaded');
-    assert.equal(plugins.find(p => p.id === 'builtin:slash-commands').state, 'loaded');
-    assert.equal(plugins.find(p => p.id === 'builtin:file-autocomplete').state, 'frontend');
-    const registry = bridge.core.bus.emitPipe('agent:providers', { providers: [] }).providers;
-    for (const p of plugins.filter(p => p.id.startsWith('builtin:provider:'))) {
-      const id = p.id.slice('builtin:provider:'.length);
-      assert.equal(p.state, registry.some(r => r.id === id) ? 'registered' : 'inactive');
-      assert.deepEqual(p.configNamespaces, ['providers.' + id]);
-    }
-    assert.equal(plugins.find(p => p.id === 'builtin:codex-provider').state, 'inactive');
+    assert(bridge.loadedExtensionNames.includes('slash-commands'));
+    assert(bridge.core.bus.emitPipe('agent:providers', { providers: [] }).providers.length > 0);
+    assert(!plugins.some(p => p.id.startsWith('builtin:')));
     assert(!JSON.stringify(plugins).includes('apiKey'));
   });
   await check('alpha prompt replaces identity while preserving kernel context', async () => {
@@ -307,8 +300,9 @@ try {
           return ++rounds===1?{tool_calls:calls}:{content:'Normal finish'};
         };
         const close = label === 'advisor error' ? bridge.core.handlers.advise('conversation:tool-final',()=>{throw Error('broken final advisor')}) : undefined;
-        const late = [];
+        const late = [], tagged = [];
         const probe = ({name,payload}) => {
+          if (name === 'agent:response-chunk' && payload.delivery) tagged.push(payload.blocks[0].text);
           if (label !== 'solo' || name !== 'agent:response-chunk') return;
           const text = payload.blocks?.[0]?.text;
           if (text === args.summary) queueMicrotask(()=>late.push(bridge.steer('Should not leak','late-summary')));
@@ -320,6 +314,8 @@ try {
         assert.equal(rounds,expected,label);
         const messages=(await bridge.snapshot()).messages;
         assert.equal(messages.at(-1).content,expected===1?args.summary:'Normal finish');
+        assert.deepEqual(tagged, expected === 1 ? [args.summary] : [], label);
+        assert.equal(messages.at(-1).meta?.ashubDelivery, expected === 1 ? true : undefined, label);
         assert.equal(messages.at(-2).role,'tool');
       }
       assert.equal(tasks.get(task.id).state,'running','the normal queue owner, not a tool, settles the task');
@@ -388,7 +384,7 @@ try {
     };
     try {
       const result = await within(bridge.core.handlers.call('subagent:run', { task, tools: [committedTool], maxIterations: 3, async: mode === 'background' }));
-      if (mode === 'background') assert.match(result, /^subagent:sa\d+$/);
+      if (mode === 'background') assert.match(result, /^Started background job #\d+ /);
       else {
         assert.match(result, /RECOVERED_CHILD/);
         assert.doesNotMatch(result, /ABANDONED_CHILD_FRAGMENT/);
@@ -504,16 +500,16 @@ try {
         const task = 'Cancellation fixture ' + mode;
         const before = requests.length;
         if (mode === 'swarm') {
-          const tool = bridge.extCtx.agent.getTools().find(tool => tool.name === 'agentswarm');
-          const aggregate = await within(tool.execute({ type: 'implement', prompt_template: task + ' {{item}}', items: ['first', 'second'] }, undefined, { signal: controller.signal }));
-          assert.match(aggregate.content, /0 succeeded, 2 failed, 0 partial, 2 total/);
-          assert.equal(aggregate.content.match(/Subagent cancelled\./g)?.length, 2);
+          const tool = bridge.extCtx.agent.getTools().find(tool => tool.name === 'spawn_agent');
+          const aggregate = await within(tool.execute({ tasks: ['first', 'second'].map(item => ({agent:'worker', task:task+' '+item})) }, undefined, { signal: controller.signal }));
+          assert.match(aggregate.content, /2 subagents: 0 done, 2 failed/);
+          assert.equal(aggregate.content.match(/Subagent error: .*abort/gi)?.length, 2);
           assert(!aggregate.content.includes('UNFINISHED_CHILD_TEXT'));
         } else {
           const result = await within(bridge.core.handlers.call('subagent:run', {
             task, tools: [subagentProbe], maxIterations: 2, signal: controller.signal, async: mode === 'background',
           }));
-          if (mode === 'background') assert.match(result, /^subagent:sa\d+$/);
+          if (mode === 'background') assert.match(result, /^Started background job #\d+ /);
           else if (mode === 'timeout') {
             assert.equal(result.subagentTimedOut, true);
             assert.match(result.message, /timeout after 20min/);
@@ -543,12 +539,14 @@ try {
         if (mode === 'background') {
           modelReply = () => ({ content: 'CANCELLATION_STATUS_READ' });
           await within(bridge.submit('Read the background state'));
-          const context = JSON.stringify(requests.at(-1).messages);
+          const context = requests.at(-1).messages.map(m => m.content).join('\n');
           const id = done[0].subagentId;
-          assert(context.includes(`${id}: cancelled`));
+          assert.match(context, /#\d+ .*: cancelled, unread/);
           assert(!context.includes('UNFINISHED_CHILD_TEXT'));
-          const retained = JSON.parse(await within(bridge.core.handlers.call('subagent:resume', { id })));
-          assert.deepEqual(retained, { id, status: 'cancelled', result: '', resumable: false });
+          assert.match(await within(bridge.core.handlers.call('subagent:resume', { id })), /^Error: no completed subagent run/);
+          const jobs = bridge.extCtx.agent.getTools().find(t=>t.name==='jobs');
+          const cancelled = await jobs.execute({action:'output', id:Number(/#(\d+) [^\n]*: cancelled, unread/.exec(context)[1])});
+          assert.match(cancelled.content, /cancelled after .*\n\n\(cancelled\)$/);
         }
       } finally {
         modelReply = () => ({ content: 'KERNEL_REPLY_OK' });
@@ -593,7 +591,7 @@ try {
       if (!chooseTools) return { content: 'LINKED_FIXTURE_RESULT' };
       chooseTools = false;
       return { tool_calls: Array.from(ids, ([task, id], index) => ({
-        index, id, type: 'function', function: { name: 'plan', arguments: JSON.stringify({ task }) },
+        index, id, type: 'function', function: { name: 'spawn_agent', arguments: JSON.stringify({ agent: 'plan', task }) },
       })) };
     };
     try {
@@ -625,7 +623,7 @@ try {
       if (!chooseTool) return subagentProbeDelta();
       chooseTool = false;
       return { tool_calls: [{ index: 0, id: 'stop-linked-child', type: 'function', function: {
-        name: 'implement', arguments: JSON.stringify({ task }),
+        name: 'spawn_agent', arguments: JSON.stringify({ agent: 'worker', task }),
       } }] };
     };
     onSubagentProbe = () => bridge.cancel();
@@ -680,7 +678,7 @@ try {
 
       const before = requests.length;
       modelReply = () => ({ tool_calls: [{ index: 0, id: toolCallId, type: 'function', function: {
-        name: 'plan', arguments: JSON.stringify({ task }),
+        name: 'spawn_agent', arguments: JSON.stringify({ agent: 'plan', task }),
       } }] });
       assert.deepEqual(await within(bridge.submit('Stop a waiting launch')), { stopReason: 'cancelled' });
       await within(settled);
@@ -767,9 +765,12 @@ try {
         assert.deepEqual(cancelled, { subagentCancelled: true, message: 'Subagent cancelled.' });
         assert.equal(cancelledEvents.length, 1);
         before = requests.length;
-        assert.match(await within(bridge.core.handlers.call('subagent:resume', {
-          id: cancelledEvents[0].subagentId, task: 'Attempt to reuse cancelled evidence',
-        })), /^Error: .*no (?:resumable result|completed subagent run)/);
+        // Native continuations keep the original ID. Cancellation must leave
+        // the most recent *successful* checkpoint intact, with no new evidence.
+        assert.equal(cancelledEvents[0].subagentId, continuedId);
+        const retained = await within(bridge.core.handlers.call('subagent:resume', { id: continuedId }));
+        assert.match(retained, /NEW_WRITE_DENIED/);
+        assert.doesNotMatch(retained, /Interrupted follow-up|UNFINISHED_CHILD_TEXT/);
         assert.equal(requests.length, before);
       } finally { offCancelled(); }
 
@@ -801,7 +802,7 @@ try {
     let waitingApproval;
     const approvalReached = new Promise(resolve => { waitingApproval = resolve; });
     const controller = new AbortController();
-    const completions = [], approvals = [], toolStarts = [];
+    const completions = [], approvals = [], toolStarts = [], nestedIds = [];
     let cut = false, retryNotices = 0;
     const off = bridge.onEvent(event => {
       if (event.name === 'permission:request') {
@@ -812,7 +813,10 @@ try {
         if (task === stopping) waitingApproval(requestId);
         else queueMicrotask(() => bridge.decidePermission(requestId, task === checking ? 'denied' : 'approved'));
       }
-      if (event.name === 'agent:tool-started' && event.payload.name === committedTool.name) toolStarts.push(event.payload.rawInput.path);
+      if (event.name === 'agent:tool-started' && event.payload.name === committedTool.name) {
+        toolStarts.push(event.payload.rawInput.path);
+        nestedIds.push(event.payload.toolCallId);
+      }
       if (event.name === 'subagent:done' && targets.has(event.payload.task)) completions.push(event.payload);
       if (event.name === 'ui:info' && cut && /\bretrying\b/.test(event.payload?.message ?? '')) {
         retryNotices++;
@@ -859,10 +863,12 @@ try {
       const checkingRequests = observed.filter(data => taskOf(data) === checking);
       assert.equal(checkingRequests.length, 2);
       assert.equal(output(checkingRequests[0], starting), 'COMMITTED_TOOL_RECEIPT');
-      assert.equal(output(checkingRequests[0], retrying), undefined);
+      assert.equal(output(checkingRequests[0], retrying), 'COMMITTED_TOOL_RECEIPT');
+      assert.equal(output(checkingRequests[0], stopping), undefined);
       assert.match(output(checkingRequests[1], checking), /Permission denied/);
       assert.deepEqual(approvals, [starting, stopping, retrying, checking]);
       assert.deepEqual(toolStarts, [targets.get(starting), targets.get(retrying)]);
+      assert.equal(new Set(nestedIds).size, 2, 'a resumed child must not recycle the first tool call id');
       assert.equal(completions.filter(event => event.task === stopping && event.cancelled).length, 1);
       assert.equal(completions.filter(event => event.task === retrying && event.resumable && !event.cancelled && !event.error).length, 1);
       for (const task of [starting, retrying]) assert.equal(await fs.readFile(targets.get(task), 'utf8'), 'one write\n');
@@ -930,13 +936,16 @@ try {
       assert(request.messages.some(m => m.role === 'tool' && m.tool_call_id === 'read-deepseek'));
     } finally { modelReply = () => ({ content: 'KERNEL_REPLY_OK' }); }
   });
-  await check('DeepSeek subagents use mapped effort and retain it after provider reload', async () => {
-    for (const [level, expected] of [['medium', 'high'], ['xhigh', 'max']]) {
-      deepseek.execCommand('/sa-budget', JSON.stringify({ type: 'review', reasoning: level }));
-      deepseek.reloadProviders();
-      await within(deepseek.core.handlers.call('subagent:run', { type: 'review', task: 'test child', tools: [], maxIterations: 1 }));
-      assert.equal(requests.at(-1).reasoning_effort, expected);
-      assert.equal(requests.at(-1).thinking.type, 'enabled');
+  await check('DeepSeek subagents follow the conversation effort across provider reloads', async () => {
+    const spawn = deepseek.extCtx.agent.getTools().find(t => t.name === 'spawn_agent');
+    for (const level of ['high', 'max', 'off']) {
+      deepseek.setThinking(level);
+      await deepseek.reloadProviders();
+      const result = await within(spawn.execute({ agent: 'reviewer', task: 'test child' }));
+      assert.equal(result.exitCode, 0, result.content);
+      assert.equal(requests.at(-1).model, 'deepseek-flash');
+      assert.equal(requests.at(-1).reasoning_effort, level === 'off' ? undefined : level);
+      assert.equal(requests.at(-1).thinking.type, level === 'off' ? 'disabled' : 'enabled');
     }
     const endpoint = deepseek.core.handlers.call('agent:resolve-endpoint', { provider: 'deepseek', id: 'deepseek-flash' });
     assert.equal(endpoint.extractCachedTokens({ prompt_cache_hit_tokens: 123 }), 123);

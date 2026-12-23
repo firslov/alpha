@@ -8,7 +8,7 @@ import { mountGraph } from './project-graph.js';
 import { allSessions, setSessions } from "./store.js";
 import { activeSessionId, spaEnabled, switchTo, closeTab, openTabs, sessions, setSessionKind } from "./session-manager.js";
 import { effect, signal } from "../vendor/signals-core.js";
-import { t } from "./i18n.js";
+import { lang, t } from "./i18n.js";
 import { features } from "./extensions/feature-state.js";
 import { cachedQuotaWindows } from "./extensions/codex-quota.js";
 import { projectWorkflowCounts, selectProjectProgress } from "./extensions/project-progress.js";
@@ -574,8 +574,8 @@ function renameProjectChat(session) {
   view.node.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
   view.content.append(field, error, save); input.focus(); input.select();
 }
-async function projectApi(route, body, signal) {
-  const res = await fetch(route, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store", signal });
+async function projectApi(route, body, signal, method = 'POST') {
+  const res = await fetch(route, body ? { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal } : { cache: "no-store", signal });
   if (!res.ok) {
     let message = t("projects.loadFailed"), instanceId, kind;
     try {
@@ -891,7 +891,7 @@ function usageMemberTitle(name, id) {
   return name ? `${name} · ${id}` : id;
 }
 
-const usageReasons = ['unavailable', 'compacted', 'invalid', 'estimated', 'pending', 'ledger'];
+const usageReasons = ['unavailable', 'compacted', 'invalid', 'estimated', 'unreported', 'pending', 'ledger'];
 
 function usageMembersList(members, memberText) {
   const list = el('div', 'usage-section usage-members');
@@ -1173,10 +1173,12 @@ function taskHistoryLabel(key, fallback) {
 
 function taskDelivery(delivery) {
   const section = el('section', 'project-task-delivery');
+  const report = el('div', 'project-task-result');
   section.append(
     el('strong', '', t('projects.delivery')),
     el('div', 'project-note', t('projects.deliveryCount', { count: delivery.unresolved.length })),
-    el('pre', 'project-task-result', delivery.summary),
+    globalThis.AsHubConversationPresentation?.renderDelivery?.(report, delivery.summary, lang.value, true)
+      ? report : el('pre', 'project-task-result', delivery.summary),
   );
   if (delivery.artifacts.length) {
     const list = el('ul');
@@ -1230,6 +1232,7 @@ function taskHistory(project) {
         download.href = base + '&taskId=' + encodeURIComponent(task.id) + '&download=1';
         download.hidden = task.totalChars === 0;
         let delivery = task.delivery && taskDelivery(task.delivery);
+        let deliveredText = task.delivery?.summary;
         let transcript = '';
         let offset = 0, loading = false, loaded = false;
         const more = button(t('projects.moreResult'), async () => {
@@ -1248,12 +1251,14 @@ function taskHistory(project) {
               delivery?.remove();
               if (next) card.insertBefore(next, result);
               delivery = next;
+              deliveredText = page.delivery?.summary;
             }
             transcript += page.text; offset = page.nextOffset; loaded = true;
             error.textContent = page.error || '';
             more.hidden = !page.hasMore;
             download.hidden = !transcript && !page.hasMore;
-            result.textContent = transcript || (!delivery && !page.hasMore ? t('projects.noResult') : '');
+            const prefix = page.hasMore ? undefined : globalThis.AsHubConversationPresentation?.deliveryPreamble?.(transcript, deliveredText);
+            result.textContent = (prefix ?? transcript) || (!delivery && !page.hasMore ? t('projects.noResult') : '');
             result.hidden = !result.textContent;
           } catch (e) { error.textContent = e.message; }
           finally { loading = false; more.disabled = false; }
@@ -1490,6 +1495,58 @@ function newProjectChat(project) {
 }
 export function createProject() { edit(null); }
 
+// No role editor: only existing project instructions and grants can be reviewed
+// here. A revocation is immediate, independent of unsaved membership changes.
+function savedRoles(projectId, container, canChange, setBusy) {
+  const url = `/api/projects/${encodeURIComponent(projectId)}/roles`;
+  const list = el('details', 'project-roles');
+  const current = () => container.closest('dialog')?.open && !container.hidden;
+  const failed = error => {
+    if (!current()) return;
+    const message = el('p', 'project-error', t(error.status === 409 ? 'projects.roleConflict' : 'projects.roleError'));
+    message.setAttribute('role', 'alert');
+    container.replaceChildren(message);
+  };
+  function render({ projectId: owner, revision, profiles }) {
+    if (!current()) return;
+    if (owner !== projectId || !Array.isArray(profiles)) throw Error('Unexpected role catalog');
+    if (!profiles.length) { container.replaceChildren(); return; }
+    const heading = el('summary', '', `${t('projects.savedRoles')} · ${profiles.length}`);
+    list.replaceChildren(heading);
+    for (const role of profiles) {
+      const row = el('details');
+      row.append(el('summary', '', role.name));
+      if (role.description) row.append(el('p', 'project-note', role.description));
+      row.append(el('div', 'project-role-prompt', role.systemPrompt));
+      if (role.tools.length) row.append(el('p', 'project-note', role.tools.join(' · ')));
+      if (role.writePaths?.length) row.append(el('div', 'project-role-files', [role.writeRoot, ...role.writePaths].join('\n')));
+      const actions = el('div', 'project-choices');
+      const confirm = (method, key) => {
+        const go = button(t(key), async () => {
+          if (!current() || !canChange()) return;
+          setBusy(true);
+          try {
+            const result = await projectApi(url, { projectId, revision, id: role.id }, AbortSignal.timeout(10000), method);
+            render(result);
+            list.querySelector('summary')?.focus();
+          } catch (error) { failed(error); }
+          finally { setBusy(false); }
+        }, 'project-choice');
+        const cancel = button(t('projects.cancel'), reset, 'project-choice');
+        actions.replaceChildren(cancel, go); cancel.focus();
+      };
+      function reset() {
+        actions.replaceChildren();
+        if (role.writePaths?.length) actions.append(button(t('projects.revokeWrite'), () => confirm('PATCH', 'projects.confirmRevokeWrite'), 'project-choice'));
+        actions.append(button(t('projects.deleteRole'), () => confirm('DELETE', 'projects.confirmDeleteRole'), 'project-choice'));
+      }
+      reset(); row.append(actions); list.append(row);
+    }
+    container.replaceChildren(list);
+  }
+  void projectApi(url, null, AbortSignal.timeout(10000)).then(render).catch(failed);
+}
+
 function edit(project) {
   if (dialog) return;
   const opener = document.activeElement;
@@ -1548,6 +1605,11 @@ function edit(project) {
   const status = el("p", "project-error"); status.setAttribute("role", "alert");
   const footer = el("div", "project-footer");
   let busy = false, deleting = false;
+  const roles = el('div', 'project-saved-roles');
+  function setBusy(value) {
+    busy = value;
+    for (const control of form.querySelectorAll('button, input')) control.disabled = busy;
+  }
   const deleteOptions = el('div', 'project-delete-options'); deleteOptions.hidden = true;
   const keepLabel = el('label', 'project-option');
   const keep = el('input'); keep.type = 'checkbox'; keep.checked = true;
@@ -1576,7 +1638,7 @@ function edit(project) {
       deleting = true; heading.textContent = t("projects.delete"); remove.textContent = t("projects.confirmDelete");
       clearAddHint();
       name.readOnly = true;
-      hint.hidden = search.hidden = picker.hidden = save.hidden = directoryLabel.hidden = directoryHint.hidden = browse.hidden = true;
+      roles.hidden = hint.hidden = search.hidden = picker.hidden = save.hidden = directoryLabel.hidden = directoryHint.hidden = browse.hidden = true;
       if (addConversation) addConversation.hidden = true;
       deleteOptions.hidden = false; keep.focus(); return;
     }
@@ -1585,8 +1647,8 @@ function edit(project) {
   if (remove) footer.append(remove);
   footer.append(cancel, save);
   async function persist(body) {
-    if (busy || picking) return; busy = true; status.textContent = "";
-    for (const control of form.querySelectorAll("button, input")) control.disabled = true;
+    if (busy || picking) return;
+    setBusy(true); status.textContent = "";
     try {
       const result = await request(body);
       const sameHub = await applyProjectWrite(Array.isArray(result) ? result : result.projects);
@@ -1616,7 +1678,7 @@ function edit(project) {
         document.dispatchEvent(new CustomEvent("ash:sessions-changed"));
       }
     }
-    finally { busy = false; for (const control of form.querySelectorAll("button, input")) control.disabled = false; }
+    finally { setBusy(false); }
   }
   form.addEventListener("submit", ev => {
     ev.preventDefault();
@@ -1634,7 +1696,8 @@ function edit(project) {
     void persist({ action: project ? 'edit' : 'create', id: project?.id, name: name.value, add, remove,
       ...(!project || rootChanged ? { cwd: cwd.value } : {}) });
   });
-  form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, deleteOptions, status, footer); dialog.append(form);
+  form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, roles, deleteOptions, status, footer); dialog.append(form);
+  if (project) savedRoles(project.id, roles, () => !busy && !picking && !deleting, setBusy);
   if (addConversation) {
     form.insertBefore(addConversation, search);
     form.addEventListener('input', ev => { if (ev.target !== search) clearAddHint(); });

@@ -26,13 +26,12 @@ app.whenReady().then(async () => {
   };
   const hub = fixture.hub().startHub({
     host:'127.0.0.1', port:0, webRoot:path.join(root, 'web'),
-    desktopIntegrations:{...registry,get backends(){return registry.backends.map(b=>({...b,makeBridge:makeFakeAcp}));}},
+    desktopIntegrations:{...registry,backends:registry.backends.map(b=>({...b,makeBridge:makeFakeAcp}))},
     makeBridge:opts=>{coordinators.set(opts.sessionId,opts.conversationAccess);return Object.assign(new Bridge(opts),{backendId:'ash'});},
   });
   try {
     await once(hub.server,'listening');
     const base=`http://127.0.0.1:${hub.server.address().port}`;
-    const toggle = enabled => api('/api/plugins',{id:'builtin:integration:google-antigravity',enabled},'PUT');
     async function api(route,body,method=body?'POST':'GET') {
       const res=await fetch(base+route,{method,headers:{'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
       const raw=await res.text();assert(res.ok,`${route}: ${res.status} ${raw}`);return JSON.parse(raw);
@@ -96,7 +95,6 @@ app.whenReady().then(async () => {
     assert.deepEqual(await modelChip(),antigravityChip,'switching back should keep the Antigravity label');
     assert.equal(await js('document.getElementById("query").value'),'');
     await assert.rejects(coordinators.get(owner).send(worker,'Do not start a review'),/unavailable or outside this project/);
-    await toggle(false);await toggle(true);
     assert.match((await api('/sessions')).find(s=>s.instanceId===worker).backendUnavailable,/read-only history/i);
     assert.deepEqual(await js('workerWrites'),[]);
     await js(`window.__ash.switchTo(${JSON.stringify(standalone)})`);
@@ -120,18 +118,14 @@ app.whenReady().then(async () => {
     await wait(`document.querySelector('session-view:not([hidden]) .session-stream').textContent.includes('Independent final draft')`);
     for(let i=0;i<100&&!direct.length;i++) await new Promise(resolve=>setTimeout(resolve,20));
     assert.deepEqual(direct,[[standalone,'Independent final draft']]);
-    // Disable via the actual settings route; both already-open sessions receive
-    // capabilities, reject a fresh submit, and retain the original replay.
-    await toggle(false);
-    await wait(`!!window.__ash.sessions.get(${JSON.stringify(standalone)}).backendUnavailable && document.querySelector('#query').disabled`);
-    const rejected=await fetch(`${base}/${standalone}/submit`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:'must not send'})});
+    // The retired worker stays read-only even when the standalone backend works.
+    const rejected=await fetch(`${base}/${worker}/submit`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:'must not send'})});
     assert.equal(rejected.status,503);assert.equal(direct.length,1);
     await js(`window.__ash.switchTo(${JSON.stringify(worker)})`);
     await wait(active(worker));
     await wait(`!!window.__ash.sessions.get(${JSON.stringify(worker)}).backendUnavailable && document.querySelector('session-view:not([hidden]) .session-stream').textContent.includes('Fixture task history') && document.querySelector('#query').disabled`);
     assert.equal(await js(`document.querySelector('#send-btn').hidden`),true);
     assert.deepEqual(await modelChip(),antigravityChip);
-    console.log('PASS disabled worker retains read-only rendered history without a direct send control');
     console.log('PASS retired history, no reactivation, independent Antigravity draft and send');
   } finally {win?.destroy();await hub.shutdown();}
 }).then(()=>{clearTimeout(watchdog);app.exit(0);},err=>{clearTimeout(watchdog);console.error(err);app.exit(1);});

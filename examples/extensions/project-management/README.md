@@ -24,7 +24,7 @@
 
 ### 在项目中使用 Antigravity
 
-在「插件 → 内置组件」中启用 Google Antigravity，登录 CLI 后，在项目新建对话中选择账号可用的模型和思考强度。通过插件创建时，从完整目录 `models` 选取 `provider: antigravity` 对应的实际模型 ID，使用 `project_management_create_members` 创建普通成员。工具权限和工作流规则与其他提供商一致。
+登录 Antigravity CLI 后，在项目新建对话中选择账号可用的模型和思考强度。通过插件创建时，从完整目录 `models` 选取 `provider: antigravity` 对应的实际模型 ID，使用 `project_management_create_members` 创建普通成员。工具权限和工作流规则与其他提供商一致。
 
 旧版专用评审对话仅供查看历史，不会变成普通成员，也不会重发材料。需要继续协作时，请在确认新的授权范围后另建普通成员。
 

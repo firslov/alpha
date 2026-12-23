@@ -33,7 +33,7 @@ function setup(options = {}) {
     showModal(){this.open=true;}
     close(){this.open=false;this.dispatchEvent({type:'close'});}
   }
-  const root=new Node(),body=new Node(); const calls=[], events=[], closed=[], snapshots=[];
+  const root=new Node(),body=new Node(); const calls=[], roleReads=[], events=[], closed=[], snapshots=[];
   const storage=new Map(Object.entries(options.storage??{'ash.project-folded':'[]'}));
   const handlers={};
   const activeSessionId={value:options.active || ''};
@@ -54,12 +54,19 @@ function setup(options = {}) {
   }, globals:{document,window,Option:class extends Node{constructor(text,value){super('option');this.textContent=text;this.value=value;}},AbortSignal:options.AbortSignal ?? AbortSignal,location:{pathname:options.pathname||'/'},localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,val)=>storage.set(key,val)},fetch:async(url,opts)=>{
     if (url === '/sessions') return {ok:true,json:async()=>options.sessionList ? options.sessionList(opts) : []};
     if (url === '/api/projects/workspaces') return {ok:true,json:async()=>options.workspaces ? options.workspaces(opts) : {}};
+    // Project management reads its role catalog separately from membership and sidebar requests.
+    const roles = /^\/api\/projects\/([^/]+)\/roles$/.exec(url);
+    if (roles && (opts?.method ?? 'GET') === 'GET' && !opts?.body) {
+      const projectId=decodeURIComponent(roles[1]);roleReads.push(projectId);
+      return {ok:true,json:async()=>({projectId,revision:'empty',profiles:[]})};
+    }
     calls.push({url,body:opts?.body?JSON.parse(opts.body):null});
     if (options.fetch) return options.fetch(url, opts);
     return {ok:!fail,json:async()=>[project]};
   }}});
+  if (options.presentation) e.load('web/js/conversation-presentation.js');
   const mod=e.load('web/js/projects.js','export const audit={refresh,edit,taskHistory,newProjectChat,deleteProjectChat,pollStatus};');
-  return {mod,root,body,calls,events,closed,snapshots,project,window,activeSessionId,allSessions,document,storage,
+  return {mod,root,body,calls,roleReads,events,closed,snapshots,project,window,activeSessionId,allSessions,document,storage,
     render:()=>effects.forEach(fn=>fn()),fail:()=>fail=true};
 }
 test('member filter Enter does not implicitly save the project or intercept IME confirmation',()=>{
@@ -90,6 +97,7 @@ test('adding a conversation protects a same-size membership swap and saves only 
  search.value='Alpha';search.dispatchEvent({type:'input'});assert.equal(b.parentNode.hidden,true);
  add.focus();add.dispatchEvent({type:'click'});
  assert(dialog.open);assert.equal(s.document.activeElement,add);assert.equal(s.calls.length,0);
+ assert.deepEqual(s.roleReads,[s.project.id],'opening an existing project reads only its own roles once');
  assert(form.querySelectorAll('p').some(p=>p.textContent==='projects.saveBeforeAdding'));
  form.dispatchEvent({type:'submit',preventDefault(){}});assert(add.disabled);
  add.dispatchEvent({type:'click'});assert(dialog.open);assert.equal(s.calls.length,1);
@@ -220,6 +228,22 @@ test('history reconciles replaced, withdrawn and newly submitted deliveries with
  }
  assert.equal(card.querySelectorAll('summary')[0].textContent,'projects.task.completed · Check');
  assert.equal(card.children.find(n=>n.tagName==='PRE').textContent,'xxxx');
+});
+
+test('project history renders a structured delivery once without suppressing transcript download',async()=>{
+ const summary=JSON.stringify({checks:[{criterion:1,outcome:'unverified',observation:'Needs a device',evidence:''}]});
+ const delivery={summary,artifacts:[],unresolved:['No mobile test']};
+ const s=setup({presentation:true,i18n:{t:key=>key,lang:{value:'en'}},fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
+   ? {id:'one',state:'completed',delivery,text:summary+'\n',nextOffset:summary.length+1,hasMore:false}
+   : [{id:'one',sourceId:'a',recipientId:'b',message:'Check',state:'completed',delivery,totalChars:summary.length}]})});
+ s.mod.audit.taskHistory(s.project);await tick();
+ const card=s.body.children.at(-1).querySelectorAll('details')[0];
+ card.querySelectorAll('button')[0].dispatchEvent({type:'click'});await tick();
+ assert.deepEqual(card.querySelectorAll('.delivery-observation').map(n=>n.textContent),['Needs a device']);
+ assert.equal(card.querySelectorAll('.delivery-original')[0].lastChild.textContent,summary);
+ assert.equal(card.querySelectorAll('.delivery-outcome')[0].textContent,'Unverified');
+ assert.equal(card.children.find(n=>n.tagName==='PRE').hidden,true,'same summary is already in the disclosure');
+ assert.equal(card.querySelectorAll('a').find(n=>n.href.endsWith('&download=1')).hidden,false);
 });
 
 test('failed collaboration shows its error alongside every page of partial output',async()=>{

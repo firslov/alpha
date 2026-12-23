@@ -27,6 +27,22 @@ const { env, Bridge, fs, path, root } = harness;
 const main = { prompt_tokens: 12, completion_tokens: 3, cached_prompt_tokens: 4, prompt_cache_hit_tokens: 4, total_tokens: 15 };
 const child = { requests: 1, estimatedRequests: 0, input: 8, output: 2, cached: 3 };
 
+test('an unreported ACP prompt stays partial across replay rewrites without a zero-token sample', async t => {
+  const e = env(); t.after(()=>fs.rmSync(e.dir,{recursive:true,force:true}));
+  const {projectUsage,recordUsageFrame}=e.load('src/services/project-usage.ts');
+  const frame=(name,payload)=>`id: 4\ndata: ${JSON.stringify({meta:{source:'b',name},payload})}\n\n`;
+  const sample=frame('agent:usage',main), missing=frame('agent:usage-unreported',{});
+  const read=async replay=>(await projectUsage(['b'],new Map([['b',{replay}]]),e.dir,{projectId:'p'})).members[0];
+  recordUsageFrame(e.dir,'b',missing);
+  const first=await read([]);
+  assert.equal(first.main,null);assert(first.partial && first.reasons.includes('unreported'));
+  for(const replay of [[sample,missing],[]]){
+    const row=await read(replay);
+    assert(row.partial && row.reasons.includes('unreported'));
+    assert.equal(row.main.input,12);assert.equal(row.main.output,3);
+  }
+});
+
 test('usage attribution recovers a started dispatch only for a missing taskId and matching recipient', async t => {
   const e = env();
   t.after(() => fs.rmSync(e.dir, { recursive: true, force: true }));

@@ -1,4 +1,5 @@
 /* Ivory / Graphite share the desktop palette; surfaces retain mobile geometry. */
+.history-assistant:has(+ .history-assistant) .reply-actions { display:none; }
 :root{
   color-scheme:light;
   background-color:var(--bg);
@@ -775,6 +776,48 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 @media(pointer:coarse){.compaction-marker>.cm-summary{min-height:44px}}
 @media(prefers-reduced-motion:reduce){.compaction-marker>.cm-summary::after{transition:none}}
 
+/* Background completions stay on the same rail as processing disclosures. */
+.job-note, .delivery-report {
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+  font: 400 var(--fs-sm, 13px)/1.6 var(--font-sans, system-ui, sans-serif);
+  color: var(--text-mid, var(--muted)); font-variant-numeric: tabular-nums;
+}
+.job-note { margin: 6px 0; }
+.job-summary, .delivery-detail > summary {
+  display: flex; align-items: center; gap: 9px; max-width: 100%; width: fit-content;
+  box-sizing: border-box; list-style: none; cursor: pointer; border-radius: 8px;
+}
+.job-summary { min-height: 36px; padding: 5px 8px; }
+.job-summary::-webkit-details-marker, .delivery-detail > summary::-webkit-details-marker { display: none; }
+.job-summary::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; opacity: .55; }
+.job-note[data-status="done"] .job-summary::before { background: var(--green); opacity: .85; }
+.job-note[data-status="failed"] .job-summary::before, .job-note[data-status="failed"] .job-status,
+.delivery-check[data-outcome="unmet"] .delivery-outcome { color: var(--error); opacity: 1; }
+.job-id, .delivery-heading { color: var(--text-dim, var(--muted)); font-weight: 550; }
+.job-id, .job-status { white-space: nowrap; }
+.job-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job-status, .job-name, .job-hint, .delivery-check, .delivery-round { font-size: var(--fs-xs, 12px); }
+.job-label, .job-hint { padding: 2px 8px 2px 23px; }
+.job-label, .delivery-original > div { white-space: pre-wrap; font: 400 var(--fs-xs, 12px)/1.65 var(--font-mono, ui-monospace, monospace); }
+.job-summary::after, .delivery-detail > summary::before {
+  content: ''; width: 5px; height: 5px; flex: none; margin: 0 4px 0 1px;
+  border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(-45deg);
+}
+.job-note[open] > summary::after, .delivery-detail[open] > summary::before { transform: rotate(45deg); }
+.job-summary:hover, .delivery-detail > summary:hover { background: var(--accent-soft, var(--soft)); color: var(--text); }
+.job-summary:focus-visible, .delivery-detail > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.delivery-heading, .delivery-check { display: flex; gap: 9px; align-items: baseline; flex-wrap: wrap; }
+.delivery-round { font-weight: 400; }
+.delivery-check { margin: 12px 0 3px; }
+.delivery-outcome { color: var(--accent); }
+.delivery-observation { color: var(--text); font-size: 1.1em; line-height: 1.8; white-space: pre-wrap; }
+.delivery-detail > summary { min-height: 32px; padding: 3px 7px; margin-inline-start: -6px; font-size: var(--fs-xs, 12px); }
+.delivery-detail > div { padding: 2px 0 8px 15px; white-space: pre-wrap; }
+.delivery-report .thinking-formatted { white-space: normal; }
+.delivery-report .thinking-formatted > :first-child { margin-top: 0; }
+.delivery-report .thinking-formatted > :last-child { margin-bottom: 0; }
+@media (pointer: coarse) { .job-summary, .delivery-detail > summary { min-height: 44px; } }
+
 /* Keep the resource status secondary to the entry label and switch. */
 .conversation-entry:has(.resource-inline-status),.plugin-entry:has(.resource-inline-status){position:relative;padding-bottom:21px}
 .conversation-entry-control:has(.resource-inline-status),.plugin-entry-control:has(.resource-inline-status){position:static}
@@ -969,6 +1012,7 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 #modal-title, #archive-heading { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
 #modal-close, #archive-close { flex: none; width: 44px; min-height: 44px; }
 #modal-body > p { overflow-wrap: anywhere; line-height: 1.75; }
+.native-task-report { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-variant-numeric: tabular-nums; }
 #modal-body > .choice { margin-block: 7px; padding: 11px 14px; border-radius: 10px; }
 #modal-body .device-card {
   gap: 12px;
@@ -1050,7 +1094,15 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 }
 #messages .reply pre code { font-size: inherit; }
 #messages .reply table { width: fit-content; max-width: 100%; box-sizing: border-box; margin-block: 1em; line-height: 1.6; }
-#messages .reply th { background: var(--code); font-weight: 600; }
+#messages .reply :is(th,td) {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+#messages .reply th {
+  border-bottom-color: color-mix(in srgb, var(--text) 10%, var(--line));
+  font-weight: 600;
+}
 #messages .reply > :first-child { margin-top: 0; }
 #messages .reply > :last-child { margin-bottom: 0; }
 .reply-actions { display:flex; gap:2px; margin:4px 0 0 -9px; user-select:none; }
@@ -1069,15 +1121,25 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 #messages .detail summary { border-radius: 5px; overflow-wrap: anywhere; }
 #messages .detail[open] > summary, #messages .step[open] > summary { color: var(--text); }
 #messages .detail > summary::after { font-size: 16px; color: var(--muted); }
-#messages .detail-body { border-color: color-mix(in srgb, var(--accent) 16%, var(--line)); }
+#messages .detail-body, #messages .history-activity-item {
+  border-color: color-mix(in srgb, var(--accent) 10%, var(--line));
+}
+#messages .history-activity-name, #messages .history-activity[open] > summary { color: var(--text); }
+#messages .detail > summary { row-gap: 2px; }
+#messages .activity-time { opacity: 1; font-size: 12px; }
+#messages .step[open] > summary .step-title { white-space: normal; overflow-wrap: anywhere; }
+#messages .detail :is(.step-caption,.step-hint,.step-status,.step-source > summary) { font-size: 12px; }
 #messages .detail pre:not(.thinking-text) { font-size: 12px; }
 
 #composer { border-color: color-mix(in srgb, var(--text) 7%, var(--line)); }
 #composer:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: var(--shadow-composer), 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
 }
-#query { caret-color: var(--accent); line-height: 1.5; }
+/* The transparent textarea uses the composer edge as its focus indicator. */
+#composer:has(#query:focus-visible) { outline: 2px solid var(--accent); outline-offset: -1px; }
+#query { caret-color: var(--accent); font-size: 16px; line-height: 1.5; }
+#query::selection { background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--text); }
 #composer .text-button { font-weight: 500; border-radius: 8px; }
 #composer #stop { color: var(--error); }
 #composer .send { display: inline-grid; place-items: center; border-radius: 11px; }
@@ -1088,10 +1150,13 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
   box-shadow: inset 0 0 0 1px var(--line);
 }
 .chat-header button:focus-visible, #composer button:focus-visible,
-#messages :is(.detail summary,.plan summary,.reply a):focus-visible {
+#messages :is(summary,.reply a,.reply-actions button):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* Keep rings inside clipped scroll areas. */
+#messages .reply :is(table,pre,table a):focus-visible,
+.queue-editor textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover:hover) {
   .chat-header .icon-button:hover, #composer .attach:hover,
   #composer .text-button:hover:not(:disabled) { background: var(--surface-selected); color: var(--text); }
@@ -1100,7 +1165,9 @@ html[data-pwa=true] input,html[data-pwa=true] textarea,html[data-pwa=true] selec
 }
 #composer .send:active:not(:disabled) { background: var(--accent-hover); box-shadow: none; }
 @media (pointer:coarse), (max-width:760px) {
-  #messages .step > summary, #composer .text-button { min-height: 44px; }
+  #messages .step > summary, #messages .step-source > summary,
+  #messages .history-activity-title, #composer .text-button { min-height: 44px; }
+  #messages .reply-actions .text-button, .chat-header .icon-button,
   #composer .send, #composer .attach { min-width: 44px; min-height: 44px; }
 }
 @media (max-width:760px) {

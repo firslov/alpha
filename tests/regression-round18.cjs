@@ -11,14 +11,6 @@ function config(){
  u.e.context.fetch=async url=>response(url==='/api/models'?catalog:structuredClone(configData));
  const m=u.e.load('web/js/config-panel.js');const el=id=>u.doc.getElementById(id),mode=x=>el('config-mode-tabs').events.click[0]({target:{closest:()=>({dataset:{mode:x}})}});return{...u,m,el,mode};
 }
-function subagents(){
- const u=ui();u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;u.modules['./state.js'].agentInfo={provider:'test'};u.modules['./sse.js']={setModelCache:()=>true};
- const label=new El(),wrap=new El(),card=new El();card.dataset.type='implement';label.closest=()=>card;label.parentElement=wrap;
- u.doc.getElementById('sa-types').querySelectorAll=q=>q==='.sa-model-label'?[label]:q==='.sa-model-select'?wrap.children:[];
- const m=u.e.load('web/js/subagent-panel.js','export const audit={buildModelSelects,refreshModelDropdowns};');m.audit.buildModelSelects();const select=wrap.children[0];select.options=[];
- const read=async()=>{m.audit.refreshModelDropdowns();await tick();await tick()};
- return{...u,m,select,read};
-}
 async function tabs(){
  const u=ui(),signals=u.e.load('web/vendor/signals-core.js');u.modules['../vendor/signals-core.js']=signals;
  u.modules['./store.js']={activeSessionId:signals.signal('aaaaaa'),openTabs:signals.signal(['aaaaaa']),allSessions:signals.signal(new Map()),pinnedIds:signals.signal(new Set()),getSession:id=>({title:id})};
@@ -81,19 +73,6 @@ async function tabs(){
  });
  await check('R18 full-repository install records source for subsequent matching uninstall',async()=>{
   const e=env({modules:{'node:child_process':{execFile:(command,args,opts,done)=>{if(args[0]==='clone'){fs.mkdirSync(args.at(-1),{recursive:true});fs.writeFileSync(path.join(args.at(-1),'SKILL.md'),'installed')}done(null,'')}}}}),h=e.hub(),r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:owner/sample'}),r);assert(r.statusCode===200&&r.json().sourceId==='github:owner/sample');const listed=new Res();await h.featuresFor().skills.listInstalledSkills(req({},'/api/skills/installed','GET'),listed);assert(listed.json().installed[0].sourceId==='github:owner/sample');const removed=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'sample',sourceId:'github:owner/sample'}),removed);assert(removed.statusCode===200);
- });
- for(const failure of ['http','network','malformed'])await check('R18 failed subagent '+failure+' read preserves confirmed selection and retries',async()=>{
-  const u=subagents();let fail=false;u.e.context.fetch=async url=>{if(url==='/api/models')return response({providers:[{name:'test',models:[{id:'saved'}]}]});if(fail){if(failure==='network')throw Error('offline');return response(failure==='malformed'?{models:[]}:{error:'unavailable'},failure!=='http')}return response({models:{implement:'saved@test'}})};
-  await u.read();assert(u.select.value==='saved@test'&&!u.select.disabled);fail=true;await u.read();assert(u.select.value==='saved@test'&&u.toasts.at(-1)[0]==='sa.model.load.failed');fail=false;await u.read();assert(u.select.value==='saved@test'&&!u.select.disabled);
- });
- await check('R18 valid empty subagent overrides enable inherit after initial load',async()=>{
-  const u=subagents();u.e.context.fetch=async url=>response(url==='/api/models'?{providers:[]}:{models:{}});await u.read();assert(u.select.value==='inherit'&&!u.select.disabled&&u.select.innerHTML.includes('>inherit</option>'));
- });
- await check('R18 first subagent read failure keeps uninitialized controls disabled',async()=>{
-  const u=subagents();u.e.context.fetch=async url=>response(url==='/api/models'?{providers:[]}:{error:'failed'},url==='/api/models');await u.read();assert(u.select.disabled&&!u.select._modelsLoaded&&u.toasts.length===1);
- });
- await check('R18 failed subagent write and failed reread retain last confirmed model',async()=>{
-  const u=subagents();u.e.context.fetch=async url=>response(url==='/api/models'?{providers:[{name:'test',models:[{id:'saved'},{id:'new'}]}]}:{models:{implement:'saved@test'}});await u.read();u.e.context.fetch=async()=>response({error:'failed'},false);u.select.value='new@test';u.select.dispatchEvent({type:'change'});await tick();await tick();assert(u.select.value==='saved@test');
  });
  await check('R18 transferred agent opens a conversation view before subscribing',async()=>{
   const u=await tabs();await u.accept({sessionId:'bbbbbb',kind:'agent'});const view=u.created.find(el=>el['session-id']==='bbbbbb');assert(view.tagName==='session-view');

@@ -17,13 +17,6 @@ function cacheUi() {
  Object.assign(u.e.context,{setModelCache:set,invalidateModelCache:invalidate,getModelCacheGeneration:generation});
  return {u,set,invalidate,generation,read:()=>vm.runInContext('_allModelsCache',u.e.context)};
 }
-function panelUi() {
- const c=cacheUi(),reads=[];c.u.doc.getElementById('subagent-panel').hidden=true;
- c.u.modules['./sse.js']={setModelCache:c.set};
- c.u.e.context.fetch=()=>new Promise(resolve=>reads.push(resolve));
- const m=c.u.e.load('web/js/subagent-panel.js','export const audit={fetchModelsCatalog};');
- return {...c,reads,fetch:m.audit.fetchModelsCatalog,change(){c.invalidate();c.u.doc.dispatchEvent({type:'ash:models-changed'})}};
-}
 function pickerUi() {
  const c=cacheUi(),u=c.u,s=u.active.peek(),dropdown=new El();dropdown.hidden=true;
  const options=dropdown.querySelector('.model-backends');
@@ -51,34 +44,22 @@ function routerBridge() {
  let key='fake-key-A',registered,provider='openrouter';const registrations=[];
  e.auth.resolveApiKey=()=>({key});b.providerGeneration=0;b.closed=false;b.backendRegistered=true;
  b.extCtx={agent:{providers:{register:r=>{registered=r;registrations.push(r)}}}};
- b.core={bus:{emit(){}},handlers:{call:n=>n==='agent:get-model'?{provider,model:'common'}:registered?.models.map(m=>({...m,provider:'openrouter'}))??[]}};
+ b.core={bus:{emit(){},emitPipe(name,payload){
+   if(name==='agent:providers') payload.providers.push({id:'openrouter',defaultModel:'common'});
+   return payload;
+ }},handlers:{call:n=>n==='agent:get-model'?{provider,model:'common'}:registered?.models.map(m=>({...m,provider:'openrouter'}))??[]}};
  return{e,b,reads,registrations,key:v=>key=v,provider:v=>provider=v};
 }
 const routerResponse=id=>response({data:[{id:'common'},{id,architecture:{input_modalities:['text','image']}}]});
 function agentEnv() {
  let killed=0;const noop=()=>{};
- const core={handlers:require('./harness.cjs').initHandlers(),bus:{on:noop,onPipe:()=>noop,emit:noop,emitPipe:(_,p)=>p},extensionContext:()=>({bus:core.bus,registerCommand:noop,define:noop,agent:{getTools:()=>[],registerInstruction:noop,removeInstruction:noop,registerTool:noop,unregisterTool:noop,registerSkill:noop,removeSkill:noop,providers:{register:noop,unregister:noop,configure:noop},registerContextProducer:()=>noop}}),activateBackend:async()=>{},kill:()=>killed++};
- const e=env({modules:{'agent-sh':{createCore:()=>core},'agent-sh/agent':{activateAgent:noop},'agent-sh/extensions':{loadBuiltinExtensions:async()=>[]},'agent-sh/extension-loader':{loadExtensions:async()=>[]}}});
+ const core={handlers:require('./harness.cjs').initHandlers(),bus:{on:noop,onPipe:()=>noop,emit:noop,emitPipe:(_,p)=>p},extensionContext:()=>({bus:core.bus,getExtensionSettings:(_,defaults)=>({...defaults}),registerCommand:noop,define:noop,agent:{getTools:()=>[],registerInstruction:noop,removeInstruction:noop,registerTool:noop,unregisterTool:noop,registerSkill:noop,removeSkill:noop,providers:{register:noop,unregister:noop,configure:noop},registerContextProducer:()=>noop}}),activateBackend:async()=>{},kill:()=>killed++};
+ const e=env({mockNativeAgents:true,modules:{'agent-sh':{createCore:()=>core},'agent-sh/agent':{activateAgent:noop},'agent-sh/extensions':{loadBuiltinExtensions:async()=>[]},'agent-sh/extension-loader':{loadExtensions:async()=>[]}}});
  const A=e.load('src/bridges/ash.ts').AshBridge;A.prototype.wire=noop;A.prototype.registerUserProviders=noop;A.prototype.gateImageToolResults=noop;
  return{e,A,stats:()=>({killed})};
 }
 const watchdog=setTimeout(()=>{console.error('TIMEOUT');process.exit(1)},30000);
 (async()=>{
-await check('AC01 stale subagent response cannot overwrite either model cache',async()=>{
- const x=panelUi(),old=x.fetch();x.change();x.set(catalog('new'));
- x.reads[0](response(catalog('old')));await tick();assert(x.reads.length===2,'old request did not retry');
- x.reads[1](response(catalog('new')));assert((await old).providers[0].models[0].id==='new');
- assert((await x.fetch()).providers[0].models[0].id==='new'&&x.read().providers[0].models[0].id==='new'&&x.reads.length===2,'stale catalog cached');
-});
-await check('AC01 old request joins current request without clearing its promise',async()=>{
- const x=panelUi(),old=x.fetch();x.change();const current=x.fetch();x.reads[0](response(catalog('old')));await tick();
- const joined=x.fetch();assert(x.reads.length===2,'duplicate current request');x.reads[1](response(catalog('new')));
- for(const p of [old,current,joined])assert((await p).providers[0].models[0].id==='new');
-});
-await check('AC01 failure from obsolete request still joins the current catalog',async()=>{
- const x=panelUi(),old=x.fetch();x.change();const current=x.fetch();x.reads[0]({ok:false,status:500});await tick();
- x.reads[1](response(catalog('new')));assert((await old).providers[0].models[0].id==='new'&&(await current).providers[0].models[0].id==='new');
-});
 await check('AC01 stale model picker response cannot overwrite newly saved catalog',async()=>{
  const x=pickerUi();let release;x.u.e.context.fetch=()=>new Promise(r=>release=r);const pending=x.open();
  x.invalidate();x.set(catalog('new'));release(response(catalog('old')));await pending;
@@ -102,10 +83,12 @@ await check('AC04 malformed successful model response remains retryable',async()
  const x=pickerUi();let calls=0;x.u.e.context.fetch=async()=>response(++calls===1?{providers:[{name:'bad',models:[null]}]}:catalog('valid'));
  await x.open();assert(x.read()===null,'invalid catalog cached');await x.open();assert(calls===2&&!x.dropdown.hidden,'invalid response prevented retry');
 });
-await check('AC04 empty catalog is valid while failed subagent response is not cached',async()=>{
- const x=panelUi(),failed=x.fetch();x.reads[0](response({error:'invalid response'}));assert(await failed===null&&x.read()===null);
- const next=x.fetch();x.reads[1](response({providers:[]}));assert((await next).providers.length===0);
- await x.fetch();assert(x.reads.length===2,'empty valid catalog repeatedly fetched');
+await check('AC04 picker caches an empty catalog but not an error payload',async()=>{
+ const x=pickerUi();let calls=0;
+ x.u.e.context.fetch=async()=>response(++calls===1?{error:'invalid response'}:{providers:[]});
+ await x.open();assert(x.read()===null&&x.dropdown.hidden,'error payload cached');
+ await x.open();assert(x.read().providers.length===0&&x.dropdown.hidden,'empty catalog should not open a blank menu');
+ await x.open();assert(calls===2&&x.dropdown.hidden,'empty valid catalog repeatedly fetched');
 });
 await check('AC02 old OpenRouter refresh cannot replace newer bridge or Hub catalog',async()=>{
  const x=routerBridge(),h=hub(x.e),sessions=new Map([['aaaaaa',{kind:'agent',bridge:x.b}]]);x.e.settings.reloadSettings=async()=>{};x.e.auth.listAllProviders=()=>[{id:'openrouter'}];

@@ -11,7 +11,7 @@ const gemini = 'builtin:provider:gemini';
 const antigravity = 'builtin:integration:google-antigravity';
 const setting = 'ashub.integrations.disabled';
 
-// A new process per fixture exercises cold kernel caches and restart-only integration policy.
+// A new process per fixture exercises cold kernel caches and legacy preferences.
 async function checkStartup(spec) {
   const assert = (await import('node:assert/strict')).default;
   const fs = (await import('node:fs/promises')).default;
@@ -20,7 +20,7 @@ async function checkStartup(spec) {
   const localFetch = globalThis.fetch;
   globalThis.fetch = async () => assert.fail('No provider network calls during startup/onboarding');
   const { desktopConversationBackends, allowsProvider } = await import('./dist/integrations.js');
-  if (spec.desktopFirst) assert.deepEqual(await desktopConversationBackends(() => assert.fail('Unexpected proxy lookup')), []);
+  if (spec.desktopFirst) assert.equal((await desktopConversationBackends(() => assert.fail('Unexpected proxy lookup'))).length, spec.omitted ? 0 : 1);
   const { startHub } = await import('./dist/hub.js');
   const hub = startHub({ host: '127.0.0.1', port: 0, webRoot: './web', makeBridge: () => assert.fail('No bridge needed') });
   try {
@@ -61,14 +61,14 @@ async function checkStartup(spec) {
         assert.equal(rejected.status, 503);
       };
       if (spec.registryUnavailable) await checkExtensionsUnavailable();
-      assert.deepEqual(await desktopConversationBackends(() => assert.fail('Unexpected proxy lookup')), []);
+      assert.equal((await desktopConversationBackends(() => assert.fail('Unexpected proxy lookup'))).length, spec.omitted ? 0 : 1);
       assert.equal(config.status, spec.configStatus ?? 500);
       if (config.ok) assert.equal((await config.json()).anyProviderConfigured, false);
       else {
         assert(!config.headers.has('x-ashub-provider-revision'));
         assert(!((await config.text()).includes('FIXTURE_CONTENT_NOT_FOR_LOGS')));
       }
-      assert.equal(allowsProvider('gemini'), false);
+      assert.equal(allowsProvider('gemini'), !spec.omitted);
       if (spec.directory) assert((await fs.stat(file)).isDirectory());
       else {
         assert.equal(await fs.readFile(file, 'utf8'), spec.raw);
@@ -84,13 +84,11 @@ async function checkStartup(spec) {
       assert.equal((await request('/api/config')).status, 200);
       if (spec.registryUnavailable) await checkExtensionsUnavailable();
       assert.equal(await fs.readFile(file, 'utf8'), repaired);
-      assert.equal(allowsProvider('gemini'), false, 'repair must not enable an integration before restart');
+      assert.equal(allowsProvider('gemini'), !spec.omitted);
       const plugins = await request('/api/plugins');
       assert.equal(plugins.status, 200);
       const { plugins: entries } = await plugins.json();
-      const optional = entries.filter(p => p.optional);
-      assert.equal(optional.length, spec.omitted ? 0 : 2);
-      assert(optional.every(p => p.enabled && p.restartRequired));
+      assert(!entries.some(p => p.builtin));
     } else {
       assert.equal(config.status, 200);
       assert.equal((await config.json()).anyProviderConfigured, spec.configured);
@@ -122,14 +120,7 @@ async function checkIntegrationFailures() {
       return r.json();
     };
     const catalog = async () => new Map((await read('/api/plugins')).plugins.map(p => [p.id, p]));
-    const scan = await catalog();
-    assert(scan.has('builtin:agent'));
-    assert.equal(scan.get('builtin:integration:broken-json').enabled, false);
-    assert.equal(scan.get('builtin:integration:broken-json').compatibilityError, 'plugins.integrationManifestError');
-    assert.equal(scan.get('builtin:provider:bad-models').compatibilityError, 'plugins.integrationManifestError');
-    assert.equal(scan.get('builtin:integration:missing-entry').compatibilityError, 'plugins.integrationManifestError');
-    assert.equal(scan.get('builtin:integration:broken-desktop').compatibilityError, 'plugins.integrationStartupError');
-    assert.equal(scan.get('builtin:integration:invalid-desktop').compatibilityError, 'plugins.integrationStartupError');
+    assert(![...await catalog()].some(([id]) => id.startsWith("builtin:")));
     // Warm the server catalog before triggering any provider initialization.
     // A failed attempt at the affected provider must not silently select another.
     const listed = async () => (await read('/api/models')).providers.map(p => p.name);
@@ -149,16 +140,10 @@ async function checkIntegrationFailures() {
     assert(models.some(m => m.provider === 'alternate' && m.model === 'fixture-alt'));
     assert(models.some(m => m.provider === 'good-provider' && m.model === 'fixture-good'), 'a healthy sibling after the failures must still load');
     assert(!models.some(m => ['bad-models', 'broken-import', 'broken-startup'].includes(m.provider)));
-    const updated = await catalog();
-    for (const provider of ['broken-import', 'broken-startup']) {
-      assert.equal(updated.get(`builtin:provider:${provider}`).compatibilityError, 'plugins.integrationStartupError');
-    }
-    assert(!updated.get('builtin:provider:good-provider').compatibilityError);
     assert.equal((await read('/sessions')).length, 1);
     assert.equal((await read('/api/config')).anyProviderConfigured, true);
     const disabled = await request('/api/plugins', 'PUT', { id: 'builtin:provider:broken-startup', enabled: false });
-    assert.equal(disabled.status, 200);
-    assert.equal((await catalog()).get('builtin:provider:broken-startup').enabled, false);
+    assert.equal(disabled.status, 400);
   } finally { await hub.shutdown(); }
 }
 
@@ -213,7 +198,7 @@ async function checkProjectReviewStartup(spec) {
   const assert = (await import('node:assert/strict')).default;
   const fs = (await import('node:fs/promises')).default;
   const { once } = await import('node:events');
-  const { createDesktopIntegrations, INTEGRATIONS_DISABLED } = await import('./dist/integrations.js');
+  const { createDesktopIntegrations } = await import('./dist/integrations.js');
   const { startHub } = await import('./dist/hub.js');
   const component = 'builtin:integration:google-antigravity';
   const file = `${process.env.AGENT_SH_HOME}/settings.json`;
@@ -234,39 +219,25 @@ async function checkProjectReviewStartup(spec) {
     };
     const catalog=async ()=>(await json('/api/plugins')).plugins.find(entry=>entry.id===component);
     const chats=async ()=>(await json('/integrations')).conversationBackends.map(row=>row.kind);
-    const readSettings=async()=>JSON.parse(await fs.readFile(file,'utf8'));
     const check = async enabled => {
-      const entry = await catalog();
-      if (spec.omitted) assert.equal(entry, undefined);
-      else {
-        assert.equal(entry.enabled, enabled);
-        assert.equal(entry.restartRequired, false);
-        assert(!Object.hasOwn(entry, 'projectReview'), 'no secondary preference');
-      }
+      assert.equal(await catalog(), undefined);
       assert.equal((await call('/api/projects/session-backends')).status,404);
       assert(!desktopIntegrations.backends.some(b=>b.project));
       assert.equal((await chats()).includes('antigravity'), enabled);
       assert.equal(hub.antigravityReviewPolicy, undefined);
     };
     const old = await fs.readFile(file, 'utf8');
-    for (const input of [{projectReview:true}, {projectReview:false,enabled:true}, {}, {enabled:'yes'}, ...(spec.omitted ? [{enabled:true}] : [])]) {
+    for (const input of [{projectReview:true}, {projectReview:false,enabled:true}, {}, {enabled:'yes'}, {enabled:true}, {enabled:false}]) {
       const r = await call('/api/plugins', 'PUT', {id:component, ...input});
       assert.equal(r.status, 400, await r.text());
     }
     assert.equal(await fs.readFile(file, 'utf8'), old);
     await check(spec.enabled);
     const stale = await json('/api/config');
-    for (const enabled of spec.toggles ?? []) {
-      await json('/api/plugins', 'PUT', {id:component, enabled});
-      await check(enabled);
-      const prefs = await readSettings();
-      assert.equal(prefs[INTEGRATIONS_DISABLED].includes('google-antigravity'), !enabled);
-      const response = await call('/api/config','PUT',stale);
-      assert.equal(response.status,200,await response.text());
-      const after = await readSettings();
-      assert.deepEqual(after[INTEGRATIONS_DISABLED], prefs[INTEGRATIONS_DISABLED]);
-      await check(enabled);
-    }
+    assert(!Object.hasOwn(stale, "ashub.integrations.disabled"));
+    assert(!Object.hasOwn(stale, "disabledBuiltins"));
+    assert.equal((await call("/api/config", "PUT", stale)).status, 200);
+    await check(spec.enabled);
     assert.deepEqual(await json('/sessions'),[]);
   } finally {await hub.shutdown();}
 }
@@ -286,17 +257,9 @@ async function coldProjectReview(t, phases, initial={}) {
   }
 }
 
-test('one component switch publishes the standalone chat backend immediately and survives restart', {skip:omitted}, async t=>{
-  await coldProjectReview(t,[
-    {name:'component default on; turn off without restarting',enabled:true,toggles:[false]},
-    {name:'saved off wins over legacy environment; turn on without restarting',legacy:true,enabled:false,toggles:[true,true]},
-    {name:'restart and old project-review Off cannot disable the active component',enabled:true},
-  ], {'ashub.integrations.projectReview':{'google-antigravity':false}});
-});
-
-test('stale legacy project-review On never enables a disabled component', {skip:omitted}, async t=>{
-  await coldProjectReview(t,[{name:'disabled component remains off despite old opt-ins',legacy:true,enabled:false}],
-    {[setting]:['google-antigravity'],'ashub.integrations.projectReview':{'google-antigravity':true}});
+test("built-in backend ignores legacy opt-outs across restarts", {skip:omitted}, async t=>{
+  await coldProjectReview(t,[{name:"legacy flags",legacy:true,enabled:true},{name:"restart",enabled:true}],
+    {[setting]:["google-antigravity"],"ashub.integrations.projectReview":{"google-antigravity":false}});
 });
 
 test('excluded build has no Antigravity catalog entry or backend', {skip:!omitted},async t=>{
@@ -345,7 +308,7 @@ for (const fixture of coldFixtures) test(`cold startup: ${fixture.name}`, async 
 appendFileSync(${JSON.stringify(path.join(home, 'fixture-app.started'))}, 'started');
 export default () => {};`);
   }
-  const geminiAllowed = !omitted && !!(fixture.enabled || fixture.missing);
+  const geminiAllowed = !omitted;
   const spec = { geminiAllowed, configured: fixture.configured ?? geminiAllowed, ...fixture, omitted, registryUnavailable };
   const invoke = data => spawnSync(process.execPath, ['--input-type=module', '-e', `await (${checkStartup.toString()})(${JSON.stringify(data)});`], {
     cwd: path.resolve(import.meta.dirname, '..'), env, timeout: 10000, encoding: 'utf8',
@@ -353,7 +316,6 @@ export default () => {};`);
   const run = invoke(spec);
   assert.equal(run.status, 0, run.error?.message ?? run.stderr);
   if (fixture.damaged) {
-    assert.match(run.stderr, /\[integrations\].*settings\.json.*disabled/i);
     assert(!run.stderr.includes('FIXTURE_CONTENT_NOT_FOR_LOGS'));
   }
   if (registryUnavailable) {
@@ -363,7 +325,7 @@ export default () => {};`);
   }
 });
 
-test(omitted ? 'Google-free build preserves history and runs another provider' : 'disabled integrations preserve history and restart settings are reversible', async t => {
+test(omitted ? 'Google-free build preserves history and runs another provider' : 'legacy opt-outs cannot hide installed integrations or retired history', async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ashub-integration-runtime-'));
   const settingsFile = path.join(home, 'settings.json');
   process.env.AGENT_SH_HOME = home;
@@ -371,7 +333,7 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   process.env.ASHUB_EXPERIMENTAL_ANTIGRAVITY_WORKER = '1';
   delete process.env.OPENAI_BASE_URL;
   for (const key of Object.keys(process.env)) if (/(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN)$/.test(key) && key !== 'ASHUB_ACCESS_TOKEN') delete process.env[key];
-  const settings = { disabledBuiltins: ['codex-provider'], defaultProvider: 'gemini',
+  const settings = { disabledBuiltins: ['codex-provider'], defaultProvider: omitted ? "gemini" : "alternate",
     providers: {
       gemini: { apiKey: 'disabled-fixture-key', baseURL: 'https://disabled.invalid/v1', models: ['custom-gemini-name'] },
       alternate: { apiKey: 'fixture-key', baseURL: 'https://alternate.invalid/v1', models: ['fixture-model'] },
@@ -383,6 +345,7 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   await fs.mkdir(data);
   const saved = [['feed01', 'agent', 'gemini', 'custom-gemini-name'], ['feed02', 'antigravity'], ['feed03', 'agent', undefined, 'gemini-4-neon']];
   for (const [id, kind, provider, model] of saved) {
+    if (kind === 'agent' && !omitted) await fs.writeFile(path.join(data, id + '.messages.json'), JSON.stringify([{role:'assistant',content:`saved-${id}`} ]));
     await fs.writeFile(path.join(data, id + '.meta.json'), JSON.stringify({ id, kind, provider, model, cwd: home, title: id, startedAt: 1, firstQuery: 'old query',
       ...(kind === 'antigravity' ? { projectWorker: true } : {}) }));
     await fs.writeFile(path.join(data, id + '.replay.jsonl'), `id: 11\ndata: ${JSON.stringify({ meta: { source: id, name: 'agent:response-segment', ts: 1 }, payload: { text: `saved-${id}` } })}\n\n`);
@@ -390,8 +353,8 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   const { startHub } = await import('../dist/hub.js');
   const { AshBridge } = await import('../dist/bridges/ash.js');
   const { desktopConversationBackends } = await import('../dist/integrations.js');
-  const published = await desktopConversationBackends(() => { assert.fail('disabled desktop backend queried proxy'); });
-  assert.deepEqual(published, []);
+  const published = await desktopConversationBackends(() => { assert.fail('registration backend queried proxy'); });
+  assert.equal(published.length, omitted ? 0 : 1);
   let launches = 0;
   let live, liveOptions;
   const hub = startHub({ host: '127.0.0.1', port: 0, webRoot: path.resolve(import.meta.dirname, '../web'),
@@ -413,22 +376,25 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   const json = async (...args) => {
     const r = await call(...args); assert(r.ok, `${args[0]} ${r.status}: ${await r.clone().text()}`); return r.json();
   };
-  assert.deepEqual(await json('/integrations'), { conversationBackends: [] });
-  assert.equal((await call('/api/models/gemini')).status, 404);
-  assert.equal((await call('/sessions', 'POST', { cwd: home, kind: 'antigravity' })).status, 403);
+  assert.equal((await json("/integrations")).conversationBackends.length, omitted ? 0 : 1);
+  assert.equal((await call("/api/models/gemini")).status, omitted ? 404 : 200);
+  if (omitted) assert.equal((await call("/sessions", "POST", { cwd: home, kind: "antigravity" })).status, 403);
   const sessions = await json('/sessions');
   for (const [id, kind, provider, model] of saved) {
     const row = sessions.find(s => s.instanceId === id);
     assert.equal(row.provider, provider ?? (model ? 'gemini' : undefined));
     assert.equal(row.kind, kind);
-    assert(row.backendUnavailable);
-    assert.equal(row.readOnlyContext, true);
+    const unavailable = omitted || kind === "antigravity";
+    assert.equal(!!row.backendUnavailable, unavailable);
+    if (unavailable) assert.equal(row.readOnlyContext, true);
     const history = await json(`/${id}/export`);
     assert.deepEqual(Object.keys(history), ['messages']);
     assert.equal(history.messages[0].content, `saved-${id}`);
-    assert.equal((await call(`/${id}/submit`, 'POST', { query: 'do not send' })).status, 503);
+    if (unavailable) assert.equal((await call(`/${id}/submit`, 'POST', { query: 'do not send' })).status, 503);
   }
-  assert.equal(launches, 0);
+  const restored = omitted ? 0 : 2; // Export opens the two installed Gemini sessions, never the retired worker.
+  assert.equal(launches, restored);
+  assert.equal(calls, 0, "history access must not submit model requests");
   const streamSignal = AbortSignal.timeout(3000);
   const stream = await call('/events?subs=feed02:100', 'GET', undefined, streamSignal);
   assert.equal(stream.status, 200);
@@ -445,20 +411,13 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   assert.match(replay, /saved-feed02/);
   assert.match(replay, /"backendUnavailable":/);
   const plugins = async () => (await json('/api/plugins')).plugins.filter(p => [gemini, antigravity].includes(p.id));
-  assert.equal((await plugins()).length, omitted ? 0 : 2);
-  if (!omitted) {
-    const current = await plugins(); assert(current.every(p => p.optional && !p.enabled && !p.restartRequired));
-    const changed = await json('/api/plugins', 'PUT', { id: gemini, enabled: true });
-    assert(changed.plugins.some(p => p.id === gemini && p.enabled && p.restartRequired));
-    assert.equal((await call('/api/models/gemini')).status, 404, 'runtime availability must not change until restart');
-    const reverted = await json('/api/plugins', 'PUT', { id: gemini, enabled: false });
-    assert(reverted.plugins.some(p => p.id === gemini && !p.enabled && !p.restartRequired));
-    assert.deepEqual(JSON.parse(await fs.readFile(settingsFile, 'utf8')).providers, settings.providers);
-  }
+  assert.deepEqual(await plugins(), []);
+  assert.equal((await call("/api/plugins", "PUT", {id:gemini,enabled:false})).status,400);
+  assert.deepEqual(JSON.parse(await fs.readFile(settingsFile, "utf8")).providers, settings.providers);
   const { instanceId } = await json('/sessions', 'POST', { cwd: home });
-  assert.equal(launches, 1);
-  assert.equal((await call(`/${instanceId}/backend`, 'POST', { kind: 'antigravity' })).status, 403);
-  assert(!(await live.getModels()).models.some(m => m.provider === 'gemini'));
+  assert.equal(launches, restored + 1);
+  if (omitted) assert.equal((await call(`/${instanceId}/backend`, 'POST', { kind: 'antigravity' })).status, 403);
+  assert.equal((await live.getModels()).models.some(m => m.provider === 'gemini'), !omitted);
   await live.submit('Use only another provider');
   assert.equal(calls, 1);
   const [{ id: projectId }] = await json('/api/projects', 'POST', { action: 'create', name: 'Fixture', cwd: home, add: [instanceId] });
@@ -466,5 +425,5 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
   await assert.rejects(liveOptions.hostAccess.execute({ idempotencyKey: 'omitted-worker-fixture', operations: [{ type: 'conversation.createProjectWorker',
     input: { projectId, title: 'Unavailable reviewer', backend: 'google-antigravity' } }] }, () => assert.fail('Missing backend must not prompt')), /Unsupported host operation/);
   await assert.rejects(liveOptions.conversationAccess.send('feed02', 'Do not deliver'), /unavailable or outside this project/);
-  assert.equal(launches, 1, 'reading old records and rejecting missing workers must not launch another backend');
+  assert.equal(launches, restored + 1, 'reading old records and rejecting missing workers must not launch another backend');
 });

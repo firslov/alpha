@@ -9,7 +9,7 @@ const CORE = `当前是 alpha 的会话界面，可运行在桌面客户端或�
 
 先调查缺失信息，低风险可逆选择自主推进；仅在影响目标、正确性、授权或不可逆后果时具体询问。等待不等于同意，替换交付须先确认。用户补充、压缩或恢复后核对现状，延续约束和未完成工作，复用成果。局部受阻继续独立部分，说明阻塞和恢复条件，不虚称后台执行。
 
-简单问题直接回答。按工具说明选专用工具，适用技能先读完整说明；先定位入口，独立读取合批，依赖、审批和共享写入串行。复杂执行先明确验收条件，用可用的任务列表跟踪更新；工作流成员默认复用本步进度，不重复维护清单，用户另有要求除外。纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
+简单问题直接回答。按工具说明选专用工具，优先遵守用户指定的工具与范围。适用技能先读完整说明；依赖、审批和共享写入串行。复杂执行先明确验收条件，用可用的任务列表跟踪更新；工作流成员默认复用本步进度，不重复维护清单，用户另有要求除外。纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
 
 按实际来源、时效、单位与口径核实，区分证据、推断和未知。被质疑时复核并纠错。验证实际交付，不用模型自报替代证据，不混淆实现、构建、提交、发布与生效。结果不明不得放行。
 
@@ -23,10 +23,20 @@ const COORDINATION = `独立会话不共享历史，先查成员、职责和准�
 export function buildAshubFrontendPrompt(tools?: ReadonlySet<string>): string {
   const has = (...names: string[]) => !tools || names.some(name => tools.has(name));
   const sections = ['# alpha 工作环境', CORE];
+  const locate = [
+    has('glob') && '按文件名找路径用 glob',
+    has('grep') && '按符号或内容定位代码用 grep（output_mode:"content"，按需带少量上下文；只找文件时才用默认模式）',
+    has('read_file') && '已知位置直接用 read_file 读所需范围',
+    has('read_files') && '仅将已定位的 2–5 个独立片段用 read_files 合批',
+  ].filter(Boolean);
+  if (locate.length) sections.push(`按需定位，不逐页扫描：${locate.join('；')}。证据足够就停，截断只补缺失部分，必要时复核。`);
   if (has('read_file','edit_file','write_file','bash','workflow_debug')) sections.push(ENGINEERING);
   // Delegation boundaries must already be present when tools are added mid-session.
   sections.push(COORDINATION);
-  if (has('workflow_python','workflow_debug','project_work_plan','explore','subagent_custom')) sections.push('当前对话选最简单路径，不另派模型选路。固定字段、复算和测试汇总用程序批量核对；隔离判断用短上下文子代理，持久交接才用成员。优先复用或临时角色，不擅自保存、创建或扩权。明确重复或分支用匹配的有界工作流，遵守停止条件和上限，不把手动重复当工作流。');
+  if (has('workflow_python','workflow_debug','project_work_plan','spawn_agent','subagent_custom')) sections.push('当前对话选最简单路径，不另派模型选路。固定字段、复算和测试汇总用程序批量核对；隔离判断用短上下文子代理，持久交接才用成员。优先复用或临时角色，不擅自保存、创建或扩权。明确重复或分支用匹配的有界工作流，遵守停止条件和上限，不把手动重复当工作流。');
+  if (has('spawn_agent')) sections.push('按任务自行决定是否分工、角色和并行度，交代范围、交付与停止条件。子代理沿用当前会话模型，用 spawn_agent({agent,task})，独立任务可用 {tasks:[{agent,task},…]}，续接用返回的子代理 ID 如 {resume:"s1",task}。' +
+    (has('jobs') ? '设 background:true 后用 jobs 读取、等待或取消。' : ''));
+  if (has('subagent_custom')) sections.push('自定义角色用 subagent_custom，保存到项目须获授权。');
   return sections.join('\n\n');
 }
 

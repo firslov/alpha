@@ -2,7 +2,7 @@
 #plugins-overlay .plugins-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
 #plugins-overlay .plugins-message { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.6; overflow-wrap: anywhere; }
 #plugins-overlay .plugins-message:empty { display: none; }
-#plugins-overlay :is(.plugin-item, .feature-item) { padding: 18px 0; border-top: 1px solid var(--border-light); min-width: 0; }
+#plugins-overlay .plugin-item { padding: 18px 0; border-top: 1px solid var(--border-light); min-width: 0; }
 #plugins-overlay .plugin-heading { display: flex; align-items: center; gap: var(--space-3); }
 #plugins-overlay .plugin-card-heading { flex-wrap:wrap; gap:5px 10px; }
 #plugins-overlay .plugin-identity { display:flex; flex:1 1 112px; align-items:baseline; flex-wrap:wrap; gap:1px 8px; min-width:0; }
@@ -46,12 +46,9 @@
   #plugins-overlay .plugin-config-editor { font-size: 16px; }
 }
 
-#plugins-overlay :is(.plugin-group-title, .feature-group-title) { margin: 28px 0 10px; color: var(--text-dim); font-size: var(--fs-sm); font-weight: 600; }
+#plugins-list { margin-top: var(--space-4); }
 #plugins-overlay .plugin-badge { flex: none; color: var(--text-faint); font-size: var(--fs-xs); }
 #plugins-overlay .plugin-description { margin: 8px 0; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.65; overflow-wrap: anywhere; }
-@media (max-width: 480px) {
-  #plugins-overlay [data-builtin] .plugin-name { flex-basis: auto; }
-}
 
 #plugins-overlay .plugin-install-preview { margin-top: var(--space-4); padding: var(--space-4) 0; border-top: 1px solid var(--border); }
 #plugins-overlay .plugin-install-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 12px; font-size: var(--fs-sm); }
@@ -119,9 +116,7 @@
 [aria-checked="true"] > .plugin-switch-track { background:var(--accent); justify-content:flex-end; }
 #plugins-overlay .plugin-approval-toggle[aria-checked="true"] { background:transparent; }
 
-#plugins-overlay .builtin-components > summary { cursor:pointer; }
 #plugins-overlay .plugin-bound-features:empty { display:none; }
-#plugins-overlay .plugin-bound-features > .feature-item { border:0; padding:0; }
 #plugins-overlay .plugin-bound-features .plugin-heading[hidden], #plugins-overlay .plugin-panel-entry[hidden] { display:none; }
 #plugins-overlay .plugin-bound-features .plugin-heading:not([hidden]) { flex-wrap:wrap; margin-bottom:5px; }
 #plugins-overlay .plugin-bound-features .plugin-name { font-weight:500; font-size:var(--fs-sm); }

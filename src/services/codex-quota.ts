@@ -1,16 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { CONFIG_DIR } from 'agent-sh/settings';
+import { readCodexProfile } from '../providers/codex-profile.js';
 
 /** Same sign-in as the built-in Codex provider. Do not rotate tokens here. */
-export function codexLogin() {
-  try {
-    const { access, accountId } = JSON.parse(readFileSync(join(CONFIG_DIR, 'codex-provider', 'auth.json'), 'utf8'));
-    if (typeof access === 'string' && access && typeof accountId === 'string' && accountId) {
-      return { access, accountId } as { access: string; accountId: string };
-    }
-  } catch { /* Signed out or updating. */ }
-  return null;
+export function codexLogin(profile?: string) {
+  const login = readCodexProfile(profile);
+  return login && { access: login.access, accountId: login.accountId };
 }
 
 /** Only return allowlisted numeric fields. Missing, stale and zero are distinct. */

@@ -7,7 +7,7 @@ function find(sf,p){let out;function walk(n){if(!out&&p(n))out=n;if(!out)ts.forE
 function variable(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isVariableDeclaration(n)&&n.name?.text===name);return vm.runInContext('('+n.initializer.getText(sf)+')',ctx)}
 function method(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text===name);return vm.runInContext(ts.transpileModule('({'+n.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx)}
 function callback(file,expression,event,ctx){const sf=ast(file),n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)===expression&&n.arguments[0]?.text===event);return vm.runInContext(ts.transpileModule('('+n.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx)}
-function hub(e){return e.load('src/hub.ts','export const audit={startHub,createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,setSubagentModel,setSubagentBudget,loadArchivedSessions,listSessions,restoreSessions,rewindToTurn,execCommand,tagLastQueryFrame,setSessionTitle,setModelEndpoint,featuresFor,_writeLocks};').audit}
+function hub(e){return e.load('src/hub.ts','export const audit={startHub,createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,loadArchivedSessions,listSessions,restoreSessions,rewindToTurn,execCommand,tagLastQueryFrame,setSessionTitle,setModelEndpoint,featuresFor,_writeLocks};').audit}
 async function create(extra={}){const e=env(extra),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir);return{e,h,ss,s}}
 const frame=f=>JSON.parse(f.split('data: ')[1]);
 async function check(id,fn){if(process.env.ONLY&&!process.env.ONLY.split(',').some(x=>id.startsWith(x)))return;try{const detail=await fn();findings.push({id,passed:true,detail});console.log('PASS',id,JSON.stringify(detail))}catch(e){findings.push({id,passed:false,error:e.stack});console.log('FAIL',id,e.stack)}}
@@ -19,10 +19,6 @@ await check('Z01 failed title transaction cannot leak into earlier metadata save
  await h.setSessionTitle(s,'original',true);hold=true;const prior=h.saveSessionMeta(s);await ready;writes=1;const rename=h.setSessionTitle(s,'new-name',true).then(()=>null,e=>e);await tick();release();await prior;const error=await rename;
  const disk=JSON.parse(fs.readFileSync(path.join(e.dir,'hub-sessions',s.id+'.meta.json'),'utf8'));
  assert(error&&s.title==='original'&&disk.title==='original','regression');return{error:String(error),memoryTitle:s.title,diskTitle:disk.title,memoryUserTitle:s.userTitle,diskUserTitle:disk.userTitle};
-});
-await check('Z02 cross-session budget load retries snapshot from before pending global save',async()=>{
- const u=ui(),reads=[];let sid='aaaaaa',release,stored=40000,displayed=40000;const gate=new Promise(r=>release=r);Object.assign(u.e.context,{saTypes:new El(),panelRenderSeq:0,saModelSeq:0,saBudgetSeq:0,_renderedSid:'aaaaaa',_optionsSig:'',FALLBACK_TYPES:{},currentSessionId:()=>sid,renderCards:list=>{displayed=list[0].budgetTokens},toast(){},t:x=>x,fetch:async(url,opts)=>{if(opts?.method==='PUT'){await gate;stored=JSON.parse(opts.body).budgetTokens;return{ok:true}}const snapshot=stored;return new Promise(r=>reads.push(()=>r({ok:true,json:async()=>({types:[{type:'implement',budgetTokens:snapshot}]})})))}});
- const card=new El();card.dataset.type='implement';variable('web/js/subagent-panel.js','commitBudgetField',u.e.context)(card,'budgetTokens',90000,()=>{});sid='bbbbbb';variable('web/js/subagent-panel.js','renderSubagentPanel',u.e.context)();release();await tick();reads[0]();await tick();assert(reads.length===2,'stale new panel read was not retried');reads[1]();await tick();assert(stored===90000&&displayed===90000,'regression');return{activeSession:sid,storedGlobalBudget:stored,displayedBudget:displayed};
 });
 await check('Z03 prompt edits in a second window preserve first window saved prompts',async()=>{
  const values=new Map(),storage={get length(){return values.size},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)};
@@ -42,15 +38,6 @@ await check('Z05 transient GitHub outage preserves catalog and retries after rec
  const initial=await search();e.clock(100000+3600001);online=false;const outage=await search();const before=calls;online=true;const recovery=await search();assert(initial.count>0&&outage.count===initial.count&&recovery.count===initial.count&&calls>before,'regression');return{initial,outage,recovery,networkRequestsAfterRecovery:calls-before};
 });
 
-for(const firstReadBeforeSave of [false,true]) await check('Z02 full module reloads new session budget '+(firstReadBeforeSave?'before':'after')+' save completion',async()=>{
- const u=ui(),reads=[];let releasePut,stored=40000;const put=new Promise(r=>releasePut=r);u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;const container=u.doc.getElementById('sa-types');let html='';Object.defineProperty(container,'innerHTML',{get:()=>html,set:v=>{html=v;container.children=[]}});
- u.modules['./sse.js']={setModelCache(){}};u.modules['./state.js'].agentInfo={provider:'test'};
- u.e.context.fetch=async(url,opts)=>{if(opts?.method==='PUT'){await put;stored=JSON.parse(opts.body).budgetTokens;return{ok:true}}if(!url.endsWith('/sa-types'))return{ok:true,json:async()=>({models:{}})};const snapshot=stored;return new Promise(r=>reads.push(()=>r({ok:true,json:async()=>({types:[{type:'implement',description:'test',budgetTokens:snapshot}]})})));};
- const m=u.e.load('web/js/subagent-panel.js','export const audit={commitBudgetField};');m.setSgOpen(true);reads.shift()();await tick();const card=container.children[0];m.audit.commitBudgetField(card,'budgetTokens',90000,()=>{});u.active.value={id:'bbbbbb',state:{}};
- if(firstReadBeforeSave){reads.shift()();await tick();assert(container.children[0]._saCfg.budgetTokens===40000,'initial read missing')}
- releasePut();await tick();for(let i=0;reads.length&&i<5;i++){reads.shift()();await tick()}
- assert(stored===90000&&container.children[0]._saCfg.budgetTokens===90000&&reads.length===0&&!card._budgetSaving.budgetTokens,'global budget remained stale');
-});
 function promptWindows(){
  const values=new Map(),storage={get length(){return values.size},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)};let tail=Promise.resolve(),lockCalls=0;
  const locks={request:(key,fn)=>{assert(key==='ash.prompts','wrong lock');lockCalls++;const next=tail.then(fn);tail=next.catch(()=>{});return next}};

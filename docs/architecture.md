@@ -2,10 +2,25 @@
 
 alpha owns the durable conversation model, project membership, host authorization, rendering shell and platform integration. Optional workflows use those primitives rather than inventing a second conversation store or an approval bypass. The agent-sh kernel remains responsible for model providers, tools and per-conversation execution.
 
+## Execution boundary (agent-sh 0.18.1)
+
+The dependency is pinned to the [official npm release](https://www.npmjs.com/package/agent-sh/v/0.18.1), commit `17d8ec2f4c9983a1731cac0046f78cc3372b34c5`. Keep the exact version and registry integrity in the lockfile; no local tarball is required. `scripts/patch-agent-sh.cjs` applies alpha's deltas **after** installation; never repack a patched `node_modules` tree. Verify refreshes with a clean install, `npm run build`, `npm run test:kernel` and `npm run test:network:built`.
+
+- A transport attempt is not a turn. The bridge retains local model tool receipts until the owning turn or child finishes, independently of request cancellation. Codex and local transports retain their own timeouts.
+- The Hub owns turn admission. Background jobs do not wake the model; `/jobs` lists them and `/jobs cancel <id>` cancels one. A busy job blocks idle-only project operations, not foreground input.
+- agent-sh runs subagents directly, without a separate alpha scheduler. Use `spawn_agent({agent:'explore',task:'Locate the parser'})` for one task or `spawn_agent({tasks:[{agent:'explore',task:'Locate the parser'},{agent:'reviewer',task:'Review test coverage'}]})` for independent tasks. The child ID appears in `[subagent s1]` or a batch heading such as `## [1] explore · s1`. `spawn_agent({resume:'s1'})` reads the last answer; add a nonempty `task` to continue within the original scope and budget. For separate calls continuing the same checkpoint, the first to save a result keeps the ID; other successful branches receive new IDs. Children are not automatically restored after restart. Add `background:true` to run in the background; use `jobs` to read, wait for or cancel the job.
+- Ordinary `spawn_agent` tasks inherit the conversation’s model and supported reasoning options. Native role step limits and host safety caps apply. Legacy global subagent overrides are retained but ignored; there is no manual override menu. Permissions and usage accounting remain in effect.
+- Host concurrency limits (`concurrency` per run, `globalConcurrency` across runs) accept provider, model or `provider:model` keys. Positive integer limits are capped at 10. `workflowRetryMinutes` sets a retry window only for eligible HTTP workflow stages (default 0, maximum 15 minutes).
+- The old `agentswarm` DAG, paged batch cursors, steering and cached redispatch interfaces are retired. Use project workflows for dependencies.
+- `subagent_custom` retains alpha’s project-save authorization checks and delegates execution to agent-sh. Project member dispatch, `workflow_debug` and `workflow_python` remain separate interfaces.
+- `/codex-switch` lists signed-in profiles. `/codex-switch <name>` selects one for this conversation, including its quota and restoration. Only the name is stored in session metadata. A new profile must first be signed in using the same configuration directory.
+- Native Anthropic Messages uses `ANTHROPIC_API_KEY` or `providers.anthropic.apiKey`. Configure the native catalog or upstream URL under `anthropic-provider`. An explicit compatible endpoint in `providers.anthropic.baseURL` remains a separate, user-managed configuration.
+
 ## Layers
 
 | Layer | Responsibilities | Location |
 | --- | --- | --- |
+| Host startup | Bootstrap the runtime in a fixed order; bind only services supplied by the host | `src/host-runtime.ts`, `electron/host-services.cjs` |
 | Composition and legacy adapters | Construct per-Hub services; retain existing HTTP/Bridge contracts | `src/hub.ts` |
 | Core services | Session registry, creation/restoration, model configuration, project commands and source-bound host operations | `src/services/` |
 | Runtime environment | Bounded external-tool discovery, fixed-argument version probes and setup path injection without mutating global PATH | `src/services/runtime-environment.ts` |
@@ -30,6 +45,14 @@ or the included-plugin catalog. Keeping its source and integration tests in this
 repository does not make it a runtime dependency. Updates preserve existing user
 installations and data; they must not install, remove or reactivate the assistant
 on the user's behalf.
+
+## Desktop host boundary
+
+`loadHostRuntime()` loads profile, Windows and network bootstraps before importing the Hub and bridge. Electron supplies the system transport and proxy resolver, encrypted stores, native browser and window callbacks to `prepareDesktopHub()`. The returned launcher starts a local Hub with fresh options on each restart. Native handles stay out of HTTP and SSE. Only an active TypeScript plugin waits for the desktop's first loader initialization; JavaScript-only profiles skip it.
+
+The default desktop still runs the Hub in the main process. A separate process is a compatibility test, not a second writer to the live profile. After `npm run build`, run `node_modules/.bin/electron tests/electron-hub-process.cjs` to check isolated startup, operation without a window, browser capability rejection, shutdown and crash recovery. Without a model backend, saved messages remain readable but cannot be rewound or compacted; activation restores the saved branch before the first submission.
+
+Run `ALPHA_PROFILE_UI=1 node_modules/.bin/electron tests/electron-startup.cjs` for five measured samples per metric after warmup. `ALPHA_PROFILE_WEB_ROOT` can point to another trusted checkout's `web` directory for comparison. This measures an already listening test Hub, synthetic replies and a single renderer with background throttling disabled, not end-to-end process startup, model latency or whole-app memory.
 
 ## Optional built-in features
 

@@ -151,6 +151,7 @@ class SessionView extends HTMLElement {
     // These indexes refer to DOM nodes from the previous stream shell.
     this._saBlocksByCallId?.clear();
     this._saBlocksBySaId?.clear();
+    this._nativeTasks = null;
     this._swarms?.clear();
     this._pendingSwarmCalls?.clear();
     this.scroll = { stickToBottom: true, lastSeen: 0 };
@@ -322,6 +323,7 @@ class SessionView extends HTMLElement {
     // Full replay reuses subagent IDs, but must build fresh DOM blocks.
     this._saBlocksByCallId?.clear();
     this._saBlocksBySaId?.clear();
+    this._nativeTasks = null;
     this._swarms?.clear();
     this._pendingSwarmCalls?.clear();
     // Drop the todo card reference so its sticky watcher (rAF loop waiting
@@ -356,6 +358,10 @@ class SessionView extends HTMLElement {
 
   receiveFrame(frame) {
     if (!this._initialized) return;
+    // Both a new shell and a branch/reconnect rebuild replace state. Keep
+    // the cursor through replay-done and live continuation, not across rebuilds.
+    const order = globalThis.AsHubConversationPresentation.consumeResponse(this.state.responseWatermarks ??= new Map(), frame?.meta, frame?.payload);
+    if (order === 'duplicate' || order === 'empty') return;
     // Hide loading skeleton on first content frame to prevent layout shift.
     if (this.state.replaying && this.loadingEl && !this.loadingEl.hidden) {
       this.loadingEl.hidden = true;
@@ -367,7 +373,11 @@ class SessionView extends HTMLElement {
     globalThis.AsHubConversationPresentation.observeCompaction(this, frame?.meta?.name, frame?.payload);
     const fn = handlers[frame?.meta?.name];
     if (fn) {
-      try { fn.call(this, frame.payload, frame.meta); }
+      if (this._replayWireDone && this.state.replaying &&
+          ['agent:processing-start', 'agent:processing-done', 'agent:cancelled', 'agent:error'].includes(frame.meta.name)) {
+        this.state.syncAfterReplay = true;
+      }
+      try { fn.call(this, frame.payload, frame.meta, order); }
       catch (e) { console.error(frame.meta.name, e); }
     }
     activityEvent(this, frame?.meta?.name, frame?.payload);
@@ -400,7 +410,7 @@ class SessionView extends HTMLElement {
   }
 
   scheduleReplayFlush() {
-    if (!this.state.replaying) return;
+    if (!this.state.replaying || this._replayWireDone) return;
     if (this.replayFlushTimer) clearTimeout(this.replayFlushTimer);
     this.replayFlushTimer = setTimeout(() => this.exitReplayMode(), this._historyReplay ? 500 : REPLAY_FLUSH_DELAY);
   }

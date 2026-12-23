@@ -1,5 +1,6 @@
 import { t } from "../i18n.js";
 import { createTurnProgress } from './auto-progress.js';
+import { maybeScroll } from './scroll.js';
 import "../conversation-presentation.js";
 
 const { toolActivityKey, activityTimestamp, renderActivityTime, turnLifecycle, activityState } = globalThis.AsHubConversationPresentation;
@@ -20,11 +21,16 @@ function clearProgress(session) {
 
 export function resetActivity(session) {
   disposeActivity(session);
-  sessions.set(session, { current: null, turn: new Set(), waiting: false, requestLabel: null, timestamp: null });
+  sessions.set(session, { session, current: null, turn: new Set(), waiting: false, requestLabel: null, timestamp: null });
 }
 export function disposeActivity(session) {
   clearProgress(session);
-  sessions.get(session)?.turn.forEach(cancelRefresh);
+  const state = sessions.get(session);
+  if (state) {
+    state.turn.forEach(cancelRefresh);
+    state.current = null;
+    state.session = null;
+  }
   sessions.delete(session);
 }
 
@@ -85,14 +91,28 @@ function cancelRefresh(record) {
   record.refreshTimer = null;
 }
 
-// Coalesce only hidden, open-ended work in the replay fragment. Once sealed,
-// each result can settle the timeline and must keep its own frame timestamp.
-function refreshWork(record, target = record.box.parentNode) {
+// Capture every frame even when batching. Once sealed, each result can
+// settle the timeline and must refresh with its own frame timestamp.
+function refreshWork(record, target = record.box.parentNode, node) {
   noteWorkTime(record);
-  if (record.replayTarget && target === record.replayTarget &&
-      record.body.hidden && !record.finished && !record.sealed) {
-    record.refreshTimer ??= setTimeout(() => refresh(record), 0);
-    return;
+  if (!record.finished && !record.sealed) {
+    if (record.replayTarget && target === record.replayTarget && record.body.hidden) {
+      record.refreshTimer ??= setTimeout(() => refresh(record), 0);
+      return;
+    }
+    const { session } = record.state;
+    // Keep the initial preview synchronous. Beyond it, don't flash overflow
+    // rows before ranking, or hide an existing row the reader is using.
+    const appended = node?.classList.contains('activity-call');
+    if (record.state.current === record && record.rowCount >= previewLimit && !session.state?.replaying &&
+        (appended || node?.parentNode?.classList?.contains('activity-call'))) {
+      if (appended && !record.body.hidden && !record.showAll) node.hidden = true;
+      record.refreshTimer ??= setTimeout(() => {
+        refresh(record);
+        if (!record.body.hidden && session.scroll?.stickToBottom) maybeScroll(session);
+      }, 16);
+      return;
+    }
   }
   refresh(record);
   mergeAdjacent(record);
@@ -102,8 +122,12 @@ function refresh(record) {
   cancelRefresh(record);
   const { box, body, label, changes, count } = record;
   const rows = Array.from(body.querySelectorAll(".tool-row"));
+  record.rowCount = rows.length;
   count.hidden = rows.length === 0;
   setText(count, rows.length ? t("activity.steps", { n: rows.length }) : "");
+  const failures = body.querySelectorAll('.job-note[data-status="failed"]').length;
+  record.failures.hidden = !failures;
+  setText(record.failures, failures ? t('activity.failedJobs', { n: failures }) : '');
   const pending = rows.filter(pendingRow);
   const delegated = body.querySelector(".subagent-spinner");
   const thinking = Array.from(body.querySelectorAll(".thinking-block"))
@@ -152,6 +176,7 @@ function mergeAdjacent(record) {
     left.showAll ||= right.showAll;
     if (right.settledAt && (!left.settledAt || right.settledAt.iso > left.settledAt.iso)) left.settledAt = right.settledAt;
     left.content.append(...right.content.children);
+    if (right.compaction) updateCompactionBadge(left);
     right.merged = true;
     right.state.turn.delete(right);
     right.box.remove();
@@ -180,7 +205,7 @@ export function mergeActivityAtReplayBoundary(first) {
 export function refreshActivity(node) {
   const box = node?.closest?.(".execution-activity");
   const record = box && records.get(box);
-  if (record) refreshWork(record);
+  if (record) refreshWork(record, box.parentNode, node);
 }
 
 export function setRequestActivity(session, key) {
@@ -194,11 +219,44 @@ export function setRequestActivity(session, key) {
   return true;
 }
 
+function updateCompactionBadge(record) {
+  if (!record.compaction) {
+    const icon = document.createElement('span');
+    icon.className = 'execution-compaction';
+    icon.setAttribute('role', 'img');
+    icon.innerHTML = '<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6l8-4 8 4-8 4zM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>';
+    record.failures.after(icon);
+    record.compaction = icon;
+  }
+  const title = Array.from(record.content.querySelectorAll('.cm-summary'), summary =>
+    Array.from(summary.children, item => item.textContent).filter(Boolean).join(' · ')).join('\n');
+  record.compaction.title = title;
+  record.compaction.setAttribute('aria-label', title);
+}
+
 // Called before normal stream insertion. Null means the node joined an
 // existing disclosure; otherwise return the node/shell to insert in order.
 export function prepareActivityNode(session, node, target) {
   const state = sessions.get(session);
   if (!state) return node;
+  // Keep job receipts in the live work phase, never in a preceding reply's
+  // anchored thinking summary. Idle notifications remain standalone.
+  const phase = state.current;
+  const compaction = node.classList?.contains('compaction-marker');
+  if ((compaction || node.classList?.contains('job-note')) && phase && !phase.replyAnchor && phase.box.parentNode === target) {
+    if (session.toolGroup) session.toolGroup.current = null;
+    phase.content.append(node);
+    if (compaction) {
+      // Token receipts can update this same marker after a replay merge.
+      node.onCompactionUpdate = () => {
+        const owner = records.get(node.closest('.execution-activity'));
+        if (owner) updateCompactionBadge(owner);
+      };
+      updateCompactionBadge(phase);
+    }
+    refreshWork(phase, target);
+    return null;
+  }
   if (!technical(node)) {
     // Thinking dots are a transient idle indicator, not a content boundary.
     if (!node.classList?.contains("thinking") && state.current) {
@@ -247,7 +305,9 @@ export function prepareActivityNode(session, node, target) {
     const time = document.createElement('time');
     time.className = 'execution-activity-time';
     time.hidden = true;
-    head.append(dot, label, count, changes, arrow, time);
+    const failures = document.createElement('span');
+    failures.className = 'execution-activity-failures';
+    head.append(dot, label, count, changes, failures, arrow, time);
     const body = document.createElement("div");
     body.className = "execution-activity-body";
     const id = ++disclosureId;
@@ -264,7 +324,7 @@ export function prepareActivityNode(session, node, target) {
     more.setAttribute("aria-controls", content.id);
     body.append(content, more);
     box.append(head, body);
-    record = { box, head, body, content, more, showAll: false, label, changes, count, time, state, turnId: session.state?.currentTurn,
+    record = { box, head, body, content, more, showAll: false, label, changes, count, failures, time, state, turnId: session.state?.currentTurn,
       replayTarget: session.state?.replaying ? session._replayFrag : null, refreshTimer: null,
       settledAt: null, sealed: false, finished: "", waiting: state.waiting, requestLabel: state.requestLabel };
     records.set(box, record);
@@ -277,7 +337,8 @@ export function prepareActivityNode(session, node, target) {
     });
     more.addEventListener("click", () => {
       record.showAll = !record.showAll;
-      refreshPreview(record);
+      if (record.refreshTimer != null) refresh(record);
+      else refreshPreview(record);
     });
     newBox = box;
   }

@@ -4,6 +4,22 @@ const test = require('node:test');
 
 const frame = (name, payload) => `event: ${name}\ndata: ${JSON.stringify({ meta: { name }, payload })}\n\n`;
 
+test('interrupted native batch launcher settles separately from its children, but never after a receipt', () => {
+  const { recoverSubagentReplay, subagentReplayState } = env().load('src/history/replay-frame.ts');
+  const toolCallId = 'native-batch', subagentId = 's1';
+  const frames = [frame('agent:query', { entryId: 'turn' }),
+    frame('agent:tool-started', { name: 'spawn_agent', toolCallId, rawInput: { tasks: [{ task: 'A' }, { task: 'B' }] } }),
+    frame('subagent:started', { toolCallId, subagentId, task: 'A' })];
+  const pending = ending => Array.from(recoverSubagentReplay([...frames, ...ending]).children, c => c.subagentId ?? c.toolCallId);
+  assert.deepEqual(pending([]), [subagentId, toolCallId]);
+  assert.deepEqual(pending([frame('agent:tool-completed', { toolCallId, exitCode: 0 })]), [subagentId]);
+  frames.push(frame('subagent:done', { toolCallId, subagentId, cancelled: true }));
+  assert.deepEqual(pending([]), [toolCallId]);
+  frames.push(frame('subagent:done', { toolCallId, cancelled: true }));
+  assert.deepEqual(pending([]), []);
+  assert.equal(subagentReplayState(frames).outcome('turn', toolCallId)?.cancelled, true);
+});
+
 test('only custom run launches get replay and cancellation ownership', () => {
   const { recoverSubagentReplay, subagentReplayState } = env().load('src/history/replay-frame.ts');
   const frames = [frame('agent:query', { entryId: 'turn' }),

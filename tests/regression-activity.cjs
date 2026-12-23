@@ -65,32 +65,17 @@ function swarmFixture(){
  }
  return {...x,rebuild};
 }
-async function runSwarmTool(x,items,entries){
- const sf=ts.createSourceFile('ash.ts',fs.readFileSync(path.join(root,'src/bridges/ash.ts'),'utf8'),ts.ScriptTarget.Latest,true);
- let execute;function walk(n){
-  if(ts.isObjectLiteralExpression(n)&&n.properties.some(p=>p.name?.text==='name'&&p.initializer?.text==='agentswarm'))execute=n.properties.find(p=>p.name?.text==='execute');
-  ts.forEachChild(n,walk);
- }walk(sf);assert(execute,'swarm tool missing');
- const events=[];let next=0;
- const presets={explore:{tools:[]}};
- Object.assign(x.e.context,x.e.load('src/unicode.ts'),x.e.load('src/swarm-runtime.ts'),{
-  core:{handlers:{call(){}},bus:{emit:(name,payload)=>events.push({name,payload})}},
-  getSubagentScope:()=>({cwd:x.e.dir}),matchesSubagentScope:scope=>scope.cwd===x.e.dir,
-  // Only the explore preset is configured; the fixture has no model catalog.
-  resolvePreset:type=>({preset:presets[type],override:{},model:undefined}),
-  resolvePresetModel:model=>model,resolvePresetTools:preset=>preset.tools,
-  resolveSubagentReasoningParams:()=>({}),
-  SUBAGENT_TYPES:presets,SUBAGENT_TOOL_NAMES:new Set(),MAX_CONCURRENT_SUBAGENTS:4,
-  _swarmSeq:0,subagentControllers:new Set(),_subagents:new Map(),
-  SubagentBudget:class{check(){}snapshot(){return {requests:0};}},
-  subagentSlots:{acquire:async()=>()=>{}},
-  launchSubagent:()=>({id:'sa'+next,...entries[next++],promise:Promise.resolve()}),
- });
- const helpers=sf.statements.filter(n=>ts.isFunctionDeclaration(n)&&['canResumeSubagent','subagentReport'].includes(n.name?.text));
- const source=helpers.map(n=>n.getText(sf)).join('\n')+'\n({'+execute.getText(sf)+'}).execute';
- const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- const result=await vm.runInContext(js,x.e.context)({prompt_template:'Review {{item}}',items});
- return {result,events};
+function nativeFixture(){
+ const x=swarmFixture();
+ const sf=ts.createSourceFile('sse.js',fs.readFileSync(path.join(root,'web/js/sse.js'),'utf8'),ts.ScriptTarget.Latest,true);
+ for(const stmt of sf.statements)if(ts.isVariableStatement(stmt))for(const decl of stmt.declarationList.declarations){
+  if(['saMaps','saIdFromToolId','SUBAGENT_TOOL_NAMES','SA_ICONS','createSubagentBlock',
+      'taskKey','nativeTasks','rememberTask','taskRunning','renderTask','linkTask'].includes(decl.name.text))
+   x.e.context[decl.name.text]=vm.runInContext('('+decl.initializer.getText(sf)+')',x.e.context);
+ }
+ Object.assign(x.e.context,{buildToolRow:p=>x.node('tool-row',p.toolCallId),trackToolRow(){},appendToGroup:x.groups.appendToGroup,bumpToolCount:x.groups.bumpToolCount});
+ const handler=name=>sseHandler(x,name).bind(x.session);
+ return {...x,start:handler('agent:tool-started'),child:handler('subagent:started'),done:handler('subagent:done')};
 }
 (async()=>{
  for(const replaying of [false,true])await check('Late thinking stays before its intact reply; later tools stay after (replay='+replaying+')',()=>{
@@ -405,25 +390,45 @@ async function runSwarmTool(x,items,entries){
   assert(x.box().querySelector('.swarm-status').textContent==='en:activity.ended','ambiguous detail guessed as success or partial');
   assert(x.session.streamEl.querySelector('.subagent-result').textContent===output);
  });
- for(const mode of ['success','partial','mixed'])await check('Swarm tool persists authoritative counts through history ('+mode+')',async()=>{
-  const x=swarmFixture(),items=['Stage A → ✓ baseline','b'];
-  const entries=[{result:'Quoted old log:\n[1/2] Stage A → ✓ baseline → ~ Old partial progress',degraded:mode==='success'?null:'iterations'},
-   mode==='mixed'?{error:'timeout',result:''}:{result:'done'}];
-  const {result,events}=await runSwarmTool(x,items,entries);
-  const done=events.findLast(e=>e.name==='subagent:swarm-done').payload;
-  assert(done.degraded===(mode==='success'?0:1)&&done.failed===(mode==='mixed'?1:0));
-  assert(result.content.split('\n')[0].includes(', '+done.degraded+' partial, 2 total.'));
-  x.rebuild(result.content,null); // New headers do not depend on stored arguments.
-  assert(!!x.session.streamEl.querySelector('.swarm-degraded')===(done.degraded>0));
-  assert(!!x.session.streamEl.querySelector('.swarm-failed')===(done.failed>0));
-  assert(x.box().dataset.attention==='false'&&x.session.streamEl.querySelector('.subagent-result').textContent===result.content);
+ await check('Native parallel launch keeps separate lifecycles, nested rows and aggregate output',()=>{
+  const x=nativeFixture(),toolCallId='batch';
+  x.start({name:'spawn_agent',toolCallId,rawInput:{tasks:[{agent:'explore',task:'A'},{agent:'worker',task:'B'}]}});
+  const launch=x.session._saBlocksByCallId.get(toolCallId);
+  x.child({toolCallId,subagentId:'s1',type:'explore',task:'A'});
+  x.child({toolCallId,subagentId:'s2',type:'worker',task:'B'});
+  const a=x.session._saBlocksBySaId.get('s1'),b=x.session._saBlocksBySaId.get('s2');
+  assert(a!==b&&a!==launch&&b!==launch);
+  for(const id of ['s2-tool-1','s1-tool-1','main'])x.start({name:'read',toolCallId:id});
+  assert(a.querySelector('.subagent-body').textContent==='s1-tool-1'&&b.querySelector('.subagent-body').textContent==='s2-tool-1');
+  x.done({toolCallId,subagentId:'s2',error:'failed'});
+  assert(a.querySelector('.subagent-spinner')&&b.classList.contains('subagent-failed'));
+  x.done({toolCallId,subagentId:'s1'});
+  const rawOutput='## [1] explore · s1\nA\n## [2] worker · s2\nfailed';
+  x.complete({toolCallId,rawOutput,exitCode:0});
+  assert(!launch.querySelector('.subagent-done')&&launch.querySelector('.subagent-result').textContent===rawOutput);
  });
- await check('Activity replays an all-partial swarm persisted as a tool error',async()=>{
-  const x=swarmFixture(),items=['a','b'];
-  const {result}=await runSwarmTool(x,items,[{result:'First findings',degraded:'budget'},{result:'Second findings',degraded:'iterations'}]);
-  assert(result.isError===true&&result.exitCode===1);
-  // Mirror the kernel's stored tool message, not the live bridge output.
-  const persisted='Error: '+result.content;
+ await check('Overlapping continuations settle their own cards and display the retained IDs',()=>{
+  const x=nativeFixture();
+  for(const [toolCallId,subagentId] of [['held','s1'],['quick','s2']]){
+   x.start({name:'spawn_agent',toolCallId,rawInput:{resume:'s1',task:toolCallId}});
+   x.child({toolCallId,subagentId,task:toolCallId});
+  }
+  const held=x.session._saBlocksBySaId.get('s1'),quick=x.session._saBlocksBySaId.get('s2');
+  x.done({toolCallId:'quick',subagentId:'s2',resumeId:'s1',resumable:true});
+  assert(held.querySelector('.subagent-spinner')&&quick.querySelector('.subagent-id')?.textContent==='#s1');
+  x.done({toolCallId:'held',subagentId:'s1',resumeId:'s3',resumable:true});
+  assert(held.querySelector('.subagent-id')?.textContent==='#s3'&&x.session._saBlocksBySaId.size===0);
+ });
+ await check('Background resume acknowledgment is not a child success',()=>{
+  const x=nativeFixture(),toolCallId='resume';
+  x.start({name:'spawn_agent',toolCallId,rawInput:{resume:'s1',background:true}});
+  const launch=x.session._saBlocksByCallId.get(toolCallId);
+  x.complete({toolCallId,rawOutput:'[subagent s1]',exitCode:0});
+  assert(!launch.querySelector('.subagent-done')&&launch.querySelector('.subagent-icon').textContent!=='✓');
+ });
+ await check('Activity replays an all-partial swarm persisted as a tool error',()=>{
+  const x=swarmFixture();
+  const persisted='Error: '+swarmHeader+'0 succeeded, 0 failed, 2 partial, 2 total.\n[1/2] a → ~ First findings\n[2/2] b → ~ Second findings';
   assert(persisted.split('\n')[0].endsWith('0 succeeded, 0 failed, 2 partial, 2 total.'));
   x.rebuild(persisted,null);
   const block=x.session.streamEl.querySelector('.subagent-swarm');
@@ -441,8 +446,10 @@ async function runSwarmTool(x,items,entries){
  });
  await check('Legacy swarm label matching preserves whitespace and surrogate-safe clipping',async()=>{
   const x=swarmFixture(),items=['x'.repeat(59)+'😀 → ✓ label','  b\n task  '];
-  const {result}=await runSwarmTool(x,items,[{result:'Partial findings',degraded:'budget'},{result:'done'}]);
-  const legacy=result.content.replace('1 succeeded, 0 failed, 1 partial','2 succeeded, 0 failed');x.rebuild(legacy,items);
+  const legacy='Swarm sw1 (explore) finished: 2 succeeded, 0 failed, 2 total.\n'+
+   '[1/2] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… → ~ [sa1] Partial findings\n'+
+   '[2/2] b task → ✓ [sa2] done';
+  x.rebuild(legacy,items);
   assert(x.box().dataset.attention==='false'&&x.session.streamEl.querySelector('.swarm-degraded'));
   assert(x.session.streamEl.querySelector('.subagent-result').textContent===legacy);
  });

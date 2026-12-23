@@ -38,12 +38,10 @@ export const renderUsage = (session) => {
   const usageEl = session?.usageEl;
   if (!usageEl) return;
   const metrics = usageMetrics(st.lastUsage, st.contextWindow);
-  const { input: inTok, cacheHit, cacheMiss, cacheRatio } = metrics;
+  const { contextTokens, contextEstimated, cacheHit, cacheMiss, cacheRatio } = metrics;
   const pct = metrics.contextPercent ?? 0;
-  let ctxText = `${(inTok / 1000).toFixed(1)}k`;
-  if (metrics.contextPercent !== null) {
-    ctxText = `${(inTok / 1000).toFixed(1)}k / ${(st.contextWindow / 1000).toFixed(0)}k`;
-  }
+  const ctxText = contextTokens === null ? "" : `${contextEstimated ? "≈" : ""}${(contextTokens / 1000).toFixed(1)}k`
+    + (metrics.contextPercent !== null ? ` / ${(st.contextWindow / 1000).toFixed(0)}k` : "");
   const cacheRatioPct = cacheRatio * 100;
   const cacheRatioClass = cacheRatioPct >= 80 ? "high" : cacheRatioPct >= 40 ? "mid" : "low";
   // Floor to 1 decimal so a near-miss (e.g. 99.85%) never reads as a perfect 100%.
@@ -65,15 +63,15 @@ export const renderUsage = (session) => {
       `</span>`
     : "";
 
-  usageEl.innerHTML =
-    `<span class="usage-chip usage-total" title="${t("usage.total")}">${fmtNum(metrics.total)}</span>` +
-    cacheHtml +
+  const contextHtml = !ctxText ? "" :
     `<span class="usage-chip usage-ctx" title="${t("usage.context")}">` +
       (metrics.contextPercent !== null
         ? `<span class="usage-bar"><span style="width:${pct}%"></span></span>`
         : "") +
-      `${ctxText}` +
-    `</span>`;
+      `${ctxText}</span>`;
+  usageEl.innerHTML =
+    `<span class="usage-chip usage-total" title="${t("usage.total")}">${fmtNum(metrics.total)}</span>` +
+    cacheHtml + contextHtml;
   usageEl.classList.toggle("warm", pct >= 30 && pct < 70);
   usageEl.classList.toggle("hot", pct >= 70);
 };

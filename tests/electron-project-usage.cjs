@@ -19,7 +19,7 @@ app.whenReady().then(async () => {
     const a = await create('统计项目', [one, two]), b = await create('Empty', []);
     const counts = (input, output, cached) => ({ input, output, cached });
     const fixture = { projectId: a, members: [
-      { id: one, main: counts(100, 10, 40), subagent: counts(20, 2, null), workflow: null, partial: true },
+      { id: one, main: counts(100, 10, 40), subagent: counts(20, 2, null), workflow: null, partial: true, reasons:['unreported'] },
       { id: two, main: null, subagent: null, workflow: counts(30, 3, 0), partial: false },
     ], tasks: [{ taskId:'graph-only', memberId:one, work:'alpha', round:1, ...counts(10,1,0) }], models: [] };
     let unexpected = 0;
@@ -89,7 +89,7 @@ app.whenReady().then(async () => {
     await expand();
     assert.deepEqual(await js('requests'), [[`/api/projects/${a}/usage`, 'GET']]);
     const text = await js(`${dialog}.innerText`);
-    for (const token of ['协作用量', '数据不完整', '缓存', one, two, ': 132', ': 33']) assert.ok(text.includes(token), text);
+    for (const token of ['协作用量', '数据不完整', '部分请求未返回用量', '缓存', one, two, ': 132', ': 33']) assert.ok(text.includes(token), text);
     for (const token of ['主会话','子代理','工作流']) assert.equal(text.split(token).length, 2);
     assert.equal(text.match(/\b165\b/g)?.length, 1);
     assert.deepEqual(await js(`[...${dialog}.querySelectorAll('.usage-row')].map(row=>[...row.children].slice(1).map(c=>c.lastChild.textContent))`),

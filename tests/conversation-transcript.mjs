@@ -120,10 +120,72 @@ test('a tool-only replay cut does not duplicate an already-saved reply or swallo
   }
 });
 
+test('durable response identity survives a missing opening; a conflicting completion stays visible', async t => {
+  const {store,reopen} = fixture(t);
+  const [entryId,,id] = await store.appendMessages([user('q'),reply('A'),reply('B')]);
+  const index = reopen().getTranscript();
+  const stamp = {epoch:'e',turnId:'q',messageId:'m'};
+  const frame = (name,seq,payload) => `id: fixture\ndata: ${JSON.stringify({meta:{name,timeline:{...stamp,seq}},payload})}\n\n`;
+  const tag = event('agent:query-tagged',{entryId,queryId:'q',bindings:[{...stamp,entryId:id,through:4}]});
+  const run = response => desktopHistory([frame('agent:response-segment',4,{text:'B'}),frame('agent:response-done',5,{response}),event('agent:processing-done'),tag], nameOf,index).frames.filter(f=>nameOf(f).startsWith('agent:response-'));
+  assert.deepEqual(run('AB'),[]);
+  assert.deepEqual(run('B'),[]);
+  assert.equal(run('AB plus new text').length,1);
+});
+
 const segment = text => event('agent:response-segment', {text});
 const oversized = event('agent:tool-completed', {rawOutput:'界'.repeat(17000)});
 const flood = Array(350).fill(event('agent:tool-started'));
 const prose = replay => replay.frames.filter(f => nameOf(f) === 'agent:response-segment');
+
+test('legacy ordinary replies allow one closing LF, not whitespace normalization or changed completions', async t => {
+  const {store} = fixture(t);
+  const [entryId] = await store.appendMessages([user('q'), reply('A B')]);
+  const query = event('agent:query', {entryId});
+  const done = response => event('agent:response-done', {response});
+  const replay = (...frames) => desktopHistory([query,...frames,event('agent:processing-done')], nameOf, store.getTranscript())
+    .frames.filter(f => nameOf(f).startsWith('agent:response-'));
+  assert.deepEqual(replay(segment('A '),segment('B\n'),done('A B')), []);
+  assert.deepEqual(replay(done('A B\n'),segment('A B\n')), []);
+  assert.deepEqual(replay(done('A B\n')), []);
+  const command = event('agent:query',{command:true,query:'/status'});
+  assert.deepEqual(replay(segment('A '),command,segment('B')), []);
+  assert.deepEqual(replay(segment('A '),command,...flood,segment('B')), []);
+  assert.deepEqual(replay(done('A B'),...flood,segment('A B')), []);
+  for (const text of ['A B\n\n','A B\r\n','A B ',' A B','A  B','A B\nmore']) {
+    assert.deepEqual(replay(segment(text),done('A B')), [segment(text),done('A B')]);
+  }
+  assert.deepEqual(replay(segment('A B\n'),done('changed')), [done('changed')]);
+});
+
+test('legacy replay proves a cut suffix from omitted segments, never from a matching final or suffix alone', async t => {
+  const {store} = fixture(t);
+  const [entryId,,b,other] = await store.appendMessages([user('q'),reply('A'),reply('B'),user('q'),reply('AB')]);
+  const query = event('agent:query',{queryId:'q'}), tag = id => event('agent:query-tagged',{queryId:'q',entryId:id});
+  const a = segment('A'), last = segment('B'), tail = segment('live');
+  const done = event('agent:response-done',{response:'AB'});
+  const replay = frames => desktopHistory(frames,nameOf,store.getTranscript());
+  const responses = out => out.frames.filter(f => nameOf(f).startsWith('agent:response-'));
+  for (const count of [320,1000]) {
+    const tools = Array(count).fill(flood[0]);
+    const plan = event('agent:todo',{todos:[{title:'检查',status:'done'}]});
+    const projected = replay([query,tag(entryId),a,...tools,plan,plan,last,done]);
+    assert.deepEqual(projected.frames.filter(f=>nameOf(f)==='agent:todo').map(f=>JSON.parse(f.split('data: ')[1]).meta.planOwner),[entryId]);
+    const out = replay([query,tag(entryId),a,...tools,last,done]);
+    assert(out.metadata.limited && out.frames.length <= 320);
+    assert.deepEqual(responses(out), []);
+    const gaps = out.frames.filter(f => nameOf(f)==='hub:compaction-gap');
+    assert.deepEqual(gaps.map(f => JSON.parse(f.split('data: ')[1]).payload.replyId).filter(Boolean), [b]);
+    assert.deepEqual(responses(replay([query,a,...tools,tag(other),done,last,tail])), [tail]);
+    assert.deepEqual(responses(replay([query,tag(entryId),a,...tools,segment('C'),done])), [segment('C'),done]);
+  }
+  for (const prefix of [[segment('X')],[],[a,tag(other)],[a,event('agent:query')],
+    ...['agent:processing-done','agent:cancelled','agent:error','hub:branch-switched'].map(name => [a,event(name)])]) {
+    assert.deepEqual(responses(replay([query,tag(entryId),...prefix,...flood,last,done])), [last,done]);
+  }
+  assert.deepEqual(responses(replay([query,a,...flood,last,done,event('agent:processing-done'),tag(entryId)])), [last,done]);
+});
+
 for (const [kind, tools] of [['oversized', [oversized]], ['count', flood]]) {
   test(`active mobile reconnect restores prose across ${kind} cut`, () => {
     const a = segment('A'), b = segment('B');
@@ -391,6 +453,39 @@ test("cursor scopes survive linear appends but not rewinds, forks, or reopen", a
   assert.notEqual(store.getTranscript().scope, branched.scope);
   assert.notEqual(reopen().getTranscript().scope, store.getTranscript().scope);
   assertTranscript(store.getTranscript(), [q, a, extra]);
+});
+
+test('history identifies the delivery reply without changing JSON or tagging later code samples', async t => {
+  const {store,reopen}=fixture(t);
+  const text=JSON.stringify({checks:[{criterion:1,outcome:'met',observation:'Done',evidence:'trace'}]});
+  await store.appendMessages([user('review'),
+    {role:'assistant',tool_calls:[{id:'delivery',function:{name:'conversation_deliver',arguments:JSON.stringify({id:'one',finish:true,summary:text})}}]},
+    {role:'tool',tool_call_id:'delivery',content:'{"id":"one","submitted":true}'}, reply(text),user('example'),reply(text)]);
+  for(const index of [store.getTranscript(),reopen().getTranscript()]) {
+    for (const view of ['desktop','mobile']) {
+      const rows=desktopHistory([],nameOf,index,false,view).metadata.context.filter(m=>m.role==='assistant');
+      assert.deepEqual(rows.map(m=>[m.text,m.delivery]),[[text,true],[text,undefined]]);
+    }
+  }
+});
+
+test('delivery type survives a missing tool prefix; unmatched legacy receipts and real suffixes stay ordinary', async t => {
+  const {store,reopen}=fixture(t);
+  const text=JSON.stringify({checks:[{criterion:1,outcome:'met',observation:'Done',evidence:'trace'}]});
+  const call={role:'assistant',tool_calls:[{id:'c',function:{name:'conversation_deliver',arguments:JSON.stringify({id:'t',finish:true,summary:text})}}]};
+  const tool={role:'tool',tool_call_id:'c',content:'{"id":"other","submitted":true}'};
+  const ids=await store.appendMessages([user('example'),call,tool,reply(text),user('again'),call,
+    {...tool,content:'{"id":"t","submitted":true}'},reply('different answer'),
+    user('steer'),{...reply(text),meta:{ashubDelivery:true}}]);
+  const index=reopen().getTranscript();
+  assert.deepEqual([3,7,9].map(i=>index.textEntry(ids[i]).delivery),[undefined,undefined,true]);
+  for (const view of ['desktop','mobile']) {
+    const segments = suffix=>desktopHistory([event('agent:query',{entryId:ids[8]}),
+      event('agent:response-segment',{text:text+suffix}),event('agent:processing-done')],nameOf,index,false,view)
+      .frames.filter(f=>nameOf(f)==='agent:response-segment');
+    assert.equal(segments('\n').length,0,'ignore only the kernel’s closing newline on a confirmed echo');
+    assert.equal(segments('\nMore text').length,1);
+  }
 });
 
 test('journal tool history stays lazy, pageable, and branch scoped through compaction and reopen', async t => {

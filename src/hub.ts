@@ -21,7 +21,6 @@ import { ApplicationExtensionRegistry, type ApplicationExtensionContext } from "
 import { isProjectManagementBroker } from './project-management-broker.js';
 import { pluginDataDirectory } from './extensions/data-directory.js';
 import { installedApplicationDefinitions } from "./extensions/installed.js";
-import { HOST_PLUGIN_CAPABILITIES } from "./extensions/manifest.js";
 import { handleProjectRequest } from "./transport/project-http.js";
 import type { HostSnapshot } from "./services/host-contract.js";
 import type { Session, QueuedMessage } from "./services/session-types.js";
@@ -53,19 +52,20 @@ import { ImageResources } from "./image-resources.js";
  * AcpBridge, or anything else conforming to ./bridges/types.ts).
  */
 import { ProjectStore } from "./projects.js";
-import { CUSTOM_SUBAGENT_TOOLS, CustomSubagentError, CustomSubagentStore, customWriteTargetAllowed, prepareCustomWriteGrant } from "./custom-subagents.js";
+import { CustomSubagentError, CustomSubagentStore, customWriteTargetAllowed, prepareCustomWriteGrant } from "./custom-subagents.js";
 import { isExternalConversationKind, isRetiredSessionKind, ModelSwitchBusyError, type ConversationAccess } from "./bridges/types.js";
 import { SharedConversations, type ArchivedMessage, type ResolveArchiveCwd } from './extensions/shared-conversations.js';
 import { DeviceMigrationConflict, legacyMobileFeature, loadLegacyMobile, migrateDeviceInterconnect } from './remote/migration.js';
 import type { MobileAccessExtension } from "./remote/extension.js";
 import type { RemoteSecretStore } from "./remote/connector.js";
 import { DEEPSEEK_MODELS } from "./providers/deepseek.js";
-import { BackendUnavailable, allowsProvider, initializeIntegrations, integrationAvailabilityRevision, integrationProviders, localModelsRefreshAt, localProvider, optionalProvider, refreshLocalModels, reservedProvider, setIntegrationEnabled, INTEGRATIONS_DISABLED, type DesktopIntegrations, type ConversationBackend } from './integrations.js';
+import { BackendUnavailable, allowsProvider, integrationAvailabilityRevision, integrationProviders, localModelsRefreshAt, localProvider, optionalProvider, refreshLocalModels, reservedProvider, type DesktopIntegrations, type ConversationBackend } from './integrations.js';
 import { codexCatalogVersion, codexStatus } from "./providers/codex.js";
+import { anthropicModels } from './providers/anthropic.js';
 import * as http from "node:http";
 import { settingsValidationError } from "./config-validation.js";
 import { PLUGIN_AUTO_APPROVE, canAutoApprovePlugin, pluginAutoApprovalIds, setPluginAutoApproval } from "./plugin-approvals.js";
-import { pluginCatalog, builtinPluginCatalog, getPluginConfig, savePluginConfig, PluginConfigConflict, restorableApps, BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED } from "./plugins.js";
+import { pluginCatalog, pluginHost, getPluginConfig, savePluginConfig, PluginConfigConflict, restorableApps, BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED } from "./plugins.js";
 import { updateSettingsFile } from "./settings-store.js";
 import { createAccessGuard } from "./http-auth.js";
 import * as fs from "node:fs";
@@ -85,10 +85,11 @@ import { extractText, extractImages, stripContextWrappers, isSystemNoteMessage }
 import { createCompactionStrategy } from "./history/compaction-strategy.js";
 import { clipHeadTail } from "./unicode.js";
 import { conversationHistoryWindow, desktopHistory, historyPage, type HistoryView } from "./history/desktop-history.js";
-import { transcriptText, transcriptTextPart } from "./history/conversation-transcript.js";
+import { isDeliveryReply, transcriptText, transcriptTextPart } from "./history/conversation-transcript.js";
 import { invalidateGlobalSkillsCache } from "agent-sh/skills";
 
 export interface HubOpts {
+  prepareTypeScript?: () => Promise<void>;
   enableBrowserPages?: (plugin: string, signal: AbortSignal) => void;
   onConversationTurnSettled?: (id: string) => void;
   conversationAccess?: (id: string) => ConversationAccess;
@@ -118,7 +119,9 @@ export interface HubOpts {
 
 
 const AUTO_APPROVE_KEY = "ashub.permissions.autoApprove";
-const independentlySavedSettings = [AUTO_APPROVE_KEY, "ashub.network", BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED, PLUGIN_AUTO_APPROVE, "subagentModels", "subagentBudgets", "ashub.features.disabled", INTEGRATIONS_DISABLED];
+// Preserve old preferences on disk for downgrades, outside the editable config.
+const retiredSettings = ['subagentModels', 'subagentBudgets', 'disabledBuiltins', 'ashub.integrations.disabled'];
+const independentlySavedSettings = [AUTO_APPROVE_KEY, "ashub.network", BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED, PLUGIN_AUTO_APPROVE, ...retiredSettings, "ashub.features.disabled"];
 
 let frameSeq = 0;
 const frameIdRe = /^id: (\d+)/;
@@ -172,6 +175,7 @@ const REPLAY_NAMES = new Set([
   "agent:response-segment",
   "agent:response-done",
   "agent:usage",
+  "agent:usage-unreported",
   "agent:processing-start",
   "agent:processing-done",
   "agent:tool-started",
@@ -993,9 +997,9 @@ function unmaskApiKeys(parsed: Record<string, unknown>, old: Record<string, unkn
 }
 
 const liveSessionPaths = new Set([
-  '/backend', '/antigravity', '/queue', '/queue/update', '/queue/withdraw', '/submit', '/command',
+  '/backend', '/antigravity', '/queue', '/queue/update', '/queue/withdraw', '/submit', '/command', '/native-tasks',
   '/thinking', '/generate-title', '/cancel', '/export', '/context/rewind-to-turn',
-  '/model', '/sa-model', '/sa-budget', '/sa-types', '/cwd',
+  '/model', '/cwd',
 ]);
 
 function backendUnavailable(target: { kind: SessionKind; provider?: string; model?: string; projectWorker?: boolean }, opts: HubOpts): string | undefined {
@@ -1003,13 +1007,11 @@ function backendUnavailable(target: { kind: SessionKind; provider?: string; mode
   if (target.kind !== 'agent') {
     const backend = opts.conversationBackends?.find(b => b.kind === target.kind);
     if (!backend)
-      return 'Conversation backend unavailable. Check the built-in component in Plugins.';
+      return 'Conversation backend unavailable. Check the installation and restart alpha.';
     return undefined;
   }
   const provider = target.provider ?? reservedProvider(target.model);
-  if (provider && !allowsProvider(provider)) return localProvider(provider) && opts.desktopIntegrations
-    ? `Model provider "${provider}" is unavailable. Enable its built-in component in Plugins.`
-    : `Model provider "${provider}" is unavailable. Enable its integration and restart alpha.`;
+  if (provider && !allowsProvider(provider)) return `Model provider "${provider}" is unavailable. Check the provider installation and restart alpha.`;
   return undefined;
 }
 
@@ -1032,7 +1034,6 @@ export function startHub(opts: HubOpts): {
     const settled = () => { pending.delete(operation); };
     void operation.then(settled, settled);
   };
-  initializeIntegrations();
   const { makeBridge, makeAntigravityBridge, desktopIntegrations } = opts;
   const conversationBackends = [...(desktopIntegrations?.backends ?? opts.conversationBackends ?? [])].filter(b => isExternalConversationKind(b.kind));
   if (!desktopIntegrations && makeAntigravityBridge && !conversationBackends.some(b => b.kind === 'antigravity')) {
@@ -1083,27 +1084,6 @@ export function startHub(opts: HubOpts): {
   const sessionService = new SessionService({ events: hostEvents, busy: sessionBusy, thinking: sessionThinkingLevel,
     onTurnSettled: opts.onConversationTurnSettled });
   const sessions = sessionService.sessions;
-  const desktopBackendChanged = (kind: SessionKind) => {
-    invalidateBalanceCache(sessions);
-    invalidateModelProviders();
-    invalidateServerModelCache();
-    for (const session of sessions.values()) if (session.kind === 'agent' && !session._closing && !session._closed) {
-      void Promise.resolve(session.bridge?.reloadProviders?.()).catch(() => { /* A closing session may have released its registry. */ });
-    }
-    const current = desktopIntegrations?.backends.find(b => b.kind === kind);
-    const index = conversationBackends.findIndex(b => b.kind === kind);
-    conversationBackends.splice(index < 0 ? conversationBackends.length : index, index < 0 ? 0 : 1, ...(current ? [current] : []));
-    for (const s of sessions.values()) {
-      if (s._closing || s._closed) continue;
-      if (s.kind !== kind && !(s.kind === 'agent' && localProvider(s.provider ?? reservedProvider(s.model)))) continue;
-      s.backendUnavailable = backendUnavailable(s, opts);
-      pushFrame(s, 'hub:capabilities', sseFrame({ source: s.id, ts: Date.now(), name: 'hub:capabilities' }, {
-        readOnlyContext: !!s.backendUnavailable || !s.bridge || !!s.bridge.readOnlyContext,
-        supportsCwdChange: !s.backendUnavailable && !!s.bridge?.supportsCwdChange, backendUnavailable: s.backendUnavailable,
-      }));
-    }
-    hostEvents.publish('sessions');
-  };
   sessionServices.set(sessions, sessionService);
   const projects = new ProjectService(path.join(SESSIONS_DIR, "projects.json"), {
     sessions, events: hostEvents, deleteSession: async id => {
@@ -1129,14 +1109,12 @@ export function startHub(opts: HubOpts): {
     const prepared = customSubagents.prepareGenerated(project.id, draft, grant);
     const profile = prepared.profile;
     if (await approve({ manualOnly: true, scope: 'once', title: '保存自定义子代理 / Save custom subagent',
-      description: grant ? '批准后，此角色写入下列文件不再逐次确认，直至撤销或修改角色；不会立即运行。 / This role can write the listed files without further prompts until revoked or edited. It will not run now.'
+      description: grant ? '批准后，此角色写入下列文件不再逐次确认，可在「管理项目」中撤销；不会立即运行。 / This role can write the listed files without further prompts. Revoke in Manage project. It will not run now.'
         : '仅保存角色，不启动子代理或授予权限。 / Save this role without running it or granting permissions.',
       items: [{ title: '保存自定义子代理 / Save custom subagent', fields: [
         { label: '名称 / Name', value: profile.name }, { label: '项目 / Project', value: project.name },
         { label: '说明 / Description', value: profile.description },
         { label: '可用工具 / Tools', value: profile.tools.join(', ') || '无 / None' },
-        { label: '最大迭代 / Max iterations', value: String(profile.maxIterations) },
-        { label: 'Token 预算 / Token budget', value: String(profile.budgetTokens) },
         ...(grant ? [{ label: '项目目录 / Project directory', value: grant.root },
           { label: '预授权写入文件 / Preapproved write files', value: grant.paths.join('\n') }] : []),
         { label: '角色指令 / Instructions', value: profile.systemPrompt },
@@ -1155,7 +1133,7 @@ export function startHub(opts: HubOpts): {
   // Establish a durable lower bound before future conversation messages arrive.
   try { projects.observeNameHistory(); }
   catch { console.warn('[hub] Could not initialize project name history.'); }
-  const featureServices = createFeatureServices(hostEvents, lifecycle.signal, desktopIntegrations);
+  const featureServices = createFeatureServices(hostEvents, lifecycle.signal, desktopIntegrations, sessions);
   featureServicesBySessions.set(sessions, featureServices);
   opts.collaboration = new CollaborationTasks(path.join(SESSIONS_DIR, "collaboration"));
   opts.conversationAccess = id => conversationAccess(id, sessions, projects, opts.collaboration);
@@ -1170,8 +1148,10 @@ export function startHub(opts: HubOpts): {
   });
   const backends = new BackendConnections({signal:lifecycle.signal,secrets:opts.pluginSecretStore,open:opts.openBackendWorkspace,reveal:async (plugin,resource)=>{ interactions.reveal(plugin,resource); if (!opts.revealPluginResource) throw Object.assign(Error('Desktop window unavailable'),{status:501}); await opts.revealPluginResource(plugin,resource); }});
   let extensions: ApplicationExtensionRegistry;
-  const pluginInstaller = new PluginInstaller(settingsPath(), undefined, process.platform, target => {
-    const ids = new Set(pluginCatalog(settingsPath()).filter(p => (p.packageRoot ?? path.dirname(p.source)) === target).map(p => p.id));
+  const host = pluginHost(!!opts.enableBrowserPages);
+  const localPlugins = () => pluginCatalog(settingsPath(), host);
+  const pluginInstaller = new PluginInstaller(settingsPath(), undefined, host, target => {
+    const ids = new Set(localPlugins().filter(p => (p.packageRoot ?? path.dirname(p.source)) === target).map(p => p.id));
     return [...ids].some(id => extensions?.isPluginBusy(id)) || [...sessions.values()].some(s => s.isProcessing && s.bridge?.getPluginStatus?.().some(p => ids.has(p.id) && p.state === 'loaded'));
   }, async () => {
     // Committed installs must become visible without an installer panel polling
@@ -1207,7 +1187,7 @@ export function startHub(opts: HubOpts): {
   let legacyMobile: MobileAccessExtension | undefined;
   let pendingLegacyMobile: Promise<MobileAccessExtension | undefined> | undefined;
   let suppressedMigrationPluginId: string | undefined;
-  try { migrateDeviceInterconnect({settingsFile:settingsPath(), sessionsDir:SESSIONS_DIR, legacy:opts.remoteSecretStore, secrets:opts.pluginSecretStore, sharing}); }
+  try { migrateDeviceInterconnect({settingsFile:settingsPath(), sessionsDir:SESSIONS_DIR, legacy:opts.remoteSecretStore, secrets:opts.pluginSecretStore, sharing, host}); }
   catch (error) {
     const conflict = error instanceof DeviceMigrationConflict ? error : undefined;
     if (conflict) suppressedMigrationPluginId = conflict.pluginId;
@@ -1252,7 +1232,7 @@ export function startHub(opts: HubOpts): {
       return session && session.kind === 'agent' && !session._closed && !session._closing
         ? { title: session.title, binding: JSON.stringify([session.id, session.cwd]), projectId: projects.list().find(p => p.sessionIds.includes(id))?.id } : undefined;
     },
-    canManageWorkflows: id => isProjectManagementBroker(id, pluginCatalog(settingsPath()).find(p => p.id === id)),
+    canManageWorkflows: id => isProjectManagementBroker(id, localPlugins().find(p => p.id === id)),
     workflowTarget: (id, projectId) => {
       const s=sessions.get(id), p=projects.list().find(p=>p.id===projectId && p.sessionIds.includes(id));
       if (!p || !s || s.kind!=='agent' || s.projectWorker || s._closing || s._closed || s.backendUnavailable ||
@@ -1363,18 +1343,19 @@ export function startHub(opts: HubOpts): {
   opts.pluginConversation = (sessionId, pluginId, entryKeys) => conversationEntries.matchesSession(pluginId, entryKeys, sessionId);
   const interactions = new PluginInteractions(extensionMessages, id => extensions.requireActive('plugin-' + id), lifecycle.signal,
     (id, action) => extensions.run('plugin-' + id, action), background, conversationEntries, sharing,
-    () => hostEvents.publish('extensions'), id => canAutoApprovePlugin(settingsPath(), id));
+    () => hostEvents.publish('extensions'), id => canAutoApprovePlugin(settingsPath(), id, host));
   const hostService = {
     capabilities: () => JSON.parse(JSON.stringify(HOST_CAPABILITIES)),
     snapshot: () => JSON.parse(JSON.stringify(hostSnapshot())),
     subscribe: (listener: Parameters<HostEvents['subscribe']>[0]) => hostEvents.subscribe(listener),
   };
-  extensions = new ApplicationExtensionRegistry({ settingsFile: settingsPath(), capabilities: HOST_PLUGIN_CAPABILITIES,
+  extensions = new ApplicationExtensionRegistry({ settingsFile: settingsPath(), capabilities: host.capabilities,
     projectResources: id => interactions.projectResources(id),
     discover: () => {
-      return installedApplicationDefinitions(settingsPath(), { enableBrowserPages: opts.enableBrowserPages, bindServices: (id, context, manifest, entry) => {
+      return installedApplicationDefinitions(settingsPath(), { prepareTypeScript: opts.prepareTypeScript,
+        enableBrowserPages: opts.enableBrowserPages, bindServices: (id, context, manifest, entry) => {
         const workflowBroker = isProjectManagementBroker(id, entry);
-        const brokerActive = () => isProjectManagementBroker(id, pluginCatalog(settingsPath()).find(p => p.id === id));
+        const brokerActive = () => isProjectManagementBroker(id, localPlugins().find(p => p.id === id));
         const capabilities = manifest.requires.capabilities;
         const history = background.bind(id, context.signal);
         const entries = conversationEntries.bind(id, context.signal);
@@ -1486,7 +1467,7 @@ export function startHub(opts: HubOpts): {
     if (await handleProjectRequest(req, res, { sessions, projects,
         workLedger() {
           const file = settingsPath();
-          const brokers = pluginCatalog(file).filter(p => isProjectManagementBroker(p.id, p));
+          const brokers = pluginCatalog(file, host).filter(p => isProjectManagementBroker(p.id, p));
           if (brokers.length === 1) return path.join(pluginDataDirectory(file, brokers[0]!.id), 'work.sqlite');
         },
         activities: (id, snapshot) => pluginActivities.list(id, snapshot), collaboration: opts.collaboration!, worktreesDirectory: path.join(SESSIONS_DIR, "worktrees"), readBody,
@@ -1530,11 +1511,11 @@ export function startHub(opts: HubOpts): {
         let result;
         if (req.method === 'GET') {
           const params = new URLSearchParams(url.split('?')[1]);
-          result = getPluginConfig(settingsPath(), params.get('id') ?? '', params.get('namespace'));
+          result = getPluginConfig(settingsPath(), params.get('id') ?? '', params.get('namespace'), host);
         } else if (req.method === 'PUT') {
           const input = JSON.parse(await readBody(req));
           if (!input || typeof input.id !== 'string') throw new Error('Invalid plugin configuration');
-          result = savePluginConfig(settingsPath(), input.id, input.namespace, input.config, input.revision);
+          result = savePluginConfig(settingsPath(), input.id, input.namespace, input.config, input.revision, host);
         } else { res.writeHead(405); res.end(); return; }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(result));
@@ -1574,8 +1555,7 @@ export function startHub(opts: HubOpts): {
           let saved = false;
           try {
             if (typeof input.autoApprove === "boolean") setPluginAutoApproval(settingsPath(), input.id, input.autoApprove);
-            else if (!await desktopIntegrations?.setEnabled(settingsPath(), input.id, input.enabled, desktopBackendChanged, lifecycle.signal)
-              && !setIntegrationEnabled(settingsPath(), input.id, input.enabled)) await extensions.setPluginEnabled(input.id, input.enabled);
+            else await extensions.setPluginEnabled(input.id, input.enabled);
             saved = true;
           }
           catch (error) {
@@ -1585,14 +1565,12 @@ export function startHub(opts: HubOpts): {
             throw error;
           } finally { extensionSnapshot(saved); }
         } else if (req.method !== "GET") { res.writeHead(405); res.end(); return; }
-        const local = pluginCatalog(settingsPath());
-        const catalog = [...local.map(({ specifier, directoryNames, configuredSpecs, ...plugin }) => plugin), ...builtinPluginCatalog(settingsPath(), desktopIntegrations)];
+        const local = localPlugins();
         const livePluginStatus = [...sessions.values()].filter(s => !s._closed && !s._closing).flatMap(s =>
           (s.bridge?.getPluginStatus?.() ?? []).map(p => ({ ...p, sessionId: s.id, title: s.title || s.id })));
         const automatic = new Set(pluginAutoApprovalIds(settingsPath()));
-        const plugins = catalog.map(plugin => ({
-          ...plugin,
-          ...(!('builtin' in plugin) ? { autoApprove: automatic.has(plugin.id) } : {}),
+        const plugins = local.map(({ specifier, directoryNames, configuredSpecs, ...plugin }) => ({
+          ...plugin, autoApprove: automatic.has(plugin.id),
           sessions: livePluginStatus.filter(p => p.id === plugin.id).map(p => ({
             sessionId: p.sessionId, title: p.title, state: p.state, error: p.error, configNamespaces: p.configNamespaces,
           })),
@@ -1638,10 +1616,14 @@ export function startHub(opts: HubOpts): {
     }
     if (req.method === "GET" && url.startsWith("/api/models")) return getModels(req, res, sessions);
     if (req.method === "GET" && url === "/sessions") return listSessions(res, sessions, projects);
-    const customSubagentRoute = url.match(/^\/api\/sessions\/([0-9a-f]{4,32})\/sa-custom$/);
-    if (customSubagentRoute) {
-      const id = customSubagentRoute[1]!;
-      return customSubagentEndpoint(req, res, customSubagents, () => customProjectFor(id)?.id, projectId => hostEvents.publish('projects', projectId));
+    // Role revocation belongs to the saved project, even with no open conversation.
+    const roleRoute = url.match(/^\/api\/projects\/([^/?]+)\/roles$/);
+    if (roleRoute) {
+      let id: string;
+      try { id = decodeURIComponent(roleRoute[1]!); } catch { res.writeHead(400); res.end(); return; }
+      return projectRolesEndpoint(req, res, customSubagents, id,
+        () => !lifecycle.signal.aborted && !projects.isDeleting() && projects.list().some(project => project.id === id),
+        () => hostEvents.publish('projects', id));
     }
     if (req.method === "GET" && url === "/api/sessions/archived") return listArchivedSessions(res);
     const archivedHistory = req.method === "GET" && url.match(/^\/api\/sessions\/archived\/([0-9a-f]{4,32})\/history$/);
@@ -1816,6 +1798,23 @@ export function startHub(opts: HubOpts): {
       if (req.method === "POST" && rest === "/submit") return submit(req, res, session, () => {
         if (session.backendUnavailable || opts.backendIdentity?.(session.kind) !== registration) throw new BackendUnavailable('Conversation backend changed. Submit a new request.');
       });
+      if (req.method === 'POST' && rest === '/native-tasks') {
+        const raw = await readBody(req);
+        const tasks = session.bridge.nativeTasks;
+        if (!tasks || session._closed || session._hostOperation) { res.writeHead(409); res.end('Task session unavailable'); return; }
+        try {
+          const body = JSON.parse(raw);
+          if (typeof body?.args !== 'string' || body.args.length > 8192) throw Error('Invalid task command');
+          const args = body.args.trim();
+          if (args && args !== 'list' && body.epoch !== tasks.epoch) {
+            res.writeHead(409); res.end('Refresh /tasks first.'); return;
+          }
+          const message = tasks.command(args);
+          res.writeHead(200, {'Content-Type':'application/json', 'Cache-Control':'no-store'});
+          res.end(JSON.stringify({message, epoch: tasks.epoch, tasks: tasks.list()}));
+        } catch (error) { res.writeHead(400); res.end(error instanceof Error ? error.message : 'Invalid task command'); }
+        return;
+      }
       if (req.method === "POST" && rest === "/command") return execCommand(req, res, session);
       if (req.method === "GET" && rest === "/thinking") {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -1848,10 +1847,6 @@ export function startHub(opts: HubOpts): {
       if (req.method === "GET" && rest === "/export") return exportConversation(res, session);
       if (req.method === "POST" && rest === "/context/rewind-to-turn") return rewindToTurn(req, res, session);
       if (req.method === "PUT" && rest === "/model") return setModelEndpoint(req, res, session);
-      if (req.method === "PUT" && rest === "/sa-model") return setSubagentModel(req, res, session);
-      if (req.method === "PUT" && rest === "/sa-budget") return setSubagentBudget(req, res, session);
-      if (req.method === "GET" && rest === "/sa-model") return getSubagentModelOverrides(req, res, session);
-      if (req.method === "GET" && rest === "/sa-types") return getSubagentTypes(req, res, session);
       if (req.method === "PUT" && rest === "/cwd") return setCwdEndpoint(req, res, session);
 
       const file = rest === "/" || rest === "/index.html" ? "/index.html" : rest;
@@ -1899,7 +1894,8 @@ export function startHub(opts: HubOpts): {
       void extensions.start().then(() => extensionSnapshot(), error => {
         extensionSnapshot(); console.error("[hub] extension startup failed:", error);
       });
-      console.error(`alpha listening on http://${opts.host}:${opts.port}/`);
+      const port = address && typeof address !== 'string' ? address.port : opts.port;
+      console.error(`alpha listening on http://${opts.host}:${port}/`);
     });
   });
 
@@ -1913,7 +1909,7 @@ export function startHub(opts: HubOpts): {
       let { resource } = target;
       try {
         if (!resource) {
-          const ui = pluginCatalog(settingsPath()).find(entry => entry.id === plugin)?.manifest?.ui;
+          const ui = localPlugins().find(entry => entry.id === plugin)?.manifest?.ui;
           const declared = ui?.panels.flatMap(panel => panel.components.flatMap(item => item.type === 'resource' ? [item.id] : [])) ?? [];
           if (declared.length === 1) resource = declared[0];
         }
@@ -1982,9 +1978,18 @@ export function startHub(opts: HubOpts): {
 // their own service instances below, never a process-wide feature cache.
 const featureServicesBySessions = new WeakMap<Map<string, Session>, FeatureServices>();
 let compatibilityFeatures: FeatureServices | undefined;
-function createFeatureServices(events?: HostEvents, signal?: AbortSignal, desktop?: DesktopIntegrations): FeatureServices {
+function createFeatureServices(events?: HostEvents, signal?: AbortSignal, desktop?: DesktopIntegrations, sessions?: Map<string, Session>): FeatureServices {
   return {
-    balance: createProviderBalanceService({ codexLogin, localQuota: desktop?.readQuota, resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider) }),
+    balance: createProviderBalanceService({
+      codexLogin: id => {
+        if (id === undefined) return codexLogin();
+        const session = sessions?.get(id);
+        if (!session) return null;
+        const profile = session.bridge?.getRestoreState?.()?.codexProfile ?? session.backendState?.codexProfile;
+        return codexLogin(typeof profile === 'string' ? profile : undefined);
+      },
+      localQuota: desktop?.readQuota, resolveApiKey: provider => resolveApiKey(provider), resolveProvider: provider => resolveProvider(provider),
+    }),
     skills: createSkillsMarketplaceService({ settingsPath, getSettings: () => getSettings(), readBody: req => readBodyWithSignal(req, readBody, signal), invalidateGlobalSkillsCache,
       onChanged: () => events?.publish('extensions', 'skills-marketplace') }),
   };
@@ -2110,7 +2115,8 @@ async function getModels(
         continue;
       }
       const resolved = resolveProvider(id);
-      const defaults = plugin?.models ?? (id === 'deepseek' ? DEEPSEEK_MODELS : []);
+      const defaults = plugin?.models ?? (id === 'deepseek' ? DEEPSEEK_MODELS : id === 'anthropic'
+        ? anthropicModels().map(id => ({id, modalities:['text','image']})) : []);
       const models = resolved?.modelsExplicit && resolved.models.length
         ? resolved.models
         : defaults.length ? defaults.map(m => m.id) : resolved?.models ?? [];
@@ -2229,6 +2235,7 @@ function getConfig(res: http.ServerResponse): void {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid settings object");
       parsed.anyProviderConfigured = anyConfigured;
+      for (const key of retiredSettings) delete parsed[key];
       // Never send real API keys to the renderer — mask them; the editor
       // round-trips the masked value and updateConfig restores the originals.
       res.setHeader("X-asHub-Provider-Revision", rememberEditor(parsed));
@@ -2528,9 +2535,9 @@ type DirectTurn = { stopRequested: boolean; cancellationSent: boolean; taskId?: 
 const directTurns = new WeakMap<Session, DirectTurn>();
 const usageQueues = new WeakMap<Session, string>();
 
-// The collaboration transcript also supports legacy query matching. Usage
-// requires an exact host turn/queue binding, never that text fallback.
-function usageBinding(session: Session) {
+// The transcript supports legacy query matching. Usage and assignment context
+// require an exact host turn/queue binding, never that text fallback.
+function turnBinding(session: Session) {
   const store = session.collaboration;
   const taskId = store?.activeTaskId(session.id);
   if (!store || !taskId || !session.isProcessing) return;
@@ -2621,14 +2628,37 @@ function stopIdleWatchdog(session: Session, token?: number): void {
  * clients, and the segment accumulator that lets reconnects see properly
  * interleaved text/tool ordering (mirrors web-renderer.ts).
  */
+// The replay segment is a snapshot of chunks already sent, not a new delta.
+// Use the last chunk's cursor for it, including on mid-reply reconnects.
+function newTimeline(turnId: string) {
+  return { epoch: randomUUID(), seq: 0, turnId, messageId: randomUUID(), offset: 0 };
+}
+const responseTimelines = new WeakMap<Session, ReturnType<typeof newTimeline>>();
+function responseTimeline(session: Session) {
+  let state = responseTimelines.get(session);
+  if (!state) responseTimelines.set(session, state = newTimeline(''));
+  return state;
+}
+
 function routeEvent(session: Session, e: BusEvent): void {
   // Drop late bridge events for closed/archived sessions entirely — no
   // SSE writes, no replay persistence, no watchdog re-arming.
   if (session._closed) return;
+  if (e.name === 'agent:task-update') {
+    // Point-in-time telemetry, never a turn, a usage sample or a history frame.
+    if (session.sseClients.size) pushFrame(session, e.name, sseFrame({source:session.id, ts:Date.now(), name:e.name}, e.payload));
+    return;
+  }
   if (e.name === "agent:request-status") {
     const phase = (e.payload as { phase?: string })?.phase;
     if (!session.isProcessing || !phase || !["sending", "waiting", "retrying", "clear"].includes(phase)) return;
     session.lastRequestStatus = phase === "clear" ? undefined : { phase };
+  }
+  if (e.name === 'agent:queued-done') {
+    const completion = e.payload as { queueId?: string; dropped?: boolean } | undefined;
+    const running = usageQueues.get(session);
+    if (!completion?.dropped && completion?.queueId && running !== completion.queueId &&
+        (running || session._queuedWdToken === undefined)) return;
   }
   session.collaboration?.event(session.id, e.name, e.payload);
   if (e.name === "agent:steer-submit") {
@@ -2659,7 +2689,7 @@ function routeEvent(session: Session, e: BusEvent): void {
     id: `hub:${session.id}:${session.segmentSeq}`,
     name: e.name,
     ...(e.name === 'agent:usage' ? {
-      usageBinding: usageBinding(session),
+      usageBinding: turnBinding(session),
       usageModel: { provider: session.provider ?? null, model: session.model ?? null },
     } : {}),
   };
@@ -2707,13 +2737,20 @@ function routeEvent(session: Session, e: BusEvent): void {
   // response-done after cancelled. The visible reply is already sealed.
   if (session._cancelled && e.name === "agent:response-done") return;
   if (e.name === "agent:response-chunk") {
-    const blocks = (e.payload as { blocks?: Array<{ type: string; text?: string }> })?.blocks ?? [];
+    const chunk = e.payload as { blocks?: Array<{ type: string; text?: string }>; delivery?: true };
+    const blocks = chunk?.blocks ?? [];
     if (session._cancelled && blocks.every(b => b.type === "text" && !b.text?.trim())) return;
+    // The kernel flushes its transforms with a separate newline. It isn't
+    // part of the saved delivery (which may already use all 2,000 chars).
+    if (session.segmentText && session.segmentDelivery && blocks.length === 1 && blocks[0]?.text === '\n') return;
     for (const b of blocks) if (b.type === "text" && b.text) {
       if (!session.segmentText) session.segmentStartedAt = meta.ts;
+      session.segmentDelivery = !session.segmentText && chunk.delivery === true;
       session.segmentText += b.text;
     }
-    const frame = sseFrame(meta, e.payload);
+    const timeline = responseTimeline(session);
+    timeline.seq++;
+    const frame = sseFrame({ ...meta, timeline }, e.payload);
     for (const r of session.sseClients) {
       if (r.writableEnded) continue;
       getSseWriter(r).write(frame);
@@ -2779,6 +2816,7 @@ function routeEvent(session: Session, e: BusEvent): void {
       _flushBuf(session.id);
       return;
     }
+    usageQueues.delete(session);
     // Stop only THIS queued turn's watchdog (by token) — a tokenless stop
     // would also kill a newer turn's watchdog when a late queued-done
     // arrives after the user already submitted the next message.
@@ -2818,7 +2856,17 @@ function routeEvent(session: Session, e: BusEvent): void {
     return;
   }
 
-  if (e.name === "agent:tool-started") flushSegment(session);
+  if (e.name === 'agent:tool-started' || e.name === 'agent:response-done') {
+    flushSegment(session);
+    const timeline = responseTimeline(session);
+    if (e.name === 'agent:response-done') {
+      timeline.seq++;
+      pushFrame(session, e.name, sseFrame({ ...meta, timeline }, e.payload));
+      timeline.messageId = randomUUID();
+      return;
+    }
+    if (timeline.offset) timeline.messageId = randomUUID();
+  }
 
   if (e.name === "agent:info") {
     const info = e.payload as Record<string, unknown> | undefined;
@@ -2886,12 +2934,16 @@ function flushSegment(session: Session): void {
     // Replays must seal preceding activity at the same time as live chunks.
     ts: session.segmentStartedAt ?? Date.now(),
     id: `hub:${session.id}:seg:${session.segmentSeq++}`,
+    timeline: responseTimeline(session),
     name: "agent:response-segment",
   };
   const text = session.segmentText;
   session.segmentText = "";
   session.segmentStartedAt = undefined;
-  pushFrame(session, "agent:response-segment", sseFrame(meta, { text }));
+  const delivery = session.segmentDelivery;
+  session.segmentDelivery = false;
+  pushFrame(session, "agent:response-segment", sseFrame(meta, { text, ...(delivery && { delivery: true }) }));
+  meta.timeline.offset += text.length;
 }
 
 // Every counter increment must eventually be persisted: mark dirty here so
@@ -2959,10 +3011,16 @@ function pushFrame(session: Session, name: string, frame: string, opts?: { trans
     try { session.collaboration?.event(session.id, name, JSON.parse(frame.split("data: ")[1]!).payload); } catch {}
   }
   if (name === "agent:cancelled") session.collaboration?.event(session.id, name, {});
-  if (name === 'agent:query' && frame.length <= 48 * 1024) {
+  if (name === 'agent:query') {
     try {
       const p = JSON.parse(frame.slice(frame.indexOf('\ndata: ') + 7).trimEnd()).payload;
-      if (!p?.command && !p?.steering) latestDesktopQueries.set(session, frame);
+      if (!p?.command) {
+        const state = responseTimeline(session);
+        state.turnId = p?.queryId ?? '';
+        state.messageId = randomUUID();
+        state.offset = 0;
+        if (!p?.steering && frame.length <= 48 * 1024) latestDesktopQueries.set(session, frame);
+      }
     } catch { /* Not a usable display frame. */ }
   }
   if (name === 'permission:request' && session.pendingPermissions?.size) {
@@ -2981,7 +3039,7 @@ function pushFrame(session: Session, name: string, frame: string, opts?: { trans
     session.replay.push(frame);
     persistReplayFrame(session.id, frame);
     // Only live appends, never replay rewrites or restored history.
-    if (name === "agent:usage" || name === "subagent:started" || name === "subagent:done") {
+    if (name === "agent:usage" || name === "agent:usage-unreported" || name === "subagent:started" || name === "subagent:done") {
       try { recordUsageFrame(SESSIONS_DIR, session.id, frame); }
       catch (err) { console.error("[hub] failed to record usage frame:", err); }
     }
@@ -3054,7 +3112,7 @@ function sessionThinkingLevel(s: Session) {
 
 const sessionServices = new WeakMap<Map<string, Session>, SessionService>();
 function sessionBusy(s: Session): boolean {
-  return !!(s.isProcessing || s.bridge?.isProcessing?.() || s.queuedItems?.size || s.queuedQueries?.length
+  return !!(s.isProcessing || s.bridge?.isProcessing?.() || s.bridge?.hasBackgroundWork?.() || s.queuedItems?.size || s.queuedQueries?.length
     || s._commandsRunning || _titleLocks.has(s) || _pendingDeletes.has(s.id));
 }
 function listSessions(res: http.ServerResponse, sessions: Map<string, Session>, projects: ProjectStore): void {
@@ -3959,6 +4017,14 @@ async function openSseMulti(
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
     }
     if (!canAttach(session)) return;
+    const native = session.bridge?.nativeTasks;
+    if (native) {
+      const tasks = native.list();
+      try {
+        writer.write(sseFrame({source:id, ts:Date.now(), name:'hub:task-sync'}, {epoch:native.epoch, ids:tasks.map(t => t.id)}));
+        for (const task of tasks) writer.write(sseFrame({source:id, ts:Date.now(), name:'agent:task-update'}, task));
+      } catch { return; }
+    }
     session.sseClients.add(res);
   }));
   // Attach live subscriptions before waiting: events emitted during a slow
@@ -4054,6 +4120,7 @@ async function submitQuery(session: Session, query: string,
     // discard the bridge's queue). No task receipt or new query has been made.
     const previous = directTurns.get(session);
     if (previous?.stopRequested || previous?.cancellationSent || stoppingQueued.has(session)) throw new Error("Previous reply is stopping; retry when it finishes.");
+    session.bridge.assertCanSubmit?.();
     beforeSubmit?.();
     if (session._closed || session._closing) { throw new Error("session closed"); }
     if (session._contextBroken) { throw new Error("context recovery required; restart alpha before continuing this session"); }
@@ -4266,7 +4333,9 @@ async function execCommand(
     source: session.id, ts: Date.now(),
     id: `hub:${session.id}:${n}`, name: n,
   });
-  pushFrame(session, "agent:query", sseFrame(meta("agent:query"), { query: args ? `${name} ${args}` : name, command: true }));
+  // Live child inspection/control is out of band. Echoing it as a query would
+  // split the parent's current reply and record private steering instructions.
+  if (name !== '/tasks') pushFrame(session, "agent:query", sseFrame(meta("agent:query"), { query: args ? `${name} ${args}` : name, command: true }));
   session._commandsRunning = (session._commandsRunning ?? 0) + 1;
   try { await session.bridge.execCommand(name, args); } catch (err) {
     pushFrame(session, "ui:error", sseFrame(meta("ui:error"), { message: String(err) }), { transient: true });
@@ -4764,13 +4833,54 @@ async function tagLastQueryFrame(session: Session): Promise<void> {
       // different query client-side.
       if (!queryMatches) continue;
     }
+    // Persist the binding with the existing append-only query receipt. A
+    // reconnect can split one message into several segments with the same ID.
+    const bindings = queryId && session.store ? bindResponses(session, idx, queryId, entryId) : undefined;
     pushFrame(session, "agent:query-tagged", sseFrame({
       source: session.id,
       ts: Date.now(),
       id: `hub:${session.id}:agent:query-tagged`,
       name: "agent:query-tagged",
-    }, { query, entryId, queryId }));
+    }, { query, entryId, queryId, ...(bindings && { bindings }) }));
   }
+}
+
+function bindResponses(session: Session, start: number, turnId: string, user: string) {
+  const index = session.store?.getTranscript();
+  if (!index) return;
+  const rows = [];
+  let id = index.latest;
+  for (let i = 0; id && id !== user && i < 512; i++, id = index.before(id)) {
+    const row = index.textEntry(id);
+    if (row?.role === 'user') rows.length = 0;
+    else if (row) rows.push(row);
+  }
+  if (id !== user || !rows.length) return;
+  const bindings: {messageId:string; entryId:string; through:number; epoch:string}[] = [];
+  let offset = 0, text = '', messageId = '';
+  for (let i = start + 1; i < session.replay.length && rows.length; i++) {
+    const frame = session.replay[i]!;
+    const name = parseFrameName(frame);
+    if (name === 'agent:processing-done' || name === 'agent:cancelled' || name === 'agent:error') break;
+    if (name !== 'agent:response-segment' && name !== 'agent:query') continue;
+    try {
+      const {meta, payload} = JSON.parse(frame.slice(frame.indexOf('\ndata: ') + 7));
+      if (name === 'agent:query' && payload.command) continue;
+      const stamp = meta.timeline;
+      if (stamp?.turnId !== turnId || stamp.offset !== offset || typeof payload.text !== 'string') break;
+      if (text && stamp.messageId !== messageId) break;
+      messageId = stamp.messageId;
+      text += payload.text;
+      offset += payload.text.length;
+      const row = rows.at(-1)!;
+      if (text === row.text || text === row.text + '\n') {
+        bindings.push({messageId, entryId:row.id, through:stamp.seq, epoch:stamp.epoch});
+        rows.pop();
+        text = '';
+      } else if (!row.text.startsWith(text)) break;
+    } catch { break; }
+  }
+  return bindings.length ? bindings : undefined;
 }
 
 function synthesizeBranchFrames(
@@ -4791,14 +4901,7 @@ function synthesizeBranchFrames(
   frames.push(sseFrame(meta("hub:branch-switched"), {}));
   frames.push(sseFrame(meta("session:title"), { title: session.title }));
 
-  type Msg = {
-    role?: string;
-    content?: unknown;
-    meta?: { ashubCheckpoint?: string };
-    tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
-    tool_call_id?: string;
-  };
-  const msgs = messages as Msg[];
+  const msgs = messages as (AgentMessage & { meta?: { ashubCheckpoint?: string } })[];
   let turnStarted = false;
   let userEntryId: string | null = null;
   let interrupted: InterruptedReply | undefined, restoredChars = 0;
@@ -4873,7 +4976,8 @@ function synthesizeBranchFrames(
         if (interrupted && restoredChars >= 0) {
           restoredChars = interrupted.text.startsWith(text, restoredChars) ? restoredChars + text.length : -1;
         }
-        frames.push(sseFrame(meta("agent:response-segment"), { text, entryId: entryIds[idx] ?? undefined }));
+        const delivery = isDeliveryReply(m, msgs[idx-1], msgs[idx-2]);
+        frames.push(sseFrame(meta("agent:response-segment"), { text, entryId: entryIds[idx] ?? undefined, ...(delivery && {delivery:true}) }));
       }
       if (tcs && tcs.length > 0) {
         const groups = [{
@@ -4985,6 +5089,7 @@ async function rebuildReplay(
   recordUsageFrame(SESSIONS_DIR, session.id, session.replay);
   const frames = synthesizeBranchFrames(session, messages, entryIds, session.replay, interruptedReplies);
   latestDesktopQueries.delete(session);
+  responseTimelines.delete(session);
   session.replay = frames;
   session.segmentText = "";
   session.segmentStartedAt = undefined;
@@ -5017,6 +5122,7 @@ async function rebuildReplay(
  * the kernel and capture. If rollback itself fails, refuse further writes. */
 async function contextTransaction<T>(session: Session, operation: () => Promise<T>): Promise<T> {
   const old = await session.bridge.snapshot();
+  if (old.readOnly) throw new ContextBusyError('Conversation history is read-only until a model is available');
   const leaf = session.store?.getActiveLeaf();
   const ids = session.capture ? old.messages.map((_, i) => session.capture!.getEntryIdAt(i)) : [];
   try { return await operation(); }
@@ -5244,128 +5350,41 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, root: 
   });
 }
 
-async function customSubagentEndpoint(req: http.IncomingMessage, res: http.ServerResponse, store: CustomSubagentStore, projectFor: () => string | undefined, changed: (projectId: string) => void): Promise<void> {
+async function projectRolesEndpoint(req: http.IncomingMessage, res: http.ServerResponse, store: CustomSubagentStore, projectId: string, current: () => boolean, changed: () => void): Promise<void> {
   const send = (status: number, payload: object) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(payload));
   };
-  const success = (projectId: string, snapshot: ReturnType<CustomSubagentStore['read']>) => send(200,
-    { available: true, projectId, revision: snapshot.revision, profiles: snapshot.profiles.map(({ writeGrant, ...profile }) => ({ ...profile,
+  const success = ({ revision, profiles }: ReturnType<CustomSubagentStore['read']>) => send(200,
+    { projectId, revision, profiles: profiles.map(({ id, name, description, systemPrompt, tools, writeGrant }) => ({
+      id, name, description, systemPrompt, tools,
       ...(writeGrant ? { writePaths: writeGrant.paths, writeRoot: writeGrant.root } : {}),
-    })), tools: CUSTOM_SUBAGENT_TOOLS });
+    })) });
   try {
-    if (req.method === 'GET') {
-      const projectId = projectFor();
-      if (!projectId) return send(200, { available: false, profiles: [], tools: [] });
-      return success(projectId, store.read(projectId));
-    }
-    if (req.method !== 'POST' && req.method !== 'DELETE' && req.method !== 'PATCH') {
-      res.setHeader('Allow', 'GET, POST, DELETE, PATCH');
+    if (!current()) return send(404, { error: 'Project unavailable' });
+    if (req.method === 'GET') return success(store.read(projectId));
+    // The only creation path is a model proposal with explicit approval.
+    if (req.method !== 'DELETE' && req.method !== 'PATCH') {
+      res.setHeader('Allow', 'GET, DELETE, PATCH');
       return send(405, { error: 'Method not allowed' });
     }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return send(415, { error: 'Expected JSON' });
-    const before = projectFor();
-    if (!before) return send(409, { error: 'Current project is unavailable' });
-    const body = await readLimitedBody(req, 96 * 1024);
+    const body = await readLimitedBody(req, 4096);
     let input: Record<string, unknown>;
     try { input = JSON.parse(body.toString('utf8')); } catch { return send(400, { error: 'Invalid JSON' }); }
-    const key = req.method === 'POST' ? 'profile' : 'id';
     if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 3 ||
-        !['projectId', 'revision', key].every(field => Object.hasOwn(input, field))) return send(400, { error: 'Invalid profile request' });
+        !['projectId', 'revision', 'id'].every(field => Object.hasOwn(input, field))) return send(400, { error: 'Invalid role request' });
     // No await between scope revalidation, revision check and atomic write.
-    if (input.projectId !== before || projectFor() !== before) return send(409, { error: 'Current project changed' });
-    const snapshot = store.mutate(before, input.revision, req.method === 'POST' ? { save: input.profile }
-      : req.method === 'PATCH' ? { revoke: input.id } : { remove: input.id });
-    changed(before);
-    return success(before, snapshot);
+    if (input.projectId !== projectId || !current()) return send(409, { error: 'Current project changed' });
+    const snapshot = store.mutate(projectId, input.revision, req.method === 'PATCH' ? { revoke: input.id } : { remove: input.id });
+    changed();
+    return success(snapshot);
   } catch (error) {
     if (error instanceof CustomSubagentError) return send(error.status, { error: error.message });
     if ((error as { status?: unknown }).status === 413) return send(413, { error: 'Profile request too large' });
     return send(503, { error: 'Custom subagent settings are unavailable' });
   }
 }
-
-async function setSubagentModel(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
-  const body = await readBody(req);
-  let parsed: { type?: string; model?: string };
-  try { parsed = JSON.parse(body); } catch {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "invalid JSON" }));
-    return;
-  }
-  if (!parsed.type || typeof parsed.model !== "string") {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "missing type or model" }));
-    return;
-  }
-  if (!VALID_SUBAGENT_TYPES.has(parsed.type)) {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "unknown subagent type" }));
-    return;
-  }
-  if (!session.bridge.execCommand) { res.writeHead(409); res.end("backend does not support subagent settings"); return; }
-  try { await session.bridge.execCommand("/sa-model", JSON.stringify({ type: parsed.type, model: parsed.model })); }
-  catch (err) { res.writeHead(500); res.end(`settings update failed: ${String(err)}`); return; }
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok: true }));
-}
-
-// Whitelist for PUT /sa-model and PUT /sa-budget — mirrors SUBAGENT_TYPES in bridges/ash.ts.
-const VALID_SUBAGENT_TYPES = new Set(["plan", "explore", "review", "research", "implement"]);
-const VALID_REASONING_LEVELS = new Set(["off", "low", "medium", "high", "xhigh", "inherit"]);
-
-async function setSubagentBudget(req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
-  const bad = (error: string) => {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error }));
-  };
-  const body = await readBody(req);
-  let parsed: { type?: string; budgetTokens?: number | null; maxIterations?: number | null; reasoning?: string | null };
-  try { parsed = JSON.parse(body); } catch {
-    return bad("invalid JSON");
-  }
-  if (!parsed.type || !VALID_SUBAGENT_TYPES.has(parsed.type)) {
-    return bad("unknown subagent type");
-  }
-  const numOk = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && v > 0);
-  if (parsed.budgetTokens !== undefined && !numOk(parsed.budgetTokens)) {
-    return bad("budgetTokens must be a positive number or null");
-  }
-  if (parsed.maxIterations !== undefined && !numOk(parsed.maxIterations)) {
-    return bad("maxIterations must be a positive number or null");
-  }
-  if (parsed.reasoning !== undefined && !(parsed.reasoning === null || (typeof parsed.reasoning === "string" && VALID_REASONING_LEVELS.has(parsed.reasoning)))) {
-    return bad("reasoning must be one of off/low/medium/high/xhigh/inherit or null");
-  }
-  if (parsed.budgetTokens === undefined && parsed.maxIterations === undefined && parsed.reasoning === undefined) {
-    return bad("nothing to set — pass budgetTokens, maxIterations, and/or reasoning");
-  }
-  if (!session.bridge.execCommand) { res.writeHead(409); res.end("backend does not support subagent settings"); return; }
-  try { await session.bridge.execCommand("/sa-budget", JSON.stringify({
-    type: parsed.type,
-    ...(parsed.budgetTokens !== undefined ? { budgetTokens: parsed.budgetTokens } : {}),
-    ...(parsed.maxIterations !== undefined ? { maxIterations: parsed.maxIterations } : {}),
-    ...(parsed.reasoning !== undefined ? { reasoning: parsed.reasoning } : {}),
-  })); } catch (err) { res.writeHead(500); res.end(`settings update failed: ${String(err)}`); return; }
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok: true }));
-}
-
-
-async function getSubagentModelOverrides(_req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
-  const bridge = session.bridge as any;
-  const models = bridge?.getSubagentModels?.() ?? {};
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ models }));
-}
-
-async function getSubagentTypes(_req: http.IncomingMessage, res: http.ServerResponse, session: Session): Promise<void> {
-  const bridge = session.bridge as any;
-  const types = bridge?.getSubagentTypes?.() ?? [];
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ types }));
-}
-
 
 async function unpinSession(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const body = await readBody(req);
@@ -5562,7 +5581,7 @@ async function togglePin(req: http.IncomingMessage, res: http.ServerResponse, se
 
 /** Project membership is checked on every call, including after lazy restore. */
 function conversationAccess(sourceId: string, sessions: Map<string, Session>, projects: ProjectStore, tasks?: CollaborationTasks): ConversationAccess {
-  return createConversationAccess(sourceId, { sessions, projects, tasks, tasksDirectory: path.join(SESSIONS_DIR, "collaboration"), withContextLock, submitQuery,
+  return createConversationAccess(sourceId, { sessions, projects, tasks, tasksDirectory: path.join(SESSIONS_DIR, "collaboration"), withContextLock, submitQuery, turnBinding,
     publishQueue(session, name, payload) {
       const queuedAt = name === 'agent:queued' ? (payload as QueuedMessage | undefined)?.queuedAt : undefined;
       pushFrame(session, name, sseFrame({source: session.id, ts: queuedAt ?? Date.now(), name}, payload));

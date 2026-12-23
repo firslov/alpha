@@ -1,6 +1,5 @@
 {
   "name": "Google Gemini",
-  "description": "plugins.descProvider",
   "provider": {
     "id": "gemini",
     "reasoningFormat": "effort",

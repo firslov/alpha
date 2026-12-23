@@ -9,12 +9,13 @@ Enabled by default for all interactive models and reasoning levels on every plat
 ## Try it locally
 
 1. Install the Antigravity CLI (`agy`). If needed, run `agy acp --login` in Terminal to sign in.
-2. Turn on **Plugins → Built-in components → Google Antigravity**.
-3. Select a model under **Google Antigravity** in a conversation and send a message.
+2. Select a model under **Google Antigravity** in a conversation and send a message.
 
 ## Ordinary provider chat
 
 Choose an account model under **Google Antigravity** for alpha tools and workflows. New chats default to the CLI's current family when its exact model ID appears in the account catalog. `antigravity-auto` is only for existing chats. The picker reads the available and current models from a single isolated `agy acp` session, without sending a prompt or attaching workspace tools. If discovery fails, no models are offered. Check CLI sign-in and connectivity, then refresh the list.
+
+Catalog discovery uses the initial ACP `usage_update.size` for the current model family only, not `used` or billed tokens. If absent, Gemini 4 Neon and Hydrogen use a 1,048,576-token family default, including on restore. These defaults never add a model to the picker. Other families without a reported window keep the kernel fallback.
 
 The picker groups effort variants (for example **Gemini 4 Hydrogen**) and offers only the advertised levels plus **Default**. Default keeps the CLI's current variant for that family, or the bare ID / first advertised variant for a different family. No global CLI preferences are written. The chat's own ACP session checks the actual model before a prompt is sent.
 

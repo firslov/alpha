@@ -1182,13 +1182,8 @@ session-view[hidden] { display: none; }
    slide, which still reads as a smooth open. */
 /* single panel open */
 .app.files-open .live-wrap .chat-surface,
-.app.archive-open .live-wrap .chat-surface,
-.app.sa-open .live-wrap .chat-surface {
+.app.archive-open .live-wrap .chat-surface {
   margin-right: calc(var(--drawer-gutter) + var(--drawer-reserve));
-}
-/* files + subagent open */
-.app.files-open.sa-open .live-wrap .chat-surface {
-  margin-right: calc(var(--drawer-gutter) + 2 * var(--drawer-reserve));
 }
 
 .title-bar {
@@ -1414,16 +1409,10 @@ session-view[hidden] { display: none; }
   padding: 0.45rem 0 0.45rem 1.2rem;
   margin-top: 1.5rem;
   background: linear-gradient(90deg, var(--accent-glow) 0%, transparent 70%);
-  animation: agent-box-in var(--dur-slow) var(--ease-out-expo) both;
   transition: transform var(--dur-normal) var(--ease-out-expo),
               box-shadow var(--dur-normal) var(--ease-out-expo);
 }
 
-
-@keyframes agent-box-in {
-  from { opacity: 0; transform: translateX(-10px); }
-  to   { opacity: 1; transform: translateX(0); }
-}
 
 .live-wrap .agent-box-head { display: none; }
 .live-wrap .agent-box .q-text { color: var(--text); padding: 0; white-space: pre-wrap; }
@@ -1945,6 +1934,9 @@ session-view[hidden] { display: none; }
   visibility: hidden;
   pointer-events: none;
 }
+
+.page-loader.hidden .page-loader-logo,
+.page-loader.hidden .page-loader-text { animation: none; }
 
 .page-loader-inner {
   display: flex;

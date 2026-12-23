@@ -22,14 +22,9 @@ app.whenReady().then(async () => {
     { id: 'three', name: '资源查询', source: '~/.agent-sh/extensions/resource-search/index.ts', enabled: true, sessions: [{ title: '研究笔记', state: 'error', error: 'Required endpoint is not configured' }] },
     scopedPlugin,
   ];
-  plugins.push(
-    { id: 'builtin:agent', name: 'agent-sh', builtin: true, required: true, description: 'plugins.descAgent', sessions: [{ title: '论文综述', state: 'loaded' }] },
-    { id: 'builtin:provider:openai', name: 'OpenAI', builtin: true, configNamespace: 'providers.openai', description: 'plugins.descProvider', sessions: [{ title: '论文综述', state: 'registered' }] },
-    { id: 'builtin:codex-provider', name: 'Codex', builtin: true, configNamespace: 'codex-provider', description: 'plugins.descCodex', sessions: [] },
-  );
   let failNext = false, delay = 0, configWrites = 0;
   const desktopActions = [];
-  const integrationWrites = [];
+  let legacyComponents = [];
   let releaseInventory;
   const firstInventory = new Promise(resolve => { releaseInventory = resolve; });
   let holdSwitchResponse, onListRead, featureWrites=0, appFeatureEnabled=true;
@@ -50,18 +45,18 @@ app.whenReady().then(async () => {
       if (req.url === '/api/extensions') {
         const fixtures=['one','two'].map(pluginId=>({id:'plugin-'+pluginId,pluginId,name:'文献检索',scope:'frontend',enabled:pluginId==='two'||appFeatureEnabled,state:'active',
           ui:{version:1,panels:[{id:'panel',title:'Panel',components:[{type:'text',text:'Fixture'}]}]}}));
-        res.setHeader('Content-Type','application/json');res.end(JSON.stringify({version:1,features:[...fixtures, scopedApplication]}));return;
+        const appFeature = { id: 'quick-prompts', name: 'Quick prompts', scope: 'frontend', enabled: true, state: 'active' };
+        res.setHeader('Content-Type','application/json');res.end(JSON.stringify({version:1,features:[appFeature, ...fixtures, scopedApplication]}));return;
       }
       if (req.url === '/api/plugins') {
         if (req.method === 'PUT') { let body = ''; for await (const part of req) body += part;
           if (failNext) { failNext = false; res.writeHead(500); res.end('fixture failure'); return; }
           const input = JSON.parse(body), plugin = plugins.find(p => p.id === input.id);
-          if (input.id === 'builtin:integration:google-antigravity') integrationWrites.push(input);
           if (typeof input.autoApprove === 'boolean') plugin.autoApprove = input.autoApprove;
           else plugin.enabled = input.enabled;
           if (holdSwitchResponse) await holdSwitchResponse();
         } else { onListRead?.(); await firstInventory; }
-        const snapshot = JSON.stringify({ plugins });
+        const snapshot = JSON.stringify({ plugins: [...plugins, ...legacyComponents] });
         const pause = delay; delay = 0;
         setTimeout(() => { res.setHeader('Content-Type', 'application/json'); res.end(snapshot); }, pause); return;
       }
@@ -106,8 +101,8 @@ app.whenReady().then(async () => {
     await js(`document.getElementById('page-loader').remove(); document.querySelector('.app').classList.add('sidebar-collapsed'); localStorage.setItem('ash.lang','zh'); import('/js/plugins-panel.js').then(() => document.getElementById('plugins-toggle').click())`);
     await js("import('/js/extensions/feature-state.js').then(m=>m.featuresReady()).then(()=>true)");
     try {
-      assert.equal(await js("document.querySelectorAll('#features-list [data-feature-id^=plugin-]').length"),0,
-        'extensions must not appear in App features while local inventory is loading');
+      assert.equal(await js("document.querySelectorAll('#plugins-overlay [role=switch]').length"), 0,
+        'no standalone feature switches while the plugin inventory is loading');
     } finally {releaseInventory();}
     await wait(`document.querySelectorAll('.plugin-item').length === ${plugins.length}`);
     await wait(`document.querySelector('[data-plugin-id="one"] [data-feature-id="plugin-one"]') && document.querySelector('[data-plugin-id="two"] [data-feature-id="plugin-two"]')`);
@@ -265,42 +260,8 @@ app.whenReady().then(async () => {
     await js(`document.querySelector('.plugin-config-save').click()`);
     await wait(`!document.querySelector('.plugin-config-save').disabled`);
     assert.equal(configs.get('literature').config.limit, 18);
-    assert.equal(await js(`document.querySelectorAll('[data-builtin] .plugin-toggle').length`), 0);
-    assert.equal(await js(`!!document.querySelector('[data-builtin]').querySelector('.plugin-configure')`), false);
-    assert.equal(await js(`document.querySelectorAll('.plugin-group-title').length`), 2);
-    await js(`document.getElementById('plugin-config-builtin:provider:openai').closest('.plugin-item').querySelector('.plugin-configure').click()`);
-    await js(`document.getElementById('plugin-config-builtin:provider:openai').querySelector('.plugin-advanced').open=true`);
-    await wait(`!document.getElementById('plugin-config-builtin:provider:openai').querySelector('textarea').disabled`);
-    assert.equal(await js(`document.getElementById('plugin-config-builtin:provider:openai').querySelector('input').readOnly`), true);
-    assert.equal(await js(`document.getElementById('plugin-config-builtin:provider:openai').querySelector('input').value`), 'providers.openai');
-    await js(`(() => { const box=document.getElementById('plugin-config-builtin:provider:openai'), e=box.querySelector('textarea'); e.value='{"defaultModel":"fixture"}'; e.dispatchEvent(new Event('input',{bubbles:true})); box.querySelector('.plugin-config-save').click(); })()`);
-    await wait(`!document.getElementById('plugin-config-builtin:provider:openai').querySelector('.plugin-config-save').disabled`);
-    assert.equal(configs.get('providers.openai').config.defaultModel, 'fixture');
-    await js(`document.getElementById('plugin-config-builtin:provider:openai').closest('.plugin-item').querySelector('.plugin-configure').click()`);
-    plugins.push({ id: 'builtin:integration:fixture-failure', name: 'Fixture integration', builtin: true,
-      optional: true, enabled: true, description: 'plugins.descProvider', compatibilityError: 'plugins.integrationStartupError' });
-    await js(`document.getElementById('plugins-refresh').click()`);
-    const failureToggle = `document.getElementById('plugin-toggle-builtin:integration:fixture-failure')`;
-    await wait(`!!${failureToggle}`);
-    assert.match(await js(`${failureToggle}.closest('.plugin-item').querySelector('.plugin-status').textContent`), /初始化失败|failed to initialize/);
-    assert.equal(await js(`${failureToggle}.disabled`), false, 'a failed optional integration can still be toggled off');
-    // A legacy catalog field does not recreate the removed review switch.
-    const integration = {id:'builtin:integration:google-antigravity',name:'Google Antigravity',builtin:true,optional:true,
-      enabled:false,projectReview:{enabled:false,active:false},sessions:[]};
-    plugins.push(integration);
-    const component = `document.getElementById('plugin-toggle-${integration.id}')`;
-    await js(`document.getElementById('plugins-refresh').click()`);
-    await wait(`!!${component}`);
-    assert.equal(await js(`${component}.closest('.plugin-item').querySelectorAll('[role=switch]').length`),1);
-    assert.equal(await js(`!!document.querySelector('.plugin-project-review-toggle')`),false);
-    await js(`window.integrationChanges=0;document.addEventListener('ash:integration-settings-changed',()=>integrationChanges++);${component}.click()`);
-    await wait(`${component}?.getAttribute('aria-checked')==='true'`);
-    await js(`${component}.click()`);
-    await wait(`${component}?.getAttribute('aria-checked')==='false'`);
-    assert.deepEqual(integrationWrites,[{id:integration.id,enabled:true},{id:integration.id,enabled:false}]);
-    assert.equal(await js('integrationChanges'),2);
+    assert.equal(await js(`document.querySelectorAll('[data-builtin], .plugin-group-title, [id^="plugin-toggle-builtin:"]').length`), 0);
     assert(await js(`['plugin-toggle-one','plugin-approval-toggle-one'].every(id=>document.getElementById(id)?.disabled===false)`));
-    console.log('PASS Antigravity uses only the component switch and broadcasts successful capability changes');
     for (const width of [1180, 390]) {
       win.setContentSize(width, 900);
       await js(`document.querySelectorAll('.plugin-details').forEach(d => d.open=true)`);
@@ -313,9 +274,6 @@ app.whenReady().then(async () => {
       assert(await js(`(() => { const p=document.getElementById('plugins-overlay'), r=p.getBoundingClientRect(); return p.contains(document.elementFromPoint(r.left+20,r.top+20)); })()`), 'panel must be visible and unobstructed');
       await fs.promises.writeFile(`/tmp/ashub-plugins-${width}.png`, (await win.webContents.capturePage()).toPNG());
     }
-    await js(`document.querySelector('.plugin-configure').click(); document.querySelectorAll('.plugin-details').forEach(d=>d.open=false); document.querySelector('[data-builtin]').scrollIntoView({block:'start'});`);
-    await fs.promises.writeFile('/tmp/ashub-plugins-builtins.png', (await win.webContents.capturePage()).toPNG());
-    await js(`document.querySelector('.plugin-configure').click()`);
     await js(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
     assert.equal(await js(`document.getElementById('plugins-overlay').hidden`), true);
     assert.equal(await js(`document.activeElement.id`), 'plugins-toggle');
@@ -327,7 +285,7 @@ app.whenReady().then(async () => {
     await wait(`!document.getElementById('plugins-overlay').hidden && document.getElementById('config-overlay').hidden`);
     await wait(`document.querySelector('.plugin-config-editor')?.value.includes('18')`);
     assert.equal(await js(`document.querySelector('.plugin-config').hidden`), false);
-    console.log('PASS built-in UI: no toggle for bundled components, fixed config paths, inline provider save');
+    console.log("PASS plugin inventory excludes internal components");
     console.log('PASS Chromium inline plugin configuration: JSON validation, save, conflict, reload and draft preservation');
     console.log('PASS Chromium plugin UI: rendering, toggle, failure, stale refresh, close/reopen, Escape and desktop/mobile-width layout');
     await js(`(async()=>{const {mountResource}=await import('/js/extensions/resource-view.js');

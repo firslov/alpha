@@ -53,7 +53,7 @@ await check('R07 replay and live Markdown share one reply',async()=>{
 });
 await check('R08 cancelled approval cannot mutate a file',async()=>{
  const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);b.queryQueue=[];const controller=new AbortController();let approve;
- const core={bus:{emit:()=>controller.abort(),emitPipeAsync:()=>new Promise(r=>approve=r)}};Object.assign(b,{core,autoApprove:false,backendRegistered:true,pendingPermissions:new Map(),subagentControllers:new Set(),resourceCalls:new AbortController()});
+ const core={bus:{emit:()=>controller.abort(),emitPipeAsync:()=>new Promise(r=>approve=r)}};Object.assign(b,{core,autoApprove:false,backendRegistered:true,pendingPermissions:new Map(),childLifetime:new AbortController(),resourceCalls:new AbortController()});
  // The extracted handler normally closes over these stores. This is a top-level tool call, so both are empty.
  const {AsyncLocalStorage}=require('node:async_hooks');Object.assign(e.context,{core,workflowStage:new AsyncLocalStorage(),childToolCapability:new AsyncLocalStorage()});
  const sf=ast('src/bridges/ash.ts'),node=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='core.handlers.advise'&&n.arguments[0]?.text==='tool:execute');const gate=vm.runInContext(ts.transpileModule('('+node.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context).bind(b);
@@ -129,7 +129,7 @@ await check('R19 model IDs are literal option values',async()=>{
 });
 
 await check('R08 cancellation settles pending permissions and removes their timer',async()=>{
- const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);b.queryQueue=[];Object.assign(b,{pendingPermissions:new Map(),permissionSessionApproved:new Set(),subagentControllers:new Set(),resourceCalls:new AbortController(),core:{bus:{emit(){}}},backendRegistered:true});
+ const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);b.queryQueue=[];Object.assign(b,{pendingPermissions:new Map(),permissionSessionApproved:new Set(),childLifetime:new AbortController(),resourceCalls:new AbortController(),core:{bus:{emit(){}}},backendRegistered:true});
  const sf=ast('src/bridges/ash.ts'),node=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='onPipe'&&n.arguments[0]?.text==='permission:request');
  e.context.testBridge=b;const permission=vm.runInContext(ts.transpileModule('(function(){ return ('+node.arguments[1].getText(sf)+'); }).call(testBridge)',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context);
  const waiting=permission({kind:'file-write'});assert(b.pendingPermissions.size===1,'permission not registered');b.cancel();const result=await waiting;assert(result.decision.outcome==='denied'&&result.decision.reason==='cancelled'&&b.pendingPermissions.size===0&&e.timers.size===0,'cancel left permission pending');

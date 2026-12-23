@@ -15,11 +15,13 @@ function fixture(t) {
   const write = (name, contents) => fs.writeFileSync(path.join(dir, name), contents);
   const source = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
   write('package.json', '{"type":"module"}');
-  const { outputText } = ts.transpileModule(source('src/cli.ts'), {
-    compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
-    fileName: 'cli.ts',
-  });
-  write('cli.js', outputText);
+  for (const name of ['cli', 'host-runtime']) {
+    const { outputText } = ts.transpileModule(source(`src/${name}.ts`), {
+      compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
+      fileName: `${name}.ts`,
+    });
+    write(`${name}.js`, outputText);
+  }
   write('version.cjs', 'Object.defineProperty(process.versions, "node", { value: process.env.FIXTURE_NODE_VERSION });');
   // The only possible startup effects are these local probes, not the real
   // bootstraps, listeners, providers, or network settings.

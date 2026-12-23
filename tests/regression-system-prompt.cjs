@@ -10,12 +10,22 @@ test('alpha prompt describes the unified conversation surface without shared mut
   assert.match(chat, /当前是 alpha 的会话界面/);
   assert.equal(buildAshubFrontendPrompt(), chat);
   const limited = buildAshubFrontendPrompt(new Set());
-  assert.doesNotMatch(limited, /定向回归|隔离判断/);
+  assert.doesNotMatch(limited, /定向回归|隔离判断|\b(?:glob|grep|read_files?)\b/);
+  assert.match(chat, /用户指定的工具与范围/);
+  assert.match(chat, /glob.*grep.*output_mode:"content".*read_file .*已定位.*read_files/);
+  const search = buildAshubFrontendPrompt(new Set(['grep']));
+  assert.match(search, /grep.*output_mode:"content"/);
+  assert.doesNotMatch(search, /\b(?:glob|read_files?)\b/);
   assert.match(limited, /不是新授权/);
   assert.match(limited, /不自动回信/);
   assert.ok(chat.length < 1600, 'keep the stable frontend compact');
-  assert.equal(buildAshubFrontendPrompt(new Set(['read_file','explore'])),
-    buildAshubFrontendPrompt(new Set(['explore','read_file','project_work_plan'])));
+  const native = buildAshubFrontendPrompt(new Set(['read_file','spawn_agent']));
+  assert.equal(native, buildAshubFrontendPrompt(new Set(['spawn_agent','read_file','project_work_plan'])));
+  assert.match(native, /隔离判断[\s\S]*spawn_agent\(\{agent,task\}\).*tasks:.*resume:"s1"/);
+  assert.doesNotMatch(native, /background:true|subagent_custom/);
+  assert.match(chat, /background:true.*jobs/);
+  assert.match(chat, /subagent_custom.*保存到项目须获授权/);
+  assert.equal(buildAshubFrontendPrompt(new Set(['plan','explore','review','research','implement','agentswarm','subagent_resume'])), limited);
   assert.match(chat, /优先复用或扩展[\s\S]*定向回归[\s\S]*不机械重复全量/);
   assert.match(chat, /用例身份、失败原因和输入版本[\s\S]*同数或同错不证明是假红/);
   assert.match(chat, /未决失败不自动放行，未运行不算通过/);

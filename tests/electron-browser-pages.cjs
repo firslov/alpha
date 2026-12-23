@@ -87,11 +87,12 @@ app
     try {
       const { PluginInstaller } = await load('plugin-installer.js');
       const { installedApplicationDefinitions } = await load('extensions/installed.js');
-      const { HOST_PLUGIN_CAPABILITIES } = await load('extensions/manifest.js');
+      const { pluginCatalog, pluginHost } = await load('plugins.js');
+      const browserHost = pluginHost(!!service.enable);
       const { ApplicationExtensionRegistry } = await load('extensions/application.js');
       const { AshBridge } = await load('bridges/ash.js');
       const pkg = JSON.parse(fs.readFileSync(path.join(source, 'package.json')));
-      installer = new PluginInstaller(settings);
+      installer = new PluginInstaller(settings, undefined, browserHost);
       const preview = await installer.preview(
         process.env.ASHUB_BROWSER_TEST_ZIP
           ? fs.readFileSync(process.env.ASHUB_BROWSER_TEST_ZIP)
@@ -123,12 +124,11 @@ app
       registry = new ApplicationExtensionRegistry({
         settingsFile: settings,
         definitions: [],
-        capabilities: HOST_PLUGIN_CAPABILITIES,
+        capabilities: browserHost.capabilities,
         discover: () => installedApplicationDefinitions(settings, { enableBrowserPages: service.enable }),
       });
       await registry.start();
-      const {pluginCatalog} = await load('plugins.js');
-      const catalog = pluginCatalog(settings);
+      const catalog = pluginCatalog(settings, browserHost);
       const browserPlugin = catalog.find(plugin => plugin.manifest?.id === 'ashub-browser-automation' && !plugin.bundled);
       assert(browserPlugin, 'Browser ZIP should appear as an installed plugin');
       for(const plugin of catalog.filter(p=>p.includedApp && !p.bundled)){

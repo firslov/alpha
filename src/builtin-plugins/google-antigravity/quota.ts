@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { probeAgy } from './probe.js';
 import { tmpdir } from 'node:os';
 import type { IntegrationModule } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
@@ -51,20 +51,13 @@ export const readQuota: NonNullable<IntegrationModule['readQuota']> = async (res
     const options = antigravityOptions(true, () => resolveProxy(ANTIGRAVITY_SERVICE_URL), !readNetworkPolicy().proxyEnabled);
     const env = options.prepareEnv ? await options.prepareEnv(signal) : options.env;
     signal.throwIfAborted();
-    return await new Promise(resolve => {
-      // Never fall back to a model prompt on older CLI versions.
-      const child = execFile(options.command, ['usage', '--json'], {
-        signal, env, cwd: tmpdir(), windowsHide: true, timeout: 16_000, maxBuffer: 256 * 1024, encoding: 'utf8',
-      }, (error, stdout, stderr) => {
-        if (!error) {
-          try { return resolve(normalizeUsage(JSON.parse(stdout), Date.now())); } catch { /* malformed or unsupported */ }
-        }
-        const diagnostic = stderr.slice(0, 1024);
-        const reason = /not (?:signed|logged) in|authentication required|agy (?:acp --)?login/i.test(diagnostic) ? 'login'
-          : /unknown (?:sub)?command|unrecognized command/i.test(diagnostic) ? 'unsupported' : 'unavailable';
-        resolve({ is_available: false, error: reason });
-      });
-      child.stdin?.end();
+    const {ok, stdout, stderr} = await probeAgy(options.command, ['usage', '--json'], {
+      signal, env, cwd: tmpdir(), timeout: 16_000, maxBuffer: 256 * 1024,
     });
+    if (ok) return normalizeUsage(JSON.parse(stdout), Date.now());
+    const diagnostic = stderr.slice(0, 1024);
+    const reason = /not (?:signed|logged) in|authentication required|agy (?:acp --)?login/i.test(diagnostic) ? 'login'
+      : /unknown (?:sub)?command|unrecognized command/i.test(diagnostic) ? 'unsupported' : 'unavailable';
+    return { is_available: false, error: reason };
   } catch { return unavailable; }
 };

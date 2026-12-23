@@ -57,7 +57,6 @@ initializeFeatureUI();
 initializeHostSync();
 registerPanel("files",     { toggleBtnId: "files-toggle",     panelId: "files-panel",      load: () => import("./files-panel.js") });
 registerPanel("archive",   { toggleBtnId: "archive-toggle",   panelId: "archive-panel",    load: () => import("./archive-panel.js") });
-registerPanel("subagent",  { toggleBtnId: "sa-toggle",        panelId: "subagent-panel",   load: () => import("./subagent-panel.js") });
 import "./session-view.js";
 import "./lifecycle.js";
 

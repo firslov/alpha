@@ -301,7 +301,8 @@ function closeSessionView() {
     clearMessages();
     renderReceipt();
 }
-function clearMessages() { turnOutcome = ''; cancelReplyPaint(); reply = null; liveSegment = false; phase = null; owners.clear(); approvals.clear(); $('messages').replaceChildren(); busy = false; modelInfo = {}; $('model').textContent = '选择模型'; $('queue').replaceChildren(); }
+const responseWatermarks = new Map();
+function clearMessages() { responseWatermarks.clear(); turnOutcome = ''; cancelReplyPaint(); reply = null; liveSegment = false; phase = null; owners.clear(); approvals.clear(); $('messages').replaceChildren(); busy = false; modelInfo = {}; $('model').textContent = '选择模型'; $('queue').replaceChildren(); }
 function connect() {
     const opening = !!session && !hidden() && online;
     disconnect({ retainWait: true, discardReply: opening });
@@ -414,7 +415,7 @@ function markdown(target, text) {
     renderMathIn(target);
 }
 function renderReply() { if (reply?.dirty) {
-    markdown(reply.el, reply.text);
+    if (!presentation.renderDelivery?.(reply.el, reply.text, lang.peek(), reply.delivery)) markdown(reply.el, reply.text);
     reply.dirty = false;
 } }
 function paintReply() {
@@ -445,11 +446,11 @@ function scheduleReplyPaint(near) {
 }
 function finishReply() { renderReply(); reply = null; liveSegment = false; if (phase)
     phase.summary.textContent = '处理记录' + (phase.count ? ' · ' + phase.count + ' 次调用' : ''); phase = null; }
-function chunk(text) { if (!text)
+function chunk(text, delivery) { if (!text)
     return; if (!reply) {
     reply = { el: el('article', undefined, 'bw-message assistant'), text: '', dirty: false };
     $('messages').append(reply.el);
-} reply.text += text; reply.dirty = true; }
+} reply.delivery = !reply.text && delivery === true; reply.text += text; reply.dirty = true; }
 function newPhase() { const box = el('details', undefined, 'bw-phase'), summary = el('summary', '处理中'), body = el('div'); box.append(summary, body); const item = { box, summary, body, count: 0, thinking: null }; if (reply?.el.parentNode === $('messages'))
     $('messages').insertBefore(box, reply.el);
 else
@@ -507,6 +508,8 @@ function diagnostic(name, p, dirtyThinking) {
 }
 function frame({ meta = {}, payload: p = {} }, dirtyThinking) {
     const name = meta.name;
+    const order = presentation.consumeResponse(responseWatermarks, meta, p);
+    if (order === 'duplicate' || order === 'empty') return;
     if (name === 'backend:reset' || name === 'hub:branch-switched') {
         dirtyThinking.clear();
         clearMessages();
@@ -536,13 +539,13 @@ function frame({ meta = {}, payload: p = {} }, dirtyThinking) {
         return;
     }
     if (name === 'agent:response-chunk') {
-        chunk((p.blocks || []).filter(b => b.type === 'text').map(b => b.text).join(''));
-        liveSegment = true;
+        const text = presentation.responseText(p);
+        if (text) { chunk(text, p.delivery); liveSegment = true; }
         return;
     }
     if (name === 'agent:response-segment') {
-        if (!liveSegment)
-            chunk(p.text || '');
+        if (order === 'new' || !liveSegment)
+            chunk(p.text || '', p.delivery);
         liveSegment = false;
         return;
     }

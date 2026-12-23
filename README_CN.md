@@ -48,13 +48,15 @@ npm start
 
 1. 配置 API 凭据、登录 Codex，或使用 [Antigravity](#antigravity)。新建会话，选择模型和工作目录。费用与额度由提供商决定。
 2. 先让智能体检查一个文件。你可以查看流式回复、展开工具调用、预览文件并处理审批请求。后续消息可以排队，也可以在当前轮次执行中补充指令。需要继续工作时，搜索并重新打开历史会话。
-3. 需要并行处理时，将多个会话加入同一项目，分配不同任务并核对各成员的交付结果。需要在会话内复用特定角色时，可配置[自定义子代理](docs/custom-subagents.md)。
+3. 需要并行处理时，将多个会话加入同一项目，分配不同任务并核对各成员的交付结果。
+
+在单个会话内，主模型决定是否分工、角色与任务范围，以及何时并行或续跑。原生 `spawn_agent` 角色（`plan`、`explore`、`reviewer`、`research`、`worker`）沿用当前会话模型和支持的推理选项，不设独立子代理菜单。主模型可临时使用[自定义角色](docs/custom-subagents.md)；保存角色或预授权写入指定文件均须你明确要求并手动批准。
 
 扩展可提供定时任务、语音输入、浏览器自动化和个人记忆等功能。实际可用性取决于安装情况、配置与系统权限。启用第三方代码前请阅读[插件安装指南](docs/plugin-installation.md)。
 
 ### Antigravity
 
-安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在「插件 → 内置组件」启用 **Google Antigravity**，然后在普通对话的模型菜单中选择账号支持的模型和思考强度。新对话默认选择 CLI 当前模型，旧对话仍兼容 `antigravity-auto`。项目成员和子代理预设可单独选择模型。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话与项目协作分开，旧版专用评审对话仅供查看历史。
+安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在对话的模型菜单中选择 **Google Antigravity** 下可用的模型和思考强度。新对话默认选择 CLI 当前模型，旧对话仍兼容 `antigravity-auto`。项目成员可单独选择模型。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话与项目协作分开，旧版专用评审对话仅供查看历史。
 
 alpha 会将本轮所需的对话历史、图片和工具结果交给 CLI，并通过临时 MCP 服务提供当前智能体可用的工具。这些调用仍由 alpha 执行和审批。CLI 在临时目录中以沙盒模式启动，但不能保证其自带工具全部停用，请只使用可信的 CLI。若 CLI 未连接会话的 MCP 服务，alpha 会报错，不会自动改用其他提供商。
 

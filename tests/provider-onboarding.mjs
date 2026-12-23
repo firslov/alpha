@@ -16,12 +16,16 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
   const save = () => fs.writeFile(path.join(home,'settings.json'),JSON.stringify(settings));
   const originalFetch = globalThis.fetch;
   const requests = [];
-  let completionAttempts = 0;
+  let completionAttempts = 0, exhaust = false;
   globalThis.fetch = async (input, init) => {
     const req = new Request(input,init);
     if (new URL(req.url).pathname.endsWith('/chat/completions')) completionAttempts++;
     if (!['https://deepseek.invalid/v1/chat/completions','https://custom.invalid/v1/chat/completions','https://replacement.invalid/v1/chat/completions'].includes(req.url)) throw Error('External network disabled');
     requests.push({url:req.url,body:await req.json(),auth:req.headers.get('authorization')});
+    if (exhaust) {
+      exhaust = false;
+      return new Response('data: '+JSON.stringify({choices:[{index:0,delta:{reasoning_content:'no room'},finish_reason:'length'}]})+'\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}});
+    }
     return new Response('data: '+JSON.stringify({choices:[{index:0,delta:{content:'OK'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}});
   };
   const bridges=[];
@@ -34,6 +38,14 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
   }
   const early=await open();
   assert.equal(early.backendRegistered,false);
+  const initialMessages = [{role:'user', content:'offline question'}, {role:'assistant', content:'offline answer'}];
+  const offline = await open({initialMessages, isRestored:true});
+  await t.test('restore without a configured provider keeps the persisted snapshot',async()=>{
+    assert.equal(offline.backendRegistered, false);
+    const snapshot = await offline.snapshot({skipTokens:true});
+    assert.deepEqual(snapshot.messages, initialMessages);
+    assert.equal(snapshot.readOnly, true);
+  });
   settings.providers.deepseek={apiKey:'fixture-key',baseURL:'https://deepseek.invalid/v1'};
   await save(); await reloadSettings(); early.reloadProviders();
   await t.test('existing conversation recovers on first request',async()=>{
@@ -44,6 +56,36 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
       assert(!(await early.getModels()).models.some(m => m.provider === 'antigravity' && m.model === 'antigravity-auto'),
         'adding an API key cannot advertise the restore-only CLI alias');
     }
+  });
+  await t.test('reasoning exhaustion cuts only the retry, and timeouts exclude managed transports',async()=>{
+    const b = await open({provider:'deepseek',model:'deepseek-flash'});
+    const timeout = provider=>b.core.handlers.call('agent:first-byte-timeout',{provider});
+    assert.equal(timeout('deepseek'),180000); assert.equal(timeout('codex'),0);
+    if(process.env.ASHUB_TEST_EXCLUDED!=='1') assert.equal(timeout('antigravity'),0);
+    b.setThinking('high'); const count=requests.length;
+    exhaust=true; await b.submit('exhaust test'); await b.submit('normal');
+    assert.deepEqual(requests.slice(count).map(x=>x.body.reasoning_effort),['high','low','high']);
+    assert.equal(b.getThinking().level,'high');
+  });
+  await t.test('a failed first activation leaves the original history available for retry',async()=>{
+    const activate = offline.core.activateBackend;
+    offline.core.activateBackend = async () => { throw Error('activation fixture'); };
+    try { await assert.rejects(offline.reloadProviders(), /activation fixture/); }
+    finally { offline.core.activateBackend = activate; }
+    const snapshot = await offline.snapshot();
+    assert.equal(snapshot.readOnly, true);
+    assert.deepEqual(snapshot.messages, initialMessages);
+  });
+  await t.test('late provider activation injects the restored history once before sending',async()=>{
+    await Promise.all([offline.reloadProviders(), offline.getModels()]);
+    await offline.submit('continue after login');
+    const body = requests.at(-1).body;
+    const transcript = body.messages.filter(m => ['user','assistant'].includes(m.role)).map(m => m.content);
+    assert.equal(transcript.filter(text => text === 'offline answer').length, 1);
+    assert.match(transcript.join('\n'), /offline question.*offline answer.*continue after login/s);
+    assert(!((await offline.snapshot()).readOnly));
+    await offline.reloadProviders();
+    assert.equal((await offline.snapshot()).messages.at(-1).content, 'OK');
   });
   await t.test('new conversation skips empty Ollama when saved default has no key',async()=>{
     const cold=await open();
@@ -165,10 +207,7 @@ test('DeepSeek is usable before and after first-run credential setup', async t =
           const draft = await read.json();
           const revision = read.headers.get('x-ashub-provider-revision');
           assert(revision);
-          const plugin = await (await call('/api/plugins/config?id=builtin:codex-provider&namespace=codex-provider','GET')).json();
-          assert.equal((await call('/api/plugins/config','PUT',{
-            id:'builtin:codex-provider', namespace:'codex-provider', config:changed['codex-provider'], revision:plugin.revision
-          })).status,200);
+          assert.equal((await call('/api/config','PUT',changed)).status,200);
           draft.providers.deepseek.apiKey = 'fixture-wanted-edit';
           const file = path.join(home,'settings.json');
           const before = await fs.readFile(file,'utf8');

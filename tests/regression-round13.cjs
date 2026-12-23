@@ -5,8 +5,8 @@ const response=data=>({ok:true,json:async()=>data});
 const catalog=name=>({providers:[{name,models:[{id:name+'-model'}]}]});
 function agentEnv({coreKillThrows=false}={}) {
  let killed=0;const noop=()=>{};
- const core={handlers:require('./harness.cjs').initHandlers(),bus:{on:noop,onPipe:()=>noop,emit:noop,emitPipe:(_,p)=>p},extensionContext:()=>({bus:core.bus,registerCommand:noop,define:noop,agent:{getTools:()=>[],registerInstruction:noop,removeInstruction:noop,registerTool:noop,unregisterTool:noop,registerSkill:noop,removeSkill:noop,providers:{register:noop,unregister:noop,configure:noop},registerContextProducer:()=>noop}}),activateBackend:async()=>{},kill:()=>{killed++;if(coreKillThrows)throw Error('cleanup failed')}};
- const e=env({modules:{'agent-sh':{createCore:()=>core},'agent-sh/agent':{activateAgent:noop},'agent-sh/extensions':{loadBuiltinExtensions:async()=>[]},'agent-sh/extension-loader':{loadExtensions:async()=>[]}}});
+ const core={handlers:require('./harness.cjs').initHandlers(),bus:{on:noop,onPipe:()=>noop,emit:noop,emitPipe:(_,p)=>p},extensionContext:()=>({bus:core.bus,getExtensionSettings:(_,defaults)=>({...defaults}),registerCommand:noop,define:noop,agent:{getTools:()=>[],registerInstruction:noop,removeInstruction:noop,registerTool:noop,unregisterTool:noop,registerSkill:noop,removeSkill:noop,providers:{register:noop,unregister:noop,configure:noop},registerContextProducer:()=>noop}}),activateBackend:async()=>{},kill:()=>{killed++;if(coreKillThrows)throw Error('cleanup failed')}};
+ const e=env({mockNativeAgents:true,modules:{'agent-sh':{createCore:()=>core},'agent-sh/agent':{activateAgent:noop},'agent-sh/extensions':{loadBuiltinExtensions:async()=>[]},'agent-sh/extension-loader':{loadExtensions:async()=>[]}}});
  e.context.process={...e.context.process,platform:'darwin',stderr:{write(){}}};
  const A=e.load('src/bridges/ash.ts').AshBridge;A.prototype.wire=noop;A.prototype.registerUserProviders=noop;A.prototype.gateImageToolResults=noop;
  const h=e.load('src/hub.ts','export const audit={createSession,shutdownHub,routeEvent};').audit;
@@ -33,9 +33,10 @@ await check('AD01 explicit close is idempotent',async()=>{
  x.s.bridge.close();x.s.bridge.close();assert(closed===1&&x.stats().killed===1&&!events.some(e=>e.name==='shell:exit')&&!x.sessions.size,'close re-entered');
 });
 await check('AD01 closing the agent clears permissions and aborts subagents',async()=>{
- const x=await agentSession(),controller=new AbortController();let decision;const timer=x.e.context.setTimeout(()=>{},1000);
- x.s.bridge.subagentControllers.add(controller);x.s.bridge._subagents.set('child',{});x.s.bridge.pendingPermissions.set('permission',{timer,resolve:v=>decision=v});
- x.s.bridge.close();assert(controller.signal.aborted&&decision.outcome==='denied'&&!x.e.timers.has(timer)&&!x.s.bridge.pendingPermissions.size&&!x.s.bridge._subagents.size,'pending work retained');
+ const x=await agentSession(),signal=x.s.bridge.childLifetime.signal;let decision;const timer=x.e.context.setTimeout(()=>{},1000);
+ assert(!signal.aborted,'child lifetime already ended');
+ x.s.bridge.pendingPermissions.set('permission',{timer,resolve:v=>decision=v});
+ x.s.bridge.close();assert(signal.aborted&&signal!==x.s.bridge.childLifetime.signal&&decision.outcome==='denied'&&!x.e.timers.has(timer)&&!x.s.bridge.pendingPermissions.size,'pending work retained');
 });
 await check('AD01 failed Core cleanup still closes the session',async()=>{
  const x=await agentSession({coreKillThrows:true});x.s.bridge.close();assert(x.stats().killed===1&&!x.sessions.size&&x.s._closed,'Core exception prevented cleanup');

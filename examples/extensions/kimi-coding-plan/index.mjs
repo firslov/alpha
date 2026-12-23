@@ -1,9 +1,41 @@
+import { stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { resolveHome, sharedAuth, KimiClient } from "./auth.mjs";
 import { catalog, registration } from "./provider.mjs";
 import { startProxy } from "./proxy.mjs";
 import { deviceLogin, openAuthorization } from "./login.mjs";
 const ID = "kimi-coding-plan";
-export default async function activate(ctx) {
+// Share only successful model metadata, never session proxies or credentials.
+const catalogs = new Map();
+async function discover(client, auth, key, signal, startup) {
+  const account = key ? createHash('sha256').update(key).digest('hex') : await stat(auth.file, { bigint: true })
+    .then(s => `${auth.file}:${s.ino}:${s.ctimeNs}:${s.size}`, () => null);
+  if (startup && !account) return;
+  signal.throwIfAborted();
+  const now = Date.now();
+  for (const [id, entry] of catalogs) if (entry.until <= now) catalogs.delete(id);
+  if (startup && catalogs.has(account)) return catalogs.get(account).result;
+  const result = (async () => {
+    const res = await client.request('/models', {
+      signal: startup ? AbortSignal.timeout(7500) : AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw Error(`Kimi 模型列表读取失败（HTTP ${res.status}）`);
+    }
+    return catalog(await res.json());
+  })();
+  if (account) {
+    catalogs.delete(account);
+    if (startup) {
+      if (catalogs.size >= 16) catalogs.delete(catalogs.keys().next().value);
+      catalogs.set(account, { result, until: now + 30000 });
+      result.catch(() => { if (catalogs.get(account)?.result === result) catalogs.delete(account); });
+    }
+  }
+  return result;
+}
+export default async function activate(ctx, { background = false } = {}) {
   if (!ctx.agent) return;
   const config = ctx.getExtensionSettings(ID, {
     kimiHome: "",
@@ -29,20 +61,10 @@ export default async function activate(ctx) {
   const info = (message) => {
     if (!disposed) ctx.bus.emit("ui:info", { message });
   };
-  const refresh = (timeout = 45000) =>
+  const refresh = (startup = false) =>
     (pending ??= (async () => {
-      const res = await client.request("/models", {
-        signal: AbortSignal.any([
-          lifecycle.signal,
-          AbortSignal.timeout(timeout),
-        ]),
-      });
-      if (!res.ok) {
-        await res.body?.cancel();
-        throw Error(`Kimi 模型列表读取失败（HTTP ${res.status}）`);
-      }
-      const next = catalog(await res.json());
-      if (disposed) return;
+      const next = await discover(client, auth, key, lifecycle.signal, startup);
+      if (disposed || !next) return;
       if (!proxy) {
         const created = await startProxy({
           client,
@@ -162,10 +184,7 @@ export default async function activate(ctx) {
         ),
     );
   }
-  // Signed-out/offline sessions must still open normally.
-  try {
-    await refresh(7500);
-  } catch (e) {
-    info("Kimi Coding Plan：" + e.message);
-  }
+  // A missing login is normal. Keep startup silent; /kimi-refresh reports errors.
+  const loading = refresh(true).catch(e => { lastDiagnostic = e.message; });
+  if (!background) await loading;
 }

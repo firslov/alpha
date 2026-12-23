@@ -1,4 +1,4 @@
-/* Generic image-resource presentation. Keep identical in remote/public. */
+/* Image rendering shared with remote/public. Desktop also parks images in idle tabs. */
 (() => {
   if (typeof globalThis.marked?.use !== 'function') return;
   const pattern = /^ashub-image:([a-f0-9]{64})\/([1-9]\d{0,4})x([1-9]\d{0,4})$/;
@@ -88,5 +88,37 @@
       if(observer) observer.observe(node); else state.start();
     }
   }
-  globalThis.AsHubImageResources = {parse,preserve,normalize,hydrate};
+  // Keep the local compressed Blob URL while an idle tab gives up its decoded
+  // images. Reopening never requires another request or re-running a tool.
+  const idle = new WeakMap();
+  function park(root) {
+    if (!states.size || idle.has(root)) return;
+    const timer = setTimeout(() => {
+      idle.delete(root);
+      if (!root.hidden || !root.isConnected) return;
+      let parked = false;
+      for (const node of preserve(root)) {
+        const state = states.get(node), image = node.querySelector('img');
+        if (!state.ready || !image || image.src !== state.blob) continue;
+        image.width = image.naturalWidth; image.height = image.naturalHeight;
+        image.removeAttribute('src');
+        state.parked = parked = true;
+      }
+      if (parked) idle.set(root, null);
+    }, 120000);
+    idle.set(root, timer);
+  }
+  function resume(root) {
+    const timer = idle.get(root);
+    if (!idle.delete(root)) return;
+    if (timer !== null) { clearTimeout(timer); return; }
+    if (!root.isConnected) return;
+    for (const node of preserve(root)) {
+      const state = states.get(node), image = node.querySelector('img');
+      if (!state.parked || !image) continue;
+      state.parked = false;
+      image.src = state.blob;
+    }
+  }
+  globalThis.AsHubImageResources = {parse,preserve,normalize,hydrate,park,resume};
 })();

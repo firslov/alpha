@@ -1,5 +1,7 @@
 # alpha 执行效率审计与改进路线
 
+> **历史审计**：下文的子代理实现、指标与验收记录对应当时的工作树，不代表迁移后的运行契约。`agentswarm` 已退役，现用 [agent-sh 原生 spawn_agent](architecture.md)。
+
 范围：当前本地工作树的独立项目对话、SubAgent、通用 Python Workflow、内置 Debug Workflow，以及共用模型传输、长上下文和回放。前置比较见 [agent-sh 子代理与 Workflow 对照备忘](subagent-workflow-upstream-notes.md)。不是发布版基准；未修改产品代码，未访问真实历史或调用线上模型。
 
 ## 1. 什么算效率提升

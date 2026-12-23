@@ -1,7 +1,7 @@
 import "./conversation-presentation.js";
 import { conversationEntries } from "./extensions/entry-state.js";
 import { getSession, pinnedIds } from "./store.js";
-import { syncQuota, invalidateQuota } from './extensions/codex-quota.js';
+import { syncQuota, invalidateQuota, invalidateSessionQuota } from './extensions/codex-quota.js';
 import { BALANCE_PROVIDERS, createProviderBalanceUI } from './extensions/provider-balance.js';
 import { directoryLabels } from './directory-labels.js';
 import { presentApproval, formatApprovalTime, showApprovalResult } from './approval-labels.js';
@@ -103,9 +103,55 @@ const saMaps = (sv) => {
   if (!sv._saBlocksByCallId) sv._saBlocksByCallId = new Map();
   if (!sv._saBlocksBySaId) sv._saBlocksBySaId = new Map();
 };
-const clearSaMaps = (sv) => {
+export const clearSaMaps = (sv) => {
   sv._saBlocksByCallId?.clear();
   sv._saBlocksBySaId?.clear();
+  sv._nativeTasks = null;
+};
+
+// A batch shares a launch call, and a fresh core can reuse t1. Only the
+// lifecycle frame supplies the authoritative link to a particular child.
+const taskKey = (epoch, id) => (typeof epoch === 'string' && epoch || Number.isSafeInteger(epoch)) &&
+  typeof id === 'string' && id ? JSON.stringify([epoch, id]) : null;
+const nativeTasks = sv => sv._nativeTasks ??= { active: new Map(), recent: new Map(), early: new Map() };
+const rememberTask = (map, key, value) => {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > 128) map.delete(map.keys().next().value);
+};
+const taskRunning = p => p.status === 'queued' || p.status === 'running';
+const renderTask = (line, p) => {
+  const zh = lang.value === 'zh';
+  const status = zh ? { queued: '排队中', running: '运行中', done: '已完成', failed: '失败', cancelled: '已取消', stopped: '已停止' }[p.status] : p.status;
+  const detail = [p.id, status];
+  if (p.background) detail.push(zh ? '后台' : 'background');
+  if (taskRunning(p) && Number.isFinite(p.tokens)) detail.push(`${p.tokens} tokens`);
+  if (typeof p.activity === 'string' && p.activity) detail.push(p.activity.slice(0, 160));
+  line.textContent = detail.join(' · ');
+  const notices = [];
+  if (p.pendingSteers > 0) notices.push(zh ? `${p.pendingSteers} 条补充待消费` : `${p.pendingSteers} pending steer(s)`);
+  if (p.undelivered > 0) notices.push(zh ? `${p.undelivered} 条补充未消费` : `${p.undelivered} undelivered steer(s)`);
+  if (notices.length) {
+    const warning = document.createElement('span');
+    warning.textContent = ` · ${notices.join(' · ')}`;
+    line.append(warning);
+  }
+  line.dataset.status = p.status;
+};
+const linkTask = (sv, block, p) => {
+  const key = taskKey(p.taskEpoch, p.nativeTaskId);
+  if (!key) return;
+  const { active, early } = nativeTasks(sv);
+  const line = document.createElement('div');
+  line.className = 'subagent-task';
+  line.textContent = p.nativeTaskId;
+  block.querySelector('.subagent-head').after(line);
+  block._taskKey = key;
+  active.set(key, line);
+  if (early.has(key)) {
+    renderTask(line, early.get(key));
+    early.delete(key);
+  }
 };
 // Swarm progress blocks: swarmId → block element.  Lazily created on the
 // SessionView instance; cleared on branch switch alongside the sa maps.
@@ -141,17 +187,15 @@ const loaderBar = document.getElementById("page-loader-bar");
 const loaderBarFill = document.getElementById("page-loader-bar-fill");
 
 if (loaderBar) loaderBar.classList.add("visible");
-if (loaderBarFill) {
-  setTimeout(() => { loaderBarFill.style.width = "30%"; }, 100);
-  setTimeout(() => { loaderBarFill.style.width = "65%"; }, 1200);
-  setTimeout(() => { loaderBarFill.style.width = "90%"; }, 3000);
-}
+const progressTimers = loaderBarFill ? [[100, 30], [1200, 65], [3000, 90]].map(([ms, percent]) =>
+  setTimeout(() => { loaderBarFill.style.width = `${percent}%`; }, ms)) : [];
 
 export const hidePageLoader = () => {
+  if (!pageLoader || pageLoader.classList.contains("hidden")) return;
+  // Inventory/replay already gate readiness. Let CSS fade out without a second delay.
+  progressTimers.forEach(timer => clearTimeout(timer));
   if (loaderBarFill) loaderBarFill.style.width = "100%";
-  setTimeout(() => {
-    if (pageLoader) pageLoader.classList.add("hidden");
-  }, 200);
+  pageLoader.classList.add("hidden");
 };
 
 // Optional provider balance UI uses the shared host feature lifecycle.
@@ -331,6 +375,7 @@ const createSubagentBlock = (session, type, taskText) => {
 // Handlers run with `this` bound to the owning SessionView.
 export const handlers = {
   "agent:providers:changed"() {
+    if (!this.state?.replaying && this.id) invalidateSessionQuota(this.id);
     invalidateModelCache();
     document.dispatchEvent(new CustomEvent("ash:models-changed"));
   },
@@ -565,15 +610,16 @@ export const handlers = {
     const delta = blocks.map(blockToText).join("");
     if (!delta) return;
     finalizeThinking(this);
-    appendReplyChunk(this, delta);
+    appendReplyChunk(this, delta, p?.delivery);
   },
 
-  // Replay-only: live chunks already covered the segment.
-  "agent:response-segment"(p) {
-    if (sawLiveSegment(this)) return;
+  // Only legacy segments need the heuristic. A newer sequence after a
+  // live chunk is a real continuation, even if the text is identical.
+  "agent:response-segment"(p, meta, order) {
+    if (order !== 'new' && sawLiveSegment(this)) return;
     if (!p?.text) return;
     finalizeThinking(this);
-    appendReplyChunk(this, stripAnsi(p.text));
+    appendReplyChunk(this, stripAnsi(p.text), p.delivery);
     // Persisted segments are fragments of the current reply. Keep its text
     // and node open so a reconnect can continue an unfinished Markdown block.
     this.reply.liveSegment = false;
@@ -585,11 +631,11 @@ export const handlers = {
 
   "agent:response-done"(p) {
     if (p?.response) fillFinalReply(this, p.response);
-    closeReply(this);
+    closeReply(this, true);
   },
 
   "agent:processing-done"() {
-    closeReply(this);
+    closeReply(this, true);
     hideThinking(this);
     finalizeThinking(this);
     finalizeLiveOutput(this);
@@ -683,12 +729,27 @@ export const handlers = {
 
   "agent:usage"(p) { this.state.lastUsage = p; renderUsage(this); },
 
+  // Saved queries don't increment the live turn counter. Retire the old
+  // plan at that boundary, but keep same-turn progress updates in place.
+  "hub:compaction-gap"(p) {
+    if (p?.query && this._todoBlock) {
+      settleTodoBlock(this);
+      this._todoBlock._todoTurn = null;
+    }
+  },
+
   // todolist tool: each call carries the full list. First event creates
   // the card (replay-safe via insertStreamNode), later ones update it in
   // place — replayed sequences therefore settle on the latest state.
-  "agent:todo"(p) {
+  "agent:todo"(p, meta) {
     const todos = Array.isArray(p?.todos) ? p.todos : [];
-    createTodoBlock(this);
+    // Restored plans can arrive without the original tool-started frame.
+    // Split prose only for a new card, not for in-place progress updates.
+    if (!this._todoBlock || this._todoBlock._todoTurn !== this.state.currentTurn) {
+      closeReply(this);
+      startNewSegment(this);
+    }
+    createTodoBlock(this, meta?.planOwner);
     updateTodoBlock(this, todos);
   },
 
@@ -756,13 +817,21 @@ export const handlers = {
     }
     // Subagent tool — intercept BEFORE creating a tool-row.
     const isCustomRun = p?.name === "subagent_custom" && p.rawInput?.action === "run";
-    if (isCustomRun || Object.hasOwn(SUBAGENT_TOOL_NAMES, p?.name ?? "")) {
+    const native = p?.name === "spawn_agent";
+    if (native || isCustomRun || Object.hasOwn(SUBAGENT_TOOL_NAMES, p?.name ?? "")) {
       closeReply(this);
+      finalizeThinking(this);
+      startNewSegment(this);
       closeToolGroup(this);
       const pendingLabel = isCustomRun ? p.rawInput.role ?? p.rawInput.profile?.name : undefined;
-      const type = isCustomRun ? (typeof pendingLabel === "string" ? pendingLabel.slice(0, 60) : t("subagents")) : SUBAGENT_TOOL_NAMES[p.name];
-      const taskText = (typeof p?.rawInput === "object" ? p.rawInput?.task : null) ?? p.name;
+      const input = p.rawInput ?? {};
+      const batch = native && Array.isArray(input.tasks);
+      const type = native ? (batch ? `spawn_agent × ${input.tasks.length}` : input.resume ? `resume #${input.resume}` : input.agent ?? p.name)
+        : isCustomRun ? (typeof pendingLabel === "string" ? pendingLabel.slice(0, 60) : t("subagents")) : SUBAGENT_TOOL_NAMES[p.name];
+      const taskText = batch ? input.tasks.map(item => item?.agent).join(" · ") : input.task ?? p.name;
       const block = createSubagentBlock(this, type, taskText);
+      block._nativeLaunch = native;
+      block._batchLaunch = batch;
       // Remember the launch call id so agent:tool-completed can tell the
       // subagent tool's own completion apart from nested/parallel tools.
       block.dataset.callId = p?.toolCallId ?? "";
@@ -782,7 +851,7 @@ export const handlers = {
     // its owning block's body — parallel launches each get their own rows.
     // _subagent stays the fallback for id-less frames.
     const saBlock = this._saBlocksBySaId?.get(saIdFromToolId(p?.toolCallId));
-    const nest = saBlock || this._subagent;
+    const nest = saBlock || (!p?.toolCallId && this._subagent);
     if (nest) {
       const body = nest.querySelector(".subagent-body");
       // Keep the body collapsed — subagents can run dozens of tools, and
@@ -905,6 +974,12 @@ export const handlers = {
         } else if (failed) {
           launchBlock.classList.add("subagent-failed");
           if (icon) { icon.textContent = "✗"; icon.style.color = "var(--error)"; }
+        } else if (launchBlock._nativeLaunch && !p?.subagentOutcome) {
+          // The launcher returned a handle or an aggregate, not a child outcome.
+          refreshActivity(launchBlock);
+          if (this._subagent === launchBlock) this._subagent = null;
+          this._saBlocksByCallId?.delete(id);
+          return;
         } else if (icon && !head.classList.contains("subagent-done")) {
           let degraded = outcome === "partial" ? p.degraded : null;
           // Older branch replays have only the kernel's explanatory footer.
@@ -1232,6 +1307,8 @@ export const handlers = {
     const presentation = globalThis.AsHubConversationPresentation;
     const root = (this.state.replaying && this._replayFrag) || this.streamEl;
     if (presentation.applyCompactionNotice(this, root, p?.message, lang.value, presentation.activityTimestamp(meta)?.iso, node => append(this, node))) return;
+    const job = presentation.backgroundJob(p?.message, lang.value);
+    if (job) { append(this, job); return; }
     const row = document.createElement("div");
     row.className = "ui-info";
     row.textContent = String(p?.message ?? "");
@@ -1252,6 +1329,26 @@ export const handlers = {
     if (this.state.replaying) this.exitReplayMode();
   },
 
+  // Display only: snapshots are absolute, not usage deltas or new launches.
+  "hub:task-sync"(p) {
+    if (this.taskListEpoch !== p.epoch) this.taskListEpoch = undefined;
+    this.taskReport?.sync(p);
+  },
+  "agent:task-update"(p) {
+    this.taskReport?.update(p);
+    const key = taskKey(p?.epoch, p?.id);
+    if (!key) return;
+    const { active, recent, early } = nativeTasks(this);
+    const line = active.get(key) ?? recent.get(key);
+    if (!line) {
+      const previous = early.get(key);
+      if (!previous || taskRunning(previous) || !taskRunning(p)) rememberTask(early, key, p);
+      return;
+    }
+    if (taskRunning(p) && (recent.has(key) || (line.dataset.status && !taskRunning(line.dataset)))) return;
+    renderTask(line, p);
+  },
+
   "subagent:started"(p) {
     // Sync launches: block already created by the agent:tool-started
     // interception — link the earliest un-linked block to this subagentId
@@ -1261,14 +1358,17 @@ export const handlers = {
     if (!saId) return;
     saMaps(this);
     if (this._saBlocksBySaId.has(saId)) return;
+    const key = taskKey(p.taskEpoch, p.nativeTaskId);
+    if (key && (this._nativeTasks?.active.has(key) || this._nativeTasks?.recent.has(key))) return;
     // A swarm owns its own child block. New frames identify the launch tool;
     // only old replay frames need the launch-order fallback.
     if (!p.swarmId) {
       const block = p.toolCallId ? this._saBlocksByCallId.get(p.toolCallId)
-        : [...this._saBlocksByCallId.values()].find(launch => !launch._saId && !launch.classList.contains("subagent-failed"));
-      if (block && !block._saId) {
+        : [...this._saBlocksByCallId.values()].find(launch => !launch._nativeLaunch && !launch._saId && !launch.classList.contains("subagent-failed"));
+      if (block && !block._batchLaunch && !block._saId) {
         block._saId = saId;
         this._saBlocksBySaId.set(saId, block);
+        linkTask(this, block, p);
         const badge = block.querySelector(".subagent-type-badge");
         if (badge && typeof p.label === "string" && p.label) badge.textContent = p.label;
         return;
@@ -1279,8 +1379,9 @@ export const handlers = {
     // would spill into the main stream as a flat tool-group.
     const block = createSubagentBlock(this, typeof p?.label === "string" && p.label ? p.label : p?.type ?? "explore", p?.task ?? "");
     block._saId = saId;
+    linkTask(this, block, p);
+    // Background children route by id; untagged thinking stays on the parent.
     this._saBlocksBySaId.set(saId, block);
-    this._subagent = block;
     // Nest into the owning swarm's body — only when the payload names a
     // swarm (backend tags every swarm item).  Non-swarm async launches go
     // to the stream directly; a latest-swarm fallback would mis-nest them.
@@ -1306,6 +1407,13 @@ export const handlers = {
     }
     if (!saId && !p?.toolCallId) block = this._subagent || this._subagentBlock;
     if (!block) return;
+    const linked = this._nativeTasks?.active.get(block._taskKey);
+    if (linked) {
+      this._nativeTasks.active.delete(block._taskKey);
+      rememberTask(this._nativeTasks.recent, block._taskKey, linked);
+      // Native completion may arrive just after this host diagnostic.
+      if (!linked.dataset.status || taskRunning(linked.dataset)) linked.textContent = '';
+    }
     const head = block.querySelector(".subagent-head");
     const spinner = head?.querySelector(".subagent-spinner");
     if (spinner) spinner.remove();
@@ -1351,7 +1459,7 @@ export const handlers = {
     }
     // A resume ID points to a retained checkpoint. Older success frames may
     // lack a resumable flag, but failed or cancelled runs never offer one.
-    const badgeId = saId || block._saId || "";
+    const badgeId = p?.resumeId || saId || block._saId || "";
     if (!cancelled && !err && p?.resumable !== false && badgeId && head && !head.querySelector(".subagent-id")) {
       const badge = document.createElement("span");
       badge.className = "subagent-id";
@@ -1484,6 +1592,12 @@ export const handlers = {
 export const onReplayDone = (session, { preserveScroll = false } = {}) => {
   if (!session?.streamEl) return;
   sweepOrphanThinking(session);
+  if (session.state?.syncAfterReplay) {
+    session.state.syncAfterReplay = false;
+    setSessionStatus(session.id, session.state.isProcessing ? 'session-streaming' : '');
+    if (!session.state.isProcessing) compactReasoning(session.streamEl);
+    document.dispatchEvent(new CustomEvent('sse:processing-change', { detail: { sessionId: session.id } }));
+  }
   // Diff previews rendered during replay lived in a DocumentFragment with
   // no layout — measure their clipped state now that they're mounted.
   for (const card of session.streamEl.querySelectorAll(".permission-card")) measureDiffClip(card);
@@ -1736,7 +1850,6 @@ const refreshPickerBackends = async event => {
   _switchBackendRead = null;
   renderSwitchBackends(dropdown, session, backends);
 };
-document.addEventListener('ash:integration-settings-changed', refreshPickerBackends);
 document.addEventListener('ash:host-state-changed', refreshPickerBackends);
 
 const openBackend = async (session, targetKind) => {

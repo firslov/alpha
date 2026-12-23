@@ -12,12 +12,12 @@
           "after": "    h.define(\"conversation:get-messages\", () => this.conversation.get());\n    // Runtime state only: stored history can still contain legacy gaps.\n    h.define(\"conversation:tool-calls-settled\", () => this.pendingToolBatch === undefined && this.unsettledToolHistory !== this.conversation);"
         },
         {
-          "before": "      let result: Awaited<ReturnType<typeof tool.execute>>;",
-          "after": "      let result: Awaited<ReturnType<typeof tool.execute>>;\n      let dispatched = false;"
+          "before": "      let result: Result;",
+          "after": "      let result: Result;\n      let dispatched = false;"
         },
         {
-          "before": "          return this.handlers.call(\"tool:dispatch\", {\n            name, args, tool, onChunk, context: toolCtx,",
-          "after": "          dispatched = true;\n          return this.handlers.call(\"tool:dispatch\", {\n            name, args, tool, onChunk, context: toolCtx,"
+          "before": "          execution = Promise.resolve(this.handlers.call(\"tool:dispatch\", {\n            name, args, tool, onChunk: chunkSink, context: toolCtx,",
+          "after": "          dispatched = true;\n          execution = Promise.resolve(this.handlers.call(\"tool:dispatch\", {\n            name, args, tool, onChunk: chunkSink, context: toolCtx,"
         },
         {
           "before": "        const message = err instanceof Error ? err.message : String(err);\n        result = { content: message, exitCode: 1, isError: true };",
@@ -97,8 +97,8 @@
           "after": "            let result;\n            let dispatched = false;"
         },
         {
-          "before": "                    return this.handlers.call(\"tool:dispatch\", {\n                        name, args, tool, onChunk, context: toolCtx,",
-          "after": "                    dispatched = true;\n                    return this.handlers.call(\"tool:dispatch\", {\n                        name, args, tool, onChunk, context: toolCtx,"
+          "before": "                    execution = Promise.resolve(this.handlers.call(\"tool:dispatch\", {\n                        name, args, tool, onChunk: chunkSink, context: toolCtx,",
+          "after": "                    dispatched = true;\n                    execution = Promise.resolve(this.handlers.call(\"tool:dispatch\", {\n                        name, args, tool, onChunk: chunkSink, context: toolCtx,"
         },
         {
           "before": "                const message = err instanceof Error ? err.message : String(err);\n                result = { content: message, exitCode: 1, isError: true };",

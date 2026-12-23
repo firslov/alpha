@@ -86,7 +86,8 @@ function row(index: TranscriptIndex, id: string) {
   const { text, end } = chunk(raw, 0, m.role === 'assistant' ? previewLimit(raw) : PREVIEW_LIMIT);
   const images = Array.from({length:m.imageCount}, (_, i) => sign(index, `${id}.i.${i}.0`));
   const activity = activityInfo(index, m.activity);
-  return { id, role: m.role, text, ts: m.timestamp, ...(images.length ? {images} : {}), ...(activity ? {activity} : {}),
+  return { id, role: m.role, text, ts: m.timestamp, ...(m.delivery ? {delivery: true} : {}),
+    ...(images.length ? {images} : {}), ...(activity ? {activity} : {}),
     ...(end < raw.length ? { more: sign(index, id, end) } : {}) };
 }
 export function historyPage(index: TranscriptIndex, token: string, detail: boolean) {
@@ -169,7 +170,7 @@ function compactionGap(frame: string, replyId?: string) {
 const ownsTerminal = new Set(['agent:processing-done', 'agent:cancelled', 'agent:error']);
 type ReplayItem = { frame: string; name: string };
 const recordKey = (userId: string, callId: string) => JSON.stringify([userId, callId]);
-const structuredTools = new Set(['plan', 'explore', 'review', 'research', 'implement', 'subagent_resume', 'subagent_custom', 'agentswarm', 'todolist']);
+const structuredTools = new Set(['spawn_agent', 'plan', 'explore', 'review', 'research', 'implement', 'subagent_resume', 'subagent_custom', 'agentswarm', 'todolist']);
 function rebuiltFrame(meta: { source?: unknown; id?: unknown } | undefined): boolean {
   if (typeof meta?.source !== 'string' || typeof meta.id !== 'string') return false;
   const prefix = `hub:${meta.source}:branch:`;
@@ -250,18 +251,28 @@ function coverToolLogs(index: TranscriptIndex, tools: ReplayItem[], userId: stri
  * ID, by checking the entire ordered reply, never by searching for matching
  * snippets elsewhere. Preserve unmatched/unfinished tails. */
 function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
-  ownerBeforeCut: (tags: Map<string, string>, forTools?: boolean) => string | undefined,
+  ownerBeforeCut: (tags: ReplayItem[], prefix?: ReplayItem[]) => ReplayItem | undefined,
   durableCalls: Map<string, string | null>) {
-  const tags = new Map<string, string>();
-  for (const item of items) if (item.name === 'agent:query-tagged') {
-    const p = data(item.frame)?.payload;
-    if (typeof p?.queryId === 'string' && typeof p.entryId === 'string') tags.set(p.queryId, p.entryId);
-  }
-  const expected = new Map<string, { text: string; rows: { id: string; text: string }[] }>();
+  // Resolve late tags only inside their own turn. Conflicting owners are not evidence.
+  const tags: ReplayItem[] = [];
+  const owner = (query: ReplayItem) => {
+    const p = data(query.frame)?.payload;
+    if (!p || p.command) return;
+    let id: string | undefined = typeof p.entryId === 'string' ? p.entryId : receipts.get(p.queryId) ?? undefined;
+    if (typeof p.queryId === 'string' && p.queryId) for (const tag of tags) {
+      const t = data(tag.frame)?.payload;
+      if (t?.queryId !== p.queryId || typeof t.entryId !== 'string') continue;
+      if (id !== undefined && id !== t.entryId) return;
+      id = t.entryId;
+    }
+    return id;
+  };
+  type ReplyRow = { id: string; text: string; delivery?: true };
+  const expected = new Map<string, { text: string; rows: ReplyRow[] }>();
   const indexed = [];
   for (let id = index.latest, i = 0; id && i < MAX_FRAMES + FIRST_PAGE_MESSAGES; i++, id = index.before(id)) indexed.push(id);
   const replies = new Map<ReplayItem, string>();
-  let reply: { id: string; text: string }[] = [];
+  let reply: ReplyRow[] = [];
   for (const id of indexed) {
     const row = index.textEntry(id);
     if (!row) continue;
@@ -274,31 +285,72 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
   // page. Index that bounded lookback separately from the live-log deduper.
   const rebuiltCalls = items.some(item => item.name === 'agent:tool-started' && rebuiltFrame(data(item.frame)?.meta))
     ? recentToolRecords(index, [index.trailingActivity, ...indexed.map(id => index.activityBefore(id))]) : undefined;
+  // Query receipts are often appended after processing-done. Bind only
+  // exact stream identities to rows still owned by this branch and turn.
+  const bound = new Map<string, {id:string; through:number; turn:string; epoch:string}>();
+  const receipts = new Map<string,string | null>();
+  for (const item of items) if (item.name === 'agent:query-tagged') {
+    const tag = data(item.frame)?.payload;
+    if (!tag?.queryId || !expected.has(tag.entryId)) continue;
+    if (!Array.isArray(tag.bindings)) continue;
+    receipts.set(tag.queryId, tag.entryId);
+    const ids = new Set(expected.get(tag.entryId)!.rows.map(row=>row.id));
+    for (const b of tag.bindings) if (b?.messageId && ids.has(b.entryId) && Number.isSafeInteger(b.through)) {
+      bound.set(b.messageId, {id:b.entryId, through:b.through, turn:tag.queryId, epoch:b.epoch});
+    }
+  }
   const covered = new Set<ReplayItem>();
-  let userId: string | undefined, segments: ReplayItem[] = [], final: ReplayItem[] = [], tools: ReplayItem[] = [];
-  let mayContinueCutTurn = true, firstTurn = true;
+  let query: ReplayItem | undefined, segments: ReplayItem[] = [], final: ReplayItem[] = [], tools: ReplayItem[] = [];
+  let firstTurn = true;
+  let plan: ReplayItem | undefined;
   const finish = (closed = false) => {
+    const prefix: ReplayItem[] = [];
+    const opening = query ?? (firstTurn && (segments.length || final.length || plan) ? ownerBeforeCut(tags, prefix) : undefined);
+    const userId = opening && owner(opening);
+    if (plan && userId && index.textEntry(userId)?.role === 'user') {
+      const parsed = data(plan.frame);
+      if (parsed?.meta) {
+        parsed.meta.planOwner = userId;
+        plan.frame = plan.frame.slice(0, plan.frame.indexOf('data: ')) + 'data: ' + JSON.stringify(parsed) + '\n\n';
+      }
+    }
+    plan = undefined;
+    if (query && userId && index.textEntry(userId)?.role === 'user') covered.add(query);
     if (closed && tools.length) {
-      const toolOwner = userId ?? (firstTurn && rebuiltCalls?.size ? ownerBeforeCut(tags, true) : undefined);
-      if (toolOwner && expected.has(toolOwner)) coverToolLogs(index, tools, toolOwner, userId ? durableCalls : undefined, rebuiltCalls, covered);
+      const rebuiltOpening = !opening && firstTurn && rebuiltCalls?.size ? ownerBeforeCut(tags) : undefined;
+      const toolOwner = userId ?? (rebuiltOpening && owner(rebuiltOpening));
+      if (toolOwner && expected.has(toolOwner)) coverToolLogs(index, tools, toolOwner,
+        userId && !prefix.length ? durableCalls : undefined, rebuiltCalls, covered);
     }
     firstTurn = false;
     // A mid-turn durable capture can cover a prefix, not the live tail.
     // Require alignment from the verified user boundary and cover only
     // whole segments; a similar answer in another turn never qualifies.
     const stored = userId && expected.get(userId);
-    if (stored) {
+    if (stored && stored.text.length) {
+      // Omitted segments are evidence only; they never enter the output window.
+      if (prefix.length) segments = prefix.reverse().concat(segments);
+      // The kernel may flush one extra LF at the very end, including on
+      // ordinary replies. Preserve every other byte and every row boundary.
+      const closingText = (text: string, offset: number) =>
+        offset + text.length === stored.text.length + 1 && text.endsWith('\n') ? text.slice(0,-1) : text;
+      const matchesFinal = (part: ReplayItem) => {
+        const response = data(part.frame)?.payload?.response;
+        return typeof response === 'string' && closingText(response, 0) === stored.text;
+      };
       // A non-streaming replay can have only the completion. Never use it
       // to override a conflicting segment, or to guess between saved rows.
       const onlyFinal = !segments.length && final.length === 1 && stored.rows.length === 1 && final[0];
-      if (onlyFinal && data(onlyFinal.frame)?.payload?.response === stored.text) {
+      if (onlyFinal && matchesFinal(onlyFinal)) {
         replies.set(onlyFinal, stored.rows[0]!.id);
         covered.add(onlyFinal);
       }
       let offset = 0, row = 0, rowStart = 0;
       for (const [i, segment] of segments.entries()) {
-        const text = data(segment.frame)?.payload?.text;
-        if (typeof text !== 'string' || !stored.text.startsWith(text, offset)) break;
+        let text = data(segment.frame)?.payload?.text;
+        if (typeof text !== 'string') break;
+        if (i === segments.length - 1) text = closingText(text, offset);
+        if (!stored.text.startsWith(text, offset)) break;
         // SSE may split one answer across reconnects. Anchor at the start of
         // each saved row; only publish these IDs if the whole prefix matches.
         if (offset === rowStart && text.length && stored.rows[row] && !replies.has(segment)) {
@@ -310,31 +362,49 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
         }
         if (offset === stored.text.length) {
           for (const part of segments.slice(0, i + 1)) covered.add(part);
-          for (const part of final) if (data(part.frame)?.payload?.response === stored.text) covered.add(part);
+          const flush = segments[i + 1];
+          if (flush && i + 2 === segments.length && data(flush.frame)?.payload?.text === '\n') covered.add(flush);
+          for (const part of final) if (matchesFinal(part)) covered.add(part);
           break;
         }
       }
     }
-    userId = undefined; segments = []; final = []; tools = [];
+    query = undefined; tags.length = 0; segments = []; final = []; tools = [];
   };
   for (const item of items) {
     if (item.name === 'agent:query') {
-      mayContinueCutTurn = false;
-      const p = data(item.frame)?.payload;
-      if (p?.command) continue;
+      if (data(item.frame)?.payload?.command) continue;
       finish();
-      userId = p?.entryId ?? tags.get(p?.queryId);
-      if (userId && index.textEntry(userId)?.role === 'user') covered.add(item);
-      else userId = undefined;
+      query = item;
+    } else if (item.name === 'agent:todo') {
+      // Every update carries the entire list. Replay only the last snapshot per turn.
+      if (plan) covered.add(plan);
+      plan = item;
+    } else if (item.name === 'agent:query-tagged') {
+      tags.push(item);
     } else if (item.name === 'agent:response-segment' || item.name === 'agent:response-done') {
-      if (mayContinueCutTurn) {
-        userId = ownerBeforeCut(tags);
-        mayContinueCutTurn = false;
-      }
       // Completion may precede the hub's last segment. Both belong to the
       // same verified turn and share the same prefix check.
-      if (item.name === 'agent:response-done') { final.push(item); continue; }
-      const p = data(item.frame)?.payload;
+      const parsed = data(item.frame), p = parsed?.payload, stamp = parsed?.meta?.timeline;
+      const binding = stamp && bound.get(stamp.messageId);
+      if (item.name === 'agent:response-done') {
+        if (binding && binding.turn === stamp.turnId && binding.epoch === stamp.epoch && stamp.seq === binding.through + 1) {
+          const ownerId = receipts.get(binding.turn);
+          const saved = ownerId && expected.get(ownerId);
+          if (saved && [saved.text, index.textEntry(binding.id)?.text].some(text =>
+            text && (p?.response === text || p?.response === text + '\n'))) {
+            covered.add(item);
+            continue;
+          }
+        }
+        final.push(item);
+        continue;
+      }
+      if (binding && binding.turn === stamp.turnId && binding.epoch === stamp.epoch &&
+          Number.isSafeInteger(stamp.seq) && stamp.seq > 0 && stamp.seq <= binding.through) {
+        covered.add(item);
+        replies.set(item, binding.id);
+      }
       const row = typeof p?.entryId === 'string' && index.textEntry(p.entryId);
       if (row && row.role === 'assistant') {
         covered.add(item);
@@ -342,7 +412,6 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
       }
       segments.push(item);
     } else if (ownsTerminal.has(item.name) || item.name === 'hub:branch-switched') {
-      mayContinueCutTurn = false;
       // A stop closes the turn before its cleanup processing-done arrives.
       // coverToolLogs still requires an individually successful, exact match;
       // pending, cancelled, failed and richer diagnostics stay in the replay.
@@ -455,22 +524,26 @@ export function desktopHistory(frames: readonly string[], nameOf: (frame: string
   // already been materialized by the independent transcript snapshot.
   const latestActivity = selected.find(({name}) => ownsTerminal.has(name) || name === 'agent:tool-started' || name === 'agent:response-segment');
   const timeline = selected.reverse();
-  const ownerBeforeCut = (tags: Map<string, string>, forTools = false) => {
-    // A receipt can be matched independently by its call ID and exact saved
-    // payload. Prose still needs a contiguous prefix from the turn opening.
-    // Neither path may cross a terminal or a branch boundary.
+  const ownerBeforeCut = (tags: ReplayItem[], prefix?: ReplayItem[]) => {
+    // Only prose needs the entire ordered prefix. Bound proof separately
+    // from the wire window and never count mobile-restored segments twice.
+    let remaining = MAX_BYTES;
     for (let i = scan; i >= 0 && scan - i < CHECKPOINT_LOOKBACK; i--) {
       const frame = frames[i]!;
       const name = nameOf(frame);
-      if (name === 'agent:query' || name === 'agent:query-tagged') {
-        if (frame.length > MAX_FRAME) return undefined;
-        const p = data(frame)?.payload;
-        if (name === 'agent:query') return p?.command ? undefined : p?.entryId ?? tags.get(p?.queryId);
-        if (typeof p?.queryId === 'string' && typeof p.entryId === 'string' && !tags.has(p.queryId)) tags.set(p.queryId, p.entryId);
-      } else if (ownsTerminal.has(name) || name === 'hub:branch-switched' ||
-          (!forTools && !restored?.has(i) && (name === 'agent:response-segment' || name === 'agent:response-done'))) {
-        return undefined;
+      if (ownsTerminal.has(name) || name === 'hub:branch-switched') return;
+      const segment = prefix && name === 'agent:response-segment' && !restored?.has(i);
+      if (!segment && name !== 'agent:query' && name !== 'agent:query-tagged') continue;
+      if (frame.length > MAX_FRAME) return;
+      const size = Buffer.byteLength(frame);
+      if (size > MAX_FRAME || size > remaining) return;
+      remaining -= size;
+      if (name === 'agent:query') {
+        if (data(frame)?.payload?.command) continue;
+        return {frame, name};
       }
+      if (name === 'agent:query-tagged') tags.push({frame, name});
+      else prefix?.push({frame, name});
     }
   };
   const durableCalls = index && !active && timeline.some(item => item.name === 'agent:tool-started')

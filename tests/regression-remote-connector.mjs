@@ -206,6 +206,24 @@ function adapterFixture(t) {
   t.after(() => { connector.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { connector, dir, shared, privateDir, chats, members: next => { members = next; } };
 }
+test('native tasks require sharing, confirmation and a unique operation receipt', async t => {
+  const {connector} = adapterFixture(t), local = connector.local;
+  const calls=[];
+  connector.local = async (route,body) => {
+    if(route!=='/aaaaaa/native-tasks') return local(route,body);
+    calls.push(body); return {epoch:'core1',message:'ok',tasks:[]};
+  };
+  const run = args=>connector.execute('native-tasks',{session:'aaaaaa',...args});
+  assert.equal((await run({args:'list'})).epoch,'core1');
+  await assert.rejects(run({session:'cccccc',args:'list'}));
+  await assert.rejects(run({args:'/model',epoch:'core1'}));
+  const request={args:'steer t1 private note',epoch:'core1',requestId:'native-task-action-0001'};
+  await assert.rejects(run(request));
+  assert.equal((await run({...request,confirm:true})).message,'ok');
+  await assert.rejects(run({...request,confirm:true}));
+  assert.equal(calls.length,2);
+  assert.doesNotMatch(JSON.stringify(connector.entries),/private note/);
+});
 test('remote groups and task receipts expose only shared conversations on both sides', async t => {
   const { connector } = adapterFixture(t);
   assert.deepEqual(await connector.execute('project-groups', {}), [{ id: 'project', name: 'Mixed project', sessionIds: ['aaaaaa', 'bbbbbb'], pinnedSessionIds: [] }]);
@@ -258,7 +276,7 @@ test('remote quota pins the provider, filters fields and rechecks sharing', asyn
   connector.config={deviceId:'test',deviceToken:'test',username:'test',roots:[fs.realpathSync(dir)]};
   t.after(()=>{connector.close();fs.rmSync(dir,{recursive:true,force:true});});
   let shared=true, revoke=false, provider='deepseek', switchProvider=false;
-  let expected='/api/balance?provider=codex&refresh=1';
+  let expected='/api/balance?provider=codex&session=abcdef&refresh=1';
   connector.local=async route=>{
     if(route==='/sessions')return shared?[{instanceId:'abcdef',kind:'agent',cwd:dir}]:[];
     if(route==='/abcdef/thinking')return {provider};
@@ -283,7 +301,7 @@ test('remote quota pins the provider, filters fields and rechecks sharing', asyn
   assert.deepEqual(await agy(),{is_available:true,credits:null,updatedAt:null,windows:[{remaining:76.5,seconds:604800,resetAt:null}]});
   expected+='&refresh=1'; switchProvider=true;
   await assert.rejects(agy({refresh:true}),e=>e.status===403);
-  expected='/api/balance?provider=codex&refresh=1'; revoke=true;
+  expected='/api/balance?provider=codex&session=abcdef&refresh=1'; revoke=true;
   await assert.rejects(read,e=>e.status===403);
 });
 test('remote thinking reads stay available while running but writes require idle shared sessions and identity', async t => {

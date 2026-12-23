@@ -99,6 +99,8 @@ test('isolated Codex child headers inherit only the registered owner VPN policy'
  try {
   assert.equal(await route('owner:subagent:sync-4'),'direct');
   assert.equal(await route('owner:subagent:sa2'),'direct');
+  assert.equal(await route('owner:subagent:s1234567890123451'),'direct');
+  assert.equal(await route('other:subagent:s1234567890123451'),'proxy');
   assert.equal(await route('other:subagent:sa2'),'proxy');
   assert.equal(await route('owner:subagent:foreign'),'proxy');
   assert.equal(await route('owner:subagent:sa2','https://other.invalid/responses'),'proxy');

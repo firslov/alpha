@@ -1,0 +1,112 @@
+{
+  "files": [
+    {
+      "path": "src/agent/background-commands.ts",
+      "hunks": [
+        {
+          "before": "import * as fs from \"node:fs\";",
+          "after": "import * as fs from \"node:fs\";\nimport { randomUUID } from \"node:crypto\";\nimport { finished } from \"node:stream/promises\";"
+        },
+        {
+          "before": "let logSeq = 0;",
+          "after": "// Every conversation in the Hub starts its own job numbering at 1."
+        },
+        {
+          "before": "`${process.pid}-${++logSeq}.log`",
+          "after": "`${randomUUID()}.log`"
+        },
+        {
+          "before": "const log = fs.createWriteStream(logPath);",
+          "after": "const log = fs.createWriteStream(logPath, { flags: 'wx', mode: 0o600 });\n      const logged = finished(log).then(() => true, () => false);"
+        },
+        {
+          "before": "log.write(chunk);",
+          "after": "if (!log.destroyed && !log.writableEnded) log.write(chunk);"
+        },
+        {
+          "before": "signal.addEventListener(\"abort\", () => killSession(session), { once: true });\n        return done.then(() => {\n          log.end();",
+          "after": "const stop = () => killSession(session);\n        signal.addEventListener(\"abort\", stop, { once: true });\n        return done.then(async () => {\n          signal.removeEventListener(\"abort\", stop);\n          log.end();\n          const report = await logged ? `full log: ${logPath}` : 'full log unavailable';"
+        },
+        {
+          "before": "${session.exitCode}; full log: ${logPath}",
+          "after": "${session.exitCode}; ${report}"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/background-commands.js",
+      "hunks": [
+        {
+          "before": "import * as fs from \"node:fs\";",
+          "after": "import * as fs from \"node:fs\";\nimport { randomUUID } from \"node:crypto\";\nimport { finished } from \"node:stream/promises\";"
+        },
+        {
+          "before": "let logSeq = 0;",
+          "after": "// Every conversation in the Hub starts its own job numbering at 1."
+        },
+        {
+          "before": "`${process.pid}-${++logSeq}.log`",
+          "after": "`${randomUUID()}.log`"
+        },
+        {
+          "before": "const log = fs.createWriteStream(logPath);",
+          "after": "const log = fs.createWriteStream(logPath, { flags: 'wx', mode: 0o600 });\n            const logged = finished(log).then(() => true, () => false);"
+        },
+        {
+          "before": "log.write(chunk);",
+          "after": "if (!log.destroyed && !log.writableEnded) log.write(chunk);"
+        },
+        {
+          "before": "signal.addEventListener(\"abort\", () => killSession(session), { once: true });\n                return done.then(() => {\n                    log.end();",
+          "after": "const stop = () => killSession(session);\n                signal.addEventListener(\"abort\", stop, { once: true });\n                return done.then(async () => {\n                    signal.removeEventListener(\"abort\", stop);\n                    log.end();\n                    const report = await logged ? `full log: ${logPath}` : 'full log unavailable';"
+        },
+        {
+          "before": "${session.exitCode}; full log: ${logPath}",
+          "after": "${session.exitCode}; ${report}"
+        }
+      ]
+    },
+    {
+      "path": "src/agent/background-jobs.ts",
+      "hunks": [
+        {
+          "before": "const SERVICE = \"jobs:service\";",
+          "after": "const SERVICE = \"jobs:service\";\nconst live = new Set<JobTable>();\nconst stopJobs = () => { for (const table of live) for (const job of table.running()) job.controller.abort(); };"
+        },
+        {
+          "before": "const jobs = new JobTable((job) => {",
+          "after": "const jobs = new JobTable((job) => {\n        peeks.delete(job.id);\n        job.lastProgress = '';"
+        },
+        {
+          "before": "const changed = () => {",
+          "after": "const changed = () => {\n    if (jobs.running().length) {\n      if (!live.size) process.once(\"exit\", stopJobs);\n      live.add(jobs);\n    } else if (live.delete(jobs) && !live.size) process.off(\"exit\", stopJobs);"
+        },
+        {
+          "before": "const onExit = () => { for (const j of jobs.running()) j.controller.abort(); };\n  process.once(\"exit\", onExit);\n  ctx.onDispose(() => process.off(\"exit\", onExit));",
+          "after": "ctx.onDispose(() => { if (live.delete(jobs) && !live.size) process.off(\"exit\", stopJobs); });"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/background-jobs.js",
+      "hunks": [
+        {
+          "before": "const SERVICE = \"jobs:service\";",
+          "after": "const SERVICE = \"jobs:service\";\nconst live = new Set();\nconst stopJobs = () => { for (const table of live) for (const job of table.running()) job.controller.abort(); };"
+        },
+        {
+          "before": "const jobs = new JobTable((job) => {",
+          "after": "const jobs = new JobTable((job) => {\n        peeks.delete(job.id);\n        job.lastProgress = '';"
+        },
+        {
+          "before": "const changed = () => {",
+          "after": "const changed = () => {\n        if (jobs.running().length) {\n            if (!live.size) process.once(\"exit\", stopJobs);\n            live.add(jobs);\n        } else if (live.delete(jobs) && !live.size) process.off(\"exit\", stopJobs);"
+        },
+        {
+          "before": "const onExit = () => { for (const j of jobs.running())\n        j.controller.abort(); };\n    process.once(\"exit\", onExit);\n    ctx.onDispose(() => process.off(\"exit\", onExit));",
+          "after": "ctx.onDispose(() => { if (live.delete(jobs) && !live.size) process.off(\"exit\", stopJobs); });"
+        }
+      ]
+    }
+  ]
+}

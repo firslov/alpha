@@ -61,7 +61,7 @@ app.whenReady().then(async () => {
       return response.json();
     }
     const fresh = (await request('/api/plugins')).plugins.filter(plugin => plugin.includedApp);
-    assert.equal(fresh.length, process.platform === 'darwin' ? 9 : 8);
+    assert.equal(fresh.length, process.platform === 'darwin' ? 8 : 7);
     assert(fresh.some(plugin => plugin.manifest.id === 'ashub-personal-assistant'));
     assert(fresh.every(plugin => plugin.bundled && !plugin.enabled && !plugin.autoApprove));
     const bundledBrowser = fresh.find(plugin => plugin.manifest.id === 'ashub-browser-automation');
@@ -955,15 +955,16 @@ app.whenReady().then(async () => {
       const selector = '#plugin-toggle-'+plugin.id;
       assert(await js("document.querySelector('#plugins-list').contains(document.querySelector("+JSON.stringify(selector)+")) && document.querySelectorAll("+JSON.stringify(selector)+").length===1"));
     }
-    const kimi = inventory.find(p=>p.bundled && p.manifest?.id==='ashub-kimi-coding-plan');
-    const kimiToggle = '#plugin-toggle-'+kimi.id;
-    const kimiRow='.plugin-item:has('+kimiToggle+')';
-    assert(await js("(()=>{const e=document.querySelector("+JSON.stringify(kimiRow+' .plugin-name')+");return e.offsetHeight<=2*parseFloat(getComputedStyle(e).lineHeight)+1})()"),
+    assert(!inventory.some(p=>p.manifest?.id==="ashub-kimi-coding-plan"));
+    const image = inventory.find(p=>p.bundled && p.manifest?.id==="ashub-image-display");
+    const imageToggle = '#plugin-toggle-'+image.id;
+    const imageRow='.plugin-item:has('+imageToggle+')';
+    assert(await js("(()=>{const e=document.querySelector("+JSON.stringify(imageRow+' .plugin-name')+");return e.offsetHeight<=2*parseFloat(getComputedStyle(e).lineHeight)+1})()"),
       'the bundled source label must leave enough room for the plugin name');
-    await js("document.querySelector("+JSON.stringify(kimiToggle)+").click()");
-    await until(()=>js("document.querySelector("+JSON.stringify(kimiToggle)+").getAttribute('aria-checked')==='true'"),'enable Kimi from Local extensions');
-    await js("document.querySelector("+JSON.stringify(kimiToggle)+").click()");
-    await until(()=>js("document.querySelector("+JSON.stringify(kimiToggle)+").getAttribute('aria-checked')==='false'"),'disable Kimi from Local extensions');
+    await js("document.querySelector("+JSON.stringify(imageToggle)+").click()");
+    await until(()=>js("document.querySelector("+JSON.stringify(imageToggle)+").getAttribute('aria-checked')==='true'"),'enable Image Display from Local extensions');
+    await js("document.querySelector("+JSON.stringify(imageToggle)+").click()");
+    await until(()=>js("document.querySelector("+JSON.stringify(imageToggle)+").getAttribute('aria-checked')==='false'"),'disable Image Display from Local extensions');
     // Two independent renderers observe a session-only switch and its consent.
     const primary=win;
     await openWindow(base);

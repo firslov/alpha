@@ -621,8 +621,11 @@ const doSubmit = async (query) => {
     toast(t("submit.busy"), { type: "info" });
     return;
   }
-  sv.state.lastQuery = query;
-  queryHistory.push(query);
+  const taskCommand = slash && /^\/tasks(?:\s|$)/.test(query);
+  if (!taskCommand) {
+    sv.state.lastQuery = query;
+    queryHistory.push(query);
+  }
   pendingSubmits.add(sv.id);
   sv.state.isSubmitting = true;
   const hadImageFailure = failedImageDrafts.delete(attachedImages);
@@ -659,7 +662,33 @@ const doSubmit = async (query) => {
   const sentImages = attachedImages.slice();
   const draft = attachedImages;
   try {
-    if (slash) {
+    if (taskCommand) {
+      const args = query.slice(6).trim();
+      const report = !args || args === 'list' ? globalThis.AsHubConversationPresentation.taskReport(document.documentElement.lang.startsWith('zh')) : null;
+      sv.taskReport = report;
+      let result;
+      try {
+        const res = await fetch(`/${sid}/native-tasks`, {method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({args, epoch:sv.taskListEpoch})});
+        await assertSubmitOk(res);
+        result = await res.json();
+      } finally {
+        if (!result || activeSession.peek() !== sv) sv.taskReport = null;
+      }
+      if (activeSession.peek() === sv) {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'native-task-report';
+        const close = document.createElement('button');
+        close.textContent = '×'; close.setAttribute('aria-label', 'Close');
+        close.onclick = () => dialog.close();
+        const text = document.createElement('div');
+        text.textContent = result.message;
+        if (report) sv.taskListEpoch = report.mount(text, result) ? result.epoch : undefined;
+        dialog.append(close, text);
+        dialog.onclose = () => { if (sv.taskReport === report) sv.taskReport = null; dialog.remove(); };
+        document.body.append(dialog); dialog.showModal();
+      }
+    } else if (slash) {
       await submitSlash(query);
     } else if (sentImages.length > 0) {
       // Upload images first, then submit with server IDs.

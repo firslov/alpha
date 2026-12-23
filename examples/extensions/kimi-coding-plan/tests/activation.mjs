@@ -63,10 +63,45 @@ test("activation registers model/commands, refreshes and disposes without core i
   }
   assert.equal(active, 0);
 });
+test('background startup does not wait; concurrent sessions share only same-account discovery', async t => {
+  const old = process.env.KIMI_API_KEY;
+  const cleanup = [], seen = [];
+  const { promise, resolve } = Promise.withResolvers();
+  let calls = 0;
+  const started = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const id = new Headers(init.headers).get('authorization').endsWith('account-a') ? 'model-1' : 'model-2';
+    if (++calls === 2) started.resolve();
+    await promise;
+    return Response.json({ data: [{ ...raw.data[0], id }] });
+  });
+  const ctx = { list: () => [], getExtensionSettings: (_, d) => d, onDispose: f => cleanup.push(f),
+    agent: { providers: { configure() {}, register(r) { seen.push(r.defaultModel); } } } };
+  try {
+    process.env.KIMI_API_KEY = 'account-a';
+    await activate(ctx, { background: true });
+    const a = activate(ctx);
+    process.env.KIMI_API_KEY = 'account-b';
+    const b = activate(ctx);
+    await started.promise;
+    assert.equal(calls, 2);
+    assert.equal(seen.length, 0);
+    resolve();
+    await Promise.all([a, b]);
+    await activate(ctx);
+    assert.equal(calls, 2);
+    assert.deepEqual(seen.sort(), ['model-1','model-1','model-2','model-2']);
+  } finally {
+    resolve();
+    cleanup.forEach(f => f());
+    if (old === undefined) delete process.env.KIMI_API_KEY; else process.env.KIMI_API_KEY = old;
+  }
+});
+
 test("disposal during model discovery prevents late registration", async () => {
   const previous = globalThis.fetch,
     key = process.env.KIMI_API_KEY;
-  process.env.KIMI_API_KEY = "fixture";
+  process.env.KIMI_API_KEY = "fixture-disposal";
   let release;
   globalThis.fetch = () => new Promise((r) => (release = r));
   const cleanup = [];

@@ -5,6 +5,35 @@ import { runSubagentModelAttempt } from '../dist/subagent-request.js';
 
 const prompt = [{ role: 'user', content: 'a fixture request' }];
 
+test('peer release wakes a heavy child without charging a blocked request or exceeding root caps',async()=>{
+  const signal=new AbortController().signal;
+  for(const kind of ['requests','input','output']){
+    const root=new SubagentBudget(kind==='requests'?120:1000,kind==='input'?120:10000,10000,kind==='output'?120:10000);
+    const [a,b,c]=root.parallel(3);
+    for(const m of [a,b,c])m.open();
+    const take=m=>{m.checkOutput(1);m.reserve(1);m.reserveOutput(1)(1)};
+    for(let i=0;i<60;i++)take(a);
+    let done=false;
+    const wait=a.admit(()=>take(a),signal).then(()=>done=true);
+    await Promise.resolve();assert.equal(done,false);
+    for(const m of [b,c]){for(let i=0;i<5;i++)take(m);m.close()}
+    await wait;assert(done);
+    for(let i=61;i<110;i++)take(a);
+    await assert.rejects(a.admit(()=>take(a),signal),SubagentBudgetError);a.close();
+  }
+});
+
+test('peer waits respect cancellation and elapsed limit',async()=>{
+  for(const cancel of [true,false]){
+    const [a,b]=new SubagentBudget(8,1000,cancel?1000:30).parallel(2);a.open();b.open();
+    for(let i=0;i<5;i++)a.reserve(1);
+    const ctl=new AbortController();const wait=a.admit(()=>a.reserve(1),ctl.signal);
+    if(cancel)ctl.abort();
+    await assert.rejects(wait,cancel?{name:'AbortError'}:SubagentBudgetError);
+    b.close();a.close();
+  }
+});
+
 test('child raw cache: explicit zero, native hits, missing fields and Codex proxy placeholders', async () => {
   const usage = new SubagentUsage(new SubagentBudget(5, 10000));
   async function sample(fields, codex) {
@@ -22,6 +51,34 @@ test('child raw cache: explicit zero, native hits, missing fields and Codex prox
   assert.equal(usage.cacheReported,false);
   await sample({}); usage.finish();
   assert.equal(usage.snapshot().cached,40);
+});
+
+test('parallel budgets reserve peer capacity, return unused shares and keep hard caps on resume', () => {
+  const total = new SubagentBudget(8, 800, 60000, 800);
+  const [fast, slow] = total.parallel(2);
+  fast.open();
+  fast.reserve(500);
+  assert.throws(() => fast.reserve(1), /reserved for peers/);
+  const settle = fast.reserveOutput(500);
+  assert.throws(() => fast.reserveOutput(1), /reserved for peers/);
+  settle(400);
+  fast.reconcileInput(-100, true);
+  fast.close();
+  slow.open();
+  slow.reserve(400);
+  slow.reserveOutput(400)(400);
+  slow.close();
+  assert.equal(total.snapshot().input, 800);
+  assert.equal(total.snapshot().requests, 2);
+  assert.throws(() => fast.reserve(1), /cumulative input/);
+  const [a, b] = new SubagentBudget(8).parallel(2);
+  a.open(); b.open();
+  for (let i=0;i<5;i++) a.reserve(1);
+  assert.throws(() => a.reserve(1), /reserved for peers/);
+  b.reserve(1); b.close();
+  a.reserve(1); a.reserve(1);
+  assert.throws(() => a.reserve(1), /model requests/);
+  a.close();
 });
 
 test('independent runs share request and reported input budgets without resetting on continuation', () => {
@@ -46,6 +103,16 @@ test('independent runs share request and reported input budgets without resettin
   assert.deepEqual(totals, { requests: 2, clientAttempts: 3, input: 260, cached: 75, output: 24, estimatedRequests: 0,
     outputCharged: 0, outputReserved: 0, unreportedOutputAttempts: 0, outputLimit: 640_000 });
   assert(elapsedMs >= 0);
+});
+
+test('subagent admission counts a tool property named meta as wire schema, not message metadata', () => {
+  const tools=[{type:'function',function:{name:'example',parameters:{type:'object',properties:{meta:{type:'string',description:'m'.repeat(2048)}}}}}];
+  const expected=Math.ceil(JSON.stringify(prompt).length/4)+Math.ceil(JSON.stringify(tools).length/4);
+  const limited=new SubagentUsage(new SubagentBudget(10,120));
+  assert.throws(()=>limited.begin(prompt,tools),SubagentBudgetError);
+  assert.equal(limited.snapshot().requests,0);limited.finish();
+  const exact=new SubagentUsage(new SubagentBudget(10,expected));
+  exact.begin(prompt,tools);assert.equal(exact.snapshot().input,expected);exact.finish();
 });
 
 test('missing usage retains input estimates; a blocked request is not added to totals', () => {

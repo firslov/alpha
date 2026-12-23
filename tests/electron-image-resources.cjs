@@ -43,6 +43,24 @@ app.whenReady().then(async()=>{
  await js(`replyModule.fillFinalReply(sessionTest,${JSON.stringify(oneImage+' 最终校正')});`);
  assert(await js("testRoot.querySelector('img')===stableImage"),'final correction must preserve decoded image');
  assert.equal(hits,stableHits);
+ // Only park hidden views after the grace period. A fast tab switch cancels
+ // the timer; a slow one restores the same local bytes without network I/O.
+ assert(await js(`(() => {
+   const images=AsHubImageResources, original=setTimeout, cancel=clearTimeout;
+   let run;
+   try {
+     window.setTimeout=fn=>{ run=fn;return 999; };
+     window.clearTimeout=id=>{if(id===999)run=null;};
+     testRoot.hidden=true; images.park(testRoot); images.resume(testRoot);
+     if(run || !stableImage.src) return false;
+     images.park(testRoot);run();
+     if(stableImage.hasAttribute('src')) return false;
+     images.resume(testRoot);testRoot.hidden=false;
+     return stableImage.src.startsWith('blob:');
+   } finally {window.setTimeout=original;window.clearTimeout=cancel;}
+ })()`));
+ await js('stableImage.decode()');
+ assert.equal(await js('stableImage.naturalWidth'),1000);assert.equal(hits,stableHits);
  // Identical references in unchanged/changed blocks must not steal live nodes.
  await js(`replyModule.fillFinalReply(sessionTest,${JSON.stringify(oneImage+'\n\n'+oneImage+' tail')});`);
  await waitFor("testRoot.querySelectorAll('img').length===2");

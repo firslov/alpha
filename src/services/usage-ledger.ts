@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 const sqlite = process.getBuiltinModule('node:sqlite');
 import { replayEventName } from '../history/replay-frame.js';
 
-export type Reason = 'unavailable' | 'compacted' | 'invalid' | 'estimated' | 'pending' | 'ledger';
+export type Reason = 'unavailable' | 'compacted' | 'invalid' | 'estimated' | 'unreported' | 'pending' | 'ledger';
 type Model = { provider: string; model: string };
 export type Entry = {
   kind: 'main' | 'subagent' | 'workflow' | 'start' | 'notice';
@@ -30,6 +30,7 @@ function collect(batch: Batch, id: string, frame: string, occurrences: Map<strin
   const notice = (reason: Reason) => batch.set(reason, { kind: 'notice', reason });
   if (!name) return notice('invalid');
   if (name === 'hub:compaction-marker') return notice('compacted');
+  if (name === 'agent:usage-unreported') return notice('unreported');
   if (name !== 'agent:usage' && name !== 'subagent:started' && name !== 'subagent:done') return;
   try {
     const { meta, payload: p } = JSON.parse(frame.match(/(?:^|[\r\n])data: ([^\r\n]+)/)?.[1] ?? '');

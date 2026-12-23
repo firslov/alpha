@@ -77,8 +77,8 @@ function delayFor(error: ProxyError, attempt: number, deadline: boolean): number
  * execution is outside this boundary, so completed tools are never replayed.
  * Other providers retain the kernel's existing retry behavior. */
 export function guardCodexRetries(value: unknown, notify: (message: string) => void, {
-  scopedEndpoint = false, sourceClient, runAttempt,
-}: { scopedEndpoint?: boolean; sourceClient?: unknown;
+  scopedEndpoint = false, sourceClient, runAttempt, admit,
+}: { scopedEndpoint?: boolean; sourceClient?: unknown; admit?: (options: Options, retry: boolean) => Promise<void>;
   runAttempt?: (options: Options, codex: boolean, validate: () => void, open: () => Promise<AsyncIterable<unknown>>) => AsyncIterable<unknown> } = {}): void {
   if (!value || typeof value !== "object" || guarded.has(value)) return;
   const client = value as {
@@ -97,10 +97,12 @@ export function guardCodexRetries(value: unknown, notify: (message: string) => v
   client.stream = async function (options) {
     const receiver = this, { maxRetries, headersTimeoutRetries } = policy();
     const requestConfig = { ...receiver.config };
+    if (admit) await admit(options, false);
     let codexRequest = !!initialEndpoint || isManagedCodexEndpoint(receiver.config?.baseURL);
     return (async function* () {
       let deadlineRetries = 0;
       for (let attempt = 0; ; attempt++) {
+        if (attempt && admit) await admit(options, true);
         const validate = () => {
           options.signal?.throwIfAborted();
           if (initialEndpoint && (receiver.config?.baseURL !== initialBaseURL || endpoints.get(initialBaseURL) !== initialEndpoint)) {

@@ -225,7 +225,7 @@ test('extension hooks isolate async subagents and swarms without altering main t
  const native=ctx.agent.getTools().find(t=>t.name==='desktop_start');
  assert.equal((await native.execute({bundleId:'com.test.App',windowId:100,goal:'Main task'})).isError,false);assert.equal(approvals,1);
  const finish=ctx.agent.getTools().find(t=>t.name==='desktop_finish');
- for(const name of ['subagent:run','subagent:resume','tool:agentswarm']){
+ for(const name of ['subagent:run','subagent:resume','tool:spawn_agent']){
   // alpha defines these handlers AFTER plugins load; advice must survive.
   core.handlers.define(name,async()=>{
    await wait(1);

@@ -16,12 +16,13 @@ export interface CustomSubagentProfile {
   description: string;
   systemPrompt: string;
   tools: string[];
-  maxIterations: number;
-  budgetTokens: number;
+  // Older approved roles may carry tighter safety limits. Never raise them.
+  maxIterations?: number;
+  budgetTokens?: number;
 }
 interface WriteGrant { root: string; identity: string; paths: string[] }
 type StoredProfile = CustomSubagentProfile & { generated?: true; writeGrant?: WriteGrant };
-type ProfileOperation = { save: unknown } | { remove: unknown } | { revoke: unknown };
+type ProfileOperation = { remove: unknown } | { revoke: unknown };
 interface Snapshot { revision: string; profiles: StoredProfile[] }
 
 export class CustomSubagentError extends Error {
@@ -42,16 +43,20 @@ function count(input: unknown, min: number, max: number) {
 }
 export const customSubagentNameKey = (name: string) => name.normalize('NFKC').trim().toLowerCase();
 
-export function validateCustomSubagentProfile(input: unknown): CustomSubagentProfile {
+export function validateCustomSubagentProfile(input: unknown, stored = false): CustomSubagentProfile {
   const data = record(input);
-  if (Object.keys(data).some(key => !['id', 'name', 'description', 'systemPrompt', 'tools', 'maxIterations', 'budgetTokens'].includes(key))) throw new CustomSubagentError('Unknown profile field');
+  const fields = ['id', 'name', 'description', 'systemPrompt', 'tools'];
+  if (stored) fields.push('maxIterations', 'budgetTokens');
+  if (Object.keys(data).some(key => !fields.includes(key))) throw new CustomSubagentError('Unknown profile field');
   const { id, tools } = data;
   if (typeof id !== 'string' || !uuid.test(id)) throw new CustomSubagentError('Invalid profile ID');
   const name = text(data.name, 60);
   if (/[\r\n\t\u202a-\u202e\u2066-\u2069]/u.test(name)) throw new CustomSubagentError('Invalid profile name');
   if (!Array.isArray(tools) || tools.length > allowed.size || !Array.from(tools).every(t => typeof t === 'string' && allowed.has(t)) || new Set(tools).size !== tools.length) throw new CustomSubagentError('Select only supported tools');
+  const legacy = stored && (Object.hasOwn(data, 'maxIterations') || Object.hasOwn(data, 'budgetTokens'));
   return { id, name, description: text(data.description ?? '', 300, true), systemPrompt: text(data.systemPrompt, 12_000),
-    tools: CUSTOM_SUBAGENT_TOOLS.filter(tool => tools.includes(tool)), maxIterations: count(data.maxIterations, 1, 60), budgetTokens: count(data.budgetTokens, 256, 64_000) };
+    tools: CUSTOM_SUBAGENT_TOOLS.filter(tool => tools.includes(tool)),
+    ...(legacy ? { maxIterations: count(data.maxIterations, 1, 60), budgetTokens: count(data.budgetTokens, 256, 64_000) } : {}) };
 }
 
 function writePaths(input: unknown): string[] {
@@ -120,7 +125,7 @@ export class CustomSubagentStore {
       const profiles: StoredProfile[] = data.profiles.map(raw => {
         const { generated, writeGrant, ...fields } = record(raw);
         if (generated !== undefined && generated !== true) throw Error('Invalid role provenance');
-        const profile: StoredProfile = { ...validateCustomSubagentProfile(fields), ...(generated ? { generated: true as const } : {}) };
+        const profile: StoredProfile = { ...validateCustomSubagentProfile(fields, true), ...(generated ? { generated: true as const } : {}) };
         if (writeGrant !== undefined) {
           const { root, identity, paths } = record(writeGrant);
           if (!generated || !profile.tools.some(t => t === 'write_file' || t === 'edit_file') || typeof root !== 'string' || !path.isAbsolute(root) ||
@@ -142,7 +147,7 @@ export class CustomSubagentStore {
   prepareGenerated(projectId: string, draft: unknown, grant?: WriteGrant) {
     const fields = record(draft);
     if (Object.hasOwn(fields, 'id')) throw new CustomSubagentError('Generated roles cannot replace existing roles');
-    const { id: _previewId, ...normalized } = validateCustomSubagentProfile({ ...fields, id: randomUUID() });
+    const normalized = validateCustomSubagentProfile({ ...fields, id: randomUUID() });
     if (grant && !normalized.tools.some(t => t === 'write_file' || t === 'edit_file'))
       throw new CustomSubagentError('Select a file-write tool before requesting preapproved paths');
     const current = this.read(projectId);
@@ -150,30 +155,13 @@ export class CustomSubagentStore {
     if (current.profiles.length >= MAX_PROFILES) throw new CustomSubagentError('Maximum number of custom subagents reached');
     const writeGrant = grant && { ...grant, paths: [...grant.paths] };
     return { profile: Object.freeze({ ...normalized, tools: Object.freeze([...normalized.tools]) }),
-      commit: () => this.apply(projectId, current.revision, { save: normalized }, true, writeGrant) };
+      commit: () => this.apply(projectId, current.revision, profiles => {
+        profiles.push({ ...normalized, generated: true, ...(writeGrant ? { writeGrant } : {}) });
+      }) };
   }
 
   mutate(projectId: string, revision: unknown, operation: ProfileOperation): Snapshot {
-    return this.apply(projectId, revision, operation, false);
-  }
-
-  private apply(projectId: string, revision: unknown, operation: ProfileOperation, generated: boolean, writeGrant?: WriteGrant): Snapshot {
-    if (typeof revision !== 'string' || (revision !== 'empty' && !uuid.test(revision))) throw new CustomSubagentError('Invalid profile revision');
-    const current = this.read(projectId);
-    if (current.revision !== revision) throw new CustomSubagentError('Custom subagents changed. Refresh before editing.', 409);
-    const { profiles } = current;
-    if ('save' in operation) {
-      const entry = record(operation.save);
-      const adding = !Object.hasOwn(entry, 'id');
-      const profile = validateCustomSubagentProfile(adding ? { ...entry, id: randomUUID() } : entry);
-      const at = profiles.findIndex(p => p.id === profile.id);
-      if (!adding && at < 0) throw new CustomSubagentError('Profile no longer exists', 409);
-      if (profiles.some(p => p.id !== profile.id && customSubagentNameKey(p.name) === customSubagentNameKey(profile.name))) throw new CustomSubagentError('A custom subagent with that name already exists');
-      if (adding) {
-        if (profiles.length >= MAX_PROFILES) throw new CustomSubagentError('Maximum number of custom subagents reached');
-        profiles.push({ ...profile, ...(generated ? { generated: true } : {}), ...(writeGrant ? { writeGrant } : {}) });
-      } else profiles[at] = { ...profile, ...(profiles[at]!.generated ? { generated: true as const } : {}) };
-    } else {
+    return this.apply(projectId, revision, profiles => {
       const id = 'revoke' in operation ? operation.revoke : operation.remove;
       if (typeof id !== 'string' || !uuid.test(id)) throw new CustomSubagentError('Invalid profile ID');
       const at = profiles.findIndex(p => p.id === id);
@@ -182,7 +170,15 @@ export class CustomSubagentStore {
         if (!profiles[at]!.writeGrant) throw new CustomSubagentError('Write grant no longer exists', 409);
         delete profiles[at]!.writeGrant;
       } else profiles.splice(at, 1);
-    }
+    });
+  }
+
+  private apply(projectId: string, revision: unknown, change: (profiles: StoredProfile[]) => void): Snapshot {
+    if (typeof revision !== 'string' || (revision !== 'empty' && !uuid.test(revision))) throw new CustomSubagentError('Invalid profile revision');
+    const current = this.read(projectId);
+    if (current.revision !== revision) throw new CustomSubagentError('Custom subagents changed. Refresh before editing.', 409);
+    const { profiles } = current;
+    change(profiles);
     const next = { revision: randomUUID(), profiles };
     const file = this.file(projectId), temporary = `${file}.${randomUUID()}.tmp`;
     const encoded = JSON.stringify(next);

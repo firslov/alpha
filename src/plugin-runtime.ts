@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { ensureTsSupport } from 'agent-sh/extension-loader';
 import type { AgentShellCore } from 'agent-sh';
 import { pluginDataDirectory } from './extensions/data-directory.js';
-import { pluginCatalog, readPluginSettings, type PluginStatus } from './plugins.js';
+import { pluginCatalog, pluginHost, readPluginSettings, type PluginStatus } from './plugins.js';
 type Context = ReturnType<AgentShellCore['extensionContext']>;
 type Tool = Parameters<NonNullable<Context['agent']>['registerTool']>[0];
 // Optional, per-tool planner. No client, endpoint, credentials, chat history or
@@ -368,9 +368,25 @@ export class PluginRuntime {
     private imageResources?: import("./image-resources.js").ImageResourceAccess,
     private pluginConversation?: (pluginId: string, entryKeys: readonly string[]) => boolean,
     private requestDesktopApproval?: RequestDesktopApproval, private desktopPlanner?: DesktopPlanner) {}
-  async load(ctx: Context): Promise<string[]> {
+  // Use only the shipped module, never a previously installed copy. Share
+  // session teardown with extensions without creating a user plugin entry.
+  async loadKimi(ctx: Context, background = false): Promise<void> {
+    const scope = pluginScope(ctx, this.defineOwned);
+    this.scopes.set('kimi-coding-plan', scope);
+    try {
+      const entry = new URL('../examples/extensions/kimi-coding-plan/index.mjs', import.meta.url);
+      const { default: activate } = await import(entry.href);
+      if (!this.closed) await activate(scope.ctx, { background });
+    } catch {
+      scope.dispose();
+      this.scopes.delete('kimi-coding-plan');
+      if (!this.closed) console.warn('[Kimi Coding Plan] Provider initialization failed');
+    }
+  }
+  async load(ctx: Context, prepareTypeScript: () => Promise<void> = ensureTsSupport): Promise<string[]> {
     let entries, settings: Record<string, any>;
-    try { entries = pluginCatalog(this.file).filter(p => p.enabled); settings = readPluginSettings(this.file); }
+    const host = pluginHost(!!this.bindBrowser);
+    try { entries = pluginCatalog(this.file, host).filter(p => p.enabled); settings = readPluginSettings(this.file); }
     catch (e) {
       ctx.bus.emit('ui:error', { message: `Could not discover plugins: ${e instanceof Error ? e.message : String(e)}` });
       return [];
@@ -403,7 +419,7 @@ export class PluginRuntime {
       const imageResources = plugin.manifest?.requires.capabilities.includes('image-resources') && this.imageResources
         ? {publish: async (path: string, signal?: AbortSignal) => {
           lifetime.signal.throwIfAborted();
-          if (!pluginCatalog(this.file).some(p => p.id === plugin.id && p.enabled && p.sessionEnabled && !p.compatibilityError)) throw new Error('Plugin is disabled');
+          if (!pluginCatalog(this.file, host).some(p => p.id === plugin.id && p.enabled && p.sessionEnabled && !p.compatibilityError)) throw new Error('Plugin is disabled');
           return this.imageResources!.publish(path, signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal);
         }} : undefined;
       const desktopControl = plugin.manifest?.id === 'ashub-desktop-control' && plugin.packageName === 'ashub-desktop-control'
@@ -417,7 +433,7 @@ export class PluginRuntime {
           ...(this.desktopPlanner ? {openPlanner: (selection:string, instruction:string) => {
             const check = () => {
               lifetime.signal.throwIfAborted();
-              if (state.state !== 'loaded' || !pluginCatalog(this.file).some(p => p.id === plugin.id && p.enabled && p.sessionEnabled && !p.compatibilityError))
+              if (state.state !== 'loaded' || !pluginCatalog(this.file, host).some(p => p.id === plugin.id && p.enabled && p.sessionEnabled && !p.compatibilityError))
                 throw Error('Desktop planner is unavailable');
             };
             check();
@@ -425,7 +441,7 @@ export class PluginRuntime {
             return (...args:Parameters<typeof run>) => { check(); return run(...args); };
           }} : {}),
           // Bind to this installed copy, not a bundle ID, tool name or model argument.
-          canAutoApprove: () => !lifetime.signal.aborted && state.state === 'loaded' && canAutoApprovePlugin(this.file, plugin.id),
+          canAutoApprove: () => !lifetime.signal.aborted && state.state === 'loaded' && canAutoApprovePlugin(this.file, plugin.id, host),
           approve: (request: Parameters<RequestDesktopApproval>[0]) => this.requestDesktopApproval!({
             ...request, signal: AbortSignal.any([request.signal, lifetime.signal]),
           }),
@@ -450,7 +466,8 @@ export class PluginRuntime {
               // Match the kernel's ESM setup for directory-discovered TS plugins.
               const root = path.join(path.dirname(this.file), 'extensions');
               if (plugin.directoryNames.length && !fs.existsSync(path.join(root, 'package.json'))) fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}\n');
-              await ensureTsSupport();
+              await prepareTypeScript();
+              if (this.closed || this.uninstalled.has(plugin.id) || state.state === 'error') return;
             }
             const mod = await import(path.isAbsolute(spec) ? pathToFileURL(spec).href : spec);
             if (this.closed || this.uninstalled.has(plugin.id) || state.state === 'error') return;

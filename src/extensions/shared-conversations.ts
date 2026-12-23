@@ -200,6 +200,19 @@ export class SharedConversations {
             const match = /^\/([a-f0-9]{4,32})(\/.*)$/.exec(p);
             if (!match) throw fail('Unsupported conversation route');
             await session(match[1]);
+            if (match[2] === '/native-tasks' && method === 'POST' && route === p) {
+                const args = body?.args, epoch = body?.epoch;
+                const list = args === '' || args === 'list';
+                if (typeof args !== 'string' || args.length > 20000 || args !== args.trim() ||
+                    Object.keys(body).some(k => k !== 'args' && k !== 'epoch') ||
+                    (list ? epoch !== undefined : typeof epoch !== 'string' || !epoch || epoch.length > 128 ||
+                        !/^(?:(?:transcript|cancel) t[1-9]\d*|steer t[1-9]\d* [\s\S]+)$/.test(args)))
+                    throw fail('任务参数无效', 400);
+                const data = await json(p, list ? { args } : { args, epoch });
+                await session(match[1]);
+                return data;
+            }
+            if (match[2] === '/queue/update' && /^\s*\/tasks(?:\s|$)/i.test(body?.query)) throw fail('任务指令不能排队');
             if ((match[2] === '/codex-quota' || match[2] === '/antigravity-quota') && method === 'GET') {
                 const provider = match[2] === '/codex-quota' ? 'codex' : 'antigravity';
                 const check = async () => {
@@ -209,7 +222,7 @@ export class SharedConversations {
                     return provider === 'antigravity' ? info.model : undefined;
                 };
                 const model = await check();
-                const value = await json(`/api/balance?provider=${provider}` + (model ? `&model=${encodeURIComponent(model)}` : '') + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
+                const value = await json(`/api/balance?provider=${provider}` + (provider === 'codex' ? `&session=${match[1]}` : '') + (model ? `&model=${encodeURIComponent(model)}` : '') + (u.searchParams.get('refresh') === '1' ? '&refresh=1' : ''));
                 if (await check() !== model) throw fail('当前对话模型已更改');
                 if (value?.pools) return { is_available: false };
                 return value;

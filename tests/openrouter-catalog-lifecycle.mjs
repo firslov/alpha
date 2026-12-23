@@ -15,7 +15,7 @@ const { AshBridge } = await import('../dist/bridges/ash.js');
 const { reloadSettings } = await import('agent-sh/settings');
 
 const fallback = { apiKey: 'fixture-fallback', baseURL: 'https://fallback.invalid/v1', models: ['fallback-model'] };
-const curatedModel = 'deepseek/deepseek-v4-flash';
+const curatedModel = 'deepseek/deepseek-v4.1-flash-1017';
 function saveKey(key) {
   fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
     defaultProvider: 'openrouter', startupBanner: false, disabledBuiltins: ['codex-provider'],
@@ -67,6 +67,8 @@ test('a delayed startup catalog cannot replace the refreshed key B catalog', { t
   assert.deepEqual(ids(bridge), ['new-catalog-model']);
   assert.deepEqual(catalog(bridge)[0].modalities, ['text', 'image']);
   assert.equal(catalog(bridge)[0].contextWindow, 64000);
+  assert.equal(bridge.core.bus.emitPipe('agent:providers',{providers:[]}).providers
+    .find(p=>p.id==='openrouter').defaultModel,curatedModel,'reload uses the same default as cold start');
   await f.finish(0, { id: 'stale-activation-model' });
   assert.deepEqual(ids(bridge), ['new-catalog-model']);
 });

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { env } = require('./harness.cjs');
 const tick = () => new Promise(r => setImmediate(r));
 
-function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="download"'}}, preview) {
+function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="download"'}}, preview, fileAction) {
   const listeners={};
   const saved=[], requests=[], notices=[], external=[];
   const origin='http://127.0.0.1:7878';
@@ -19,14 +19,14 @@ function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="down
     }};return a;
   }};
   const e=env({modules:{'./toast.js':{toast:m=>notices.push(m)},'./i18n.js':{t:k=>k,lang:{peek:()=> 'zh'}}},globals:{
-    AsHubFilePreview:preview,document,location:{origin,href:origin+'/aaaaaa/'},window:{electronAPI:{openExternal:async href=>external.push(href)}},
+    AsHubFilePreview:preview,document,location:{origin,href:origin+'/aaaaaa/'},window:{electronAPI:{fileAction,openExternal:async href=>external.push(href)}},
     fetch:async(url,opts)=>{requests.push({url,opts});return typeof response==='function'?response():response;},
   }});
   const mod=e.load('web/js/links.js');
-  return {mod,saved,requests,notices,external,origin,click(href,sid,prevented=false,button=0){
+  return {mod,saved,requests,notices,external,origin,click(href,sid,prevented=false,button=0,options={}){
     const a=anchor(href,sid);a.closest=selector=>selector==='a'?a:sid?{getAttribute:()=>sid}:null;
     const type=button===0?'click':'auxclick';
-    const event={type,button,target:a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};listeners[type]?.(event);return event;
+    const event={...options,type,button,target:a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};listeners[type]?.(event);return event;
   }};
 }
 
@@ -42,6 +42,32 @@ test('existing Chinese artifact links and relative links resolve to their owning
   s.click('output/review%20%23%25.md','bbbbbb');await tick();
   assert.equal(new URL(s.saved[1].href).pathname,'/bbbbbb/artifacts');
   assert.equal(new URL(s.saved[1].href).searchParams.get('path'),'output/review #%.md');
+});
+
+test('desktop HTML message clicks use the original file; modifiers and failed launches keep safe preview',async()=>{
+ const calls=[], previews=[];
+ const s=setup(undefined,{open:o=>previews.push(o.name)},async req=>{calls.push(req);if(req.path==='missing.htm')throw Error('not found');});
+ const click=(name,options={isTrusted:true})=>s.click(name,'bbbbbb',false,0,options);
+ click('报告%20目录/index.HTML');await tick();
+ assert.equal(calls.length,1);assert.equal(calls[0].session,'bbbbbb');assert.equal(calls[0].action,'openWeb');assert.equal(calls[0].path,'报告 目录/index.HTML');
+ assert.equal(previews.length,0);
+ click('safe.html',{isTrusted:true,altKey:true});click('synthetic.htm',{});click('report.md');click('missing.htm');await tick();
+ assert.deepEqual(previews,['safe.html','synthetic.htm','report.md','missing.htm']);assert.equal(calls.length,2);
+});
+
+test('a late browser failure cannot replace a newer preview or reopen a hidden conversation',async()=>{
+ let fail;const previews=[];
+ const s=setup(undefined,{open:o=>previews.push(o.name)},()=>new Promise((_,reject)=>{fail=reject;}));
+ const launch=()=>s.click('old.html','bbbbbb',false,0,{isTrusted:true});
+ launch();await tick();s.click('new.pdf','bbbbbb');fail(Error('late'));await tick();
+ assert.deepEqual(previews,['new.pdf']);
+ const a=launch().target;await tick();const owner=a.closest('session-view');owner.hidden=true;
+ a.closest=()=>owner;fail(Error('late'));await tick();assert.deepEqual(previews,['new.pdf']);
+});
+
+test('HTML from a different session never launches a local browser',async()=>{
+ const requests=[];const s=setup(undefined,{open:()=>{}},async req=>requests.push(req));
+ s.click('/aaaaaa/artifacts?path=other.html','bbbbbb',false,0,{isTrusted:true});await tick();assert.equal(requests.length,0);
 });
 
 test('index.html in a conversation opens its workspace attachment, not the app home',async()=>{

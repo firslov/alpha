@@ -19,6 +19,76 @@ const { createCore } = await import('agent-sh');
 const { CodexProviderHost } = await import('../dist/providers/codex.js');
 const { createPolicyFetch, withNetworkSession } = await import('../dist/network-policy.js');
 
+test('Codex selection is session-local, survives restore, and is used for both model and balance', async t => {
+  const nativeFetch = globalThis.fetch, calls = [];
+  const folder = path.dirname(authFile), pointer = path.join(folder,'active.json');
+  const named = path.join(folder,'profiles','research.json');
+  fs.mkdirSync(path.dirname(named),{recursive:true});
+  for (const [file,id] of [[authFile,'alpha'],[named,'beta']]) fs.writeFileSync(file,JSON.stringify({
+    access:`access-${id}`,refresh:`refresh-${id}`,expires:Date.now()+3600000,accountId:id,
+  }));
+  const {codexLogin} = await import('../dist/services/codex-quota.js');
+  const {AshBridge} = await import('../dist/bridges/ash.js');
+  const bridges=[];
+  t.after(()=>{ for(const b of bridges) b.close(); globalThis.fetch=nativeFetch;
+    for (const file of [pointer,authFile,named]) fs.rmSync(file,{force:true}); });
+  globalThis.fetch=async (input,init)=>{
+    const req = new Request(input,init);
+    if(new URL(req.url).hostname==='127.0.0.1') return nativeFetch(req);
+    if(req.url!==upstream) throw Error('Unexpected upstream');
+    calls.push(req.headers.get('authorization'));
+    return new Response('data: {"type":"response.output_text.delta","delta":"OK"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+      {headers:{'content-type':'text/event-stream'}});
+  };
+  const open=async (sessionId,restoreState)=>{
+    const b=new AshBridge({sessionId,model:'fixture-model',provider:'codex',cwd:dir,restoreState});
+    bridges.push(b); await b.ready(); return b;
+  };
+  const a=await open('aaaa'), b=await open('bbbb');
+  await a.execCommand('/codex-switch','research');
+  const state=a.getRestoreState();
+  assert.equal(state.codexProfile,'research'); assert.doesNotMatch(JSON.stringify(state),/access-beta|refresh-beta/);
+  assert.equal(codexLogin(state.codexProfile).accountId,'beta');
+  assert.equal(codexLogin().accountId,'alpha'); assert.equal(fs.existsSync(pointer),false);
+  await assert.rejects(a.execCommand('/codex-switch','../invalid'),/invalid/);
+  await a.submit('a'); await b.submit('b'); a.close();
+  const restored=await open('cccc',state); await restored.submit('again');
+  assert.deepEqual(calls,['Bearer access-beta','Bearer access-alpha','Bearer access-beta']);
+  fs.writeFileSync(pointer,JSON.stringify({profile:'research'}));
+  assert.equal(codexLogin().accountId,'beta');
+  await t.test('external selection only affects new conversations and never moves a running account', async () => {
+    const next=await open('eeee');
+    await b.submit('old conversation'); await next.submit('new conversation');
+    assert.deepEqual(calls.slice(-2),['Bearer access-alpha','Bearer access-beta']);
+    assert.equal(codexLogin(b.getRestoreState()?.codexProfile).accountId,'alpha');
+    assert.equal(next.getRestoreState()?.codexProfile,'research');
+    const reopened=await open('ffff',b.getRestoreState());
+    await reopened.submit('after restart'); assert.equal(calls.at(-1),'Bearer access-alpha');
+  });
+  fs.writeFileSync(pointer,'{'); assert.equal(codexLogin(),null);
+  assert.equal(codexLogin('research').accountId,'beta');
+  fs.rmSync(pointer);
+  await t.test('explicitly reselecting a replaced profile renews its account binding', async () => {
+    fs.writeFileSync(named,JSON.stringify({access:'access-gamma',refresh:'refresh-gamma',accountId:'gamma',expires:Date.now()+3600000}));
+    await restored.execCommand('/codex-switch','research');
+    await restored.submit('after explicit reselect'); assert.equal(calls.at(-1),'Bearer access-gamma');
+  });
+  const beforeFailure = calls.length;
+  const {updateSettings}=await import('agent-sh/settings');
+  updateSettings({defaultProvider:'fallback',providers:{fallback:{apiKey:'fixture-fallback',baseURL:'https://fallback.invalid/v1',models:['other'],defaultModel:'other'}}});
+  await restored.core.handlers.call('command:/codex-logout','');
+  assert.equal(fs.existsSync(named),false);
+  assert.equal(codexLogin().accountId,'alpha','logout must not touch another selected profile');
+  assert.equal((await restored.getModels()).models.some(m=>m.provider==='codex'),false);
+  assert.equal(restored.getRestoreState().codexProfile,'research');
+  assert.equal(restored.getThinking().provider,'codex','logging out must not silently divert the next turn to the global API model');
+  await assert.rejects(restored.submit('while signed out'), /Provider unavailable|not configured|not signed in|Authentication failed/i);
+  await restored.execCommand('/model','other@fallback');
+  assert.equal(restored.getThinking().provider,'fallback','an explicit model change is still allowed');
+  await assert.rejects(open('dddd',state), /Codex profile.*not signed in|Codex profile.*unavailable/);
+  assert.equal(calls.length,beforeFailure,'restoration must not fall back to the default account');
+});
+
 function expireCredentials() {
   fs.writeFileSync(authFile, JSON.stringify({
     access: 'expired-fixture', refresh: 'fixture-refresh', accountId: 'fixture-account', expires: 1,

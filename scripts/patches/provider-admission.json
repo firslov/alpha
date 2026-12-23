@@ -1,8 +1,30 @@
 {
   "files": [
     {
+      "path": "src/agent/extensions/codex-provider/index.ts",
+      "hunks": [
+        {
+          "before": "if (override && !accountId)",
+          "after": "if (override && !accountId && !(ctx.call?.(\"config:get-app-config\") as { allowSignedOutProfile?: boolean } | undefined)?.allowSignedOutProfile)"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/extensions/codex-provider/index.js",
+      "hunks": [
+        {
+          "before": "if (override && !accountId)",
+          "after": "if (override && !accountId && !ctx.call?.(\"config:get-app-config\")?.allowSignedOutProfile)"
+        }
+      ]
+    },
+    {
       "path": "src/agent/index.ts",
       "hunks": [
+        {
+          "before": "apiKey: s?.apiKey ?? p?.apiKey ?? resolveApiKey(id).key ?? undefined,",
+          "after": "apiKey: id === 'anthropic' && !s?.baseURL && p?.baseURL?.startsWith('http://127.0.0.1:') ? p.apiKey : (s?.apiKey ?? p?.apiKey ?? resolveApiKey(id).key ?? undefined),"
+        },
         {
           "before": "agentBackend(ctx: ExtensionContext): void",
           "after": "agentBackend(ctx: ExtensionContext, includeProvider: (id: string) => boolean = () => true): void"
@@ -10,6 +32,10 @@
         {
           "before": "for (const p of providers) byId.set(p.id, p);",
           "after": "for (const p of providers) if (includeProvider(p.id)) byId.set(p.id, p);"
+        },
+        {
+          "before": "if (!pendingProvider) return;",
+          "after": "if (!pendingProvider || (ctx.call(\"agent:get-model\") as { provider?: string } | undefined)?.provider !== pendingProvider) return;"
         },
         {
           "before": "if (out.has(id)) continue;",
@@ -21,12 +47,20 @@
       "path": "dist/agent/index.js",
       "hunks": [
         {
+          "before": "apiKey: s?.apiKey ?? p?.apiKey ?? resolveApiKey(id).key ?? undefined,",
+          "after": "apiKey: id === 'anthropic' && !s?.baseURL && p?.baseURL?.startsWith('http://127.0.0.1:') ? p.apiKey : (s?.apiKey ?? p?.apiKey ?? resolveApiKey(id).key ?? undefined),"
+        },
+        {
           "before": "function agentBackend(ctx) {",
           "after": "function agentBackend(ctx, includeProvider = () => true) {"
         },
         {
           "before": "for (const p of providers)\n            byId.set(p.id, p);",
           "after": "for (const p of providers)\n            if (includeProvider(p.id)) byId.set(p.id, p);"
+        },
+        {
+          "before": "if (!pendingProvider)\n            return;",
+          "after": "if (!pendingProvider || ctx.call(\"agent:get-model\")?.provider !== pendingProvider)\n            return;"
         },
         {
           "before": "if (out.has(id))\n                continue;",

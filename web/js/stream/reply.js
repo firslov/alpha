@@ -54,7 +54,7 @@ function placeExcerpt({ reply, selection, host }) {
   }
   const { offsetWidth: w, offsetHeight: h } = btn;
   const center = Math.max(left, Math.min(right - w, rect.left + (rect.width - w) / 2));
-  const full = host.querySelector('.reply-copy-btn')?.getBoundingClientRect();
+  const full = host.querySelector('.reply-actions')?.getBoundingClientRect();
   const origin = parent.getBoundingClientRect();
   const positions = [[center, rect.top - gap - h], [center, rect.bottom + gap],
     [rect.right + gap, rect.top], [rect.left - gap - w, rect.top]];
@@ -131,6 +131,13 @@ const updateExcerpt = () => {
   window.addEventListener?.('resize', repositionExcerpt);
 };
 
+// A long saved reply can be selected before its footer is in view.
+export const enableReplyExcerpt = el => {
+  if (copyHosts.has(el)) return;
+  copyHosts.add(el);
+  document.addEventListener('selectionchange', updateExcerpt);
+};
+
 export const addReplyCopyBtn = (el, text) => {
   if (el.querySelector(".reply-copy-btn")) return;
   const btn = document.createElement("button");
@@ -161,30 +168,89 @@ export const addReplyCopyBtn = (el, text) => {
     btn.innerHTML = CHECK_ICON_SVG;
     resetTimer = setTimeout(resetCopy, 1200);
   });
-  el.appendChild(status);
-  el.appendChild(btn);
-  copyHosts.add(el);
-  document.addEventListener('selectionchange', updateExcerpt);
+  const actions = document.createElement('div');
+  actions.className = 'reply-actions';
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', lang.peek() === 'zh' ? '回复操作' : 'Reply actions');
+  const action = (name, zh, en, path) => {
+    const button = document.createElement('button');
+    button.className = `reply-${name}-btn`;
+    button.type = 'button';
+    button.title = lang.peek() === 'zh' ? zh : en;
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${path}"/></svg>`;
+    return button;
+  };
+  const quote = action('quote', '引用到草稿', 'Quote in draft', 'M4 12h6V5H4v7c0 4 1 6 5 7M14 12h6V5h-6v7c0 4 1 6 5 7');
+  quote.addEventListener('click', () => {
+    const input = document.getElementById('query');
+    if (!input || input.disabled || input.readOnly || !input.getClientRects().length || el.closest('[hidden]')) return;
+    const block = text.split(/\r\n?|\n/).map(line => '> ' + line).join('\n');
+    const end = input.value.length;
+    input.setRangeText((end ? '\n\n' : '') + block + '\n\n', end, end, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    input.scrollTop = input.scrollHeight;
+  });
+  const share = action('share', '分享长图', 'Share as image', 'M12 15V3m-4 4 4-4 4 4M5 11H4v9h16v-9h-1');
+  share.addEventListener('click', async () => {
+    const reply = el.matches('.agent-reply') ? el : el.parentElement?.querySelector('.agent-reply');
+    if (!reply || share.disabled) return;
+    share.disabled = true;
+    try {
+      const { preview } = await import('../reply-share.js');
+      if (reply.isConnected && !reply.closest('[hidden]')) preview(reply, lang.peek() === 'zh');
+    } catch {
+      status.textContent = lang.peek() === 'zh' ? '无法打开预览' : 'Preview unavailable';
+    } finally { share.disabled = false; }
+  });
+  actions.append(quote, btn, share, status);
+  el.appendChild(actions);
+  enableReplyExcerpt(el);
   updateExcerpt();
 };
 
 const HIGHLIGHT_DEBOUNCE_MS = 100; // re-highlight at most 10×/second during streaming
 
-/**
- * Adaptive throttle: longer text benefits from longer intervals since
- * each parse costs more.  50ms for short text keeps the rendering snappy;
- * stepping up for longer text keeps the main thread responsive.  Very long
- * replies (>30k chars) parse 3×/s or less — full-text markdown + math +
- * sanitize is O(n) per flush, so the extra wait is invisible but the saved
- * main-thread time is what keeps typing/scrolling smooth elsewhere.
- */
-const throttleFor = (textLen) => {
-  if (textLen < 5000) return 50;
-  if (textLen < 10000) return 100;
-  if (textLen < 30000) return 200;
-  if (textLen < 60000) return 350;
-  return 500;
-};
+// Freeze only blank-line delimited blocks whose raw boundaries agree with
+// marked. References, HTML, math and ambiguous continuations need full parsing.
+function independentBlock(part) {
+  if (/^```[\w+-]*\n[^`\r]*\n```$/.test(part)) return 'PRE';
+  if (/[\r`~$<>\[\]\\]/.test(part)) return null;
+  if (part.startsWith('|') && part.split('\n').every(row => row.startsWith('|'))) return 'TABLE';
+  const heading = /^(#{1,6}) [^\n]+$/.exec(part);
+  if (heading) return 'H' + heading[1].length;
+  return /^(?:\*\*)?[\p{L}\p{N}][^\n]*$/u.test(part) ? 'P' : null;
+}
+
+function renderParagraphTail(r) {
+  if (!globalThis.marked?.parse || !globalThis.DOMPurify?.sanitize) return false;
+  const { offset = 0, count = 0 } = r._paragraphPrefix ?? {};
+  const source = r.text.slice(offset);
+  const parts = source.split('\n\n');
+  if (!parts.at(-1)) parts.pop();
+  const kinds = parts.map(independentBlock);
+  if (!parts.length || kinds.includes(null)) return false;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = mdToHtml(source);
+  const blocks = Array.from(tmp.children);
+  if (blocks.length !== parts.length || blocks.some((b, i) => b.tagName !== kinds[i])) return false;
+  const current = r.current;
+  let keep = count;
+  while (keep - count < blocks.length && current.children[keep]?.isEqualNode(blocks[keep - count])) keep++;
+  while (current.children.length > keep) current.lastElementChild.remove();
+  current.append(...blocks.slice(keep - count));
+  if (kinds.includes('PRE')) highlightWithin(current);
+  const open = !source.endsWith('\n\n');
+  r._paragraphPrefix = {
+    offset: r.text.length - (open ? parts.at(-1).length : 0),
+    count: count + blocks.length - Number(open),
+  };
+  r._renderedBlockCount = count + blocks.length;
+  r._renderedLen = r.text.length;
+  r._lastStructKey = '';
+  return true;
+}
 
 // marked emits <pre><code class="language-x"> — the language class lives on
 // the <code>, the <pre> itself never carries one.
@@ -296,25 +362,27 @@ const highlightStreaming = (session) => {
   }
 };
 
+// The session reuses reply state across segments. Bind both frame and timer
+// callbacks to the node they were queued for, before touching any shared flags.
+const replyFlushCallback = (session) => {
+  const current = session.reply.current;
+  return () => {
+    if (session.reply?.current === current) flushReply(session);
+  };
+};
+
 const flushReply = (session, closing = false) => {
   const r = session?.reply;
   if (!r) return;
   if (!r.current) { r.pendingChunkRender = false; return; }
 
-  const throttleMs = throttleFor(r.text.length);
+  const throttleMs = r._flushDelay ?? 50;
   const perfNow = performance.now();
   if (r._lastParseTime && perfNow - r._lastParseTime < throttleMs) {
-    if (!r._throttleFlushScheduled) {
-      r._throttleFlushScheduled = true;
-      // Defer until the throttle window has actually elapsed rather than
-      // forcing a parse on the next frame — keeps the 100/200ms tiers real.
-      const waitMs = throttleMs - (perfNow - r._lastParseTime);
-      setTimeout(() => {
-        r._throttleFlushScheduled = false;
-        flushReply(session);
-      }, waitMs);
-    }
-    return; // pendingChunkRender stays true → closeReply will flush
+    // Keep pendingChunkRender set so no other frame queues a second timer.
+    const waitMs = throttleMs - (perfNow - r._lastParseTime);
+    setTimeout(replyFlushCallback(session), waitMs);
+    return;
   }
   r.pendingChunkRender = false;
   // Skip if text hasn't changed since last parse (common during rapid chunks).
@@ -322,6 +390,12 @@ const flushReply = (session, closing = false) => {
 
   r._lastParseTime = perfNow;
   r._lastParsedText = r.text;
+  if (!closing && !session.state.replaying && r.text.length >= 2000 && renderParagraphTail(r)) {
+    maybeScroll(session);
+    r._flushDelay = Math.min(350, Math.max(40, (performance.now() - perfNow) * 8));
+    return;
+  }
+  r._paragraphPrefix = null;
 
   const tmp = document.createElement("div");
   tmp.innerHTML = mdToHtml(r.text);
@@ -422,28 +496,31 @@ const flushReply = (session, closing = false) => {
   // sync highlight would block the main thread — replayed sessions are
   // batch-processed async in onReplayDone anyway.
   const now = Date.now();
-  if (!session.state.replaying && (rebuilt || !r._lastHighlightAt || now - r._lastHighlightAt >= HIGHLIGHT_DEBOUNCE_MS)) {
+  if (!session.state.replaying && (closing || rebuilt || !r._lastHighlightAt || now - r._lastHighlightAt >= HIGHLIGHT_DEBOUNCE_MS)) {
     renderMathIn(r.current);
-    highlightStreaming(session);
+    if (!closing) highlightStreaming(session); // finishReply handles even open fences
     r._lastHighlightAt = now;
   }
 
   hydrateImages(session, retainedImages);
-  if (!closing) maybeScroll(session);
+  if (!closing) {
+    maybeScroll(session);
+    r._flushDelay = Math.min(500, Math.max(50, (performance.now() - perfNow) * 8));
+  }
 };
 
 const scheduleReplyRender = (session) => {
   const r = session?.reply;
   if (!r || r.pendingChunkRender) return;
   r.pendingChunkRender = true;
-  requestAnimationFrame(() => flushReply(session));
+  requestAnimationFrame(replyFlushCallback(session));
 };
 
 export const hasReply = (session) => (session?.reply.current ?? null) != null;
 export const sawLiveSegment = (session) => session?.reply.liveSegment ?? false;
 export const startNewSegment = (session) => { const r = session?.reply; if (r) r.liveSegment = false; };
 
-export const appendReplyChunk = (session, delta) => {
+export const appendReplyChunk = (session, delta, delivery = false) => {
   if (!delta || !session) return;
   const r = session.reply;
   if (!r.current) {
@@ -455,9 +532,12 @@ export const appendReplyChunk = (session, delta) => {
     r._lastStructKey = "";
     append(session, r.current);
   }
+  r.delivery = !r.text && delivery === true;
   r.text += stripAnsi(delta);
   r.liveSegment = true;
-  scheduleReplyRender(session);
+  // A confirmed delivery arrives whole. Don't paint the raw JSON as
+  // streaming Markdown while waiting for the end-of-turn notification.
+  if (!r.delivery) scheduleReplyRender(session);
 };
 
 export const fillFinalReply = (session, text) => {
@@ -466,7 +546,11 @@ export const fillFinalReply = (session, text) => {
   const full = stripAnsi(text);
   if (full === r.text) return;
   // Final payload wins over accumulated chunks — heals gaps from SSE reopens.
+  // A replacement isn't the exact host-confirmed echo.
+  r.delivery = false;
   r.text = full;
+  r._paragraphPrefix = null;
+  r._lastParsedText = '';
   r._lastStructKey = "";
   const retainedImages = globalThis.AsHubImageResources?.preserve(r.current) ?? [];
   r.current.replaceChildren();
@@ -481,20 +565,24 @@ export const fillFinalReply = (session, text) => {
   hydrateImages(session, retainedImages);
 };
 
-const finishReply = (session, cancelled) => {
+const finishReply = (session, cancelled, complete = false) => {
   const r = session?.reply;
   if (!r?.current) return;
   // Guaranteed final parse — bypass throttle to render complete text
-  r._throttleFlushScheduled = false;
   r._lastParseTime = 0;
+  const settled = r._paragraphPrefix && r.text === r._lastParsedText;
+  r._paragraphPrefix = null;
+  r._flushDelay = undefined;
   r._lastParsedText = "";
-  flushReply(session, true);
+  const delivery = !cancelled && globalThis.AsHubConversationPresentation?.renderDelivery?.(r.current, r.text, lang.value, r.delivery);
+  if (delivery || settled) r.pendingChunkRender = false;
+  else flushReply(session, true);
   r.current.classList.remove("streaming");
   if (r.text === "") {
     r.current.remove();
   } else {
     if (!session.state.replaying) highlightWithin(r.current);
-    addReplyCopyBtn(r.current, r.text);
+    if (complete && r.text.trim()) addReplyCopyBtn(r.current, r.text);
     if (cancelled && r.current.parentNode) {
       r.current.classList.add("cancelled");
       const stamp = document.createElement("span");
@@ -506,12 +594,14 @@ const finishReply = (session, cancelled) => {
     maybeScroll(session);
   }
   r.current = null;
+  r._lastParseTime = 0;
+  r._lastParsedText = '';
   r.text = "";
   r._renderedLen = 0;
   r._renderedBlockCount = 0;
 };
 
-export const closeReply = (session) => finishReply(session, false);
+export const closeReply = (session, complete = false) => finishReply(session, false, complete);
 export const cancelReply = (session) => finishReply(session, true);
 
 export function hydrateImages(session, retainedImages = [], root = session.reply?.current) {

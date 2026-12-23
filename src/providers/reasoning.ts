@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getSettings, REASONING_LEVELS, resolveProvider } from "agent-sh/settings";
 import { optionalProvider } from "../integrations.js";
+import { nativeAnthropic } from './anthropic.js';
 
 export interface ReasoningModel {
   id: string;
@@ -87,6 +88,8 @@ export function reasoningProfile(model: ReasoningModel): ReasoningProfile | null
     if (/^gpt-5\.(?:2|4)(?:-mini|-nano)?$/.test(target)) return make(["none", "low", "medium", "high", "xhigh"], format, "none");
     if (/^(?:o1|o3|o3-mini|o4-mini)$/.test(target)) return make(["low", "medium", "high"], format, "medium");
   }
+  if (model.provider === 'anthropic' && nativeAnthropic())
+    return make(['low', 'medium', 'high', 'xhigh', 'max']);
   if (shape === "openai-compatible") {
     // The bridge has kernel capabilities; the pre-session catalog and lazy
     // restore only have the provider/model identity and use resolved settings.
@@ -116,8 +119,8 @@ export function nativeReasoningParams(profile: ReasoningProfile, level: string):
 }
 
 /** Per-conversation selections; native values never go through the kernel's
- * fixed five-level validator. Applied at its main-loop llm:request event only,
- * leaving subagents and title generation with their own reasoning budgets. */
+ * fixed five-level validator. The main loop applies them at llm:request;
+ * a delegated task snapshots its request parameters when it starts. */
 export class SessionThinking {
   private selections = new Map<string, string>();
   constructor(saved?: unknown) {
@@ -164,7 +167,7 @@ export class SessionThinking {
     this.selections.set(this.key(model), level);
     if (this.selections.size > 128) this.selections.delete(this.selections.keys().next().value!);
   }
-  apply(request: Record<string, unknown>, model: ReasoningModel, legacy: string) {
+  apply(request: Record<string, unknown>, model: ReasoningModel, legacy: string, cut = 0) {
     if (optionalProvider(model.provider)?.transport === 'acp') {
       // Never inherit a kernel-wide effort, including on Auto or when discovery
       // was unavailable. The CLI confirms any explicit variant before prompting.
@@ -175,7 +178,16 @@ export class SessionThinking {
     }
     const profile = reasoningProfile(model);
     if (!profile) return;
-    const params = nativeReasoningParams(profile, this.state(model, legacy).level);
+    const state = this.state(model, legacy);
+    let level = state.level;
+    if (cut > 0) {
+      // Apply the kernel's per-attempt downshift *after* resolving the
+      // conversation preference. Never change the saved setting or enable thinking.
+      const ladder = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(l => profile.levels.includes(l));
+      const index = ladder.indexOf(level === 'default' ? state.defaultLevel ?? '' : level);
+      if (index >= 0) level = ladder[Math.max(0, index - cut)];
+    }
+    const params = nativeReasoningParams(profile, level);
     delete request.reasoning_effort; delete request.reasoning; delete request.thinking;
     Object.assign(request, params);
   }

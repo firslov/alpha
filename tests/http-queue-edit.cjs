@@ -10,6 +10,7 @@ const {once}=require('node:events');
   isProcessing(){return Ash.prototype.isProcessing.call(this);}
   parseSubmission(text){return Ash.prototype.parseSubmission.call(this,text);}
   assertOpen(){}
+  assertCanSubmit(){return Ash.prototype.assertCanSubmit.call(this);}
   submit(text,id){if(this.isProcessing())return Ash.prototype.submit.call(this,text,id);return new Promise(resolve=>{this.pendingTurn={resolve};});}
   withdrawQueued(id){return Ash.prototype.withdrawQueued.call(this,id);}
   dropQueued(){return Ash.prototype.dropQueued.call(this);}

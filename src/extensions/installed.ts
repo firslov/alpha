@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { ensureTsSupport } from 'agent-sh/extension-loader';
-import { pluginCatalog, readPluginSettings } from '../plugins.js';
+import { pluginCatalog, pluginHost, readPluginSettings } from '../plugins.js';
 import type { ApplicationExtensionContext, ApplicationExtensionDefinition, ApplicationExtensionInstance } from './application.js';
 import { adaptInstalledApplicationUI } from './installed-compatibility.js';
 import type { NormalizedPluginManifest } from './manifest.js';
@@ -20,10 +20,11 @@ export interface InstalledApplicationContext extends ApplicationExtensionContext
  * namespaces as session plugins. No executable module is imported during discovery. */
 export function installedApplicationDefinitions(settingsFile: string, options: {
   enableBrowserPages?(id: string, signal: AbortSignal): void;
+  prepareTypeScript?(): Promise<void>;
   services?: Partial<ApplicationExtensionServices>;
   bindServices?(pluginId: string, context: ApplicationExtensionContext, manifest: NormalizedPluginManifest, entry: import('../plugins.js').PluginEntry): Partial<ApplicationExtensionServices>;
 } = {}): ApplicationExtensionDefinition[] {
-  const entries = pluginCatalog(settingsFile);
+  const entries = pluginCatalog(settingsFile, pluginHost(!!options.enableBrowserPages));
   const selected = entries.filter(entry => entry.applicationSpecifier || entry.manifest?.ui || entry.manifest?.requires.capabilities.includes('browser-pages'));
   const featureId = (id: string) => `plugin-${id}`;
   const features = new Map(selected.map(entry => [entry.manifest!.id, featureId(entry.id)]));
@@ -45,7 +46,10 @@ export function installedApplicationDefinitions(settingsFile: string, options: {
         if (context.signal.aborted) throw new Error('Extension activation has ended');
         enableBrowser?.(entry.id, context.signal);
         if (!specifier) return;
-        if (/\.(ts|tsx|mts)$/.test(specifier)) await ensureTsSupport();
+        if (/\.(ts|tsx|mts)$/.test(specifier)) {
+          await (options.prepareTypeScript ?? ensureTsSupport)();
+          context.signal.throwIfAborted();
+        }
         const module = await import(pathToFileURL(path.resolve(specifier)).href + '?ashub=' + revision);
         if (context.signal.aborted) throw new Error('Extension activation has ended');
         const activate = typeof module.default === 'function' ? module.default : typeof module.default?.default === 'function' ? module.default.default : module.activate;

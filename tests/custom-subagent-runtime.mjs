@@ -14,7 +14,8 @@ const defaultReply = () => ({ content: 'FIXTURE_DONE' });
 let reply = defaultReply;
 let AshBridge, withPluginIdentity, server;
 const role = { id: '00000000-0000-4000-8000-000000000001', name: 'Fixture reviewer', description: 'Check specimen count',
-  systemPrompt: 'Saved role instruction: count specimens.', tools: ['read_file'], maxIterations: 4, budgetTokens: 1000 };
+  systemPrompt: 'Saved role instruction: count specimens.', tools: ['read_file'] };
+const overrides = [{ model: 'fixture-fast' }, { maxIterations: 4 }, { budgetTokens: 1000 }];
 const model = 'fixture-model';
 
 before(async () => {
@@ -111,6 +112,12 @@ test('saved role uses kernel tools and original model; inline roles have fresh c
   assert.match(await resume(bridge, getId(temporary)), /FIXTURE_DONE/);
   assert.equal(events.filter(e => e.name === 'subagent:started').at(-1).payload.label, 'Inline reader');
   assert.deepEqual(names(), []);
+  const before = requests.length;
+  for (const extra of [...overrides, { id: role.id }]) {
+    assert.equal((await execute(tool, { ...launch, ...extra })).isError, true);
+    assert.equal((await execute(tool, { action: 'run', profile: { ...inline, ...extra }, task: launch.task })).isError, true);
+  }
+  assert.equal(requests.length, before);
   const blocked = await execute(tool, { action: 'run', profile: { ...inline, tools: ['bash'] }, task: 'Invalid tool scope' });
   assert.equal(blocked.isError, true);
   assert.equal((await execute(tool, { action: 'run', profile: { ...inline, tools: ['subagent_custom'] }, task: 'Invalid recursive tool' })).isError, true);
@@ -147,6 +154,23 @@ test('desktop planner shares the current provider, never sends history or tools,
   lifetime.abort();
   await assert.rejects(cancelled(context,new AbortController().signal,()=>{}));
   assert.equal(requests.length-before,4);
+});
+
+test('legacy caps still apply and cannot be raised by a run or checkpoint resume', async t => {
+  const legacy = { ...role, maxIterations: 4, budgetTokens: 800 };
+  const { tool, bridge, live } = await fixture(t, [legacy]);
+  const run = await execute(tool, launch);
+  const id = getId(run);
+  assert(id, run.content);
+  assert.match(JSON.stringify(requests.at(-1).body.messages), /at most 800 completion tokens/);
+  const before = requests.length;
+  for (const larger of [{ maxIterations: 5 }, { budgetTokens: 900 }]) {
+    assert.equal((await execute(tool, { ...launch, ...larger })).isError, true);
+    live.profiles = [{ ...legacy, ...larger }];
+    assert.match(await resume(bridge, id), /^Error: .*saved role/);
+    live.profiles = [legacy];
+  }
+  assert.equal(requests.length, before);
 });
 
 test('checkpoint stays in its originating conversation, role, project, and real directory', async t => {
@@ -263,14 +287,21 @@ test('replaced tool names are not delegated and existing preset remains callable
   assert.equal(noCatalog.tool, undefined);
   const ordinary = await noCatalog.bridge.core.handlers.call('subagent:run', { task: 'Ordinary preset fixture', type: 'plan', tools: [] });
   assert.match(ordinary, /FIXTURE_DONE/);
-  assert(noCatalog.bridge.extCtx.agent.getTools().some(t => t.name === 'review'));
+  const tools = noCatalog.bridge.extCtx.agent.getTools().map(t => t.name);
+  assert.equal(tools.filter(name => name === 'spawn_agent').length, 1);
+  for (const old of ['plan', 'explore', 'review', 'research', 'implement', 'agentswarm', 'subagent_resume']) {
+    assert(!tools.includes(old), `Legacy tool still registered: ${old}`);
+  }
 });
 
 test('model-generated role requires explicit approval, then appears in the real Hub catalog without launching a child', { timeout: 12000 }, async () => {
   const { startHub } = await import('../dist/hub.js');
   process.env.ASHUB_TOKEN = 'fixture-generated-role-token';
-  let bridge;
-  const hub = startHub({ host: '127.0.0.1', port: 0, webRoot: path.resolve('web'), makeBridge: opts => (bridge = new AshBridge({ ...opts, provider: 'fixture', model })) });
+  let bridge, saveGenerated;
+  const hub = startHub({ host: '127.0.0.1', port: 0, webRoot: path.resolve('web'), makeBridge: opts => {
+    saveGenerated = opts.saveGeneratedSubagent;
+    return (bridge = new AshBridge({ ...opts, provider: 'fixture', model }));
+  } });
   await once(hub.server, 'listening');
   const base = `http://127.0.0.1:${hub.server.address().port}`;
   async function api(url, body, status = 200, method = body ? 'POST' : 'GET') {
@@ -281,11 +312,14 @@ test('model-generated role requires explicit approval, then appears in the real 
   try {
     const { instanceId } = await api('/sessions', { cwd: root });
     await bridge.ready();
-    const catalog = `/api/sessions/${instanceId}/sa-custom`;
     const [{ id: projectId }] = await api('/api/projects', { action: 'create', name: 'Generated roles fixture', cwd: root, add: [instanceId] });
+    const catalog = `/api/projects/${projectId}/roles`;
     const { id: _id, ...fields } = role;
     const draft = { ...fields, name: 'AI translation reviewer', systemPrompt: 'Inspect the translation.\nPreserve uncertain readings.' };
     const tool = bridge.extCtx.agent.getTools().find(t => t.name === 'subagent_custom');
+    const schema = tool.input_schema.properties.profile;
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['description', 'name', 'systemPrompt', 'tools']);
+    assert.deepEqual([...schema.required].sort(), ['name', 'systemPrompt', 'tools']);
     const events = [];
     const remove = bridge.onEvent(e => events.push(e));
     const waitApproval = () => new Promise((resolve, reject) => {
@@ -303,7 +337,7 @@ test('model-generated role requires explicit approval, then appears in the real 
     assert.equal(pending.explicit, true);
     assert.equal(pending.manualOnly, true);
     assert.equal(pending.scope, 'once');
-    assert.deepEqual(pending.items[0].fields.map(field => field.value), [draft.name, 'Generated roles fixture', draft.description, 'read_file', '4', '1000', draft.systemPrompt]);
+    assert.deepEqual(pending.items[0].fields.map(field => field.value), [draft.name, 'Generated roles fixture', draft.description, 'read_file', draft.systemPrompt]);
     assert.deepEqual((await api(catalog)).profiles, []);
     assert.equal((await execute(tool, save)).isError, true, 'only one proposal at once');
     await decide(pending, 'denied');
@@ -328,18 +362,20 @@ test('model-generated role requires explicit approval, then appears in the real 
     await api('/api/projects', { action: 'members', id: projectId, add: [instanceId] });
     assert.deepEqual((await api(catalog)).profiles, []);
 
-    // A concurrent manual edit invalidates the preview instead of merging or retrying it.
+    assert.deepEqual((await api(`/api/projects/${other.id}/roles`)).profiles, []);
+
+    // Another approved save invalidates the preview instead of merging or retrying it.
     awaiting = waitApproval(); saving = execute(tool, save);
     pending = await awaiting;
-    const revision = (await api(catalog)).revision;
-    const manual = await api(catalog, { projectId, revision, profile: { ...draft, name: 'Manual fixture' } });
+    const concurrent = await saveGenerated({ ...draft, name: 'Concurrent fixture' }, async () => true, new AbortController().signal);
+    const winner = await api(catalog);
+    assert.deepEqual(winner.profiles.map(p => p.id), [concurrent.id]);
     await decide(pending, 'approved');
-    assert.match((await saving).content, /changed/);
-    assert.deepEqual(await api(catalog), manual);
-    const res = await fetchOriginal(base + catalog, { method: 'DELETE', headers: {
-      Authorization: 'Bearer fixture-generated-role-token', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId, revision: manual.revision, id: manual.profiles[0].id }) });
-    assert.equal(res.status, 200); await res.text();
+    const stale = await saving;
+    assert.equal(stale.isError, true);
+    assert.match(stale.content, /changed/);
+    assert.deepEqual(await api(catalog), winner);
+    await api(catalog, { projectId, revision: winner.revision, id: concurrent.id }, 200, 'DELETE');
 
     // Drive the actual model turn and its kernel ToolContext, not just a direct call.
     let called = false;
@@ -354,18 +390,17 @@ test('model-generated role requires explicit approval, then appears in the real 
     const state = await api(catalog);
     assert.equal(state.projectId, projectId);
     assert.equal(state.profiles.length, 1);
-    assert.deepEqual(state.profiles[0], { ...draft, id: state.profiles[0].id, generated: true });
+    assert.deepEqual(state.profiles[0], { ...draft, id: state.profiles[0].id });
     assert.equal((await execute(tool, save)).isError, true, 'duplicate names cannot overwrite an existing role');
-    assert.equal((await execute(tool, { action: 'save', profile: { ...draft, id: state.profiles[0].id } })).isError, true);
+    for (const extra of [...overrides, { id: state.profiles[0].id }]) {
+      assert.equal((await execute(tool, { action: 'save', profile: { ...draft, name: 'Invalid override', ...extra } })).isError, true);
+    }
     assert.equal((await execute(tool, { action: 'save', profile: { ...draft, name: 'Bad draft', tools: ['bash'] } })).isError, true);
     await decide(pending, 'approved', 409);
     assert.equal(events.filter(e => e.name === 'permission:request').length, 5);
-    const { generated, ...edit } = state.profiles[0];
-    const edited = await api(catalog, { projectId, revision: state.revision, profile: { ...edit, name: 'Revised AI reviewer' } });
-    assert.equal(edited.profiles[0].generated, true);
-    assert.equal(edited.profiles[0].name, 'Revised AI reviewer');
+    assert.deepEqual(await api(catalog), state);
     reply = defaultReply;
-    assert.equal((await execute(tool, { action: 'run', role: 'Revised AI reviewer', task: 'Check the given text.' })).isError, false);
+    assert.equal((await execute(tool, { action: 'run', role: draft.name, task: 'Check the given text.' })).isError, false);
 
     const file = 'approved-review.txt';
     const writer = { action: 'save', profile: { ...draft, name: 'Report writer', tools: ['write_file'] }, writePaths: [file] };
@@ -386,8 +421,7 @@ test('model-generated role requires explicit approval, then appears in the real 
     assert.equal((await saving).isError, false);
     const granted = await api(catalog);
     const entry = granted.profiles.find(p => p.name === 'Report writer');
-    assert.deepEqual(entry.writePaths, [file]);
-    assert.equal(Object.hasOwn(entry, 'writeGrant'), false);
+    assert.deepEqual(entry, { ...writer.profile, id: entry.id, writePaths: [file], writeRoot: root });
     const run = { action: 'run', role: 'Report writer', task: 'Write the requested fixture output.' };
     const write = (filename, content) => {
       reply = body => body.messages.some(m => m.role === 'tool') ? defaultReply() : call('write_file', { path: filename, content });
@@ -410,7 +444,8 @@ test('model-generated role requires explicit approval, then appears in the real 
     await decide(pending, 'denied'); await writing;
     assert(!fs.existsSync(path.join(root, 'unapproved-review.txt')));
     const revoked = await api(catalog, { projectId, revision: granted.revision, id: entry.id }, 200, 'PATCH');
-    assert(!revoked.profiles.find(p => p.id === entry.id).writePaths);
+    assert.deepEqual(revoked.profiles.find(p => p.id === entry.id), { ...writer.profile, id: entry.id });
+    assert.deepEqual(await api(catalog), revoked);
     awaiting = waitApproval(); writing = write(file, 'must not overwrite');
     pending = await awaiting;
     assert.equal(pending.kind, 'file-write');

@@ -106,6 +106,13 @@ export type AcpMcpServer =
   | { type?: "stdio"; name: string; command: string; args: string[]; env: { name: string; value: string }[] }
   | { type: "http" | "sse"; name: string; url: string; headers: { name: string; value: string }[] };
 
+/** Owned by one provider prompt, never carried over to a warm follow-up. */
+export interface AcpPromptMeter {
+  submitted?: true;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number;
+    cachedReadTokens?: number; cachedWriteTokens?: number; thoughtTokens?: number };
+}
+
 export interface AcpBridgeExtra {
   command: string;
   args?: string[];
@@ -120,6 +127,8 @@ export interface AcpBridgeExtra {
   /** Sequential provider prompts, never a restored session. */
   modelTurn?: {
     update: (update: Record<string, unknown>) => void;
+    /** Catalog-only observer. No prompt, token usage or text is forwarded. */
+    initialContextWindow?: (size: number) => void;
     model?: string | ((current: string | undefined, available: string[]) => string | undefined);
     requiresImages?: boolean;
     authorizeMcp?: (call: unknown) => boolean;
@@ -260,7 +269,7 @@ export class AcpBridge extends EventEmitter implements Bridge {
 
   ready(): Promise<void> { return this.initPromise; }
 
-  async submitModelPrompt(prompt: readonly object[], signal: AbortSignal) {
+  async submitModelPrompt(prompt: readonly object[], signal: AbortSignal, meter?: AcpPromptMeter) {
     await this.ready();
     signal.throwIfAborted();
     if (!this.config.modelTurn || !this.sessionId || this.processing) throw Error('ACP provider is unavailable');
@@ -268,10 +277,13 @@ export class AcpBridge extends EventEmitter implements Bridge {
     this.permissionsSealed = false;
     const seal = () => { this.processing = false; this.permissionsSealed = true; };
     try {
+      if (meter) meter.submitted = true;
       const result = await this.request('session/prompt', { sessionId: this.sessionId, prompt }, seal) as {
-        stopReason?: string; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number;
-          cachedReadTokens?: number; cachedWriteTokens?: number; thoughtTokens?: number };
+        stopReason?: string; usage?: AcpPromptMeter['usage'];
       };
+      // A host finish/disconnect can close the turn during the sealed drain.
+      // Keep the RPC receipt, never the session's usage_update context gauge.
+      if (meter) meter.usage = result?.usage;
       // ACP updates carry no prompt id. Two immediate callbacks can both run
       // before a separate trailing pipe write. Drain a short burst while sealed;
       // this cannot disambiguate arbitrarily late protocol violations.
@@ -406,6 +418,15 @@ export class AcpBridge extends EventEmitter implements Bridge {
     if (msg.method === "session/update") {
       const params = msg.params as { sessionId?: string; update?: Record<string, unknown> };
       if (this.config.modelTurn) {
+        const observe = this.config.modelTurn.initialContextWindow;
+        if (observe && !this.processing && params?.update?.sessionUpdate === 'usage_update') {
+          const { size } = params.update;
+          // session/new and its first update may share one stdout chunk. Let
+          // initialize store the session ID before checking the update's owner.
+          if (typeof size === 'number' && Number.isSafeInteger(size) && size > 0) queueMicrotask(() => {
+            if (this.sessionId && params.sessionId === this.sessionId) observe(size);
+          });
+        }
         if (this.processing && params?.sessionId === this.sessionId && params.update) this.config.modelTurn.update(params.update);
         return;
       }

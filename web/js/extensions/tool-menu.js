@@ -50,9 +50,6 @@ export function mountToolMenu(rail) {
   menu.className = 'rail-tool-menu';
   trigger.setAttribute('popovertarget', menu.id);
   trigger.setAttribute('aria-controls', menu.id);
-  const prompts = rail.querySelector('#prompt-toggle'),
-    agents = rail.querySelector('#sa-toggle');
-  if (prompts && agents) rail.insertBefore(agents, prompts);
   rail.insertBefore(trigger, rail.querySelector('#plugins-toggle'));
   document.body.append(menu);
   const controls = () =>

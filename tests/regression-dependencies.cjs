@@ -41,6 +41,21 @@ test('dependency check rejects stale Git installs even when the package version 
   assert.equal(run().status, 0);
 });
 
+test('local kernel archive requires a matching installed version and lock integrity', t => {
+  const { write, run } = dependencyFixture(t);
+  const resolved = 'file:vendor/agent-sh-0.18.0.tgz', version = '0.18.0';
+  const lock = integrity => ({packages:{'node_modules/agent-sh':{resolved,version,integrity}}});
+  write('package.json', { dependencies: { 'agent-sh': resolved } });
+  write('node_modules/agent-sh/package.json', {version});
+  write('package-lock.json', lock('new'));
+  for (const [digest, status] of [[undefined,1],['old',1],['new',0]]) {
+    if (digest) write('node_modules/.package-lock.json',lock(digest));
+    assert.equal(run().status,status);
+  }
+  write('node_modules/agent-sh/package.json', {version:'0.17.0'});
+  assert.equal(run().status,1);
+});
+
 test('dependency check catches an omitted TypeScript package or missing npm launcher', (t) => {
   const { root, write, run } = dependencyFixture(t);
   write('package.json', { devDependencies: { typescript: '^6.0.3' } });

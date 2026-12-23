@@ -12,8 +12,10 @@ let win, hub;
 const timeout = setTimeout(() => { console.error('Startup test timed out'); app.exit(1); }, 30000);
 
 app.whenReady().then(async () => {
-  const h = e.load('src/hub.ts', 'export const fixture={startHub,owners:_replayOwners,rebuildReplay};').fixture;
-  hub = h.startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'), makeBridge: o => new Bridge(o) });
+  const h = e.load('src/hub.ts', 'export const fixture={startHub,owners:_replayOwners,rebuildReplay,routeEvent};').fixture;
+  const profile = process.env.ALPHA_PROFILE_UI === '1';
+  const webRoot = (profile && process.env.ALPHA_PROFILE_WEB_ROOT) || path.join(root, 'web');
+  hub = h.startHub({ host: '127.0.0.1', port: 0, webRoot, makeBridge: o => new Bridge(o) });
   if (!hub.server.listening) await once(hub.server, 'listening');
   const base = 'http://127.0.0.1:' + hub.server.address().port;
   const create = async () => (await (await fetch(base + '/sessions', {
@@ -49,6 +51,50 @@ app.whenReady().then(async () => {
   const loader = `document.querySelector('#page-loader:not(.hidden)')`;
   const welcome = `document.querySelector('#no-session-empty:not([hidden])')`;
   const streamEmpty = `document.querySelector('session-view:not([hidden]) .stream-empty:not([hidden])')`;
+  if (profile) {
+    // Warm Hub, real Chromium, synthetic turns only. No platform-dependent thresholds in CI.
+    const results = {};
+    const sample = (metric, value) => (results[metric] ??= []).push(Math.round(value));
+    for (const [name, route] of [['home', '/'], ['restore', `/${id}/`]]) {
+      for (let i = 0; i < 6; i++) {
+        const begin = performance.now();
+        await win.loadURL(base + route);
+        await js(`new Promise(resolve => {
+          const el=document.getElementById('page-loader');
+          function check(){
+            if(getComputedStyle(el).visibility==='hidden' && ${name === 'home' ? `!!${welcome}` : `document.querySelector('session-view')?.innerText.includes('saved answer')`}) resolve(true);
+            else requestAnimationFrame(check);
+          }
+          check();
+        })`);
+        if (i) sample(name + 'Ms', performance.now() - begin);
+      }
+    }
+    const emit = (name,payload={}) => h.routeEvent(s,{name,payload});
+    for(let i=0;i<6;i++) {
+      const start = performance.now();
+      emit('agent:query',{query:'profile'}); emit('agent:processing-start');
+      for(let n=0;n<100;n++) emit('agent:response-chunk',{blocks:[{type:'text',text:`sample-${i}-${n} `}]});
+      emit('agent:processing-done');
+      await js(`new Promise(resolve => {
+        const view=document.querySelector('session-view'), observer=new MutationObserver(check);
+        function check(){ if(view.textContent.includes('sample-${i}-99')){observer.disconnect();resolve(true);} }
+        observer.observe(view,{childList:true,subtree:true,characterData:true});check();
+      })`);
+      if(i) sample('streamMs', performance.now()-start);
+      await delay(80);
+    }
+    const measure = () => app.getAppMetrics().find(p=>p.pid===win.webContents.getOSProcessId());
+    await delay(1500);
+    for(let i=0;i<5;i++) {
+      const first = measure(); await delay(1000); const last = measure();
+      sample('workingSetKiB', last.memory.workingSetSize);
+      sample('idleCpuMsPerSec', 1000*(last.cpu.cumulativeCPUUsage-first.cpu.cumulativeCPUUsage));
+    }
+    const medians = Object.fromEntries(Object.entries(results).map(([k,v])=>[k,[...v].sort((a,b)=>a-b)[2]]));
+    console.log(JSON.stringify({results,medians}));
+    return;
+  }
   await win.loadURL(base);
   await wait(`!${loader} && !!${welcome}`); // inventory alone must not select a session
   await js(`sessionStorage.setItem('ash.open-tabs', '${JSON.stringify([id])}')`);

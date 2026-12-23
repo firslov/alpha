@@ -18,10 +18,10 @@
   font-family: var(--font-sans); font-size: var(--fs-sm); line-height: 1.5;
 }
 .title-bar .session-tab, .browser-pane button, .project-dialog :is(button,input,select), .permission-card button {
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
 }
 .title-bar .session-tab.active, .permission-head, .project-dialog-head, .browser-pane button[aria-pressed='true'] { font-weight: 550; }
-.project-dialog, .permission-card, .toast { border-radius: 12px; }
+.project-dialog, .permission-card, .toast { border-radius: var(--radius-md); }
 .project-dialog { background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg); }
 .project-dialog::backdrop { background: rgb(31 29 24 / 36%); }
 .project-dialog :is(button,input,select):focus-visible, .permission-card button:focus-visible {

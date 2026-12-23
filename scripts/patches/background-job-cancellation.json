@@ -1,0 +1,35 @@
+{
+  "files": [
+    {
+      "path": "src/utils/jobs.ts",
+      "hunks": [
+        {
+          "before": "export interface JobOutcome { content: string; isError: boolean }",
+          "after": "export interface JobOutcome { content: string; isError: boolean; cancelled?: boolean }"
+        },
+        {
+          "before": "this.settle(job, r.isError ? \"failed\" : \"done\", r.content)",
+          "after": "this.settle(job, r.cancelled === true ? \"cancelled\" : r.isError ? \"failed\" : \"done\", r.content)"
+        }
+      ]
+    },
+    {
+      "path": "dist/utils/jobs.d.ts",
+      "hunks": [
+        {
+          "before": "export interface JobOutcome {\n    content: string;\n    isError: boolean;\n}",
+          "after": "export interface JobOutcome {\n    content: string;\n    isError: boolean;\n    cancelled?: boolean;\n}"
+        }
+      ]
+    },
+    {
+      "path": "dist/utils/jobs.js",
+      "hunks": [
+        {
+          "before": "this.settle(job, r.isError ? \"failed\" : \"done\", r.content)",
+          "after": "this.settle(job, r.cancelled === true ? \"cancelled\" : r.isError ? \"failed\" : \"done\", r.content)"
+        }
+      ]
+    }
+  ]
+}

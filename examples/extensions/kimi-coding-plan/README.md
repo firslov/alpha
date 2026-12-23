@@ -4,10 +4,10 @@
 
 ## 安装与使用
 
-1. alpha → 插件 → 安装插件，选择 `ashub-kimi-coding-plan-0.2.2.zip`。安装器自动安装锁定的 npm 依赖，无安装脚本。
+1. Kimi Coding Plan 已内置于 alpha，无需安装或开启，不在插件菜单显示。
 2. 在对话中输入 `/kimi-login`，浏览器会打开 Kimi 官方授权页。登录并确认授权后，插件自动保存凭据、刷新模型；`/kimi-login cancel` 可取消。也可直接复用本机官方 Kimi Code CLI 的 `kimi login` 登录，无需复制凭据。账号需具备 Kimi Coding Plan 权益，网页登录成功不代表拥有套餐权限。
-3. 新开对话，或在空闲对话中重新加载插件。模型选择器选择 provider `kimi-coding-plan` 下的模型。
-4. `/kimi-status` 查看状态；登录更新或模型变化后运行 `/kimi-refresh`。这些命令需要启用内置斜杠命令组件；关闭该组件不影响模型使用，可通过插件菜单重新加载。
+3. 在模型选择器中选择 `kimi-coding-plan` 下的模型。
+4. `/kimi-status` 查看状态；登录更新或模型变化后运行 `/kimi-refresh`。
 
 插件不会主动读取或发送已有对话。只有选用此 provider 的模型请求会发送给 Kimi。登录凭据只发往官方 Kimi API／认证域名，刷新后原子更新原凭据文件，失败不删除原登录。
 

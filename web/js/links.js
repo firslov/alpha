@@ -3,6 +3,7 @@ import { t, lang } from "./i18n.js";
 
 const downloads = new WeakSet();
 const pending = new WeakSet();
+let attachmentRevision = 0;
 
 // Resolve against the message's conversation, including background tabs.
 export function artifactLink(href, base, fromSession = false) {
@@ -32,6 +33,7 @@ export function artifactLink(href, base, fromSession = false) {
 }
 
 export function previewArtifact(url) {
+  attachmentRevision++;
   const requested = url.searchParams.get('path') || '';
   const session = url.pathname.split('/')[1];
   return globalThis.AsHubFilePreview.open({url:url.href, name:requested.split(/[\\/]/).pop() || 'File', lang:lang.peek(), pdfBase:'/vendor/pdfjs/',
@@ -84,7 +86,26 @@ const handleLink = (ev) => {
     if (middle && !sid) return;
     const base = sid ? location.origin + '/' + sid + '/' : location.href;
     const file = artifactLink(href, base, !!sid);
-    if (file) { ev.preventDefault(); void (globalThis.AsHubFilePreview ? previewArtifact(file) : downloadArtifact(a, file)); return; }
+    if (file) {
+      ev.preventDefault();
+      const preview = () => globalThis.AsHubFilePreview ? previewArtifact(file) : downloadArtifact(a, file);
+      const path = file.searchParams.get('path') || '';
+      // Only explicit user clicks on message links may launch a local page.
+      // Alt/Option-click, the file panel and browser clients keep the inert preview.
+      if (ev.isTrusted && sid && file.pathname === `/${sid}/artifacts` && !ev.altKey && !middle && /\.html?$/i.test(path) && window.electronAPI?.fileAction) {
+        if (pending.has(a)) return;
+        pending.add(a);
+        const revision = ++attachmentRevision;
+        void Promise.resolve().then(() => window.electronAPI.fileAction({session:sid, path, action:'openWeb'}))
+          .finally(() => pending.delete(a))
+          .catch(() => {
+            const owner = a.closest('session-view');
+            if (revision === attachmentRevision && owner?.getAttribute('session-id') === sid && !owner.hidden &&
+                a.isConnected !== false && !document.querySelector?.('dialog[open]')) return preview();
+          });
+      } else void preview();
+      return;
+    }
     if (middle) return;
     const u = new URL(href, base);
     isExternal = u.origin !== location.origin;

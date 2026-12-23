@@ -122,12 +122,8 @@ function makeFactory(args: Args): BridgeFactory {
 
 const args = parseArgs();
 
-// Keep the bootstraps ahead of the Hub and its providers on supported runtimes.
-await import("./alpha-home.js");
-await import("./windows-bootstrap.js");
-await import("./network-bootstrap.js");
-const { startHub } = await import("./hub.js");
-const { AshBridge } = await import("./bridges/ash.js");
+const { loadHostRuntime } = await import("./host-runtime.js");
+const { startHub, AshBridge } = await loadHostRuntime();
 const { AcpBridge } = await import("./bridges/acp.js");
 
 const opts: HubOpts = {

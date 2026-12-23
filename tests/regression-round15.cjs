@@ -92,6 +92,12 @@ function panels(){const u=ui();delete u.modules['./panel-manager.js'];u.e.contex
   await create('/project');assert(u.e.context.window.location.href==='/abcdef/');
  });
  await check('R15 rapid lazy panel switch respects last selection and can reopen canceled panel',async()=>{const x=panels(),pending=x.click('a');await x.click('b');x.resolve();await pending;assert(x.els.a.hidden&&!x.els.b.hidden);await x.click('a');assert(!x.els.a.hidden&&x.els.b.hidden)});
+ await check('R15 toolbar and panel registry have no manual subagent entry',()=>{
+  for(const file of ['web/index.html','web/js/client.js','web/js/extensions/tool-menu.js']){
+   const source=fs.readFileSync(path.join(root,file),'utf8');
+   assert(!/\b(?:sa-toggle|sa-types|subagent-panel)\b|registerPanel\(\s*['"]subagent['"]/.test(source),file+' still references the retired panel');
+  }
+ });
  await check('R15 Escape cancels pending first panel load',async()=>{const x=panels(),pending=x.click('a');x.u.doc.dispatchEvent({type:'keydown',key:'Escape',stopImmediatePropagation(){}});x.resolve();await pending;assert(x.els.a.hidden&&!x.u.doc.getElementById('a').disabled)});
  await check('R15 programmatic panel switch invalidates older lazy open',async()=>{const x=panels(),pending=x.click('a');x.m.closeOtherPanels('b');x.els.b.hidden=false;x.resolve();await pending;assert(x.els.a.hidden&&!x.els.b.hidden)});
  await check('R15 failed create releases the button for a single SPA retry',async()=>{
@@ -104,13 +110,6 @@ function panels(){const u=ui();delete u.modules['./panel-manager.js'];u.e.contex
   const create=variable('web/js/sidebar.js','doCreateSession',u.e.context);
   await create('/project');assert(warnings.length===1&&!button.disabled&&!opened.length);
   await create('/project');assert(opened.join()==='abcdef'&&warnings.length===1&&!button.disabled&&body.length===2&&body.every(b=>JSON.stringify(b)==='{"cwd":"/project"}'));
- });
- await check('R15 empty subagent panel makes no request and blocks budget writes',async()=>{
-  const u=ui(),urls=[];u.active.value=null;u.modules['./state.js']={currentSessionId:()=>'',agentInfo:{}};u.modules['./sse.js']={setModelCache(){}};u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;u.e.context.fetch=async url=>{urls.push(url);return response({})};
-  const m=u.e.load('web/js/subagent-panel.js','export const audit={commitBudgetField,refreshModelDropdowns};');m.setSgOpen(true);const card=new El();card.dataset.type='plan';m.audit.commitBudgetField(card,'budgetTokens',1,()=>{});m.audit.refreshModelDropdowns();await tick();assert(!urls.length&&u.doc.getElementById('sa-types').innerHTML.includes('no.session.title'));
- });
- await check('R15 closing session invalidates pending subagent cards',async()=>{
-  const u=ui();u.modules['./i18n.js'].scanI18n=()=>{};u.modules['../vendor/signals-core.js'].untracked=fn=>fn();u.doc.getElementById('subagent-panel').hidden=true;u.modules['./sse.js']={setModelCache(){}};u.modules['./state.js'].agentInfo={};let finish;u.e.context.fetch=()=>new Promise(r=>finish=r);const m=u.e.load('web/js/subagent-panel.js');m.setSgOpen(true);u.active.value=null;finish(response({types:[{type:'old'}]}));await tick();assert(u.doc.getElementById('sa-types').innerHTML.includes('no.session.title'));
  });
  await check('R15 files list includes all entries beyond 200 and sorts directories first',async()=>{const e=env(),h=e.load('src/hub.ts','export const audit={listFiles};').audit,dir=path.join(e.dir,'large');fs.mkdirSync(dir);for(let i=0;i<205;i++)fs.writeFileSync(path.join(dir,'f'+String(i).padStart(3,'0')),'');fs.mkdirSync(path.join(dir,'z-dir'));const r=new Res();await h.listFiles(r,{cwd:dir});assert(r.statusCode===200&&r.json().files.length===206&&r.json().files[0].kind==='dir'&&r.json().files.some(f=>f.name==='f204'))});
  await check('R15 directory errors differ from an actually empty directory',async()=>{const e=env(),h=e.load('src/hub.ts','export const audit={listFiles};').audit,a=new Res(),b=new Res();await h.listFiles(a,{cwd:path.join(e.dir,'removed')});await h.listFiles(b,{cwd:e.dir});assert(a.statusCode===500&&a.json().error&&b.statusCode===200&&b.json().files.length===0)});

@@ -32,18 +32,18 @@ function readTargetCredentials(entry: PluginEntry, secrets: PluginSecretStore) {
   const value=secrets.read(key);
   return { key, prior:value?JSON.parse(value):null };
 }
-function stagedTargetId(settingsFile: string, secrets: PluginSecretStore | undefined) {
+function stagedTargetId({settingsFile, secrets, host}: MigrationOptions) {
   if(!secrets) return;
   let entry: PluginEntry | undefined;
   try {
-    entry=pluginCatalog(settingsFile).find(isDeviceMigrationTarget);
+    entry=pluginCatalog(settingsFile,host).find(isDeviceMigrationTarget);
     if(entry && readTargetCredentials(entry,secrets).prior?.legacyMigrationPending===true) return entry.id;
   } catch {
     // A credential read can recover during activation. Treat an unreadable target conservatively.
     return entry?.id;
   }
 }
-type MigrationOptions = {settingsFile:string;sessionsDir:string;legacy?:RemoteSecretStore;secrets?:PluginSecretStore;sharing:SharedConversations};
+type MigrationOptions = {settingsFile:string;sessionsDir:string;legacy?:RemoteSecretStore;secrets?:PluginSecretStore;sharing:SharedConversations;host?:import('../extensions/manifest.js').PluginHostEnvironment};
 const receiptFile = (dir: string) => path.join(dir, 'remote-requests.json');
 function writeMigrationFile(file: string, value: unknown, suffix: string) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -85,7 +85,7 @@ function recoverCompletedMigration(opts: MigrationOptions, marker: string) {
   let blockedId = completed.pluginId;
   let mustBlock = hadFallback;
   try {
-    const candidates = pluginCatalog(opts.settingsFile).filter(entry => [entry.manifest?.id, entry.packageName, entry.damagedAppId].includes('ashub-multi-machine'));
+    const candidates = pluginCatalog(opts.settingsFile,opts.host).filter(entry => [entry.manifest?.id, entry.packageName, entry.damagedAppId].includes('ashub-multi-machine'));
     if (candidates.length === 1) blockedId = candidates[0]!.id;
     const entry = candidates.length === 1 ? candidates[0] : undefined;
     if (!entry || !isDeviceMigrationTarget(entry) || entry.id !== completed.pluginId || !entry.applicationSpecifier || entry.sessionSpecifier) throw Error('Cannot identify the historical application publisher');
@@ -148,12 +148,12 @@ export function migrateDeviceInterconnect(opts: MigrationOptions) {
     if(!legacy || typeof legacy.deviceId!=='string' || typeof legacy.deviceToken!=='string' || typeof legacy.username!=='string' || !Array.isArray(legacy.roots) || !legacy.roots.length)throw Error('Invalid existing device identity');
   } catch(cause) {
     // A previous attempt may have staged credentials even if the old store is currently unreadable.
-    const id=stagedTargetId(opts.settingsFile,opts.secrets);
+    const id=stagedTargetId(opts);
     if(id)throw new DeviceMigrationConflict(id,cause);
     throw cause;
   }
   if(!opts.secrets)throw Error('Cannot migrate device identity without encrypted plugin storage');
-  const entry=pluginCatalog(opts.settingsFile).find(isDeviceMigrationTarget);
+  const entry=pluginCatalog(opts.settingsFile,opts.host).find(isDeviceMigrationTarget);
   if(!entry)throw Error('Update the device interconnect plugin before migrating mobile access');
   let mayPublishLegacyIdentity=true;
   try {

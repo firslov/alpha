@@ -25,6 +25,7 @@ export interface Session {
   _cancelRestore?: () => void;
   replay: string[];
   segmentText: string;
+  segmentDelivery?: boolean;
   /** First visible response chunk, retained when streaming text is persisted. */
   segmentStartedAt?: number;
   segmentSeq: number;

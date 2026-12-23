@@ -138,7 +138,8 @@
       let text = message.text, more = token(message.more);
       const render = () => {
         if (user || !presentation?.renderHistoryContent) body.textContent = text;
-        else presentation.renderHistoryContent(body, text, bindFile, globalThis.AsHubMath);
+        else if (!message.delivery || !presentation.renderDelivery?.(body, text, 'zh', true))
+          presentation.renderHistoryContent(body, text, bindFile, globalThis.AsHubMath);
         if (!user && !pin && !more && text.trim()) addReplyActions?.(body, text, scroller);
       };
       const card = !pin && activity(message.activity);
@@ -184,13 +185,19 @@
       return article;
     }
     const validRow = item => typeof item?.id === 'string' && item.id && ['user', 'assistant'].includes(item.role) && typeof item.text === 'string';
+    const plans = new Map(), diagnostics = new Map();
     function insert(messages, prepend = false) {
       const batch = document.createDocumentFragment();
       for (const item of messages) {
         if (!validRow(item) || ids.has(item.id)) continue;
         ids.add(item.id);
         if (item.id === pinnedId) pinned.replaceChildren();
-        batch.append(row(item));
+        const article = row(item);
+        const nodes = diagnostics.get(item.id);
+        if (nodes) article.querySelector('.conversation-history-text').before(...nodes);
+        batch.append(article);
+        const plan = plans.get(item.id);
+        if (plan) batch.append(plan);
       }
       if (prepend) rows.prepend(batch); else rows.append(batch);
     }
@@ -211,7 +218,30 @@
     visibility();
     return {
       root, boundary: token(metadata.boundary), pause: stop,
+      attachDiagnostics(id, nodes) {
+        if (!nodes.length || !/^[a-f0-9]{8}$/.test(id)) return;
+        const article = rows.querySelector(`.history-assistant[data-history-id="${id}"]`);
+        if (!article && !before) return;
+        const saved = diagnostics.get(id) ?? [];
+        saved.push(...nodes);
+        diagnostics.set(id, saved);
+        if (article) article.querySelector('.conversation-history-text').before(...nodes);
+        else rows.before(...nodes);
+      },
+      attachPlan(id, plan) {
+        if (!/^[a-f0-9]{8}$/.test(id)) return false;
+        const user = root.querySelector(`.history-user[data-history-id="${id}"]`);
+        if (!user && !before) return false;
+        plans.set(id, plan);
+        if (user) user.after(plan);
+        else rows.before(plan);
+        return true;
+      },
       resume(next) {
+        for (const plan of plans.values()) plan.remove();
+        plans.clear();
+        for (const nodes of diagnostics.values()) for (const node of nodes) node.remove();
+        diagnostics.clear();
         move(() => {
           const renewed = token(next.before);
           if (next.canonical && Array.isArray(next.context)) {

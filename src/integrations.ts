@@ -2,11 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AgentShellCore, LlmClient } from 'agent-sh';
-import { CONFIG_DIR } from 'agent-sh/settings';
 import { isExternalConversationKind, type BridgeFactory, type SessionKind } from './bridges/types.js';
-import { updateSettingsFile } from './settings-store.js';
 
-export const INTEGRATIONS_DISABLED = 'ashub.integrations.disabled';
 export class BackendUnavailable extends Error {}
 // Reserved historical identities, not implementations. Without these, an old
 // provider could become a settings-only provider or be silently backfilled.
@@ -21,7 +18,13 @@ export interface LocalModelRequest {
   run: object;
   /** Main interactive requests only. Never key a process by a public session ID.
    * The wire-only dynamic prefix is absent from the next history snapshot. */
-  conversation?: { scope: AbortSignal; dynamicPrefix: number; integration?: AbortSignal; autoCompacted?: boolean };
+  conversation?: {
+    scope: AbortSignal; dynamicPrefix: number; integration?: AbortSignal; autoCompacted?: boolean;
+    /** Assignment history is projected afresh between turns, not between tool receipts. */
+    noReuse?: boolean;
+    /** Close-time fallback, deduplicated against the kernel's consumed usage group. */
+    settleUsage?: (usage: LocalModelChunk['usage'], group: object) => void;
+  };
   /** Revoke a pending kernel tool when the upstream cancels or disconnects. */
   interruptTools?: () => void;
   model: string;
@@ -38,7 +41,8 @@ export interface LocalModelRequest {
   resolveProxy?: (url: string) => Promise<string> | undefined;
 }
 export interface LocalModelChunk {
-  /** In-process identity for a single metered prompt spanning kernel tool pauses. */
+  /** In-process identity for a metered group spanning kernel tool pauses.
+   * Include it on the usage chunk: totals are for accounting, not context calibration. */
   usageGroup?: object;
   choices: { index: number; delta: { content?: string; reasoning_content?: string; tool_calls?: unknown[] }; finish_reason?: string }[];
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number;
@@ -51,13 +55,10 @@ export interface ConversationBackend extends ConversationBackendInfo {
 }
 export interface DesktopIntegrations {
   readQuota?(provider: string, signal: AbortSignal): Promise<Record<string, unknown>>;
-  backends: readonly ConversationBackend[];
-  active(id: string): boolean;
-  setEnabled(file: string, id: string, enabled: boolean, changed: (kind: SessionKind) => void, signal: AbortSignal): Promise<boolean>;
+  readonly backends: readonly ConversationBackend[];
 }
 interface Descriptor {
   id: string; name: string; provider?: Provider; desktop?: boolean;
-  description: string;
 }
 type IntegrationContext = ReturnType<AgentShellCore['extensionContext']>;
 type ProviderRegistration = Parameters<NonNullable<IntegrationContext['agent']>['providers']['register']>[0];
@@ -88,35 +89,16 @@ function isProvider(value: unknown): value is Provider {
       && (model.reasoningLevels === undefined || (Array.isArray(model.reasoningLevels) && model.reasoningLevels.every(level => typeof level === 'string'))));
 }
 type Installed = Descriptor & { entry: string; providerId?: string; restoreModels?: IntegrationModel[] };
-const failures = new Map<string, string>();
+const failures = new Set<string>();
 // Failures are latched for this launch. The model cache uses this revision so
 // it never lists a provider after its first initialization attempt has failed.
 let liveRevision = 0;
 export function integrationAvailabilityRevision() { return failures.size + liveRevision; }
 function markUnavailable(id: string, reason: 'Manifest' | 'Startup') {
   if (failures.has(id)) return;
-  failures.set(id, `plugins.integration${reason}Error`);
-  // Do not include manifest text, module error messages, or credentials in logs or UI.
+  failures.add(id);
+  // Do not include manifest text, module error messages, or credentials in logs.
   console.warn(`[integrations] ${id}: ${reason.toLowerCase()} failed; unavailable until alpha restarts.`);
-}
-function disabledIds(settings: Record<string, unknown>): string[] {
-  const value = settings[INTEGRATIONS_DISABLED];
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every(id => typeof id === 'string')) {
-    throw new Error(`Invalid ${INTEGRATIONS_DISABLED} in settings.json`);
-  }
-  return value;
-}
-function readPreferences(file: string): Record<string, unknown> {
-  let settings: unknown;
-  try { settings = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    if (error instanceof SyntaxError) throw new SyntaxError('Invalid JSON in settings.json');
-    throw error;
-  }
-  if (!isRecord(settings)) throw new Error('Invalid settings object');
-  return settings;
 }
 let installed: Installed[] | undefined;
 function discover() {
@@ -137,53 +119,34 @@ function discover() {
     try {
       const d: unknown = JSON.parse(fs.readFileSync(manifest, 'utf8'));
       if (isRecord(d) && isRecord(d.provider) && typeof d.provider.id === 'string' && providerIdPattern.test(d.provider.id)) providerId = d.provider.id;
-      if (!hasEntry || !isRecord(d) || typeof d.name !== 'string' || !d.name.trim() || typeof d.description !== 'string'
+      if (!hasEntry || !isRecord(d) || typeof d.name !== 'string' || !d.name.trim()
         || (d.desktop !== undefined && typeof d.desktop !== 'boolean') || (d.provider !== undefined && !isProvider(d.provider))
         || (!d.provider && !d.desktop)) throw new Error('Invalid integration descriptor');
       const provider = d.provider as Provider | undefined;
       const restoreModels = provider?.transport === 'acp' ? provider.models : undefined;
       if (provider && restoreModels) provider.models = [];
-      return { id, entry, name: d.name, description: d.description, provider, restoreModels, providerId, desktop: d.desktop };
+      return { id, entry, name: d.name, provider, restoreModels, providerId, desktop: d.desktop };
     } catch {
       markUnavailable(id, 'Manifest');
-      return { id, entry, name: id, description: '', providerId };
+      return { id, entry, name: id, providerId };
     }
   });
   return installed;
 }
-// An unreadable policy is not an empty policy. Latch the failure until
-// restart so no optional integration is enabled by a later partial repair.
-let launchDisabled: Set<string> | null | undefined;
-export function initializeIntegrations() {
-  if (launchDisabled !== undefined) return;
-  try {
-    const settings = readPreferences(path.join(CONFIG_DIR, 'settings.json'));
-    launchDisabled = new Set(disabledIds(settings));
-  } catch {
-    launchDisabled = null;
-    console.warn('[integrations] Could not read optional integration preferences from settings.json; all optional integrations are disabled until the file is repaired and alpha is restarted.');
-  }
-}
-function enabledAtLaunch(id: string) {
-  initializeIntegrations();
-  return launchDisabled?.has(id) === false;
-}
-// A desktop component can contribute a normal agent model as well as a separate
-// conversation backend. Both use the same live switch and revocation boundary.
+// The desktop registry owns local model lookups and parked sessions. Replacing
+// it must not publish stale results or reuse a previous Hub's proxy resolver.
 const live = new Map<string, {
-  enabled: boolean; scope: AbortController; resolveProxy: NonNullable<LocalModelRequest['resolveProxy']>;
+  scope: AbortController; resolveProxy: NonNullable<LocalModelRequest['resolveProxy']>;
   catalog?: Provider; expires?: number; pending?: Promise<void>;
 }>();
 export function localModelsRefreshAt() {
-  const active = [...live.values()].filter(runtime => runtime.enabled);
-  return active.length ? Math.min(...active.map(runtime => runtime.expires ?? 0)) : undefined;
+  return live.size ? Math.min(...Array.from(live.values(), runtime => runtime.expires ?? 0)) : undefined;
 }
-// Discovery belongs to a desktop enable cycle. A single CLI lookup serves all
-// sessions. Never publish results from a previous component lifetime.
+// A single on-demand CLI lookup serves all sessions.
 export async function refreshLocalModels(provider?: string, retry = false) {
   for (const d of discover()) {
     const initial = d.provider, runtime = live.get(d.id);
-    if (initial?.transport !== 'acp' || (provider && initial.id !== provider) || !runtime?.enabled || !availableAtLaunch(d.id)) continue;
+    if (initial?.transport !== 'acp' || (provider && initial.id !== provider) || !runtime || failures.has(d.id)) continue;
     if (!retry && (runtime.expires ?? 0) > Date.now()) continue;
     runtime.pending ??= (async () => {
       const signal = AbortSignal.any([runtime.scope.signal, AbortSignal.timeout(10_000)]);
@@ -192,6 +155,12 @@ export async function refreshLocalModels(provider?: string, retry = false) {
         const plugin = await load(d.entry);
         signal.throwIfAborted();
         models = await plugin.readModels?.(runtime.resolveProxy, signal) ?? [];
+        // Only enrich IDs actually reported by this account. A CLI-reported
+        // window wins over the descriptor, including a smaller context limit.
+        for (const model of models) {
+          const fallback = d.restoreModels?.find(m => m.id === model.id)?.contextWindow;
+          if (fallback && !model.contextWindow) model.contextWindow = fallback;
+        }
       } catch { /* Do not advertise stale choices after a failed account lookup. */ }
       if (runtime.scope.signal.aborted) return;
       const catalog: Provider = models.length && !signal.aborted
@@ -206,13 +175,12 @@ export async function refreshLocalModels(provider?: string, retry = false) {
     await runtime.pending;
   }
 }
-function availableAtLaunch(id: string) { return (live.get(id)?.enabled ?? enabledAtLaunch(id)) && !failures.has(id); }
 export function localProvider(id?: string) {
   return !!id && discover().some(d => d.providerId === id && d.provider?.transport === 'acp');
 }
 export function integrationProviders() {
   return discover().flatMap(d => {
-    if (!d.provider || !availableAtLaunch(d.id)) return [];
+    if (!d.provider || failures.has(d.id)) return [];
     return [live.get(d.id)?.catalog ?? d.provider];
   });
 }
@@ -238,39 +206,37 @@ function load(entry: string): Promise<IntegrationModule> {
 export const localEndpoint = (id: string) => `acp://${id}`;
 export async function* streamLocalModel(id: string, request: LocalModelRequest) {
   const d = discover().find(d => d.providerId === id && d.provider?.transport === 'acp');
-  if (!d || !availableAtLaunch(d.id)) throw Error(`Model provider "${id}" is disabled`);
+  if (!d || failures.has(d.id)) throw Error(`Model provider "${id}" unavailable`);
   const runtime = live.get(d.id);
   const signal = runtime ? AbortSignal.any([request.signal, runtime.scope.signal]) : request.signal;
   const plugin = await load(d.entry);
   signal.throwIfAborted();
-  if (!plugin.streamModel || !availableAtLaunch(d.id)) throw Error(`Model provider "${id}" unavailable`);
+  if (!plugin.streamModel || failures.has(d.id)) throw Error(`Model provider "${id}" unavailable`);
   const conversation = request.conversation && { ...request.conversation, integration: runtime?.scope.signal };
   yield* plugin.streamModel({ ...request, signal, conversation, resolveProxy: runtime?.resolveProxy });
 }
 export async function configureIntegrationProviders(ctx: IntegrationContext) {
-  for (const d of discover()) if (d.provider) {
-    if (d.provider.transport === 'acp') {
-      // Only the inert descriptor is registered at launch. includeProvider gates
-      // availability, including live enable after a disabled cold start.
-      const { id, models } = d.provider;
-      ctx.agent?.providers.register({ id, noAuth: true, apiKey: 'acp', baseURL: localEndpoint(id),
-        get models() {
-          const available = live.get(d.id)?.catalog?.models ?? [];
-          // Descriptor IDs are restore-only and never part of public discovery.
-          const catalog = [...available, ...(d.restoreModels ?? models)];
-          // Keep a removed active model pinned in the kernel only. Otherwise
-          // provider refresh could switch to an unrelated global default.
-          const active = ctx.call('agent:get-model') as { provider?: string; model?: string } | undefined;
-          return active?.provider === id && active.model && !catalog.some(m => m.id === active.model)
-            ? [...catalog, { id: active.model }] : catalog;
-        },
-      });
-      continue;
-    }
-    if (!availableAtLaunch(d.id)) continue;
+  for (const d of discover()) if (d.provider && !failures.has(d.id)) {
     try {
+      if (d.provider.transport === 'acp') {
+        // Register only the inert descriptor; do not start the CLI here.
+        const { id, models } = d.provider;
+        ctx.agent?.providers.register({ id, noAuth: true, apiKey: 'acp', baseURL: localEndpoint(id),
+          get models() {
+            const available = live.get(d.id)?.catalog?.models ?? [];
+            // Descriptor IDs are restore-only and never part of public discovery.
+            const catalog = [...available, ...(d.restoreModels ?? models).filter(m => !available.some(a => a.id === m.id))];
+            // Keep a removed active model pinned in the kernel only. Otherwise
+            // provider refresh could switch to an unrelated global default.
+            const active = ctx.call('agent:get-model') as { provider?: string; model?: string } | undefined;
+            return active?.provider === id && active.model && !catalog.some(m => m.id === active.model)
+              ? [...catalog, { id: active.model }] : catalog;
+          },
+        });
+        continue;
+      }
       const plugin = await load(d.entry);
-      if (!availableAtLaunch(d.id)) continue;
+      if (failures.has(d.id)) continue;
       // The integration supplies only its own registration, not a mutable kernel context.
       const registration = plugin.createProvider!(d.provider);
       if (registration.id !== d.provider.id || !ctx.agent) throw new Error('Unexpected provider registration');
@@ -283,108 +249,44 @@ export async function configureIntegrationProviders(ctx: IntegrationContext) {
     }
   }
 }
-const pluginId = (d: Installed) => d.providerId && !d.desktop ? `builtin:provider:${d.providerId}` : `builtin:integration:${d.id}`;
-
-function saveEnabled(file: string, d: Installed, enabled: boolean) {
-  updateSettingsFile(file, data => {
-    const disabled = new Set(disabledIds(data));
-    if (enabled) disabled.delete(d.id); else disabled.add(d.id);
-    data[INTEGRATIONS_DISABLED] = [...disabled];
-    return data;
-  });
-}
 
 /** Only Electron supplies this registry. Loading a descriptor does not start a CLI or contact a provider. */
 export async function createDesktopIntegrations(resolveProxy: (url: string) => Promise<string> | undefined): Promise<DesktopIntegrations> {
-  const active = new Map<string, ConversationBackend>();
-  const prepare = async (d: Installed) => {
+  const backends: ConversationBackend[] = [];
+  for (const d of discover()) if (d.desktop && !failures.has(d.id)) {
     try {
       const backend = (await load(d.entry)).createBackend!(resolveProxy);
       if (!backend || !isExternalConversationKind(backend.kind) || typeof backend.makeBridge !== 'function' ||
           !backend.label?.trim() || !backend.providerLabel?.trim() || typeof backend.switchFromAgent !== 'boolean' ||
-          [...active].some(([id, other]) => id !== d.id && other.kind === backend.kind)) throw Error();
-      return backend;
+          backends.some(other => other.kind === backend.kind)) throw Error();
+      backends.push(backend);
     } catch {
       markUnavailable(d.id, 'Startup');
-      throw new BackendUnavailable('Desktop integration could not be loaded.');
     }
-  };
-  initializeIntegrations();
-  // Recreating the desktop Hub must read the last committed switch,
-  // not reuse the process's original kernel-provider snapshot.
-  let policy: Set<string> | undefined;
-  if (launchDisabled !== null) try {
-    const saved = readPreferences(path.join(CONFIG_DIR, 'settings.json'));
-    policy = new Set(disabledIds(saved));
-  } catch { /* Unknown settings: keep disabled until the next clean launch. */ }
-  for (const d of discover()) if (d.desktop && policy && !policy.has(d.id) && !failures.has(d.id)) {
-    try { active.set(d.id, await prepare(d)); } catch { /* Already diagnosed; siblings remain available. */ }
-  }
-  const publish = (d: Installed) => {
-    if (d.provider?.transport !== 'acp') return;
+    if (d.provider?.transport !== 'acp') continue;
     const prior = live.get(d.id);
-    live.set(d.id, { enabled: active.has(d.id), scope: new AbortController(), resolveProxy });
+    if (failures.has(d.id)) live.delete(d.id);
+    else live.set(d.id, { scope: new AbortController(), resolveProxy });
     liveRevision++;
     prior?.scope.abort(new Error(`${d.name} integration changed`));
-  };
-  for (const d of discover()) if (d.desktop) publish(d);
-  let pending = Promise.resolve();
+  }
   return {
-    get backends() { return [...active.values()]; },
-    active: id => active.has(id),
+    backends,
     async readQuota(provider, signal) {
       const d = discover().find(entry => entry.providerId === provider && entry.provider?.transport === 'acp');
       const runtime = d && live.get(d.id);
-      if (!d || !runtime?.enabled || !active.has(d.id)) return { is_available: false };
+      if (!d || !runtime || failures.has(d.id)) return { is_available: false };
       const scope = AbortSignal.any([signal, runtime.scope.signal]);
       const plugin = await load(d.entry);
       scope.throwIfAborted();
       if (!plugin.readQuota) return { is_available: false };
-      const result = await plugin.readQuota(resolveProxy, scope);
+      const result = await plugin.readQuota(runtime.resolveProxy, scope);
       scope.throwIfAborted();
       return result;
     },
-    async setEnabled(file, id, enabled, changed, signal) {
-      const d = discover().find(entry => entry.desktop && pluginId(entry) === id);
-      if (!d) return false;
-      const update = pending.then(async () => {
-        signal.throwIfAborted();
-        const current = active.get(d.id);
-        if (enabled && (!policy || failures.has(d.id))) throw new BackendUnavailable('Desktop integration unavailable. Check its installation and restart alpha.');
-        const next = enabled ? current ?? await prepare(d) : undefined;
-        signal.throwIfAborted();
-        // No await between the successful settings transaction and publication. An older
-        // save cannot republish a disabled backend or invalidate an unrelated backend.
-        saveEnabled(file, d, enabled);
-        if (next !== current) {
-          if (next) active.set(d.id, next); else active.delete(d.id);
-          publish(d);
-          changed((next ?? current)!.kind);
-        }
-      });
-      pending = update.catch(() => {});
-      await update;
-      return true;
-    },
   };
 }
-/** Snapshot for embedders that do not use desktop live settings. */
+/** Backend snapshot for embedders. */
 export async function desktopConversationBackends(resolveProxy: (url: string) => Promise<string> | undefined) {
   return [...(await createDesktopIntegrations(resolveProxy)).backends];
-}
-export function integrationPluginCatalog(file: string, desktop?: DesktopIntegrations) {
-  const desired = new Set(disabledIds(readPreferences(file)));
-  return discover().map(d => ({
-    id: pluginId(d), name: d.name, source: 'alpha', builtin: true as const, optional: true as const,
-    enabled: !desired.has(d.id), restartRequired: !desired.has(d.id) !== (desktop && d.desktop ? desktop.active(d.id) : enabledAtLaunch(d.id)), description: d.description,
-    ...(d.provider && !d.provider.transport ? { providerId: d.provider.id, configNamespace: `providers.${d.provider.id}` } : {}),
-    ...(failures.has(d.id) ? { compatibilityError: failures.get(d.id) } : {}),
-  }));
-}
-export function setIntegrationEnabled(file: string, id: string, enabled: boolean): boolean {
-  const d = discover().find(d => pluginId(d) === id);
-  if (!d) return false;
-  initializeIntegrations();
-  saveEnabled(file, d, enabled);
-  return true;
 }

@@ -8,11 +8,13 @@ import type { ProjectStore } from "../projects.js";
 import type { Session } from "./session-types.js";
 import { unicodeSlice } from "../unicode.js";
 import { extractText, isSystemNoteMessage } from "../history/summarize.js";
+import { assignmentHistory } from '../history/assignment-context.js';
 export interface ConversationRuntime {
   sessions: Map<string, Session>;
   projects: ProjectStore;
   tasks?: CollaborationTasks;
   tasksDirectory: string;
+  turnBinding?(session: Session): { taskId: string; projectId: string } | undefined;
   publishQueue?(session: Session, name: string, payload: unknown): void;
   withContextLock<T>(session: Session, fn: () => Promise<T>): Promise<T>;
   submitQuery(session: Session, query: string, images?: undefined, parent?: undefined, beforeSubmit?: () => void, taskId?: string,
@@ -68,11 +70,31 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       throw Error('Dispatch key already bound to different parameters');
     return task;
   };
+  const assignmentContext = () => {
+    const session = sessions.get(sourceId);
+    if (!isProjectConversation(session)) return;
+    const binding = runtime.turnBinding?.(session);
+    if (!binding) return;
+    const store = registry(), task = store.get(binding.taskId), project = group();
+    if (!project || project.id !== binding.projectId || !project.sessionIds.includes(task.sourceId) ||
+        !isProjectConversation(sessions.get(task.sourceId)) || task.recipientId !== sourceId || !store.isActive(task.id)) return;
+    return { id: task.id, corrected: !task.delivery && !!task.supplements?.some(s =>
+      s.mode === 'steer' && (s.state === 'consumed' || s.state === 'modified')),
+      ...assignmentHistory(text => store.previousAssignment(sourceId, text), session.store) };
+  };
+  // The project plugin validates assignmentReceipt first; direct deliveries
+  // take the other path. Neither may silently retarget a stale report.
+  const checkAssignment = (id: string) => {
+    const current = assignmentContext();
+    if (current && id !== current.id) throw Error(`Not the active assignment. Currently running task: ${current.id}. Nothing submitted. Recheck its instructions and evidence; do not relabel an old report.`);
+    checkTask(id);
+  };
   return {
+    assignmentContext,
     assignmentReceipt(taskId, signal) {
       signal?.throwIfAborted();
       if (typeof taskId !== 'string' || !taskId || taskId.length > 160) throw Error('Invalid task ID');
-      checkTask(taskId);
+      checkAssignment(taskId);
       const store = registry(), task = store.get(taskId), project = group();
       if (!project || task.recipientId !== sourceId || !store.isActive(taskId) ||
           (task.dispatch && task.dispatch.projectId !== project.id)) throw Error('Task is not this conversation’s active assignment');
@@ -142,7 +164,7 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       return task.delivery;
     },
     async deliver(id, delivery, signal) {
-      signal?.throwIfAborted(); checkTask(id);
+      signal?.throwIfAborted(); checkAssignment(id);
       return registry().deliver(id, sourceId, delivery);
     },
     async task(id, offset = 0, waitMs = 0, signal) {
@@ -184,7 +206,7 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       return {
         check(id) {
           const s=bound(id);
-          return {busy:!!(s.isProcessing || s.bridge?.isProcessing?.() || s._hostOperation || s.queuedItems?.size || s.queuedQueries?.length)};
+          return {busy:!!(s.isProcessing || s.bridge?.isProcessing?.() || s.bridge?.hasBackgroundWork?.() || s._hostOperation || s.queuedItems?.size || s.queuedQueries?.length)};
         },
         taskId(key) { return dispatchId(sourceId,key); },
         receipt({id,message,requestKey}) {

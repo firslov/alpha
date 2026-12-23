@@ -96,10 +96,17 @@ await check('T03 failed atomic replay replacement keeps previous file and retrie
 await check('T03 archive refuses to discard unsaved replay',async()=>{
  let fail=false;const real=require('fs'),{e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,writeFile:async(file,...args)=>{if(fail&&String(file).endsWith('.replay.jsonl.tmp'))throw Error('ENOSPC');return real.promises.writeFile(file,...args)}}}}});h.routeEvent(s,{name:'agent:query',payload:{query:'unsaved'}});fail=true;let error;try{await h.archiveSession(req({id:s.id}),new Res(),ss)}catch(e){error=e}assert(error&&ss.get(s.id)===s&&!s._closed&&!s._closing,'archive discarded live unsaved state');fail=false;await h.archiveSession(req({id:s.id}),new Res(),ss);assert(!ss.has(s.id)&&fs.readFileSync(path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl'),'utf8').includes('unsaved'),'archive retry lost data');
 });
-await check('T06 actual subagent model and budget writers preserve unrelated settings',async()=>{
- const e=env(),file=path.join(e.dir,'settings.json');fs.writeFileSync(file,JSON.stringify({'ashub.permissions.autoApprove':false,providers:{A:{apiKey:'fake'}}}));Object.assign(e.context,{path,CONFIG_DIR:e.dir,updateSettingsFile:e.load('src/settings-store.ts').updateSettingsFile,reloadSettings(){},SUBAGENT_TYPES:{coder:{}},REASONING_LEVELS:new Set(['high'])});
- const sf=ast('src/bridges/ash.ts');const handler=name=>{const n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='core.handlers.define'&&n.arguments[0]?.text===name);return vm.runInContext(ts.transpileModule('('+n.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context)};
- handler('subagent:set-model')({type:'coder',model:'chosen'});handler('subagent:set-budget')({type:'coder',budgetTokens:7000,maxIterations:3,reasoning:'high'});let data=JSON.parse(fs.readFileSync(file));assert(data.subagentModels.coder==='chosen'&&data.subagentBudgets.coder.budgetTokens===7000&&data['ashub.permissions.autoApprove']===false,'writer discarded settings');handler('subagent:set-model')({type:'coder',model:'inherit'});handler('subagent:set-budget')({type:'coder',budgetTokens:null,maxIterations:null,reasoning:null});data=JSON.parse(fs.readFileSync(file));assert(!('coder' in data.subagentModels)&&!('coder' in data.subagentBudgets)&&data.providers.A.apiKey==='fake','inherit did not clear settings');
+await check('T06 general settings cannot create or replace retired subagent overrides',async()=>{
+ const {e,h,ss}=await create(),file=path.join(e.dir,'settings.json');
+ const legacy={subagentModels:{review:'old'},subagentBudgets:{review:{budgetTokens:7000,maxIterations:3,reasoning:'high'}}};
+ for(const original of [{},legacy]){
+  fs.writeFileSync(file,JSON.stringify(original));
+  const res=new Res();
+  await h.updateConfig(req({marker:'edited',subagentModels:{review:'new'},subagentBudgets:{review:{budgetTokens:1}}}),res,ss);
+  const stored=JSON.parse(fs.readFileSync(file));
+  assert(res.statusCode===200&&stored.marker==='edited','ordinary settings edit failed');
+  for(const key of Object.keys(legacy))assert(JSON.stringify(stored[key])===JSON.stringify(original[key]),'settings edit changed '+key);
+ }
 });
 await check('T06 failed settings rename preserves valid original',async()=>{
  const real=require('fs'),e=env({modules:{'node:fs':{...real,renameSync:()=>{throw Error('EACCES')}}}}),file=path.join(e.dir,'settings.json');fs.writeFileSync(file,'{"keep":true}');let failed=false;try{e.load('src/settings-store.ts').updateSettingsFile(file,()=>({keep:false}))}catch{failed=true}assert(failed&&JSON.parse(fs.readFileSync(file)).keep&&fs.readdirSync(e.dir).filter(f=>f.endsWith('.tmp')).length===0,'failed config write damaged original');

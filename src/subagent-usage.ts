@@ -1,6 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { observeCodexUsage } from './providers/codex-usage.js';
-import { estimateContextTokens } from './history/context-memory.js';
+import { estimateContextTokens, estimateToolTokens } from './history/context-memory.js';
 
 export interface ChildUsage {
   prompt_tokens: number;
@@ -27,6 +27,8 @@ export class SubagentBudgetError extends Error {
   }
 }
 
+class PeerReservation extends SubagentBudgetError {}
+
 /** Shared across checkpoints or across one workflow, never across conversations. */
 export class SubagentBudget {
   #requests = 0;
@@ -44,7 +46,63 @@ export class SubagentBudget {
   constructor(private maxRequests = 120, private maxInput = 2_000_000, private maxMs = 20 * 60_000,
     private maxOutput = 640_000) {}
 
-  reason() {
+  // Protect 75% of each sibling's equal share, including queued siblings.
+  // The remainder and unused shares of completed runs are immediately fungible.
+  private pool?: { root: SubagentBudget; members: Set<SubagentBudget>; size: number; wake: Set<() => void> };
+  parallel(size: number): SubagentBudget[] {
+    if (size <= 1) return [this];
+    const pool = { root: this, members: new Set<SubagentBudget>(), size, wake: new Set<() => void>() };
+    return Array.from({ length: size }, () => {
+      const member = new SubagentBudget(this.maxRequests, this.maxInput, this.maxMs, this.maxOutput);
+      member.pool = pool;
+      pool.members.add(member);
+      return member;
+    });
+  }
+
+  releaseShare() {
+    if (this.pool?.members.delete(this)) for (const wake of this.pool.wake) wake();
+  }
+
+  // Wait before taking a transport slot. A queued sibling may itself need
+  // our native worker, so never park beyond the bounded grace period.
+  async admit(reserve: () => void, signal: AbortSignal) {
+    const deadline = performance.now() + 15_000;
+    for (;;) {
+      signal.throwIfAborted();
+      try { return reserve(); }
+      catch (error) {
+        const pool = this.pool;
+        if (!(error instanceof PeerReservation) || !pool) throw error;
+        const left = Math.min(deadline - performance.now(), this.maxMs - pool.root.elapsed());
+        if (left <= 0 || ![...pool.members].some(m => m !== this && m.#active)) throw error;
+        await new Promise<void>((resolve, reject) => {
+          const wake = () => {
+            clearTimeout(timer);
+            listener[Symbol.dispose]();
+            pool.wake.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(() => { reject(error); wake(); }, Math.ceil(left));
+          const listener = addAbortListener(signal, wake);
+          pool.wake.add(wake);
+        });
+      }
+    }
+  }
+
+  private protect(limit: number, used: (member: SubagentBudget) => number, amount: number) {
+    if (!this.pool) return;
+    const { root, members, size } = this.pool;
+    const share = Math.floor(limit * 0.75 / size);
+    let available = limit - used(root);
+    for (const other of members) if (other !== this) available -= Math.max(0, share - used(other));
+    if (amount > limit - used(root)) throw new SubagentBudgetError('insufficient shared capacity');
+    if (amount > available) throw new PeerReservation('parallel member limit; remaining capacity reserved for peers');
+  }
+
+  reason(): string | undefined {
+    if (this.pool) return this.pool.root.reason();
     if (this.#requests >= this.maxRequests) return 'model requests';
     if (this.#input >= this.maxInput) return 'cumulative input';
     if (this.#outputCharged >= this.maxOutput) return 'cumulative output';
@@ -59,22 +117,34 @@ export class SubagentBudget {
   reserve(input: number) {
     this.check();
     if (this.#input + input > this.maxInput) throw new SubagentBudgetError('cumulative input including the next request');
+    if (this.pool) {
+      this.protect(this.maxRequests, b => b.#requests, 1);
+      this.protect(this.maxInput, b => b.#input, input);
+      this.pool.root.reserve(input);
+    }
     this.#requests++;
     this.#input += input;
     this.#estimated++;
   }
 
-  reserveOutput(maximum: number) {
+  checkOutput(maximum: number) {
     // Input may have grown while this admitted request waited for a slot or
     // a retry. Its own reservation is already counted, so equality is safe.
     if (this.#input > this.maxInput) throw new SubagentBudgetError('cumulative input');
     if (maximum > this.maxOutput - this.#outputCharged - this.#outputReserved)
       throw new SubagentBudgetError('cumulative output including the next request');
+    if (this.pool) this.protect(this.maxOutput, b => b.#outputCharged + b.#outputReserved, maximum);
+  }
+
+  reserveOutput(maximum: number) {
+    this.checkOutput(maximum);
+    const settleRoot = this.pool?.root.reserveOutput(maximum);
     this.#outputReserved += maximum;
     let settled = false;
     return (actual?: number) => {
       if (settled) return;
       settled = true;
+      settleRoot?.(actual);
       this.#outputReserved -= maximum;
       // Attempts without an observed completion count consume their allowance.
       // If a provider exceeded its requested maximum, keep the full actual.
@@ -84,28 +154,33 @@ export class SubagentBudget {
     };
   }
 
-  open() { if (++this.#active === 1) this.#start = performance.now(); }
+  open() { this.pool?.root.open(); if (++this.#active === 1) this.#start = performance.now(); }
   close() {
+    this.pool?.root.close();
     if (--this.#active !== 0) return;
+    this.releaseShare();
     this.#elapsed = this.elapsed();
     this.#start = undefined;
   }
   private elapsed() { return this.#elapsed + (this.#start === undefined ? 0 : performance.now() - this.#start); }
 
-  recordClientAttempt() { this.#clientAttempts++; }
+  recordClientAttempt() { this.pool?.root.recordClientAttempt(); this.#clientAttempts++; }
 
   reconcileInput(adjustment: number, wasEstimated: boolean) {
+    this.pool?.root.reconcileInput(adjustment, wasEstimated);
     this.#input += adjustment;
     if (wasEstimated) this.#estimated--;
   }
 
   // A single ACP terminal meter covers its own unmetered tool pauses.
   reconcilePause(maximum: number) {
+    this.pool?.root.reconcilePause(maximum);
     this.#outputCharged -= maximum;
     this.#unreportedOutputAttempts--;
   }
 
   report(output: number, cached: number) {
+    this.pool?.root.report(output, cached);
     this.#cached += cached;
     this.#output += output;
   }
@@ -153,7 +228,7 @@ export class SubagentUsage {
     // A kernel retry has its own logical reservation, even if the discarded
     // response never reached onUsage. Settle its fallback before admission.
     this.#settleRequest();
-    const estimate = Math.max(1, estimateContextTokens(messages) + estimateContextTokens(tools));
+    const estimate = Math.max(1, estimateContextTokens(messages) + estimateToolTokens(tools));
     this.budget.reserve(estimate);
     this.#pending = { estimate };
     this.#requests++;

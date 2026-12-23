@@ -30,7 +30,7 @@ function setup(modules = {}) {
   return { e, file, write, module, settings: value => { settings = value; } };
 }
 
-test('OAuth readiness handles missing, corrupt, expired renewable and disabled credentials', async () => {
+test('OAuth readiness follows credentials, not legacy plugin switches', async () => {
   const x = setup();
   assert.equal(x.module.codexStatus().configured, false);
   for (const value of ['broken', 'null', {}, {...credentials, access:''}, {...credentials, expires:'1'}]) {
@@ -39,7 +39,7 @@ test('OAuth readiness handles missing, corrupt, expired renewable and disabled c
   x.write(credentials);
   assert.equal(x.module.codexStatus().configured,true,'expired access token with a refresh token remains configured');
   x.settings({disabledBuiltins:['codex-provider']});
-  assert.equal(x.module.codexStatus().configured,false);
+  assert.equal(x.module.codexStatus().configured,true,'legacy component flags cannot disable a signed-in account');
   x.settings({'codex-provider':{providerId:'subscription'}});
   assert.equal(x.module.codexStatus().providerId,'subscription');
   const h=x.e.load('src/hub.ts','export const audit={getConfig};').audit;
@@ -242,7 +242,7 @@ function delayedCodexBridge() {
     closed:false,initPromise:Promise.resolve(),backendRegistered:true,queryQueue:[],queuedIds:[],
     modelLifetime:new AbortController(),
     codexHost:{sync(){started();return pending;},close(){}},
-    _subagents:new Map(),swarmFeeds:new Map(),subagentControllers:new Set(),resourceCalls:new AbortController(),backgroundControllers:new Set(),specifiedBackgroundControllers:new Set(),compactionControllers:new Set(),pendingPermissions:new Map(),permissionSessionApproved:new Set(),shellExchanges:[],
+    childLifetime:new AbortController(),resourceCalls:new AbortController(),backgroundControllers:new Set(),specifiedBackgroundControllers:new Set(),compactionControllers:new Set(),pendingPermissions:new Map(),permissionSessionApproved:new Set(),shellExchanges:[],
     core:{kill(){},handlers:{call(){return []; }},bus:{emit(name){
       emitted.push(name);
       if(name==='agent:submit') {

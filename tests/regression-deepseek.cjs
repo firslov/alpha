@@ -58,18 +58,3 @@ test('composer cycles only the current model native choices and waits for confir
   await press(); assert.equal(session.agentInfo.thinkingLevel,'default');
   assert(!u.calls.some(c=>JSON.parse(c.opts.body).level==='xhigh'));
 });
-
-test('subagent selector shows max, normalizes legacy medium, and follows provider changes', () => {
-  const u = ui(); u.doc.getElementById('subagent-panel').hidden = true;
-  u.modules['./sse.js'] = { setModelCache() {} };
-  const { makeReasoningSelect } = u.e.load('web/js/subagent-panel.js', 'export { makeReasoningSelect };');
-  u.active.peek().agentInfo.provider = 'deepseek';
-  const deep = makeReasoningSelect('review', 'medium');
-  assert.equal(deep.value, 'high');
-  assert(deep.innerHTML.includes('value="xhigh">max</option>'));
-  assert(!deep.innerHTML.includes('value="medium"'));
-  u.active.peek().agentInfo.provider = 'openai';
-  const other = makeReasoningSelect('review', 'medium');
-  assert.equal(other.value, 'medium');
-  assert(other.innerHTML.includes('value="xhigh">xhigh</option>'));
-});

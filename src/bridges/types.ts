@@ -52,6 +52,8 @@ export interface ConversationAccess {
   supplement?(id: string, requestKey: string, message?: string, signal?: AbortSignal): Promise<unknown>;
   waitTasks(targets: import("../collaboration.js").TaskWatch[], waitMs?: number, signal?: AbortSignal, inputPending?: AbortSignal,
     until?: import("../collaboration.js").TaskWaitUntil): Promise<unknown>;
+  /** Host-only current turn and branch-scoped projection, not a model or plugin API. */
+  assignmentContext?(): ({ id: string; corrected: boolean } & import('../history/assignment-context.js').AssignmentHistory) | undefined;
   /** A recipient can inspect its own running assignment, not the sender's ledger. */
   assignmentReceipt?(taskId: string, signal?: AbortSignal): DispatchReceipt;
   /** Synchronous end-of-batch check. Does not settle or wake a task. */
@@ -72,6 +74,8 @@ export interface ConversationAccess {
 }
 
 export interface BridgeOpts {
+  /** Host-scoped ESM loader initialization, only for TypeScript plugins. */
+  prepareTypeScript?: () => Promise<void>;
   /** Hub-owned identity, stable across lazy restore and application restarts. */
   sessionId?: string;
   conversationAccess?: ConversationAccess;
@@ -126,7 +130,7 @@ export type CompactionStrategyHook = (
     signal?: AbortSignal;
     /** Register the underlying run synchronously if it can outlive the returned result. */
     summarize?(messages: Array<{ role: string; content: string }>, maxTokens: number, signal?: AbortSignal,
-      onRun?: (run: Promise<string>) => void): Promise<string>;
+      onRun?: (run: Promise<string>) => void, onText?: () => void): Promise<string>;
   },
   opts: unknown,
   next: (opts: unknown) => unknown,
@@ -185,6 +189,7 @@ export interface Bridge {
 
   /** Dispatch a slash command (e.g. "/model", "gpt-5"). Backends free to no-op. */
   execCommand?(name: string, args: string): void | Promise<void>;
+  nativeTasks?: import('./native-agents.js').NativeTasks;
 
   /** Set thinking level silently (no echo, no toast). */
   setThinking?(level: string): void;
@@ -195,6 +200,10 @@ export interface Bridge {
 
   /** True while a turn is in flight (used to detect queueing before submit). */
   isProcessing?(): boolean;
+  /** Detached work blocks idle-only operations, not new foreground turns. */
+  hasBackgroundWork?(): boolean;
+  /** Synchronous admission check before recording a query or collaboration receipt. */
+  assertCanSubmit?(): void;
 
   /** Called by hub when user responds to a permission prompt. */
   decidePermission?(requestId: string, outcome: string, sessionWide?: boolean): void | PermissionOutcome | Promise<void | PermissionOutcome>;

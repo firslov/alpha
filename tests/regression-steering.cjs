@@ -78,7 +78,7 @@ test('busy desktop sends steer by default, permits queue selection and keeps sto
  u.active.value.state.isProcessing=false;await composer.doSubmit('Idle');sent=u.calls.filter(c=>c.url==='/aaaaaa/submit');assert.equal(JSON.parse(sent.at(-1).opts.body).delivery,undefined);
 });
 test('steer falls back to queued input during model preparation without cancelling the reserved turn',async()=>{
- const e=env(),Ash=e.load('src/bridges/ash.ts').AshBridge;const turn={};const b={pendingTurn:turn,preparingTurn:turn,queryQueue:[],queuedIds:[],assertOpen(){}};
+ const e=env(),Ash=e.load('src/bridges/ash.ts').AshBridge;const turn={};const b={pendingTurn:turn,preparingTurn:turn,queryQueue:[],queuedIds:[],assertOpen(){},assertCanSubmit:Ash.prototype.assertCanSubmit};
  const result=await Ash.prototype.submit.call(b,'follow-up','id','steer');assert.equal(result.stopReason,'queued');assert.equal(b.pendingTurn,turn);assert.equal(b.queryQueue[0],'follow-up');
 });
 

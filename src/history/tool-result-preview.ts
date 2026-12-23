@@ -6,6 +6,7 @@ import { ImageReference } from '../image-context.js';
 // Structured receipts, edits, permissions, images and provider-specific
 // tool protocols keep their own semantics. Only bound large plaintext logs.
 const logTools = new Set(['bash', 'read_file', 'grep', 'glob', 'ls']);
+const repeatableReads = new Set(['read_file', 'read_files', 'grep', 'glob', 'ls']);
 const threshold = 12_000;
 interface Evidence { text: string; ref: string; preview?: string }
 const cache = new WeakMap<object, Evidence>();
@@ -34,6 +35,10 @@ export function recallToolResult(messages: Iterable<AgentMessage>, ref: string):
  * stable, even when the kernel moves its dynamic envelope to another message. */
 export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
   const names = new Map<string, string | undefined>();
+  // Only fold a successful, byte-identical reread of the same request with
+  // the first complete answer still in this user turn. Never skip execution.
+  const args = new Map<string, string>();
+  const reads = new Map<string, number>();
   // Scope to a single assembled turn. Never deduplicate by filename, remote
   // URL or against images that have left the retained tail.
   const images = new Map<string, number>();
@@ -44,18 +49,34 @@ export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
   let result: AgentMessage[] | undefined;
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]!;
-    if (message.role === 'user') { images.clear(); names.clear(); }
+    if (message.role === 'user') { images.clear(); names.clear(); reads.clear(); }
     if (message.role === 'assistant') {
-      names.clear();
+      names.clear(); args.clear();
       for (const call of message.tool_calls ?? []) {
         if (!call?.id) continue;
         // Explicit reads of the lossless archive must bring the image back,
         // even when the first copy in this turn is now outside its byte budget.
         const recall = call.function?.name === 'read_file' && /_context_[a-f0-9]{64}\.(png|jpg|gif|webp)"/.test(call.function.arguments ?? '');
         names.set(call.id, names.has(call.id) || recall ? undefined : call.function?.name);
+        if (call.function?.arguments) args.set(call.id, call.function.arguments);
       }
     }
-    if (message.role !== 'tool' || !message.tool_call_id || !isTextLogTool(names.get(message.tool_call_id))) continue;
+    if (message.role !== 'tool' || !message.tool_call_id) continue;
+    const name = names.get(message.tool_call_id), raw = args.get(message.tool_call_id);
+    if (name && repeatableReads.has(name) && raw && typeof message.content === 'string' &&
+        message.content.length >= 1024 && message.content.length <= threshold && !message.meta?.isError &&
+        !(message.meta?.tool as {isError?: boolean} | undefined)?.isError && !/^\s*(?:Error:|\[cancelled\])/i.test(message.content) &&
+        (name !== 'read_files' || !/"ok"\s*:\s*false/.test(message.content))) {
+      const key = `${name}:${raw}`;
+      const earlier = reads.get(key);
+      if (earlier !== undefined && messages[earlier]!.content === message.content) {
+        result ??= messages.slice();
+        result[i] = { ...message, content: `[alpha: identical ${name} request and result ${i - earlier} messages earlier. Reuse that text.]` };
+        continue;
+      }
+      reads.set(key, i);
+    }
+    if (!isTextLogTool(name)) continue;
     if (names.get(message.tool_call_id) === 'read_file' && Array.isArray(message.content)) {
       // Multi-image results may refer to positions in the same result. Keep
       // them intact even if one frame also appeared in an earlier read.
@@ -79,7 +100,7 @@ export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
     }
     const item = evidence(message);
     if (!item) continue;
-    item.preview ??= `${clipHeadTail(item.text, 4400, 1400)}\n[alpha: output preview. Read the saved tool result with conversation_history({"toolResult":"${item.ref}"}); use nextOffset for later text.]`;
+    item.preview ??= `${clipHeadTail(item.text, 3200, 1400)}\n[alpha: output preview. Read the saved tool result with conversation_history({"toolResult":"${item.ref}"}); use nextOffset for later text.]`;
     result ??= messages.slice();
     result[i] = { ...message, content: item.preview };
   }

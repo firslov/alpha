@@ -7,7 +7,7 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
    if(name==='agent:steer'&&this.consumeImmediately)this.consume(p.id);
    if(name==='agent:steer-cancel'&&this.steering.has(p.id)){const query=this.parseSubmission(this.steering.get(p.id)).query;this.steering.delete(p.id);this.emit('event',{name:'agent:queued-done',payload:{queueId:p.id,query,dropped:true}});}
   }}}});}
-  assertOpen(){} isProcessing(){return !!this.pendingTurn;}
+  assertOpen(){} assertCanSubmit(){return Ash.prototype.assertCanSubmit.call(this);} isProcessing(){return !!this.pendingTurn;}
   parseSubmission(t){return Ash.prototype.parseSubmission.call(this,t);}
   submit(t,id,delivery){if(this.pendingTurn)return Ash.prototype.submit.call(this,t,id,delivery);this.messages.push({role:'user',content:t});return new Promise(resolve=>this.pendingTurn={resolve});}
   withdrawQueued(id){return Ash.prototype.withdrawQueued.call(this,id);}

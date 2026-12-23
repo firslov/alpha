@@ -38,6 +38,7 @@ function env(extra={}) {
    if(id==='agent-sh/settings')return settings;
    if(id==='agent-sh/auth')return auth;
    if(id==='agent-sh/skills')return {invalidateGlobalSkillsCache(){}};
+   if(['agent-sh/utils/token-estimate.js','agent-sh/session-store','agent-sh/agent/nuclear-form'].includes(id))return require(id); // pure imports, no host or provider initialisation
    if(id.startsWith('agent-sh'))return {};
    if(id.startsWith('file:')||id.startsWith('.')) {
     let f=id.startsWith('file:')?fileURLToPath(id):path.resolve(path.dirname(file),id);
@@ -48,6 +49,15 @@ function env(extra={}) {
   };
   vm.runInContext('(function(require,module,exports,__filename,__dirname){'+js+'\n})',context,{filename:file})(req,module,module.exports,file,path.dirname(file));
   return module.exports;
+ }
+ // Only startup fixtures opt in; other VMs still load the real adapter.
+ if(extra.mockNativeAgents){
+  const adapter=load('src/bridges/native-agents.ts');
+  adapter.installNativeAgents=async (_core,_ctx,agent)=>{
+   const spawn={name:'spawn_agent',execute(){throw Error('Initialization must not launch a child')}};
+   agent.registerTool(spawn);
+   return spawn;
+  };
  }
  const hub=()=>load('src/hub.ts','export const audit = {startHub,featuresFor,createSession,exportConversation,rewindToTurn,rewindToEntry,unarchiveSession,archiveSession,setCwdEndpoint,openSseMulti,submit,saveArchivedSession,loadArchivedSessions,savePinnedSessions,loadPinnedSessions,togglePin,setAutoApprove,uploadImage,decidePermission,permissionReplayFrame,routeEvent,flushSegment,saveSessionMeta,updateConfig,shutdownHub};').audit;
  return {dir,context,load,hub,timers,settings,auth,clock:v=>now=v,os:fakeOS};

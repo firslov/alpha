@@ -4,7 +4,7 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
  const e=env();e.context.process.env.ASHUB_TOKEN='queue-actions-test';const Ash=e.load('src/bridges/ash.ts').AshBridge;let b;
  class Fixture extends Bridge {
   constructor(o){super(o);Object.assign(this,{supportsQueue:true,supportsSteering:true,queryQueue:[],queuedIds:[],steering:new Map(),closed:false,core:{bus:{emit(){}}}});}
-  assertOpen(){} isProcessing(){return !!this.pendingTurn;}
+  assertOpen(){} assertCanSubmit(){return Ash.prototype.assertCanSubmit.call(this);} isProcessing(){return !!this.pendingTurn;}
   parseSubmission(t){return Ash.prototype.parseSubmission.call(this,t);}
   submit(t,id,delivery){if(this.pendingTurn)return Ash.prototype.submit.call(this,t,id,delivery);return new Promise(resolve=>this.pendingTurn={resolve});}
   updateQueued(...args){return Ash.prototype.updateQueued.apply(this,args);}

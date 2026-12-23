@@ -1,11 +1,14 @@
 {
   "name": "Google Antigravity",
-  "description": "plugins.descAntigravity",
   "desktop": true,
   "provider": {
     "id": "antigravity",
     "transport": "acp",
     "reasoningFormat": "effort",
-    "models": [{ "id": "antigravity-auto", "modalities": ["text", "image"] }]
+    "models": [
+      { "id": "antigravity-auto", "modalities": ["text", "image"] },
+      { "id": "antigravity/gemini-4-neon", "modalities": ["text", "image"], "contextWindow": 1048576 },
+      { "id": "antigravity/gemini-4-hydrogen", "modalities": ["text", "image"], "contextWindow": 1048576 }
+    ]
   }
 }

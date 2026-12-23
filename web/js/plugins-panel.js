@@ -7,14 +7,10 @@ const panel = document.getElementById('plugins-overlay');
 const list = document.getElementById('plugins-list');
 const message = document.getElementById('plugins-message');
 const refresh = document.getElementById('plugins-refresh');
-const featureSection = document.createElement('section'); featureSection.id = 'features-list';
-list.before(featureSection);
-const { refresh: refreshFeatureRows } = mountFeatureControls(featureSection, id =>
-  panel.querySelector(`.plugin-bound-features[data-plugin-id="${CSS.escape(id)}"]`));
+const { refresh: refreshFeatureRows } = mountFeatureControls(list);
 const restoreActions = document.createElement('span');
 restoreActions.style.display = 'contents';
 panel.querySelector('.plugins-actions').append(restoreActions);
-let builtinsOpen = false;
 let generation = 0, saving = false;
 let renderedCatalog, catalogRead = 0, refreshAfterSave = false;
 const node = (tag, className, text) => {
@@ -62,21 +58,10 @@ function render(plugins, restorable = []) {
         direction: focused.selectionDirection, scrollTop: focused.scrollTop }
     : null;
   list.replaceChildren();
-  if (!plugins.length) { list.append(node('p', 'p-empty', t('plugins.empty'))); refreshFeatureRows(); return; }
-  let builtinSection;
-  let group;
-  for (const plugin of plugins) {
-    const nextGroup = plugin.builtin ? 'plugins.builtins' : 'plugins.local';
-    if (nextGroup !== group) {
-      group = nextGroup;
-      if (plugin.builtin && !builtinSection) {
-        builtinSection = node('details', 'builtin-components');
-        builtinSection.open = builtinsOpen;
-        builtinSection.append(node('summary', 'plugin-group-title', t(group)), node('p', 'plugins-note', t('plugins.registrationHint')));
-        builtinSection.ontoggle = () => { if (builtinSection.isConnected) builtinsOpen = builtinSection.open; };
-        list.append(builtinSection);
-      } else if (!plugin.builtin) list.append(node('h3', 'plugin-group-title', t(group)));
-    }
+  // Older hosts can still include internal components in the inventory.
+  const userPlugins = plugins.filter(plugin => !plugin.builtin);
+  if (!userPlugins.length) list.append(node('p', 'p-empty', t('plugins.empty')));
+  for (const plugin of userPlugins) {
     const item = node('section', 'plugin-item');
     const head = node('div', 'plugin-heading plugin-card-heading');
     const identity = node('div', 'plugin-identity');
@@ -98,7 +83,6 @@ function render(plugins, restorable = []) {
       message.textContent = t('plugins.saving');
       try {
         const result = await request({ method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: plugin.id, enabled: !plugin.enabled }) });
-        if (plugin.builtin) document.dispatchEvent(new Event('ash:integration-settings-changed'));
         if (mine !== generation) return;
         restoreFocus &&= document.activeElement === document.body || document.activeElement === toggle;
         render(result.plugins, result.restorable); message.textContent = t('plugins.saved');
@@ -112,23 +96,17 @@ function render(plugins, restorable = []) {
     });
     const configure = node('button', 'p-btn plugin-configure', t('plugins.configure'));
     configure.type = 'button'; configure.id = 'plugin-configure-'+plugin.id;
-    const editor = !plugin.builtin || plugin.configNamespace ? pluginEditor(plugin, configure) : null;
+    const editor = pluginEditor(plugin, configure);
     identity.append(title);
     if (plugin.version) identity.append(node('span', 'plugin-badge', plugin.version));
-    if (plugin.builtin) {
-      item.dataset.builtin = 'true';
-      identity.append(node('span', 'plugin-badge', t(plugin.required ? 'plugins.required' : 'plugins.builtin')));
-    }
     const controls = node('div', 'plugin-card-controls');
-    if (editor) controls.append(configure);
-    if (!plugin.builtin || plugin.optional) controls.append(toggle);
-    head.append(identity);
-    if (controls.childElementCount) head.append(controls);
-    const source = node('div', 'plugin-description', plugin.builtin ? t(plugin.description) : plugin.description);
+    controls.append(configure, toggle);
+    head.append(identity, controls);
+    const source = node('div', 'plugin-description', plugin.description);
     const sessions = plugin.sessions || [];
     // The dedicated entry already identifies where a scoped plugin runs.
     // Keep load failures available without repeating its healthy session list.
-    const scoped = !plugin.builtin && !!plugin.manifest?.sessionScope?.conversationEntries?.length;
+    const scoped = !!plugin.manifest?.sessionScope?.conversationEntries?.length;
     const failedSessions = sessions.filter(s => s.state === 'error');
     const diagnosticSessions = scoped ? failedSessions : sessions;
     const loaded = sessions.filter(s => s.state === 'loaded').length;
@@ -137,16 +115,7 @@ function render(plugins, restorable = []) {
       ? `${t('plugins.loadedCount')} ${loaded}${failed ? ` · ${t('plugins.errors')} ${failed}` : ''}${sessions.some(s => s.state === 'loading') ? ` · ${t('loading')}` : ''}`
       : t('plugins.inactiveSession'));
     if (scoped) summary.textContent = failed ? `${t('plugins.errors')} ${failed}` : '';
-    if (plugin.builtin) {
-      const counts = new Map();
-      for (const session of sessions) counts.set(session.state, (counts.get(session.state) || 0) + 1);
-      summary.textContent = sessions.length
-        ? [...counts].map(([state, count]) => `${t(`plugins.${state}`)} ${count}`).join(' · ')
-        : t('plugins.bundledHint');
-      if (plugin.enabled === false) summary.textContent = `${t('plugins.disabled')} · ${summary.textContent}`;
-      if (plugin.restartRequired) summary.textContent = `${t('plugins.restartRequired')} · ${summary.textContent}`;
-    }
-    if (plugin.compatibilityError) summary.textContent = plugin.builtin ? t(plugin.compatibilityError) : plugin.compatibilityError;
+    if (plugin.compatibilityError) summary.textContent = plugin.compatibilityError;
     if (plugin.bundled) {
       const hasSummary = scoped ? !!summary.textContent : sessions.length || plugin.compatibilityError;
       summary.textContent = hasSummary ? `${t('plugins.includedSource')} · ${summary.textContent}` : t('plugins.includedSource');
@@ -156,7 +125,7 @@ function render(plugins, restorable = []) {
     if (summary.textContent) item.append(summary);
     // Activation can fail before a scoped conversation ever exists, so the
     // session inventory cannot report this error.
-    if (!plugin.builtin && !plugin.compatibilityError) {
+    if (!plugin.compatibilityError) {
       const failure = node('pre', 'plugin-application-error');
       failure.dataset.pluginApplicationId = plugin.id;
       failure.hidden = true;
@@ -173,8 +142,8 @@ function render(plugins, restorable = []) {
       }
       item.append(details);
     }
-    if (editor) item.append(editor);
-    (plugin.builtin ? builtinSection : list).append(item);
+    item.append(editor);
+    list.append(item);
   }
   renderApplicationErrors(features.snapshot());
   refreshFeatureRows();
@@ -334,28 +303,26 @@ function pluginEditor(plugin, trigger) {
   let state = editors.get(plugin.id);
   if (!state) {
     const known = [...new Set([...(plugin.configNamespaces || []), ...(plugin.sessions || []).flatMap(s => s.configNamespaces || [])])];
-    state = { namespace: plugin.configNamespace || known[0] || plugin.name, loadedNamespace: '', text: '', savedText: '', revision: '', opened: false, busy: false, message: '', confirmReload: false };
+    state = { namespace: known[0] || plugin.name, loadedNamespace: '', text: '', savedText: '', revision: '', opened: false, busy: false, message: '', confirmReload: false };
     editors.set(plugin.id, state);
   }
   const box = node('section', 'plugin-config');
   box.id = `plugin-config-${plugin.id}`;
-  const canEdit = plugin.builtin ? !!plugin.configNamespace : plugin.manifest?.schemaVersion !== 2 || !!plugin.manifest.configNamespaces?.length;
+  const canEdit = plugin.manifest?.schemaVersion !== 2 || !!plugin.manifest.configNamespaces?.length;
   const header = (id) => node('h4', 'plugin-config-section-title', t(id));
-  if (!plugin.builtin) {
-    const entry = node('section', 'plugin-config-section plugin-entry-section');
-    const features = node('div', 'plugin-bound-features');
-    features.dataset.pluginId = plugin.id;
-    features.dataset.pluginEnabled = String(plugin.enabled);
-    entry.append(header('plugins.entrySettings'), features);
-    const permissions = node('section', 'plugin-config-section plugin-permission-section');
-    permissions.append(header('plugins.permissionSettings'), pluginApprovalControl(plugin));
-    box.append(entry, permissions);
-  }
+  const entry = node('section', 'plugin-config-section plugin-entry-section');
+  const features = node('div', 'plugin-bound-features');
+  features.dataset.pluginId = plugin.id;
+  features.dataset.pluginEnabled = String(plugin.enabled);
+  entry.append(header('plugins.entrySettings'), features);
+  const permissions = node('section', 'plugin-config-section plugin-permission-section');
+  permissions.append(header('plugins.permissionSettings'), pluginApprovalControl(plugin));
+  box.append(entry, permissions);
   const advanced = node('details', 'plugin-advanced plugin-config-disclosure');
   advanced.open = !!state.advanced;
   const advancedBody = node('div', 'plugin-config-disclosure-body');
   advanced.append(node('summary', '', t(canEdit ? 'plugins.advanced' : 'plugins.technical')), advancedBody);
-  if (!plugin.builtin && plugin.source) {
+  if (plugin.source) {
     const path = node('code', 'plugin-source', plugin.source);
     const copy = node('button', 'p-btn', t('plugins.copyPath')); copy.type = 'button';
     const copyStatus = node('span', 'plugins-note');
@@ -386,16 +353,14 @@ function pluginEditor(plugin, trigger) {
     advancedBody.append(source);
   }
   if (canEdit || advancedBody.childElementCount) box.append(advanced);
-  if (!plugin.builtin) {
-    const management = node('details', 'plugin-management plugin-config-disclosure');
-    management.open = !!state.management;
-    const summary = node('summary', '', t('plugins.management')); summary.id = `${box.id}-management`;
-    const body = node('div', 'plugin-config-disclosure-body');
-    body.append(pluginUninstallControl(plugin));
-    management.append(summary, body);
-    management.addEventListener('toggle', () => { if (management.isConnected) state.management = management.open; });
-    box.append(management);
-  }
+  const management = node('details', 'plugin-management plugin-config-disclosure');
+  management.open = !!state.management;
+  const summary = node('summary', '', t('plugins.management')); summary.id = `${box.id}-management`;
+  const body = node('div', 'plugin-config-disclosure-body');
+  body.append(pluginUninstallControl(plugin));
+  management.append(summary, body);
+  management.addEventListener('toggle', () => { if (management.isConnected) state.management = management.open; });
+  box.append(management);
   const paintDisclosure = () => {
     box.hidden = !state.opened;
     trigger.setAttribute('aria-expanded', String(state.opened)); trigger.setAttribute('aria-controls', box.id);
@@ -410,12 +375,11 @@ function pluginEditor(plugin, trigger) {
   const namespaceLabel = node('label', 'plugin-config-label', t('plugins.namespace'));
   const namespace = node('input', 'p-input plugin-namespace');
   namespace.id = `${box.id}-namespace`; namespaceLabel.htmlFor = namespace.id;
-  namespace.readOnly = !!plugin.builtin;
   namespace.autocomplete = 'off'; namespace.spellcheck = false; namespace.value = state.namespace;
   const read = node('button', 'p-btn plugin-config-read', t('plugins.read'));
   read.type = 'button';
   const namespaceRow = node('div', 'plugin-config-namespace'); namespaceRow.append(namespace, read);
-  const hint = node('p', 'plugins-note', t(plugin.builtin ? 'plugins.builtinNamespaceHint' : 'plugins.namespaceHint'));
+  const hint = node('p', 'plugins-note', t('plugins.namespaceHint'));
   const label = node('label', 'plugin-config-label', t('plugins.json'));
   const editor = node('textarea', 'p-input plugin-config-editor');
   editor.id = `${box.id}-editor`; label.htmlFor = editor.id;
@@ -432,7 +396,7 @@ function pluginEditor(plugin, trigger) {
   const save = node('button', 'p-btn-primary plugin-config-save', t('plugins.saveConfig'));
   format.type = save.type = 'button'; actions.append(status, format, save);
   const json = node('div', 'plugin-json-settings');
-  json.append(namespaceLabel, namespaceRow, hint, label, editor, confirm, feedback, actions, node('p', 'plugins-note', t(plugin.builtin ? 'plugins.builtinConfigApplies' : 'plugins.configApplies')));
+  json.append(namespaceLabel, namespaceRow, hint, label, editor, confirm, feedback, actions, node('p', 'plugins-note', t('plugins.configApplies')));
   advancedBody.append(json);
   const dirty = () => state.text !== state.savedText;
   const ready = () => !!state.loadedNamespace && state.namespace === state.loadedNamespace;

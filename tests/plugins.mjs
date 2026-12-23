@@ -9,11 +9,11 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-plugins-'));
 process.env.AGENT_SH_HOME = home;
 for (const key of Object.keys(process.env)) if (/(API_KEY|AUTH_TOKEN|ACCESS_TOKEN)$/.test(key)) delete process.env[key];
 globalThis.fetch = async () => { throw new Error('External network disabled'); };
-const { pluginCatalog, builtinPluginCatalog, setPluginEnabled, getPluginConfig, savePluginConfig, PluginConfigConflict, PLUGIN_DISABLED } = await import('../dist/plugins.js');
+const { pluginCatalog, setPluginEnabled, getPluginConfig, savePluginConfig, PluginConfigConflict, PLUGIN_DISABLED } = await import('../dist/plugins.js');
 const { PluginRuntime, pluginScope, preparePluginRegistrations, prepareScopedHandlers } = await import('../dist/plugin-runtime.js');
 const { createCore } = await import('agent-sh');
 const { activateAgent } = await import('agent-sh/agent');
-const { loadBuiltinExtensions, BUILTIN_EXTENSIONS } = await import('agent-sh/extensions');
+const { loadBuiltinExtensions } = await import('agent-sh/extensions');
 const cores = [];
 const makeContext = async () => {
   const core = createCore({}); cores.push(core);
@@ -65,7 +65,7 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
   const f=fixture();
   const catalog=()=>pluginCatalog(f.file);
   const bundled=catalog().filter(p=>p.bundled);
-  assert.equal(bundled.length, process.platform === 'darwin' ? 9 : 8);
+  assert.equal(bundled.length, process.platform === 'darwin' ? 8 : 7);
   const assistant=bundled.find(p=>p.manifest.id==='ashub-personal-assistant');
   assert(assistant?.compatibility?.compatible && !assistant.enabled);
   assert.equal(assistant.version, JSON.parse(fs.readFileSync(path.join(assistant.packageRoot,'package.json'),'utf8')).version);
@@ -73,18 +73,19 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
   for(const plugin of bundled) {
     assert(!plugin.enabled && plugin.includedApp);
     assert(fs.existsSync(plugin.sessionSpecifier || plugin.applicationSpecifier));
-    // Also resolve transitive imports (including Kimi's proper-lockfile) without activating tools.
+    // Also resolve transitive imports without activating tools.
     assert.equal(typeof (await import(pathToFileURL(plugin.sessionSpecifier || plugin.applicationSpecifier).href)).default,'function');
   }
   const project=bundled.find(p=>p.manifest.id==='ashub-project-management');
-  const kimi=bundled.find(p=>p.manifest.id==='ashub-kimi-coding-plan');
+  assert(!catalog().some(p=>p.manifest?.id==='ashub-kimi-coding-plan'));
   process.env.KIMI_CODE_HOME=path.join(f.root,'empty-kimi-home');
-  setPluginEnabled(f.file, project.id, true); setPluginEnabled(f.file, kimi.id, true);
+  setPluginEnabled(f.file, project.id, true);
   const {ctx,defineOwned}=await makeContext(), runtime=new PluginRuntime(f.file,undefined,undefined,defineOwned);
   try {
+    await runtime.loadKimi(ctx);
     await runtime.load(ctx);
     assert(runtime.status.some(s=>s.id===project.id && s.state==='loaded'));
-    assert(runtime.status.some(s=>s.id===kimi.id && s.state==='loaded'));
+    assert(ctx.list().includes('command:/kimi-login'));
     assert(ctx.agent.getTools().some(t=>t.name==='project_management_create_members'));
   } finally { runtime.close(); }
   const manual=path.join(f.root,'extensions','original-folder');
@@ -125,8 +126,8 @@ test('broken manual app never falls back to an enabled bundled app', () => {
   assert(!pluginCatalog(f.file).find(p=>p.id===included.id).enabled);
 });
 test('conflicting manual package and manifest names cannot activate either bundled fallback', () => {
-  const f=fixture(), project='ashub-project-management', kimi='ashub-kimi-coding-plan';
-  const originals=pluginCatalog(f.file).filter(p=>p.manifest?.id===project || p.manifest?.id===kimi);
+  const f=fixture(), project='ashub-project-management', image='ashub-image-display';
+  const originals=pluginCatalog(f.file).filter(p=>p.manifest?.id===project || p.manifest?.id===image);
   for(const p of originals)setPluginEnabled(f.file,p.id,true);
   const source=originals.find(p=>p.manifest.id===project);
   const dir=path.join(f.root,'extensions','custom-team');
@@ -136,7 +137,7 @@ test('conflicting manual package and manifest names cannot activate either bundl
   setPluginEnabled(f.file,originalId,false);
   const json=fs.readFileSync(path.join(dir,'package.json'),'utf8');
   try {
-    for(const changed of ['wrong-package-name',kimi]) {
+    for(const changed of ['wrong-package-name',image]) {
       fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({...JSON.parse(json),name:changed}));
       const catalog=pluginCatalog(f.file), broken=catalog.find(p=>p.packageRoot===dir);
       assert(!catalog.some(p=>p.bundled && (p.manifest.id===project || p.manifest.id===changed)), 'a damaged manual identity exposed its bundled copy');
@@ -287,6 +288,23 @@ test('closing a session during activation prevents later registration', async ()
   ctx.registerCommand = (...args) => { writes++; original(...args); };
   const pending = runtime.load(ctx); runtime.close(); await pending;
   assert.equal(writes, 0);
+});
+test('only active TypeScript entries prepare a loader; closing during the wait prevents import', async () => {
+  const f = fixture('export default () => {};');
+  const ts = path.join(f.root, 'extensions', 'pending.ts');
+  fs.writeFileSync(ts, `import fs from 'node:fs'; fs.writeFileSync(new URL('./unexpected', import.meta.url), 'loaded'); export default () => {};`);
+  const id = pluginCatalog(f.file).find(p => p.name === 'pending').id;
+  const {ctx} = await makeContext();
+  let calls = 0;
+  setPluginEnabled(f.file, id, false);
+  const js = new PluginRuntime(f.file);
+  assert.deepEqual(await js.load(ctx, async () => { calls++; }), ['sample']);
+  js.close(); assert.equal(calls, 0);
+  setPluginEnabled(f.file, id, true);
+  const waiting = new PluginRuntime(f.file);
+  await waiting.load(ctx, async () => { calls++; waiting.close(); });
+  assert.equal(calls, 1);
+  assert.equal(fs.existsSync(path.join(f.root, 'extensions', 'unexpected')), false);
 });
 test('TypeScript directory plugin supports spaces and URL-special characters', async () => {
   const f = fixture('', 'ignored.txt'), dir = path.join(f.root, 'extensions', '插件 # example'); fs.mkdirSync(dir);
@@ -673,77 +691,21 @@ test('new plugin kernels see saved config while running kernels retain their sna
 });
 
 
-test('built-in catalog covers bundled kernel extensions and providers without loading them', () => {
-  const f = fixture('throw Error("do not import")');
-  const entries = builtinPluginCatalog(f.file);
-  assert.equal(entries.find(p => p.id === 'builtin:file-autocomplete')?.source, 'alpha');
-  for (const entry of entries.filter(p => p.optional)) assert.equal(entry.source, 'alpha', entry.id);
-  for (const { name } of BUILTIN_EXTENSIONS) assert(entries.some(p => p.extensionName === name), name);
-  for (const id of ['openai', 'deepseek', 'ollama', 'ollama-cloud', 'openrouter', 'opencode', 'opencode-go', 'zai-coding-plan', 'openai-compatible']) {
-    assert(entries.some(p => p.providerId === id), id);
-  }
-  assert.equal(new Set(entries.map(p => p.id)).size, entries.length);
-  assert(!JSON.stringify(entries).includes('apiKey'));
-  const before = fs.readFileSync(f.file, 'utf8');
-  for (const entry of entries) assert.throws(() => setPluginEnabled(f.file, entry.id, false));
-  assert.equal(fs.readFileSync(f.file, 'utf8'), before);
-  fs.writeFileSync(f.file, JSON.stringify({ disabledBuiltins: ['codex-provider', 'slash-commands'] }));
-  assert(!builtinPluginCatalog(f.file).find(p => p.id === 'builtin:codex-provider').enabled);
-  assert(builtinPluginCatalog(f.file).find(p => p.required).enabled);
-});
-test('built-in configuration uses fixed paths and preserves sibling provider settings', () => {
-  const f = fixture();
-  fs.writeFileSync(f.file, JSON.stringify({ providers: { openai: { defaultModel: 'test' }, deepseek: { apiKey: 'keep' } }, other: { retained: true } }));
-  const id = 'builtin:provider:openai', ns = 'providers.openai';
-  const initial = getPluginConfig(f.file, id, ns);
-  assert.equal(initial.config.defaultModel, 'test');
-  savePluginConfig(f.file, id, ns, { defaultModel: 'new', apiKey: 'fixture-only' }, initial.revision);
-  assert.throws(() => savePluginConfig(f.file, id, ns, {}, initial.revision), PluginConfigConflict);
-  const current = getPluginConfig(f.file, id, ns);
-  assert.throws(() => savePluginConfig(f.file, id, ns, { models: 'invalid' }, current.revision));
-  for (const name of ['providers.deepseek', 'providers', '__proto__', 'ashub.network', 'codex-provider']) assert.throws(() => getPluginConfig(f.file, id, name));
-  assert.throws(() => getPluginConfig(f.file, 'builtin:agent', 'anything'));
-  assert.throws(() => getPluginConfig(f.file, 'builtin:missing', 'anything'));
-  const data = JSON.parse(fs.readFileSync(f.file));
-  assert.equal(data.providers.deepseek.apiKey, 'keep'); assert.deepEqual(data.other, { retained: true });
-  assert(!Object.hasOwn(data, ns), 'provider overrides must be nested rather than a dotted top-level key');
-  const codex = getPluginConfig(f.file, 'builtin:codex-provider', 'codex-provider');
-  savePluginConfig(f.file, 'builtin:codex-provider', 'codex-provider', { headersTimeoutMs: 900000 }, codex.revision);
-  assert.equal(getPluginConfig(f.file, 'builtin:codex-provider', 'codex-provider').config.headersTimeoutMs, 900000);
-});
-test('built-in provider config can create missing provider storage without changing local config', () => {
-  const f = fixture();
-  const id = 'builtin:provider:deepseek', ns = 'providers.deepseek';
-  const initial = getPluginConfig(f.file, id, ns);
-  savePluginConfig(f.file, id, ns, { defaultModel: 'test' }, initial.revision);
-  assert.equal(JSON.parse(fs.readFileSync(f.file)).providers.deepseek.defaultModel, 'test');
-  fs.writeFileSync(f.file, '{"providers":[]}');
-  assert.throws(() => getPluginConfig(f.file, id, ns));
-  assert.throws(() => savePluginConfig(f.file, id, ns, {}, initial.revision));
-  assert.equal(fs.readFileSync(f.file, 'utf8'), '{"providers":[]}');
-});
 
-test('Codex configuration rejects known field type errors before writing, including local namespace access', async () => {
-  const f = fixture(), id = 'builtin:codex-provider', namespace = 'codex-provider';
-  const localId = pluginCatalog(f.file)[0].id;
-  const initial = getPluginConfig(f.file, id, namespace), before = fs.readFileSync(f.file, 'utf8');
-  for (const config of [
-    { models: 'example-model' }, { models: null }, { models: [7] }, { models: [''] }, { models: [{}] },
-    { providerId: 3 }, { upstreamURL: null }, { originator: [] },
-    { credentialsTimeoutMs: '120000' }, { headersTimeoutMs: -1 }, { idleTimeoutMs: null },
-    { maxRetries: 7 }, { maxRetries: 1.5 }, { maxRetries: '4' }, { headersTimeoutRetries: 2 }, { headersTimeoutRetries: -1 },
-  ]) {
-    for (const pluginId of [id, localId]) assert.throws(() => savePluginConfig(f.file, pluginId, namespace, config, initial.revision), /codex-provider\./);
-    assert.equal(fs.readFileSync(f.file, 'utf8'), before);
+test('built-ins are not plugins and provider settings cannot be edited through plugin namespaces', () => {
+  const f = fixture(), local = pluginCatalog(f.file)[0].id;
+  const before = fs.readFileSync(f.file, 'utf8');
+  assert(!pluginCatalog(f.file).some(p => p.id.startsWith('builtin:')));
+  for (const id of ['builtin:agent', 'builtin:provider:openai', 'builtin:codex-provider', 'builtin:integration:google-antigravity']) {
+    assert.throws(() => setPluginEnabled(f.file, id, false));
+    for (const key of ['providers.openai', 'codex-provider', 'anthropic-provider']) {
+      for (const target of [id, local]) {
+        assert.throws(() => getPluginConfig(f.file, target, key));
+        assert.throws(() => savePluginConfig(f.file, target, key, {}, 'revision'), /installed|provider settings/);
+      }
+    }
   }
-  const valid = { providerId: 'custom-codex', models: ['custom-model'], headersTimeoutMs: 900000, maxRetries: 4, headersTimeoutRetries: 1, extensionOption: { retained: true } };
-  savePluginConfig(f.file, id, namespace, valid, initial.revision);
-  assert.deepEqual(getPluginConfig(f.file, id, namespace).config, valid);
-  const { resolveModels } = await import('../node_modules/agent-sh/dist/agent/extensions/codex-provider/models.js');
-  assert.equal(resolveModels(getPluginConfig(f.file, id, namespace).config.models)[0].id, 'custom-model');
-  const current = getPluginConfig(f.file, id, namespace);
-  savePluginConfig(f.file, id, namespace, { models: [] }, current.revision);
-  assert.deepEqual(getPluginConfig(f.file, id, namespace).config.models, []);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), before);
 });
 
 test('project management plugin uses host services, propagates cancellation and unloads cleanly', async () => {

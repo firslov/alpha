@@ -22,6 +22,7 @@ class Element extends ChildNode {
     this.childNodes = []; this.value = ''; this.innerHTML = ''; this.dataset = {}; this.className = '';
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
+      remove: name => this.classList.toggle(name, false),
       toggle: (name, force) => { const names = new Set(this.className.split(/\s+/).filter(Boolean)); if (force ?? !names.has(name)) names.add(name); else names.delete(name); this.className = [...names].join(' '); }
     };
     this.scrollHeight = 0; this.scrollTop = 0; this.clientHeight = 0;
@@ -108,14 +109,16 @@ function shareApp() {
 }
 const shareButton = article => article.querySelector('.reply-actions')?.querySelector('.reply-share-button');
 
-test('reply sharing requires a successful terminal, without removing quote or copy', () => {
+test('only a successful final reply offers quote, copy and sharing', () => {
   for (const terminal of ['agent:cancelled', 'agent:error']) {
     const r = shareApp(), partial = r.start('first', 'partial');
     r.send(terminal); r.send('agent:processing-done');
-    assert.deepEqual(partial.querySelector('.reply-actions').children.map(b => b.textContent), ['引用','复制原文']);
+    assert.ok(!partial.querySelector('.reply-actions'), 'interrupted replies must not expose actions');
     const answer = r.start('second', 'answer');
     r.send('agent:response-done'); assert.ok(!shareButton(answer));
-    r.send('agent:processing-done'); shareButton(answer).onclick();
+    r.send('agent:processing-done');
+    assert.deepEqual(answer.querySelector('.reply-actions').children.slice(0,2).map(b => b.textContent), ['引用','复制原文']);
+    shareButton(answer).onclick();
     assert.equal(r.opened[0].question, 'second');
   }
 });
@@ -972,6 +975,18 @@ test('partial agent info preserves the current mobile model label', () => {
   r.send('agent:info', {thinkingLevel:'high',thinkingSupported:true});
   assert.equal(r.$('model').textContent, 'gpt-test');
   assert.equal(r.$('model').title, 'codex · gpt-test · 思考 · high');
+});
+test('mobile task detail keeps the preamble and hides only the exact delivery echo', async () => {
+  const r=setup();r.run("user='alice';device='desktop'");
+  const summary=JSON.stringify({checks:[{criterion:1,observation:'Done',outcome:'met',evidence:'trace'}]});
+  const text='Checking…\n\n'+summary+'\n';
+  r.fetch(async()=>ok({text,delivery:{summary},nextOffset:text.length,hasMore:false,terminal:true,state:'completed'}));
+  await r.run("showTask({id:'p',name:'Project'},{id:'t',message:'Review',recipientId:'bbbbbb'})");
+  const article=r.$('modal-body').querySelector('.task-output');
+  assert.equal(article.children[0].textContent,'Checking…\n\n');
+  const report=article.querySelector('.delivery-report');
+  assert.equal(report.querySelector('.delivery-observation').textContent,'Done');
+  assert.equal(report.querySelector('.delivery-original').children.at(-1).textContent,summary);
 });
 test('a running task remains refreshable at its current output boundary', async () => {
   const r = setup(); r.run("user='alice';device='desktop'");
@@ -2788,6 +2803,25 @@ test('mobile steering UI is capability-gated and forwards explicit delivery whil
 test('mobile pending messages distinguish steering and queued work',()=>{
  const r=setup();r.run("session='aaaaaa';streamReady=true;capabilities={queue:true};queuedMessages=[{id:'a',query:'Correction',delivery:'steer'},{id:'b',query:'Later',delivery:'queue'}];renderQueue()");
  assert.deepEqual(r.$('queued-messages').children.map(row=>row.children[0].textContent),['等待接入','排队中']);
+});
+
+test('mobile keeps job labels, workflow observations and raw JSON separate from ordinary answers',()=>{
+  const r=shareApp(), messages=r.$('messages');
+  r.send('ui:info',{message:'Background job #2 (resume s0062105057033871) done; the agent sees it on your next message.'});
+  const job=messages.querySelector('.job-note');
+  assert.equal(job.dataset.status,'done'); assert.match(job.children[0].textContent,/续跑子代理/);
+  assert.equal(job.querySelector('.job-label').textContent,'resume s0062105057033871');
+  const text=JSON.stringify({checks:[{criterion:1,observation:'完成核对。',outcome:'met',evidence:'log'}],roundResult:{outcome:'progress',progressKey:'new-finding'}});
+  for (const live of [true,false]) {
+    r.send('agent:query',{query:'补充要求'});r.send('agent:processing-start');
+    if(live)r.send('agent:response-chunk',{blocks:[{type:'text',text}],delivery:true});
+    r.send('agent:response-segment',{text,delivery:true});r.send('agent:processing-done');
+    const report=messages.children.at(-1).querySelector('.delivery-report');
+    assert.equal(report.querySelector('.delivery-observation').textContent,'完成核对。');
+    assert.equal(report.querySelector('.delivery-original').children.at(-1).textContent,text);
+  }
+  const example=r.start('[Cross-conversation message / 来自其他对话的消息]\nTask: task-one',text);r.send('agent:processing-done');
+  assert.equal(example.querySelector('.delivery-report'),null);assert.equal(example.innerHTML,text);
 });
 
 test('desktop checkpoint metadata and completion render one compact boundary remotely', () => {

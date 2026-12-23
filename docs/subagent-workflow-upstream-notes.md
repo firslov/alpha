@@ -1,5 +1,7 @@
 # agent-sh 子代理与 Workflow 对照备忘
 
+> **历史对照**：下文的“当前工作树”指迁移前的快照。alpha 现使用 [agent-sh 原生 spawn_agent](architecture.md)，旧 `agentswarm` 不再可用。
+
 上游基准：[agent-sh 示例 `49da20b`](https://github.com/guanyilun/agent-sh/tree/49da20bd48c1f8e74095b8d133417a351fcd53d8/examples/extensions/subagents)。本地基准为 alpha 当前工作树；不等同于已安装版本。此文记录上一轮对照，不是实施授权。
 
 | 方面 | 上游示例 | alpha 工作树 |

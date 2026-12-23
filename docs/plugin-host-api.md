@@ -96,6 +96,10 @@ A supplement keeps the original active task and result stream. Once consumed, it
 
 Queued collaboration tasks keep a stable queue ID across user edits, so editing or withdrawing them does not lose task tracking. Promoting an entire independent collaboration task into another task's running turn is rejected (HTTP 409); use a task supplement for corrections. Ordinary user-message queue promotion remains supported.
 
+## Subagent execution records
+
+Native `spawn_agent` calls are not project member dispatches. Match `subagent:started` and `subagent:done` by `subagentId` while a run is active. IDs are opaque strings (`s` followed by digits for new runs) and may be reused sequentially. Concurrent continuations have distinct active IDs. For a resumable result, use `resumeId` from `subagent:done` when present, otherwise `subagentId`. Older records retain their original IDs. Readers should still accept historical `swarm:*` records, but new batches do not emit those events. `subagent_custom` uses native execution without bypassing project-save authorization.
+
 ## Application resources and authorized messages
 
 Application plugins may declare the additive `plugin-resources` and `authorized-messages` capabilities. The host exposes no calendar or task-specific operations: recurrence, catch-up rules, templates and job history remain plugin code.
@@ -167,7 +171,7 @@ The personal-assistant example uses this capability for incremental, source-back
 
 ## Desktop browser pages
 
-Electron advertises the optional `browser-pages` capability. Hosts with bounded file/editor operations also advertise `browser-files`; plugins requiring these operations must declare both capabilities. Declare it in a v2
+The desktop host advertises `browser-pages` and `browser-files` when it supplies the native browser service. Running under Electron alone does not grant either capability. Plugins requiring bounded file/editor operations must declare both capabilities. Declare `browser-pages` in a v2
 session plugin manifest to receive `ctx.services.browserPages`. Each binding is
 owned by the plugin activation and the host-provided conversation ID. Use
 `available()` for tool visibility. Disabling the feature or disposing the

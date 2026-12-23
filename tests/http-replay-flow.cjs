@@ -85,7 +85,7 @@ async function nativeQueue(t) {
   const fixture=await queueReplayFixture(t);
   const {load,s,id,post}=fixture, bridge=s.bridge, sent=[];
   const ash=load('src/bridges/ash.ts').AshBridge.prototype;
-  for(const key of ['submit','isProcessing','parseSubmission','withdrawQueued','drainQueue'])bridge[key]=ash[key];
+  for(const key of ['submit','isProcessing','assertCanSubmit','parseSubmission','withdrawQueued','drainQueue'])bridge[key]=ash[key];
   Object.assign(bridge,{backendId:'ash',backendRegistered:true,supportsQueue:true,queryQueue:[],queuedIds:[],
     assertOpen(){},assertCodexAvailable(){},async syncCodex(){},core:{bus:{emit(name,payload){
       if(name!=='agent:submit')return;
@@ -102,6 +102,21 @@ async function nativeQueue(t) {
   return {...fixture,bridge,sent,submit,settle};
 }
 
+test('native queue: a profile switch rejects input before recording a turn, then accepts exactly once',async t=>{
+  const {s,id,bridge,post,load,submit,settle,sent}=await nativeQueue(t);
+  const ash=load('src/bridges/ash.ts').AshBridge.prototype, gate=Promise.withResolvers();
+  Object.assign(bridge,{execCommand:ash.execCommand,hasBackgroundWork:ash.hasBackgroundWork,
+    childLifetime:new AbortController(),backgroundControllers:new Set(),specifiedBackgroundControllers:new Set(),
+    compactionControllers:new Set(),codexHost:{switchProfile:()=>gate.promise}});
+  const switching=bridge.execCommand('/codex-switch','work');
+  const start=s.replay.length;
+  const during=await post(`/${id}/submit`,{query:'held'});
+  gate.resolve(); await switching;
+  assert.equal(during.status,409);
+  assert.equal(s.replay.length,start);assert.equal(sent.length,0);
+  await submit('held');await settle();assert.deepEqual(sent.map(x=>x.query),['held']);
+});
+
 test('native queue: stop between turns prevents the scheduled drain from executing pending work', async t=>{
   const {s,id,bridge,submit,settle,post,load,sent}=await nativeQueue(t);
   const ash=load('src/bridges/ash.ts').AshBridge.prototype;
@@ -114,6 +129,22 @@ test('native queue: stop between turns prevents the scheduled drain from executi
   assert.equal(s.queuedItems.size,0);assert.equal(bridge.isProcessing(),false);
   await submit('new');await settle();
   assert.deepEqual(sent.map(p=>p.query),['first','new']);
+});
+
+for (const queued of [false,true]) test(`native queue: watchdog rejects new work until delayed ${queued?'queued':'direct'} cancellation settles`,async t=>{
+  const {s,id,bridge,submit,settle,post,load,clock,timers}=await nativeQueue(t);
+  const ash=load('src/bridges/ash.ts').AshBridge.prototype;
+  Object.assign(bridge,{cancel:ash.cancel,dropQueued:ash.dropQueued,resourceCalls:new AbortController(),pendingPermissions:new Map()});
+  await submit('first');
+  if(queued){await submit('queued');await settle();bridge.drainQueue();}
+  const start=s.lastActivity;
+  for(const minutes of [4,35]){clock(start+minutes*60000);timers.get(s._idleTimer).fn();await tick();}
+  assert.equal(s.isProcessing,false);assert.ok(bridge.pendingTurn);
+  const during=await post(`/${id}/submit`,{query:'retry'});
+  bridge.emit('event',{name:'agent:cancelled',payload:{}});
+  const turn=bridge.pendingTurn;bridge.pendingTurn=null;turn.resolve({stopReason:'cancelled'});bridge.dropQueued();
+  assert.equal(during.status,409);
+  await submit('after stop');await settle();
 });
 
 test('native queue: delayed cancellation blocks admission until settled without a second terminal frame', async t=>{
@@ -1134,7 +1165,7 @@ test('desktop and mobile live streams and reconnect replay keep child cancellati
   const route=(name,payload)=>f.h.routeEvent(f.s,{name,payload});
   const task='Long task '.repeat(200);
   for(const subagentId of ['finished','limited','stopped']) route('subagent:started',{subagentId,task});
-  route('subagent:done',{subagentId:'finished',task,degraded:null});
+  route('subagent:done',{subagentId:'finished',resumeId:'s3',task,degraded:null});
   route('subagent:done',{subagentId:'limited',task,degraded:'budget'});
   route('agent:cancelled',{});
   route('subagent:done',{subagentId:'stopped',task,cancelled:true,degraded:null});
@@ -1147,6 +1178,7 @@ test('desktop and mobile live streams and reconnect replay keep child cancellati
       {subagentId:'limited',cancelled:undefined,degraded:'budget'},
       {subagentId:'stopped',cancelled:true,degraded:null},
     ]);
+    assert.equal(children[0].resumeId,'s3','the retained ID must survive mobile diagnostic truncation');
     assert(children.every(result=>result.detailsOmitted===preview));
     assert(children.every(result=>preview?result.task.length<task.length:result.task===task));
   };

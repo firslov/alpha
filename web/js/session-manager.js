@@ -71,6 +71,7 @@ export const registerSession = (view) => {
 };
 
 export const unregisterSession = (view) => {
+  globalThis.AsHubImageResources?.resume?.(view); // cancel any pending idle timer on detach
   sessions.delete(view.id);
   if (activeSessionId.value === view.id) activeSessionId.value = "";
 };
@@ -93,10 +94,12 @@ effect(() => {
       // The native scroll event can arrive a frame after the user switches tabs.
       prev.captureScrollPosition?.({ beforeHide: true });
       prev.hidden = true;
+      globalThis.AsHubImageResources?.park?.(prev);
     }
   }
   const next = sessions.get(active);
   if (next) {
+    globalThis.AsHubImageResources?.resume?.(next);
     next.hidden = false;
     // Initialize only after reveal. Metadata reads inside initialization must
     // not make activation depend on unrelated inventory updates.

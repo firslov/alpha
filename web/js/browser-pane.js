@@ -88,7 +88,7 @@ if (api?.browserStatus) {
     const visible = !!state && !state.collapsed;
     const total = visible ? available() : 0;
     const compact = visible && total < minPage + minChat;
-    const pending = !!main.querySelector('session-view:not([hidden]) .permission-card:not(.decided)');
+    const pending = compact && !!main.querySelector('session-view:not([hidden]) .permission-card:not(.decided)');
     const needsApprovalFocus = compact && pending && selected === 'web';
     if (needsApprovalFocus) selected = 'chat';
     pane.dataset.layout = compact ? 'compact' : 'split';
@@ -130,6 +130,18 @@ if (api?.browserStatus) {
   };
   const observer = new MutationObserver(schedule);
   const resize = new ResizeObserver(schedule);
+  function watchLayout() {
+    observer.disconnect();
+    resize.disconnect();
+    if (document.hidden || !state || state.collapsed) return;
+    resize.observe(viewport); resize.observe(main); resize.observe(main.parentElement);
+    observer.observe(document.body, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'open', 'aria-modal', 'class'],
+      childList: true,
+    });
+  }
   function show(next) {
     if (state && (!next || state.pageId !== next.pageId)) {
       ++controlIntent;
@@ -148,8 +160,6 @@ if (api?.browserStatus) {
     pane.hidden = !visible;
     restore.hidden = !state?.collapsed;
     main.classList.toggle('with-browser-pane', visible);
-    observer.disconnect();
-    resize.disconnect();
     if (state) {
       const zh = lang.peek() === 'zh';
       chat.textContent = zh ? '对话' : 'Chat';
@@ -172,16 +182,9 @@ if (api?.browserStatus) {
       restore.textContent = zh ? '网页' : 'Web';
       restore.title = restore.ariaLabel = zh ? '恢复网页：' + state.origin : 'Restore web page: ' + state.origin;
     }
-    if (visible) {
-      resize.observe(viewport); resize.observe(main); resize.observe(main.parentElement);
-      observer.observe(document.body, {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['hidden', 'open', 'aria-modal', 'class'],
-        childList: true,
-      });
-    }
+    watchLayout();
     lastLayout = '';
+    if (frame) cancelAnimationFrame(frame);
     layout();
     if (focusRestore) restore.focus({ preventScroll: true });
     if (focusPane) keep.focus({ preventScroll: true });
@@ -234,8 +237,10 @@ if (api?.browserStatus) {
     if (session === id) void sync(id);
   });
   document.addEventListener('visibilitychange', () => {
+    watchLayout();
     lastLayout = '';
-    if (document.hidden) layout(); else schedule();
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    if (state && !state.collapsed) layout();
   });
   document.addEventListener('toggle', schedule, true);
   window.addEventListener('focus', () => {

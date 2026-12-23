@@ -3,17 +3,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { updateSettingsFile } from './settings-store.js';
-import { settingsValidationError } from './config-validation.js';
-import { integrationPluginCatalog, type DesktopIntegrations } from './integrations.js';
-import { readPluginDeclaration, readPluginManifest, validatePluginEntries, pluginCompatibility, packageMetadataCompatibility, validatePluginNamespace, validatePluginConfig, PLUGIN_ENTRY_FILES, type NormalizedPluginManifest, type PluginCompatibility, type PluginHostEnvironment } from './extensions/manifest.js';
+import { readPluginDeclaration, readPluginManifest, validatePluginEntries, pluginCompatibility, packageMetadataCompatibility, validatePluginNamespace, validatePluginConfig, HOST_PLUGIN_CAPABILITIES, PLUGIN_ENTRY_FILES, type NormalizedPluginManifest, type PluginCompatibility, type PluginHostEnvironment } from './extensions/manifest.js';
 export { validatePluginNamespace, PLUGIN_ENTRY_FILES } from './extensions/manifest.js';
+
+// Main and utility processes can run the same engine with different native
+// services. Capabilities belong to the host, never to an executable or profile.
+const browserCapabilities = [...HOST_PLUGIN_CAPABILITIES, 'browser-pages', 'browser-files'] as const;
+export function pluginHost(hasBrowser: boolean) {
+  return { capabilities: hasBrowser ? browserCapabilities : HOST_PLUGIN_CAPABILITIES };
+}
 
 export const PLUGIN_DISABLED = 'ashub.plugins.disabled';
 export const BUNDLED_ENABLED = 'ashub.plugins.bundledEnabled';
 export const BUNDLED_REMOVED = 'ashub.plugins.bundledRemoved';
 const bundledRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../examples/extensions');
 const bundledApps = new Map([
-  'kimi-coding-plan', 'project-management', 'browser-automation', 'image-display', 'multi-machine',
+  'project-management', 'browser-automation', 'image-display', 'multi-machine',
   'scheduled-tasks', 'voice-input', 'personal-assistant', 'desktop-control',
 ].map(name => ['ashub-' + name, name]));
 function supportsBundledPlatform(manifest: NormalizedPluginManifest, platform: string, packageOs: unknown): boolean {
@@ -31,41 +36,7 @@ export interface PluginEntry {
   manifest?: NormalizedPluginManifest; compatibility?: PluginCompatibility; compatibilityError?: string;
   sessionEnabled: boolean; sessionSpecifier?: string; applicationSpecifier?: string;
 }
-export interface PluginStatus { id: string; name: string; state: 'loading' | 'loaded' | 'error' | 'registered' | 'inactive' | 'frontend'; error?: string; configNamespaces?: string[] }
-// Bundled integrations supported by this alpha/kernel version. They are not
-// local modules: listing them must never import/activate a second instance.
-const builtinProviders = [
-  ['openai', 'OpenAI'], ['openrouter', 'OpenRouter'], ['deepseek', 'DeepSeek'],
-  ['ollama', 'Ollama'], ['ollama-cloud', 'Ollama Cloud'],
-  ['zai-coding-plan', 'Z.AI Coding Plan'], ['opencode', 'OpenCode Zen'],
-  ['opencode-go', 'OpenCode Go'], ['openai-compatible', 'OpenAI Compatible'],
-] as const;
-export interface BuiltinPluginEntry {
-  id: string; name: string; source: string; enabled: boolean; builtin: true;
-  required?: boolean; providerId?: string; configNamespace?: string; description: string;
-  optional?: boolean; restartRequired?: boolean; compatibilityError?: string;
-  extensionName?: string;
-}
-export function builtinPluginCatalog(file: string, desktop?: DesktopIntegrations): BuiltinPluginEntry[] {
-  const settings = readPluginSettings(file);
-  const disabled = Array.isArray(settings.disabledBuiltins) ? settings.disabledBuiltins : [];
-  return [
-    { id: 'builtin:agent', name: 'agent-sh', source: 'agent-sh', builtin: true, enabled: true, required: true, description: 'plugins.descAgent' },
-    ...builtinProviders.map(([providerId, name]): BuiltinPluginEntry => ({
-      id: `builtin:provider:${providerId}`, name, source: 'agent-sh', builtin: true, enabled: true,
-      providerId, configNamespace: `providers.${providerId}`, description: 'plugins.descProvider',
-    })),
-    ...integrationPluginCatalog(file, desktop),
-    { id: 'builtin:codex-provider', name: 'Codex', source: 'agent-sh', builtin: true,
-      enabled: !disabled.includes('codex-provider'), extensionName: 'codex-provider',
-      configNamespace: 'codex-provider', description: 'plugins.descCodex' },
-    { id: 'builtin:slash-commands', name: 'Slash commands', source: 'agent-sh', builtin: true,
-      enabled: !disabled.includes('slash-commands'), extensionName: 'slash-commands', description: 'plugins.descCommands' },
-    { id: 'builtin:file-autocomplete', name: 'File autocomplete', source: 'alpha', builtin: true,
-      enabled: true, extensionName: 'file-autocomplete', required: true, description: 'plugins.descAutocomplete' },
-  ];
-}
-
+export interface PluginStatus { id: string; name: string; state: 'loading' | 'loaded' | 'error' | 'registered' | 'frontend'; error?: string; configNamespaces?: string[] }
 export function readPluginSettings(file: string): Record<string, any> {
   let raw: string;
   try { raw = fs.readFileSync(file, 'utf8'); }
@@ -165,6 +136,9 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
         try { if (fs.statSync(resolved).isDirectory()) resolved = PLUGIN_ENTRY_FILES.map(entry => path.join(resolved, entry)).find(p => fs.existsSync(p)) ?? path.join(resolved, 'index.mjs'); } catch {}
       }
     }
+    // Older installations may still have an explicit or unpacked copy. Never
+    // let it register a second provider or override the shipped one.
+    if ([manifest?.id, metadata.packageName, spec, damagedAppId].includes('ashub-kimi-coding-plan')) return;
     const id = bundledId ? bundledPluginId(bundledId) : createHash('sha256').update(resolved).digest('hex').slice(0, 24);
     if (!directoryName && !bundledId) explicitIds.set(id, [...(explicitIds.get(id) ?? []), spec]);
     const existing = entries.get(id);
@@ -264,8 +238,8 @@ export function restorableApps(file: string, catalog?: PluginEntry[], platform: 
     } catch { return []; }
   });
 }
-export function setPluginEnabled(file: string, id: string, enabled: boolean): void {
-  const catalog = pluginCatalog(file);
+export function setPluginEnabled(file: string, id: string, enabled: boolean, host?: PluginHostEnvironment): void {
+  const catalog = pluginCatalog(file, host);
   const plugin = catalog.find(p => p.id === id);
   if (!plugin) throw new Error('Plugin no longer installed; refresh the list');
   if (enabled && plugin.includedApp && plugin.compatibilityError) throw new Error(plugin.compatibilityError);
@@ -296,75 +270,35 @@ export function setPluginEnabled(file: string, id: string, enabled: boolean): vo
 
 
 export class PluginConfigConflict extends Error {}
-function checkPluginNamespace(file: string, id: string, namespace: unknown): asserts namespace is string {
-  if (id.startsWith('builtin:')) {
-    const builtin = builtinPluginCatalog(file).find(p => p.id === id);
-    if (!builtin?.configNamespace || namespace !== builtin.configNamespace) throw new Error('This built-in configuration is read-only or uses a different settings key');
-    return;
-  }
-  const plugin = pluginCatalog(file).find(p => p.id === id);
+function checkPluginNamespace(file: string, id: string, namespace: unknown, host?: PluginHostEnvironment) {
+  const plugin = pluginCatalog(file, host).find(p => p.id === id);
   if (!plugin) throw new Error('Plugin no longer installed; refresh the list');
   validatePluginNamespace(namespace);
+  // Legacy plugins can request undeclared keys, but never provider settings.
+  if (namespace === 'codex-provider' || namespace === 'anthropic-provider' || namespace.startsWith('providers.')) throw new Error('Use provider settings instead of plugin configuration');
   if (plugin.manifest?.schemaVersion === 2 && !plugin.manifest.configNamespaces.includes(namespace)) throw new Error('Plugin configuration namespace is not declared');
   if (plugin.compatibility?.compatible === false) throw new Error('Plugin manifest or host compatibility is invalid');
+  return { namespace, schema: plugin.manifest?.configSchema?.[namespace] };
 }
 const configRevision = (value: unknown) => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
-function configTarget(data: Record<string, any>, id: string, namespace: string) {
-  if (id.startsWith('builtin:provider:')) {
-    if (data.providers !== undefined && (!data.providers || typeof data.providers !== 'object' || Array.isArray(data.providers))) throw new Error('providers must be an object');
-    const key = namespace.slice('providers.'.length);
-    return { parent: data.providers ?? {}, key };
-  }
-  return { parent: data, key: namespace };
-}
 const configObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
-function validateCodexConfig(config: Record<string, unknown>): void {
-  for (const [key, max] of [["maxRetries", 6], ["headersTimeoutRetries", 1]] as const) {
-    if (Object.hasOwn(config, key) && !(typeof config[key] === 'number' && Number.isInteger(config[key])
-        && (config[key] as number) >= 0 && (config[key] as number) <= max)) {
-      throw new Error(`codex-provider.${key} must be an integer from 0 to ${max}`);
-    }
-  }
-  for (const key of ['providerId', 'upstreamURL', 'originator']) {
-    if (Object.hasOwn(config, key) && (typeof config[key] !== 'string' || !(config[key] as string).trim())) {
-      throw new Error(`codex-provider.${key} must be a nonempty string`);
-    }
-  }
-  if (Object.hasOwn(config, 'models') && (!Array.isArray(config.models)
-      || !config.models.every(model => typeof model === 'string' && model.trim()))) {
-    throw new Error('codex-provider.models must be an array of nonempty model IDs');
-  }
-  for (const key of ['credentialsTimeoutMs', 'headersTimeoutMs', 'idleTimeoutMs']) {
-    if (Object.hasOwn(config, key) && !(typeof config[key] === 'number' && Number.isFinite(config[key]) && (config[key] as number) > 0)) {
-      throw new Error(`codex-provider.${key} must be a positive number`);
-    }
-  }
-}
-export function getPluginConfig(file: string, id: string, namespace: unknown) {
-  checkPluginNamespace(file, id, namespace);
-  const data = readPluginSettings(file), { parent, key } = configTarget(data, id, namespace);
-  const value = Object.hasOwn(parent, key) ? parent[key] : undefined;
+export function getPluginConfig(file: string, id: string, key: unknown, host?: PluginHostEnvironment) {
+  const { namespace } = checkPluginNamespace(file, id, key, host);
+  const data = readPluginSettings(file);
+  const value = Object.hasOwn(data, namespace) ? data[namespace] : undefined;
   if (value !== undefined && !configObject(value)) throw new Error('Existing plugin configuration is not a JSON object');
   return { namespace, config: value ?? {}, revision: configRevision(value) };
 }
-export function savePluginConfig(file: string, id: string, namespace: unknown, config: unknown, revision: unknown) {
-  checkPluginNamespace(file, id, namespace);
+export function savePluginConfig(file: string, id: string, key: unknown, config: unknown, revision: unknown, host?: PluginHostEnvironment) {
+  const { namespace, schema } = checkPluginNamespace(file, id, key, host);
   if (!configObject(config)) throw new Error('Plugin configuration must be a JSON object');
-  const schema = pluginCatalog(file).find(p => p.id === id)?.manifest?.configSchema?.[namespace];
   if (schema) validatePluginConfig(schema, config, namespace);
-  if (namespace === 'codex-provider') validateCodexConfig(config);
-  if (id.startsWith('builtin:provider:')) {
-    const error = settingsValidationError({ providers: { [namespace.slice('providers.'.length)]: config } });
-    if (error) throw new Error(error);
-  }
   if (typeof revision !== 'string') throw new Error('Load the plugin configuration before saving');
   updateSettingsFile(file, data => {
-    const { parent, key } = configTarget(data, id, namespace);
-    const previous = Object.hasOwn(parent, key) ? parent[key] : undefined;
+    const previous = Object.hasOwn(data, namespace) ? data[namespace] : undefined;
     if (configRevision(previous) !== revision) throw new PluginConfigConflict('Configuration changed elsewhere; reload it before saving');
-    parent[key] = config;
-    if (id.startsWith('builtin:provider:')) data.providers = parent;
+    data[namespace] = config;
     return data;
   });
   return { namespace, config, revision: configRevision(config) };

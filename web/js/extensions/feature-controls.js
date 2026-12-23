@@ -1,28 +1,21 @@
 import { t } from '../i18n.js';
-import { bundledFeatures, features, refreshFeatures } from './feature-state.js';
+import { features } from './feature-state.js';
 
 import { panelKey } from './declarative-schema.js';
 import { isToolPinned, onToolPlacementChange, setToolPinned } from './tool-menu.js';
 
-export function mountFeatureControls(container, ownerFor) {
-  const title = document.createElement('h3'); title.className = 'feature-group-title';
-  const note = document.createElement('p'); note.className = 'plugins-note';
+export function mountFeatureControls(list) {
   const feedback = document.createElement('p'); feedback.className = 'plugins-message'; feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
-  const list = document.createElement('div');
-  container.append(title, note, feedback, list);
+  list.before(feedback);
   const rows = new Map();
   const render = snapshot => {
-    title.textContent = t('features.title'); note.textContent = t('features.hint');
-    feedback.textContent = snapshot.error ? `${t('features.failed')} · ${snapshot.error}` : snapshot.supported === false ? t('features.legacy') : snapshot.supported === null ? t('loading') : '';
-    const present = new Set(snapshot.features.map(feature => feature.id));
+    const owners = new Map([...list.querySelectorAll('.plugin-bound-features')].map(el => [el.dataset.pluginId, el]));
+    feedback.textContent = owners.size && snapshot.error ? `${t('features.failed')} · ${snapshot.error}` : '';
+    const bound = snapshot.features.filter(feature => owners.has(feature.pluginId));
+    const present = new Set(bound.map(feature => feature.id));
     for (const [id, row] of rows) { if (!present.has(id)) { row.item.remove(); rows.delete(id); } }
-    for (const feature of snapshot.features) {
-      const owner = feature.pluginId && ownerFor?.(feature.pluginId);
-      if (feature.pluginId && ownerFor && !owner) {
-        rows.get(feature.id)?.item.remove();
-        continue;
-      }
-      const definition = bundledFeatures.find(item => item.id === feature.id);
+    for (const feature of bound) {
+      const owner = owners.get(feature.pluginId);
       let row = rows.get(feature.id);
       if (!row) {
         const item = document.createElement('section'); item.className = 'feature-item'; item.dataset.featureId = feature.id;
@@ -30,7 +23,7 @@ export function mountFeatureControls(container, ownerFor) {
         const name = document.createElement('span'); name.className = 'plugin-name';
         const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'p-btn feature-toggle'; toggle.setAttribute('role', 'switch');
         const description = document.createElement('p'); description.className = 'plugin-description';
-        head.append(name, toggle); item.append(head, description); list.append(item);
+        head.append(name, toggle); item.append(head, description);
         toggle.addEventListener('click', async () => {
           const snapshot = features.snapshot();
           const current = snapshot.features.find(item => item.id === feature.id);
@@ -39,16 +32,15 @@ export function mountFeatureControls(container, ownerFor) {
         });
         row = { item, name, toggle, description }; rows.set(feature.id, row);
       }
-      const parent = owner || list;
-      if (row.item.parentElement !== parent) parent.append(row.item);
-      const packageManaged = !!owner && feature.capabilities?.includes('package-managed-feature');
-      const packageEnabled = owner?.dataset.pluginEnabled === 'true';
+      if (row.item.parentElement !== owner) owner.append(row.item);
+      const packageManaged = feature.capabilities?.includes('package-managed-feature');
+      const packageEnabled = owner.dataset.pluginEnabled === 'true';
       const pausedPanel = packageManaged && packageEnabled && !feature.enabled;
-      row.name.textContent = pausedPanel ? t('plugins.panelPaused') : owner ? t('plugins.featureService') : definition ? t(definition.title) : feature.name;
+      row.name.textContent = t(pausedPanel ? 'plugins.panelPaused' : 'plugins.featureService');
       row.name.parentElement.hidden = !!packageManaged && !pausedPanel;
-      row.description.textContent = packageManaged ? t('plugins.enableForSettings') : definition ? t(definition.description) : feature.description || t('features.declarative');
-      row.description.hidden = !!owner && (!packageManaged || packageEnabled);
-      if (owner && feature.ui?.panels) {
+      row.description.textContent = t('plugins.enableForSettings');
+      row.description.hidden = !packageManaged || packageEnabled;
+      if (feature.ui?.panels) {
         row.entries ??= new Map();
         const present = new Set();
         for (const panel of feature.ui.panels) {
@@ -102,12 +94,11 @@ export function mountFeatureControls(container, ownerFor) {
   const unsubscribe = features.subscribe(render);
   const language = () => render(features.snapshot());
   document.addEventListener('langchange', language);
-  void refreshFeatures();
   const stopPlacement = onToolPlacementChange(language);
   const dispose = () => {
     unsubscribe(); stopPlacement(); document.removeEventListener('langchange', language);
     for (const row of rows.values()) row.item.remove();
-    container.replaceChildren();
+    feedback.remove();
   };
   return Object.assign(dispose, { refresh: language });
 }

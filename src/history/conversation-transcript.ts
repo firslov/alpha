@@ -21,7 +21,7 @@ export interface TranscriptIndex {
   readonly scope: string;
   before(id: string): string | undefined;
   entry(id: string): TranscriptEntry | undefined;
-  textEntry(id: string): { id: string; role: TranscriptEntry['role']; text: string; timestamp: number; imageCount: number; activity?: TranscriptActivity } | undefined;
+  textEntry(id: string): { id: string; role: TranscriptEntry['role']; text: string; timestamp: number; imageCount: number; activity?: TranscriptActivity; delivery?: true } | undefined;
   readonly trailingActivity?: TranscriptActivity;
   activityBefore(id: string): TranscriptActivity | undefined;
   /** IDs come from activity anchors or verified, scope-bound cursors. */
@@ -56,6 +56,22 @@ export function transcriptText(role: TranscriptEntry['role'], content: unknown):
   return role === 'user' ? stripContextWrappers(text) : text;
 }
 
+/** Display only. Old journals have no private marker: require an exact solo
+ * call, successful receipt and the unmodified echo on this same branch. */
+export function isDeliveryReply(reply: AgentMessage, result?: AgentMessage, request?: AgentMessage): boolean {
+  if (reply.role !== 'assistant' || reply.tool_calls?.length) return false;
+  if (reply.meta?.ashubDelivery === true) return true;
+  if (result?.role !== 'tool' || typeof result.content !== 'string' || result.meta?.isError ||
+      request?.role !== 'assistant' || request.tool_calls?.length !== 1) return false;
+  const call = request.tool_calls[0];
+  if (!call?.id || call.id !== result.tool_call_id || call.function?.name !== 'conversation_deliver') return false;
+  try {
+    const args = JSON.parse(call.function.arguments ?? ''), receipt = JSON.parse(result.content);
+    return args?.finish === true && typeof args.id === 'string' && !!args.id && receipt?.id === args.id &&
+      receipt.submitted === true && !receipt.error && typeof args.summary === 'string' && args.summary === reply.content;
+  } catch { return false; }
+}
+
 interface ToolRecord extends TranscriptActivity {
   readonly before?: string;
   readonly call?: ToolCall;
@@ -81,7 +97,7 @@ const EMPTY: Position = {};
  * separate links; a page of text never has to walk or serialize tool results. */
 export class ConversationTranscript {
   private readonly positions = new Map<string, Position>();
-  private readonly rows = new Map<string, { entry: TranscriptEntry; before: string | undefined; timestamp: number; activity?: ToolRecord }>();
+  private readonly rows = new Map<string, { entry: TranscriptEntry; before: string | undefined; timestamp: number; activity?: ToolRecord; delivery?: true }>();
   private readonly tools = new Map<string, ToolRecord>();
   private readonly checkpointPrefixes = new Map<string, Position | undefined>();
   private readonly imageValidation = new WeakMap<object, { url: string; image: TranscriptImage | undefined }>();
@@ -132,8 +148,13 @@ export class ConversationTranscript {
       } else {
         const role = this.visibleRole(e.message);
         if (role) {
+          const result = role === 'assistant' && parent.activity?.call?.function?.name === 'conversation_deliver'
+            ? this.entries.get(e.parentId) : undefined;
+          const request = result?.type === 'message' ? this.entries.get(result.parentId) : undefined;
+          const delivery = isDeliveryReply(e.message, result?.type === 'message' ? result.message : undefined,
+            request?.type === 'message' ? request.message : undefined);
           this.rows.set(e.id, { entry: { id: e.id, role, content: e.message.content }, before: parent.latest,
-            timestamp: e.timestamp, activity: parent.activity });
+            timestamp: e.timestamp, activity: parent.activity, ...(delivery && {delivery: true}) });
           position = this.extend(parent, e.id, role);
         }
         if (e.message.role === 'assistant') {
@@ -230,7 +251,8 @@ export class ConversationTranscript {
         let imageCount = 0;
         if (row.entry.role === 'user') for (const _ of this.images(row.entry.content)) imageCount++;
         return { id, role: row.entry.role, text: transcriptText(row.entry.role, row.entry.content), timestamp: row.timestamp,
-          imageCount, activity: anchor(row.activity) };
+          imageCount, activity: anchor(row.activity),
+          ...(row.delivery && { delivery: row.delivery }) };
       },
       toolLink: (id: string) => {
         const item = this.tools.get(id);

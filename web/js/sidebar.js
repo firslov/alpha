@@ -251,15 +251,10 @@ effect(() => {
 let sessionLabels = new Map();
 const shortenCwd = cwd => sessionLabels.get(cwd) ?? directoryLabels([cwd]).get(cwd) ?? '';
 
-const sideEmpty = (iconHtml, text) => {
+const sideEmpty = () => {
   const li = document.createElement("li");
   li.className = "side-empty";
-  const icon = document.createElement("span");
-  icon.className = "side-empty-icon";
-  icon.innerHTML = iconHtml;
-  const label = document.createElement("span");
-  label.textContent = text;
-  li.append(icon, label);
+  li.textContent = t("sidebar.noConversations");
   return li;
 };
 
@@ -817,7 +812,7 @@ const renderSessions = async (force = false, opts = null) => {
       for (const s of items) buildOrder.push({ kind: "item", session: s });
     }
     const newChildren = [];
-    if (!buildOrder.length) newChildren.push(sideEmpty("◌", t("sidebar.noConversations")));
+    if (!buildOrder.length) newChildren.push(sideEmpty());
     // Walk in order, updating or creating DOM nodes.
     // Reuse rows, then move only those whose sorted position changed.
     for (const entry of buildOrder) {

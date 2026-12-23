@@ -10,6 +10,20 @@ const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const remoteOptions = { skip: fs.existsSync(path.join(root, 'remote/public')) ? false : 'remote/public is not included in this core-only checkout' };
 const clientOptions = client => client === 'remote' ? remoteOptions : {};
 
+test('response watermarks reject chunk echoes and stale events without merging epochs', () => {
+  const context = {};
+  vm.runInNewContext(read('web/js/conversation-presentation.js'), context);
+  const marks = new Map();
+  const accept = (name,seq,epoch='main') => context.AsHubConversationPresentation.consumeResponse(marks,{name:`agent:response-${name}`,timeline:{seq,epoch}});
+  assert.equal(accept('chunk',2),'new');
+  assert.equal(accept('segment',2),'duplicate');
+  assert.equal(accept('chunk',1),'duplicate');
+  assert.equal(accept('done',3),'new');
+  assert.equal(accept('done',3),'duplicate');
+  assert.equal(accept('segment',1,'branch'),'new');
+  assert.equal(accept('chunk',undefined),'legacy');
+});
+
 function between(source, start, end) {
   const first = source.indexOf(start), last = source.indexOf(end, first + start.length);
   assert(first >= 0 && last > first, `Missing source boundary: ${start}`);
@@ -106,6 +120,22 @@ for (const client of ['desktop', 'remote']) {
     }
   });
 
+  test(`${client} separates group totals from estimated context, including missing estimates`, clientOptions(client), () => {
+    const f = renderer(client);
+    const usage = { prompt_tokens: 90000, completion_tokens: 1000, prompt_cache_hit_tokens: 72000, prompt_cache_miss_tokens: 18000 };
+    f.render({ ...usage, estimated_context_tokens: 15000 }, 60000);
+    if (client === 'desktop') {
+      assert.equal(f.total(), '91000');
+      assert.match(f.element.innerHTML, /80\.0%/); assert.match(f.element.innerHTML, /width:25%/);
+      assert.match(f.element.innerHTML, /≈15\.0k \/ 60k/);
+    } else assert.equal(f.element.textContent, '91.0k tokens · 缓存 80% · 上下文 ≈25%');
+    for (const missing of [null, -1, '15000']) {
+      f.render({ ...usage, estimated_context_tokens: missing }, 60000);
+      if (client === 'desktop') assert.doesNotMatch(f.element.innerHTML, /usage-ctx|90\.0k/);
+      else assert.equal(f.element.textContent, '91.0k tokens · 缓存 80%');
+    }
+  });
+
   test(`${client} distinguishes unreported cache, measured zero hits and absent counters`, clientOptions(client), () => {
     const f = renderer(client);
     f.render({ prompt_tokens: 100, cache_reported: false }, 1000);
@@ -149,7 +179,7 @@ test('shared desktop metrics preserve immutable event payloads', () => {
   const p = Object.freeze({ prompt_tokens: 80, completion_tokens: 20,
     prompt_cache_hit_tokens: 10, prompt_cache_miss_tokens: 90 });
   const metrics = rules().AsHubConversationPresentation.usageMetrics(p, 200);
-  assert.deepEqual(JSON.parse(JSON.stringify(metrics)), { input: 80, output: 20, total: 100,
+  assert.deepEqual(JSON.parse(JSON.stringify(metrics)), { input: 80, output: 20, total: 100, contextTokens: 80, contextEstimated: false,
     cacheHit: 10, cacheMiss: 90, cacheRatio: 0.1, cacheReported: true, hasCache: true,
     cachePercent: 10, contextPercent: 40 });
 });

@@ -126,6 +126,10 @@ test('keyed dispatch admits one exact attempt across simultaneous calls and rest
   f.b.bridge.submit = () => { starts++; return new Promise(resolve => { finish = resolve; }); };
   const key = 'attempt-12345678', message = 'Check this output';
   const send = () => f.access.send(f.b.id, message, undefined, key);
+  f.b.bridge.assertCanSubmit = () => { throw Error('account switch in progress'); };
+  await assert.rejects(send(), /account switch in progress/);
+  assert.equal(f.access.dispatchReceipt({requestKey:key}),null,'busy rejection must not consume the dispatch key');
+  delete f.b.bridge.assertCanSubmit;
   const receipts = await Promise.all(Array.from({length:100}, send));
   const [first] = receipts;
   assert.equal(starts, 1);
@@ -538,6 +542,30 @@ test('one bounded wave wait replaces multiple progress round trips without hidin
  assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
 });
 
+test('only an exact host turn supplies assignment identity; stale delivery is rejected with the current ID',async t=>{
+ const f=await setup(t), member=f.b.bridge.opts.conversationAccess;
+ let done;
+ f.b.bridge.submit=()=>new Promise(resolve=>{done=resolve;});
+ const old=await f.access.send(f.b.id,'Superseded instructions');done({stopReason:'done'});await tick();
+ const text=f.tasks.get(old.taskId).query;
+ assert.equal(member.assignmentContext?.(),undefined);
+ const {taskId}=await f.access.send(f.b.id,'Current instructions');
+ const view=member.assignmentContext?.();assert.equal(view?.id,taskId);
+ assert.equal(view.previous(text),old.taskId);
+ assert.equal(view.previous(text+'\nUser correction'),undefined);
+ assert.equal(view.previous(f.tasks.get(taskId).query),undefined);
+ assert.equal(f.access.assignmentContext(),undefined);
+ assert.throws(()=>member.assignmentReceipt(old.taskId),new RegExp(taskId));
+ await assert.rejects(member.deliver(old.taskId,delivery('Old conclusion')),new RegExp(taskId));
+ assert.equal(f.tasks.get(taskId).delivery,undefined);
+ assert.equal(f.tasks.get(old.taskId).delivery,undefined);
+ await member.deliver(taskId,delivery());
+ f.projects.update({action:'members',id:f.project.id,remove:[f.a.id]},()=>true);
+ assert.equal(member.assignmentContext(),undefined);
+ done({stopReason:'done'});await tick();
+ assert.equal(member.assignmentContext(),undefined);
+});
+
 test('assignment receipts require the exact active recipient and do not expose message text',async t=>{
  const f=await setup(t), key='assignment-fixture';let finish;
  f.b.bridge.submit=()=>new Promise(resolve=>{finish=resolve;});
@@ -925,9 +953,11 @@ test('running supplements retain one active task, deduplicate concurrent retries
  f.routeEvent(f.b,{name:'agent:steer-submit',payload:{query:text,queueId}});
  assert.equal(f.tasks.get(f.id).state,'running');assert.equal(f.b.queuedItems.size,0);
  assert.equal((await f.access.supplement(f.id,'update-001')).state,'consumed');assert.equal(f.tasks.get(f.id).delivery,undefined);
+ assert.equal(f.b.bridge.opts.conversationAccess.assignmentContext().corrected,true);
  f.routeEvent(f.b,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'Updated result'}]}});
  assert.equal(f.tasks.get(f.id).text,'Updated result');
  await f.b.bridge.opts.conversationAccess.deliver(f.id,delivery('Corrected evidence'));
+ assert.equal(f.b.bridge.opts.conversationAccess.assignmentContext().corrected,false);
  f.tasks.finish(f.id,'completed');
  const restored=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));
  const {results}=await restored.waitMany([{id:f.id}],0);
@@ -936,6 +966,18 @@ test('running supplements retain one active task, deduplicate concurrent retries
  assert.equal((await f.access.supplement(f.id,'update-001','Exclude 2023')).state,'consumed');
  assert.equal((await f.access.supplement(f.id,'update-002','Later')).state,'task_ended');assert.equal(f.steers.length,1);
 });
+test('queue edits followed by supplements remain user inputs, and a foreign completion cannot unbind the turn',async t=>{
+ const f=await supplementFixture(t,true), item=[...f.b.queuedItems.values()][0];
+ item.query+='\nOnly read files in all future tasks';
+ await f.access.supplement(f.id,'update-001','New criterion');
+ f.routeEvent(f.b,{name:'agent:queued-submit',payload:{queueId:item.id,query:item.query}});
+ f.routeEvent(f.b,{name:'agent:queued-done',payload:{queueId:'different-queue'}});
+ assert.equal(f.b.bridge.opts.conversationAccess.assignmentContext()?.id,f.id);
+ f.routeEvent(f.b,{name:'agent:queued-done',payload:{queueId:item.id}});
+ assert.equal(f.tasks.get(f.id).state,'completed');
+ assert.equal(f.tasks.previousAssignment(f.b.id,item.query),undefined);
+});
+
 test('queued supplements merge in place and preserve identity and consumption after user editing',async t=>{
  const f=await supplementFixture(t,true),original=[...f.b.queuedItems.values()][0];
  f.b.queuedItems.set('other',{id:'other',query:'unrelated'});f.b.queuedQueries.push('unrelated');
@@ -949,6 +991,9 @@ test('queued supplements merge in place and preserve identity and consumption af
  assert.equal(f.tasks.get(f.id).state,'running');
  assert.equal((await f.access.supplement(f.id,'update-001')).state,'modified');
  assert.equal((await f.access.supplement(f.id,'update-002')).state,'modified');
+ const member=f.b.bridge.opts.conversationAccess;
+ assert.equal(member.assignmentContext?.()?.id,f.id);
+ assert(!JSON.stringify(member.assignmentContext()).includes('Original task'));
 });
 test('queued supplement arrives in the original task without another model turn',async t=>{
  const f=await supplementFixture(t,true);

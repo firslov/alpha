@@ -9,7 +9,7 @@ const tokenCount = (value: unknown) =>
  * eventual decision to commit or discard the assistant message. */
 export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum: number | undefined,
   signal: AbortSignal | undefined, open: () => Promise<AsyncIterable<T>>,
-  onBudgetStop: (error: SubagentBudgetError) => void, onFirstChunk?: () => void): AsyncGenerator<T> {
+  onBudgetStop: (error: SubagentBudgetError) => void): AsyncGenerator<T> {
   signal?.throwIfAborted();
   const limit = maximum === undefined ? 65_536 : maximum;
   let settle: () => void;
@@ -52,8 +52,6 @@ export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum:
           if (reasoning !== undefined) reported.reasoning_tokens = reasoning;
         }
       }
-      onFirstChunk?.();
-      onFirstChunk = undefined;
       yield chunk;
     }
     signal?.throwIfAborted();

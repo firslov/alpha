@@ -15,11 +15,12 @@ function node(tag, text = '') {
 const amount = value => value === 'unlimited' ? label('不限','Unlimited') : value;
 const level = value => value <= 10 ? 'low' : value <= 30 ? 'watch' : 'normal';
 
-// Sessions share a login and in-flight request only within their provider.
-const quotas = new Map(['codex','antigravity'].map(provider => [provider, {
-  name: provider === 'codex' ? 'Codex' : 'Antigravity',
-  snapshot: null, request: null, timer: null, expires: 0,
-}]));
+// Quota requests are scoped by conversation, never by a client-supplied profile.
+function quotaState(provider, session = '') {
+  return { provider, session, name: provider === 'codex' ? 'Codex' : 'Antigravity',
+    snapshot: null, request: null, timer: null, expires: 0 };
+}
+const quotas = new Map(['codex','antigravity'].map(provider => [provider, quotaState(provider)]));
 const buttons = new Set();
 const windowText = rows => rows.map(w => `${period(w.seconds,true)} ${w.remaining}%`).join(' · ');
 function modelRows(data, model) {
@@ -33,7 +34,7 @@ export function cachedQuotaWindows(provider = 'codex', model = '') {
     ? windowText(modelRows(state.snapshot, model)) : '';
 }
 function paint(button) {
-  const { snapshot: data, expires, request, name } = quotas.get(button.dataset.provider);
+  const { snapshot: data, expires, request, name } = quotas.get(button.dataset.quota);
   const snapshot = Date.now() < expires ? data : null;
   const rows = modelRows(snapshot, button.dataset.model);
   const text = windowText(rows);
@@ -81,10 +82,12 @@ function update() {
   document.dispatchEvent(new Event('codex-quota-change'));
   for (const b of buttons) if (!b.isConnected) buttons.delete(b); else paint(b);
 }
-function load(provider, force = false) {
-  const state = quotas.get(provider);
-  if (state.request) return;
-  if (!featureEnabled('provider-balance') || ![...buttons].some(b => b.dataset.provider === provider && b.isConnected && b.getClientRects().length)) {
+function load(key, force = false) {
+  const state = quotas.get(key);
+  if (!state || state.request) return;
+  const { provider, session } = state;
+  if (!featureEnabled('provider-balance') || ![...buttons].some(b => b.dataset.quota === key && b.isConnected && b.getClientRects().length)) {
+    if (session && ![...buttons].some(b => b.dataset.quota === key && b.isConnected)) quotas.delete(key);
     if (state.snapshot && state.expires <= Date.now()) { state.snapshot = null; update(); }
     return;
   }
@@ -94,7 +97,7 @@ function load(provider, force = false) {
   const controller = new AbortController();
   state.request = controller;
   update();
-  fetch(`/api/balance?provider=${provider}` + (force ? '&refresh=1' : ''),{signal:controller.signal,cache:'no-store'})
+  fetch(`/api/balance?provider=${provider}` + (session ? `&session=${encodeURIComponent(session)}` : '') + (force ? '&refresh=1' : ''),{signal:controller.signal,cache:'no-store'})
     .then(r => r.ok ? r.json() : null).catch(() => null).then(data => {
       if (state.request !== controller) return;
       state.request = null;
@@ -103,13 +106,23 @@ function load(provider, force = false) {
       const expires = data?.is_available ? Math.min((data.updatedAt ?? now)+300000,...rows.map(w=>w.resetAt ?? Infinity)) : now+60000;
       state.snapshot = expires > now ? data : null;
       state.expires = expires > now ? expires : now+60000;
-      state.timer = setTimeout(()=>load(provider), state.expires-now);
+      state.timer = setTimeout(()=>load(key), state.expires-now);
       update();
     });
 }
+export function invalidateSessionQuota(id) {
+  const key = `codex:${id}`;
+  const state = quotas.get(key);
+  if (!state) return;
+  state.request?.abort(); state.request = null; clearTimeout(state.timer);
+  state.snapshot = null; state.expires = 0;
+  update();
+  requestAnimationFrame(() => load(key));
+}
 export function invalidateQuota() {
-  for (const state of quotas.values()) {
+  for (const [key, state] of quotas) {
     state.request?.abort(); state.request = null; clearTimeout(state.timer); state.expires = 0; state.snapshot = null;
+    if (state.session) quotas.delete(key);
   }
   for (const b of buttons) { b.nextElementSibling?.remove(); b.remove(); }
   buttons.clear();
@@ -125,20 +138,23 @@ export function syncQuota(session) {
     buttons.delete(button); button.nextElementSibling?.remove(); button.remove(); button = null;
   }
   if (!enabled) return;
+  const key = provider === 'codex' && session.id ? `codex:${session.id}` : provider;
+  if (!quotas.has(key)) quotas.set(key, quotaState(provider, session.id));
   if (!button) {
     button = node('button'); button.type = 'button'; button.className = 'codex-quota';
     const panel = node('div'); panel.className = 'quota-details'; panel.popover = 'auto';
     button.dataset.provider = provider;
     panel.setAttribute('role','group'); panel.setAttribute('aria-label',quotas.get(provider).name);
-    const refresh = node('button'); refresh.type='button'; refresh.onclick=()=>load(provider,true);
+    const refresh = node('button'); refresh.type='button'; refresh.onclick=()=>load(button.dataset.quota,true);
     const footer = node('footer'); footer.append(node('small'),refresh);
     panel.append(node('div'),footer);
     button.popoverTargetElement = panel;
-    panel.ontoggle = () => { if (panel.matches(':popover-open')) { load(provider); paint(button); } };
+    panel.ontoggle = () => { if (panel.matches(':popover-open')) { load(button.dataset.quota); paint(button); } };
     picker.after(button,panel);
   }
+  button.dataset.quota = key;
   button.dataset.model = session.agentInfo?.model || '';
-  buttons.add(button); paint(button); requestAnimationFrame(()=>load(provider));
+  buttons.add(button); paint(button); requestAnimationFrame(()=>load(key));
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('focus',()=>{ for (const provider of quotas.keys()) load(provider); });

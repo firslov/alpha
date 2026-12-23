@@ -2,10 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 const connectionTiming = channel('alpha:acp:connection');
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { probeAgy } from './probe.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { AcpBridge, type AcpBridgeExtra } from '../../bridges/acp.js';
+import { AcpBridge, type AcpBridgeExtra, type AcpPromptMeter } from '../../bridges/acp.js';
 import type { LocalModelChunk as Chunk, LocalModelRequest as Request } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
 import { ImageReference } from '../../image-context.js';
@@ -17,12 +17,9 @@ import { openModelMcp, type Block } from './provider-mcp.js';
 // Choose the profile before opening ACP. Never replay a prompt to fall back.
 async function profileArgs(extra: AcpBridgeExtra, cwd: string, { signal }: Request): Promise<string[]> {
   if (process.env.ALPHA_AGY_LEAN === '0') return [];
-  const supported = await new Promise<boolean>(resolve => {
-    const probe = execFile(extra.command, ['--version'], {
-      cwd, env: extra.env, signal, timeout: 2000, maxBuffer: 4096, windowsHide: true, encoding: 'utf8',
-    }, (error, stdout) => resolve(!error && /^1\.(?:[6-9]|[1-9]\d+)\.\d+$/.test(stdout.trim())));
-    probe.stdin?.end();
-  }).catch(() => false); // execFile may throw synchronously for Windows command shims.
+  const supported = await probeAgy(extra.command, ['--version'], {
+    cwd, env: extra.env, signal, timeout: 2000, maxBuffer: 4096,
+  }).then(({ok, stdout}) => ok && /^1\.(?:[6-9]|[1-9]\d+)\.\d+$/.test(stdout.trim()), () => false);
   signal.throwIfAborted();
   if (!supported) return [];
   const name = `alpha-${randomUUID()}`;
@@ -52,7 +49,8 @@ function blocks(content: unknown): Block[] {
 
 // Never forward private history metadata, reasoning traces, local image paths or
 // opaque fields from another provider. alpha owns history, including after restart.
-function promptFor(messages: Request['messages'], mcp: Awaited<ReturnType<typeof openModelMcp>>, maxTokens?: number, continuing = false): Block[] {
+function promptFor(messages: Request['messages'], mcp: Awaited<ReturnType<typeof openModelMcp>>, maxTokens?: number, continuing = false,
+    status?: Map<string, boolean>): Block[] {
   const images: Block[] = [];
   const transcript = messages.map(m => {
     const content = blocks(m.content).map(b => {
@@ -60,17 +58,15 @@ function promptFor(messages: Request['messages'], mcp: Awaited<ReturnType<typeof
       return `[image ${images.push(b)}]`;
     }).join('\n');
     return { role: m.role, content,
-      ...(m.role === 'tool' && { tool_call_id: m.tool_call_id }),
+      ...(m.role === 'tool' && { tool_call_id: m.tool_call_id, isError: status?.get(m.tool_call_id) }),
       ...(m.role === 'assistant' && m.tool_calls && { tool_calls: m.tool_calls.map(c =>
         c.type === 'function' ? { id: c.id, name: c.function.name, arguments: c.function.arguments } : { id: c.id }) }),
     };
   });
   // A warm turn reuses the exact same tool set (checked by Connection.take).
   const catalog = mcp && !continuing ? ` Exact ToolName values: ${JSON.stringify(mcp.toolNames)}.` : '';
-  const listing = mcp?.toolNames.includes('ls') ? ' List directories with ls.' : '';
-  const reading = mcp?.toolNames.includes('read_file') ? ' Read one file with read_file.' : '';
-  const batch = mcp?.toolNames.includes('read_files') ? ' Use read_files only for 2–5 independent text excerpts unless a different tool was requested.' : '';
-  const policy = mcp ? `Use only tools from the ${mcp.descriptor.name} MCP server for all actions, including reading and editing.${catalog} Do not guess aliases. Only the host tools resolve project paths.${listing}${reading}${batch} Never repeat a denied or uncertain action.` : 'Do not call any tools. Return only the requested text.';
+  // The host owns tool selection guidance. ACP only needs the routing contract.
+  const policy = mcp ? `Use only tools from the ${mcp.descriptor.name} MCP server for all actions.${catalog} Use exact names and argument schemas; do not guess aliases. Only the host tools resolve project paths. Never repeat a denied or uncertain action.` : 'Do not call any tools. Return only the requested text.';
   // ACP doesn't have an OpenAI-style max_tokens parameter. Convey the
   // requested budget; only CLI-reported usage is suitable for accounting.
   const budget = (maxTokens ? ` Limit your output to ${maxTokens} tokens.` : '') +
@@ -219,8 +215,10 @@ class Turn {
   receiving = false;
   private chars = 0;
   private readonly usageGroup = {};
+  private readonly meter: AcpPromptMeter = {};
+  private streamedUsage = false;
   private readonly abort = () => this.fail(this.request.signal.reason ?? Error('Antigravity cancelled'));
-  constructor(readonly request: Request) {}
+  constructor(readonly request: Request, private readonly priorStatus?: Map<string, boolean>) {}
 
   private push(event: Chunk | Offer) {
     if (this.done || this.closed) return;
@@ -238,10 +236,17 @@ class Turn {
     this.closed = true;
     clearTimeout(this.timer);
     this.request.signal.removeEventListener('abort', this.abort);
-    if (commit && !this.compacted && this.expected && this.request.conversation && !this.request.signal.aborted)
-      this.connection?.park(this.request.conversation, this.expected);
+    const owner = this.request.conversation;
+    if (commit && !this.compacted && this.expected && owner && !owner.noReuse && !this.request.signal.aborted)
+      this.connection?.park(owner, this.expected);
     else this.connection?.close();
     this.wake?.();
+    // One terminal meter per submitted prompt, not per kernel tool pause. A
+    // confirmed delivery can end the loop without a final stream. Settle while
+    // the main turn is still bound; never guess usage from a context gauge.
+    if (owner?.settleUsage && this.meter.submitted && !this.streamedUsage) {
+      try { owner.settleUsage(usageFor(this.meter.usage), this.usageGroup); } catch { /* accounting cannot replay an action */ }
+    }
   }
   offer(call: Offer) {
     this.permissionError = undefined;
@@ -276,7 +281,8 @@ class Turn {
     signal.addEventListener('abort', this.abort, { once: true });
     const identity = digest([sessionId, model, this.request.effort, this.request.preferredEffort, process.env.ALPHA_AGY_LEAN, tools, direct, extra.command, extra.env]);
     const prior = this.request.conversation && idle.get(this.request.conversation.scope);
-    const continuing = !!prior?.take(this.request, identity);
+    if (this.request.conversation?.noReuse) prior?.close();
+    const continuing = !this.request.conversation?.noReuse && !!prior?.take(this.request, identity);
     const connection = this.connection = continuing ? prior! : new Connection(identity);
     connection.current = this;
     const started = connectionTiming.hasSubscribers ? performance.now() : undefined;
@@ -288,8 +294,8 @@ class Turn {
     }
     signal.throwIfAborted();
     if (this.error) throw this.error;
-    const prompt = promptFor(continuing ? messages.slice(-1) : messages, connection.mcp, this.request.maxTokens, continuing);
-    void connection.bridge!.submitModelPrompt(prompt, signal).then(({ stopReason, usage }) => {
+    const prompt = promptFor(continuing ? messages.slice(-1) : messages, connection.mcp, this.request.maxTokens, continuing, this.priorStatus);
+    void connection.bridge!.submitModelPrompt(prompt, signal, this.meter).then(({ stopReason, usage }) => {
       if (this.closed) return;
       if (this.permissionError && (stopReason === 'end_turn' || stopReason === 'cancelled'))
         return this.fail(Error(this.permissionError));
@@ -335,15 +341,26 @@ class Turn {
     this.compacted = true;
     return true;
   }
-  private resume({ messages, receipts }: Request) {
-    const recorded = receipts?.length === this.pending.length && receipts.every((r,i) => r.name === this.pending[i].name);
+  // Rebuilding on a steer cannot resume the old RPC. Carry only statuses
+  // bound to this exact batch by host order, tool name and unique call ID.
+  receiptStatus({messages, receipts}: Request) {
+    if (!this.pending.length || receipts?.length !== this.pending.length ||
+        !receipts.every((r,i) => r.name === this.pending[i].name)) return;
+    const ids = new Set(this.pending.map(p => p.id));
+    const rows = messages.filter(m => m.role === 'tool' && ids.has(m.tool_call_id));
+    if (rows.length !== this.pending.length || rows.some((m,i) => m.role !== 'tool' || m.tool_call_id !== this.pending[i].id)) return;
+    return new Map(this.pending.map(({id},i) => [id, receipts[i].isError]));
+  }
+  private resume(request: Request) {
+    const {messages} = request;
+    const status = this.receiptStatus(request);
     const tail = messages.slice(-this.pending.length);
     const results = this.pending.map(({ id }) => blocks(tail.find(m => m.role === 'tool' && m.tool_call_id === id)!.content));
-    this.pending.splice(0).forEach(({ reply }, i) => {
+    this.pending.splice(0).forEach(({ id, reply }, i) => {
       const result = results[i];
       // Prefer recorded status: successful tool output can itself start with
       // 'Error:'. Older hosts only expose ApiToolProtocol's text projection.
-      if (recorded) return reply(result, receipts[i].isError);
+      if (status) return reply(result, status.get(id));
       const first = result[0];
       reply(result, first?.type === 'text' && /^(?:<dynamic_context>[\s\S]*?<\/dynamic_context>\s*)?(?:Error: |\[cancelled\])/.test(first.text));
     });
@@ -397,6 +414,9 @@ class Turn {
             throw Error(`Antigravity: ${answer.trim()}`);
           if (request.conversation) this.expected = history(request.messages, request.conversation.dynamicPrefix, answer);
           yield event;
+          // Cancellation between yield and the kernel's llm:chunk event must
+          // still settle; the host deduplicates a consumed group on early return.
+          this.streamedUsage = !!event.usage;
           commit = true;
           return;
         }
@@ -414,8 +434,11 @@ export async function* streamModel(request: Request): AsyncGenerator<Chunk> {
   let turn = active.get(request.run);
   try {
     if (turn?.receiving) throw Error('Antigravity turn already streaming');
-    if (turn && !turn.matches(request)) { turn.close(); turn = undefined; }
-    if (!turn) active.set(request.run, turn = new Turn(request));
+    if (!turn || !turn.matches(request)) {
+      const status = turn?.receiptStatus(request);
+      turn?.close();
+      active.set(request.run, turn = new Turn(request, status));
+    }
     yield* turn.stream(request);
   } catch (error) {
     if (turn && !turn.receiving && active.get(request.run) === turn) {

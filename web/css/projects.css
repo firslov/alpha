@@ -83,6 +83,14 @@
 .project-field { display:flex; flex-direction:column; gap:8px; font-size:var(--fs-sm); }
 .project-dialog .p-input { width:100%; box-sizing:border-box; flex-shrink:0; }
 .project-dialog .project-note { margin:0; }
+.project-saved-roles:empty { display:none; }
+.project-roles { color:var(--text-dim); font-size:var(--fs-sm); overflow-wrap:anywhere; }
+.project-roles summary { cursor:pointer; line-height:1.6; }
+.project-roles details { margin:6px 0 0 12px; }
+.project-roles details > summary { color:var(--text); }
+.project-roles details > :not(summary) { margin-top:6px; }
+.project-role-prompt, .project-role-files { white-space:pre-wrap; max-height:18dvh; overflow:auto; line-height:1.6; }
+.project-role-files { padding:6px 9px; background:var(--bg2); border-radius:var(--radius-sm); }
 .project-usage-dialog { width:min(620px, calc(100vw - 24px)); overflow-wrap:anywhere; }
 .project-usage-dialog .project-form { padding:16px 0 0; }
 .project-usage-dialog .project-dialog-head { padding-inline:16px; }

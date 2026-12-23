@@ -202,22 +202,6 @@ test('subscription choices survive a missing or reduced catalog without leaking 
   assert.equal(thinking.state(family).supported,false);
 });
 
-test('subscription subagent levels follow the target model independently of the parent', () => {
-  const u = ui();
-  u.doc.getElementById('subagent-panel').hidden = true;
-  u.modules['./sse.js'] = { setModelCache() {} };
-  const { makeReasoningSelect } = u.e.load('web/js/subagent-panel.js', 'export { makeReasoningSelect };');
-  Object.assign(u.active.peek().agentInfo,{provider:'antigravity',thinkingLevels:[]});
-  const choice = makeReasoningSelect('explore','xhigh');
-  assert.equal(choice.disabled,true);
-  choice.setModelLevels(['low','high']);
-  assert.equal(choice.disabled,false);
-  assert.equal(choice.value,'off');
-  assert(!choice.innerHTML.includes('value="xhigh"'));
-  choice.setModelLevels(['low','medium','high','xhigh']);
-  assert.equal(choice.value,'xhigh');
-});
-
 function declaredThinkingFixture(modules = {}) {
   const e = env({ globals: { structuredClone }, modules });
   const config = { providers: { fixture: {

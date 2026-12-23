@@ -189,6 +189,8 @@
   border-color: transparent;
 }
 
+#sidebar-toggle .sidebar-toggle-chevron { stroke-width: 2; }
+
 /* ══ Right toolbar — quiet rail ═════════════════════════════════════ */
 
 .toolbar {
@@ -337,10 +339,7 @@
   font-size: var(--fs-md);
 }
 
-.session-tab:hover .session-tab-close { opacity: 0.55; }
-
-.session-tab-close:hover {
-  opacity: 1 !important; /* live.css sets opacity with !important */
+.title-bar .session-tab-close:hover {
   background: color-mix(in srgb, var(--text) 12%, transparent);
   color: var(--text);
 }
@@ -699,12 +698,12 @@
 [data-theme="dark"] .title-bar .session-tabs { background: transparent; border-radius: 0; gap: 4px; }
 .session-tab { padding: 0.35rem 0.8rem; min-height: 34px; border-radius: var(--radius-sm); }
 .session-tab.active { background: var(--bg2); border-color: var(--border-light); box-shadow: none; }
-.toolbar { background: var(--bg); gap: 5px; }
+.toolbar { background: var(--bg); }
 .toolbar-btn { width: 36px; height: 36px; border-radius: var(--radius-md); flex-shrink: 0; }
 .toolbar-btn svg { width: 18px; height: 18px; }
 .toolbar-btn.active { background: var(--accent-glow); color: var(--accent); }
 .toolbar-btn.active::before { left: -8px; }
-.toolbar > :first-child { margin-top: 10px; }
+.toolbar > :first-child { margin-top: 8px; }
 .toolbar > .toolbar-sep { margin-top: auto; }
 .toolbar > :last-child { margin-bottom: 8px; }
 .sidebar-backdrop { display: none; }
@@ -804,20 +803,23 @@
 .title-bar .session-tab {
   flex: 0 0 auto;
   min-inline-size: 0;
-  gap: .3rem;
-  padding-inline: .7rem .4rem;
+  gap: 3px;
+  padding-inline: 10px 5px;
 }
 .title-bar .session-tab-label { flex: 0 1 auto; line-height: 1.4; }
 .title-bar .session-tab-rename { inline-size: 10ch; }
 .title-bar .session-tab-close, .session-tab-action {
-  position: static; transform: none; flex: 0 0 20px; width: 20px; height: 22px;
+  position: static; transform: none; flex: 0 0 22px; width: 22px; height: 22px;
   display: inline-flex; align-items: center; justify-content: center;
   padding: 0; border-radius: 5px; color: var(--text-faint);
   opacity: 1; -webkit-app-region: no-drag;
 }
 .session-tab-action:hover, .session-tab-action:focus-visible { opacity: 1; color: var(--text); background: var(--bg3); }
 .session-tab-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.session-tab-proxy[data-enabled="true"] { color: var(--accent); opacity: .85; }
+.session-tab-proxy[data-enabled="true"] { color: var(--accent); }
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+  .title-bar .session-tab:not(:hover,:focus-within) :is(.session-tab-action,.session-tab-close) { opacity: .8; }
+}
 .session-tab-action svg { pointer-events: none; }
 
 @media (max-width: 480px) {

@@ -9,7 +9,7 @@
         },
         {
           "before": "        if (signal.aborted) throw e;\n\n        // Context overflow — aggressively compact and retry",
-          "after": "        if (signal.aborted) throw e;\n\n        // The transport owns Codex retry policy, including partial responses.\n        // Check it before context-overflow heuristics inspect the error text.\n        const proxyError = e as { type?: string; error?: { retryable?: unknown; partial?: unknown } } | null;\n        if (proxyError?.type === \"codex_proxy_error\" && llmErrorStatus(e) !== undefined\n            && (proxyError.error?.retryable === false || proxyError.error?.partial === true)) throw e;\n\n        // Context overflow — aggressively compact and retry"
+          "after": "        if (signal.aborted) throw e;\n\n        // Respect the proxy retry policy, including partial responses.\n        // Check it before context-overflow heuristics inspect the error text.\n        const proxyError = e as { type?: string; error?: { retryable?: unknown; partial?: unknown } } | null;\n        if (isProxyError(e) && llmErrorStatus(e) !== undefined\n            && (proxyError?.error?.retryable === false || proxyError?.error?.partial === true)) throw e;\n\n        // Context overflow — aggressively compact and retry"
         },
         {
           "before": "if (empty && empties < MAX_EMPTY_RETRIES)",
@@ -29,7 +29,8 @@
         },
         {
           "before": "const empty = !signal.aborted && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;",
-          "after": "const empty = !signal.aborted && this.runState?.result.stopReason !== \"limited\" && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;"
+          "previous": "const empty = !signal.aborted && this.runState?.result.stopReason !== \"limited\" && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;",
+          "after": "const blank = !signal.aborted && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;\n        const run = this.runState;\n        if (blank && run?.options.budgetTokens !== undefined && run.result.usage.completion_tokens >= run.options.budgetTokens) {\n          run.result.stopReason = \"limited\";\n          run.result.limit = \"budget\";\n        }\n        const empty = blank && run?.result.stopReason !== \"limited\";"
         }
       ]
     },
@@ -42,7 +43,7 @@
         },
         {
           "before": "                if (signal.aborted)\n                    throw e;\n                // Context overflow — aggressively compact and retry",
-          "after": "                if (signal.aborted)\n                    throw e;\n\n                // The transport owns Codex retry policy, including partial responses.\n                // Check it before context-overflow heuristics inspect the error text.\n                const proxyError = e;\n                if (proxyError?.type === \"codex_proxy_error\" && llmErrorStatus(e) !== undefined\n                    && (proxyError.error?.retryable === false || proxyError.error?.partial === true)) throw e;\n\n                // Context overflow — aggressively compact and retry"
+          "after": "                if (signal.aborted)\n                    throw e;\n\n                // Respect the proxy retry policy, including partial responses.\n                // Check it before context-overflow heuristics inspect the error text.\n                const proxyError = e;\n                if (isProxyError(e) && llmErrorStatus(e) !== undefined\n                    && (proxyError?.error?.retryable === false || proxyError?.error?.partial === true)) throw e;\n\n                // Context overflow — aggressively compact and retry"
         },
         {
           "before": "if (empty && empties < MAX_EMPTY_RETRIES)",
@@ -62,7 +63,8 @@
         },
         {
           "before": "const empty = !signal.aborted && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;",
-          "after": "const empty = !signal.aborted && this.runState?.result.stopReason !== \"limited\" && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;"
+          "previous": "const empty = !signal.aborted && this.runState?.result.stopReason !== \"limited\" && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;",
+          "after": "const blank = !signal.aborted && response?.text?.trim() === \"\" && response.toolCalls?.length === 0;\n        const run = this.runState;\n        if (blank && run?.options.budgetTokens !== undefined && run.result.usage.completion_tokens >= run.options.budgetTokens) {\n          run.result.stopReason = \"limited\";\n          run.result.limit = \"budget\";\n        }\n        const empty = blank && run?.result.stopReason !== \"limited\";"
         }
       ]
     },
@@ -82,8 +84,8 @@
           "after": "retryWindowMs: opts.retryWindowMs,\n      retryEmptyReplies: opts.retryEmptyReplies,"
         },
         {
-          "before": "  retryWindowMs?: number;\n}",
-          "after": "  retryWindowMs?: number;\n  /** Set false to accept a completed empty reply without resending the request. */\n  retryEmptyReplies?: boolean;\n}"
+          "before": "  retryWindowMs?: number;",
+          "after": "  retryWindowMs?: number;\n  /** Set false to accept a completed empty reply without resending the request. */\n  retryEmptyReplies?: boolean;"
         },
         {
           "before": "      rawErrors: true,",
@@ -112,8 +114,8 @@
       "path": "src/agent/run-contract.ts",
       "hunks": [
         {
-          "before": "  retryWindowMs?: number;\n}",
-          "after": "  retryWindowMs?: number;\n  /** Set false to accept a completed empty reply without resending the request. */\n  retryEmptyReplies?: boolean;\n}"
+          "before": "  retryWindowMs?: number;",
+          "after": "  retryWindowMs?: number;\n  /** Set false to accept a completed empty reply without resending the request. */\n  retryEmptyReplies?: boolean;"
         },
         {
           "before": "  rawErrors?: boolean;",
@@ -125,8 +127,8 @@
       "path": "dist/agent/run-contract.d.ts",
       "hunks": [
         {
-          "before": "    retryWindowMs?: number;\n}",
-          "after": "    retryWindowMs?: number;\n    /** Set false to accept a completed empty reply without resending the request. */\n    retryEmptyReplies?: boolean;\n}"
+          "before": "    retryWindowMs?: number;",
+          "after": "    retryWindowMs?: number;\n    /** Set false to accept a completed empty reply without resending the request. */\n    retryEmptyReplies?: boolean;"
         },
         {
           "before": "    rawErrors?: boolean;",
@@ -138,8 +140,8 @@
       "path": "dist/agent/subagent.d.ts",
       "hunks": [
         {
-          "before": "    retryWindowMs?: number;\n}",
-          "after": "    retryWindowMs?: number;\n    /** Set false to accept a completed empty reply without resending the request. */\n    retryEmptyReplies?: boolean;\n}"
+          "before": "    retryWindowMs?: number;",
+          "after": "    retryWindowMs?: number;\n    /** Set false to accept a completed empty reply without resending the request. */\n    retryEmptyReplies?: boolean;"
         }
       ]
     }

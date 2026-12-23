@@ -4,7 +4,7 @@ import { normalizeQuota } from './codex-quota.js';
 import { createHash } from 'node:crypto';
 
 export interface ProviderBalanceDependencies {
-  codexLogin?: () => { access: string; accountId: string } | null;
+  codexLogin?: (session?: string) => { access: string; accountId: string } | null;
   localQuota?: (provider: string, signal: AbortSignal) => Promise<ProviderBalance>;
   resolveApiKey(provider: string): { key?: string | null };
   resolveProvider(provider: string): { baseURL?: string } | null | undefined;
@@ -51,6 +51,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
 
   function invalidate(): void {
     ++generation;
+    quotas.clear();
     cache.clear();
   }
 
@@ -100,16 +101,17 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     }
   }
 
-  let quota: { key: string; until: number; data: ProviderBalance } | undefined;
-  let reading: { key: string; task: Promise<ProviderBalance> } | undefined;
-  async function readQuota(signal: AbortSignal, force: boolean): Promise<ProviderBalance> {
-    const login = dependencies.codexLogin?.();
-    if (!login) { quota = undefined; return { is_available: false, error: 'login' }; }
+  // Single-flight and cache by credential generation, not the last active tab.
+  const quotas = new Map<string, { until: number; data: ProviderBalance }>();
+  const readings = new Map<string, Promise<ProviderBalance>>();
+  async function readQuota(signal: AbortSignal, force: boolean, login: { accountId:string; access:string }): Promise<ProviderBalance> {
     const key = createHash('sha256').update(JSON.stringify([generation, login.accountId, login.access])).digest('hex');
-    if (reading?.key === key) return reading.task;
-    if (!force && quota?.key === key && quota.until > now()) return quota.data;
+    const reading = readings.get(key);
+    if (reading) return reading;
+    const quota = quotas.get(key);
+    if (!force && quota && quota.until > now()) return quota.data;
     // A failed explicit refresh (especially 401) must not resurrect a previous snapshot.
-    quota = undefined;
+    quotas.delete(key);
     const task = (async () => {
       try {
         const response = await cancellable(() => fetch('https://chatgpt.com/backend-api/wham/usage', {
@@ -117,17 +119,16 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
         }), signal);
         if (!response.ok) return { is_available: false, error: response.status === 401 ? 'login' : 'unavailable' };
         const data = normalizeQuota(await cancellable(() => response.json(), signal), now());
-        const current = dependencies.codexLogin?.();
-        if (current?.access !== login.access || current.accountId !== login.accountId) return { is_available: false };
         if (data.is_available && !signal.aborted) {
           const until = Math.min(data.updatedAt + 300_000, ...data.windows.map(w => w.resetAt ?? Infinity));
-          quota = { key, until, data };
+          if (quotas.size >= 32) quotas.delete(quotas.keys().next().value!);
+          quotas.set(key, { until, data });
         }
         return data;
       } catch { return { is_available: false, error: 'unavailable' }; }
     })();
-    reading = { key, task };
-    try { return await task; } finally { if (reading?.task === task) reading = undefined; }
+    readings.set(key, task);
+    try { return await task; } finally { readings.delete(key); }
   }
 
   // The integration owns CLI authentication. Deduplicate concurrent requests
@@ -146,7 +147,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     return entry.task;
   }
 
-  async function query(provider: string, force = false): Promise<ProviderBalance> {
+  async function query(provider: string, force = false, session?: string): Promise<ProviderBalance> {
     if (closed) throw new Error("Provider balance service is closed");
     if (!provider) throw new Error("missing provider");
     ++pending;
@@ -156,12 +157,20 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     try {
       while (true) {
         const currentGeneration = generation;
-        const body = provider === 'codex' ? await readQuota(signal, force)
+        const login = provider === 'codex' ? dependencies.codexLogin?.(session) : null;
+        if (provider === 'codex' && !login) return { is_available: false, error:'login' };
+        const body = login ? await readQuota(signal, force, login)
           : provider === 'antigravity' && dependencies.localQuota ? await readLocal(signal, force)
           : await fetchBalance(provider, signal);
         // Cached results also cross an async boundary before reaching callers.
         if (signal.aborted) return unavailable(signal.reason);
         if (currentGeneration !== generation) continue;
+        // Check each waiter separately, including cache hits. Another tab may
+        // still need the first account after the initiating tab switches.
+        if (login) {
+          const current = dependencies.codexLogin?.(session);
+          if (current?.access !== login.access || current.accountId !== login.accountId) return { is_available:false };
+        }
         return body;
       }
     } finally { if (--pending === 0) resolveDrain?.(); }
@@ -183,7 +192,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     let body: ProviderBalance;
     while (true) {
       const currentGeneration = generation;
-      body = await query(provider, params.get('refresh') === '1');
+      body = await query(provider, params.get('refresh') === '1', params.get('session') ?? undefined);
       if (closed) { body = unavailable(lifecycle.signal.reason); break; }
       if (currentGeneration === generation) break;
     }

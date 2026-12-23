@@ -37,21 +37,58 @@ app.whenReady().then(async()=>{try{
  send('agent:tool-completed',{name:'fixture',toolCallId:'flush'});
  send('hub:compaction-marker',{...second,checkpointId:'third'});
  await wait('document.querySelectorAll(".compaction-marker").length===2');
+ send('agent:tool-started',{name:'fixture',toolCallId:'after'});
+ send('agent:tool-completed',{name:'fixture',toolCallId:'after'});
+ const inline = `document.querySelector('.execution-compaction')?.closest('.execution-activity')`;
+ await wait(`${inline}?.querySelectorAll('.tool-row').length===2`);
+ assert(await js(`(()=>{const box=${inline};return box.querySelector('.execution-activity-body').hidden && box.querySelector('.execution-compaction').title.includes('19.6k') && box.querySelector('.execution-activity-count').textContent==='2 次调用'})()`));
+ await js(`${inline}.querySelector('.execution-activity-head').click()`);
+ assert.deepEqual(await js(`[...${inline}.querySelectorAll('.tool-row,.compaction-marker')].map(n=>n.matches('.tool-row')?'tool':'context')`),['tool','context','tool']);
  send('ui:info',{message:'(nothing to compact)'});await wait('[...document.querySelectorAll(".ui-info")].some(n=>n.textContent.includes("nothing to compact"))');
  send('ui:info',{message:'(compacted: ~50,000 → ~10,000 tokens)'});await wait('document.querySelectorAll(".compaction-marker").length===3');
  await wait('getComputedStyle(document.getElementById("page-loader")).visibility==="hidden"&&Number(getComputedStyle(document.querySelector(".chat-wrap")).opacity)>.99');
- for(const theme of ['light','dark'])for(const width of [1280,390,320]){
+ const query='请按补充要求继续'; // Neither a steering correction nor a replay needs the original task header.
+ const lead='已修复批量任务取消后状态未更新的问题，重新打开对话也能看到正确结果。';
+ const report=JSON.stringify({checks:[{criterion:1,outcome:'met',observation:'**已修复**'+lead.slice(3)+'已核对界面与重连记录。'.repeat(30),evidence:'log <img src=x> '+ 'x'.repeat(300)}],roundResult:{outcome:'progress',progressKey:'batch'}});
+ send('agent:query',{query});send('agent:processing-start',{});
+ for (const [id,label,state] of [[1,'2 parallel: worker, worker','done'],[2,'resume s0062105057033871','done'],[3,'3 parallel: test, task (<img src=x>) '+'x'.repeat(256),'failed']])
+   send('ui:info',{message:`Background job #${id} (${label}) ${state}; the agent sees it on your next message.`});
+ send('agent:response-chunk',{blocks:[{type:'text',text:report}],delivery:true});
+ send('agent:response-chunk',{blocks:[{type:'text',text:'\n'}]});send('agent:response-done',{response:report});send('agent:processing-done',{});
+ await wait('document.querySelectorAll(".job-note").length===3 && document.querySelector(".delivery-report")');
+ assert.equal(await js('document.querySelector(".delivery-observation").innerText'),lead);
+ assert.equal(await js('document.querySelector(".delivery-observation strong")?.textContent'),'已修复');
+ assert.equal(await js('document.querySelector(".delivery-original div").textContent'),report);
+ assert(await js(`document.querySelector('.job-name').textContent==='2 项并行' && document.querySelectorAll('.job-name')[1].textContent==='续跑子代理' && !document.querySelector('.delivery-report img,.job-note img,.delivery-detail[open]')`));
+ await js(`document.querySelector('.job-note[data-status=failed] summary').click();document.querySelector('.delivery-detail summary').click()`);
+ assert(await js(`document.querySelector('.job-note[open] .job-label').textContent.includes('<img') && document.querySelector('.delivery-detail[open]').textContent.includes('log <img')`));
+ for(const theme of ['light','dark','blue'])for(const width of [1280,390,320]){
   win.setContentSize(width,800);await wait('innerWidth==='+width);
   await js(`document.documentElement.dataset.theme=${JSON.stringify(theme)};document.querySelector('.app').classList.toggle('sidebar-collapsed',${width<600})`);
   await js('document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))');
   await wait('document.querySelector(".compaction-marker").clientWidth>='+Math.min(width-150,400));
-  const bounds=await js('[...document.querySelectorAll(".compaction-marker")].map(n=>({scroll:n.scrollWidth,client:n.clientWidth,display:getComputedStyle(n).display}))');
+  const bounds=await js('[...document.querySelectorAll(".compaction-marker,.job-note,.job-summary,.delivery-report,.delivery-detail[open]")].map(n=>({name:n.className,scroll:n.scrollWidth,client:n.clientWidth,display:getComputedStyle(n).display}))');
   assert(bounds.every(n=>n.client>0&&n.scroll<=n.client+1),JSON.stringify({theme,width,bounds}));
-  if(process.env.ASHUB_UI_SCREENSHOTS){fs.mkdirSync(process.env.ASHUB_UI_SCREENSHOTS,{recursive:true});await new Promise(r=>setTimeout(r,250));fs.writeFileSync(path.join(process.env.ASHUB_UI_SCREENSHOTS,`compaction-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());}
+  if(process.env.ASHUB_UI_SCREENSHOTS){
+   fs.mkdirSync(process.env.ASHUB_UI_SCREENSHOTS,{recursive:true});
+   for(const [name,selector] of [['compaction','.compaction-marker'],['reports','.job-note']]){
+    await js(`document.querySelector('.job-note[data-status=failed]').open=false;document.querySelector('.delivery-detail').open=false;document.querySelector('${selector}').scrollIntoView({block:'start'})`);
+    await new Promise(r=>setTimeout(r,250));
+    fs.writeFileSync(path.join(process.env.ASHUB_UI_SCREENSHOTS,`${name}-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
+   }
+   await js(`document.querySelector('.job-note[data-status=failed]').open=true;document.querySelector('.delivery-detail').open=true`);
+  }
  }
  await win.loadURL(base);await js(`(async()=>{(await import('/js/session-manager.js')).openTab(${JSON.stringify(instanceId)})})()`);
  await wait('document.querySelectorAll(".compaction-marker").length===3');
  assert.equal(await js('document.querySelector(".cm-metrics").textContent'),'累计覆盖 29 条记录 · ~34.2k → ~19.6k');
+ await wait('document.querySelectorAll(".delivery-report").length===1');
+ assert.equal(await js('document.querySelector(".delivery-original div").textContent'),report);
+ assert.equal(await js('document.querySelectorAll(".job-note").length'),3,'in-memory reconnect restores each transient notice once');
+ send('agent:query',{query:'[Cross-conversation message / 来自其他对话的消息]\nTask: example'});
+ send('agent:processing-start',{});send('agent:response-chunk',{blocks:[{type:'text',text:report}]});send('agent:processing-done',{});
+ await wait(`Array.from(document.querySelectorAll('.agent-reply:not(.streaming)')).some(n=>!n.querySelector('.delivery-report') && n.textContent.includes('"checks"'))`);
+ assert.equal(await js('document.querySelectorAll(".delivery-report").length'),1,'a query header alone is not a receipt');
  // Rebuild a branch after the old wire sentinel but before its remaining DOM batches.
  await js(`(async()=>{
    const s=(await import('/js/session-manager.js')).activeSession.value;

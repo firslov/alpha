@@ -3,7 +3,7 @@ const childExecution = new AsyncLocalStorage<boolean>();
 export const isChildExecution = () => childExecution.getStore() === true;
 /** Supported extension hooks; no alpha bridge changes or process-global patches. */
 export function isolateDesktopTools(ctx: any, owns: (tool: any) => boolean): void {
-  for (const name of ['subagent:run', 'subagent:resume', 'tool:agentswarm']) {
+  for (const name of ['subagent:run', 'subagent:resume', 'tool:spawn_agent']) {
     ctx.advise(name, (next: (...args: any[]) => any, ...args: any[]) => childExecution.run(true, () => next(...args)));
   }
   // Subscribe after this activation registers its tool contributions.

@@ -26,6 +26,24 @@ test('Codex quota: single-flight, zero, invalid windows, identity, reset and man
   now=20000; assert.equal((await read()).windows.length,0); assert.equal(calls,4);
   id=null; assert.equal((await read()).is_available,false); await service.close();
 });
+test('Codex quota isolates sessions, including a waiter switching profile mid-request', async () => {
+  const gate = deferred(), profiles = {a:'A', b:'A', c:'B'}, calls = [];
+  const service = balance(env(), { codexLogin: sid => profiles[sid] && ({accountId:profiles[sid], access:`token-${profiles[sid]}`}),
+    fetch: async (_, {headers}) => {
+      const id = headers['ChatGPT-Account-Id'];
+      calls.push([id,headers.Authorization]);
+      await gate.promise; return response({credits:{balance:id === 'A' ? '10' : '20'}});
+    } });
+  const read = sid => service.query('codex',false,sid);
+  const pending = ['a','b','c'].map(read);
+  profiles.b = 'B'; gate.resolve();
+  const [a,b,c] = await Promise.all(pending);
+  assert.equal(a.credits,'10'); assert.equal(b.is_available,false); assert.equal(c.credits,'20');
+  assert.equal((await read('a')).credits,'10'); assert.equal((await read('b')).credits,'20');
+  assert.deepEqual(calls,[['A','Bearer token-A'],['B','Bearer token-B']]);
+  assert.equal((await read('unknown')).error,'login'); await service.close();
+});
+
 test('Codex failed refresh evicts the snapshot and coalesces ordinary reads', async () => {
   const gate = deferred(); let calls = 0;
   const service = balance(env(), { codexLogin: () => ({accountId:'A',access:'fixture'}), fetch: async () => {

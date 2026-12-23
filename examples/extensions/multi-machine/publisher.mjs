@@ -601,6 +601,44 @@ export class DevicePublisher {
         // Disabling or rebinding advances the generation while session lookup may be awaiting the Hub.
         if (epoch !== this.generation || this.stopped)
             throw error('移动访问授权已变更，请重新确认', 403);
+        if (op === 'native-tasks') {
+            const { args: input, epoch: taskEpoch, requestId, confirm } = args;
+            const list = input === '' || input === 'list';
+            const change = typeof input === 'string' && /^(cancel|steer) /.test(input);
+            const fields = change ? ['session','args','epoch','confirm','requestId'] : ['session','args','epoch'];
+            if (session.projectWorker || Object.keys(args).some(k => !fields.includes(k)) ||
+                typeof input !== 'string' || input.length > 20000 || input !== input.trim() ||
+                (list ? taskEpoch !== undefined : typeof taskEpoch !== 'string' || !taskEpoch || taskEpoch.length > 128 ||
+                    !/^(?:(?:transcript|cancel) t[1-9]\d*|steer t[1-9]\d* [\s\S]+)$/.test(input)) ||
+                (change && confirm !== true)) throw error('任务参数无效或未经确认');
+            const body = list ? { args: input } : { args: input, epoch: taskEpoch };
+            const check = async () => {
+                this.current(epoch);
+                const shared = await this.session(session.instanceId);
+                this.current(epoch);
+                if (shared.projectWorker || shared.projectId !== session.projectId) throw error('会话授权已变更', 403);
+            };
+            const invoke = () => this.local(`/${session.instanceId}/native-tasks`, body);
+            if (!change) {
+                const result = await invoke();
+                await check();
+                return result;
+            }
+            // Persist only admission and completion, never transcripts or steering text.
+            let result, failure;
+            const receipt = this.once(requestId, op, { session: session.instanceId, ...body }, async () => {
+                try {
+                    await check();
+                    result = await invoke();
+                    return { ok: true };
+                } catch (e) { failure = e; throw error('请重新查看任务状态', 409); }
+            });
+            await this.operations.get(this.config.deviceId + ':' + requestId);
+            await check();
+            if (failure) throw failure;
+            if (!result || receipt.state !== 'done') throw error('操作已登记，请重新查看任务状态，不要重复提交', 409);
+            return result;
+        }
         if (op === 'plugin-resource') {
             if (typeof args.pluginId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(args.pluginId) || typeof args.resourceId !== 'string' || !/^[a-z][a-z0-9-]{0,79}$/.test(args.resourceId))
                 throw error('Invalid plugin resource');
@@ -685,6 +723,7 @@ export class DevicePublisher {
         if (op === 'queue')
             return this.local(`/${session.instanceId}/queue`);
         if (op === 'queue-update') {
+            if (/^\s*\/tasks(?:\s|$)/i.test(args.query)) throw error('任务指令不能排队', 403);
             if (typeof args.id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(args.id))
                 throw error('排队消息 ID 无效');
             return this.local(`/${session.instanceId}/queue/update`, { id: args.id, requestId: args.requestId, revision: args.revision, action: args.action, query: args.query });
@@ -713,7 +752,7 @@ export class DevicePublisher {
             const model = await check();
             const refresh = args.refresh === true;
             const data = await this.local(this.opts.access ? `/${id}/${op}${refresh ? '?refresh=1' : ''}`
-                : `/api/balance?provider=${provider}` + (model ? `&model=${encodeURIComponent(model)}` : '') + (refresh ? '&refresh=1' : ''));
+                : `/api/balance?provider=${provider}` + (provider === 'codex' ? `&session=${encodeURIComponent(id)}` : '') + (model ? `&model=${encodeURIComponent(model)}` : '') + (refresh ? '&refresh=1' : ''));
             if (await check() !== model) throw error('当前对话模型已更改', 409);
             if (data?.is_available !== true) return { is_available: false };
             const windows = (Array.isArray(data.windows) ? data.windows : []).slice(0,2)

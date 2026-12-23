@@ -121,14 +121,20 @@ test('a truncated or malformed child tool call cannot become default arguments',
   assert.equal(requests, 2);
 });
 
-test('an unfinished child tool call at the completion budget retains the partial outcome', async () => {
+for (const [label, terminal, retryEmptyReplies] of [
+  ['an unfinished child tool call', toolCall('budget-cut-write', 'length', 2)],
+  ['reasoning alone', response({reasoning_content:'thinking'}, 'length', 2)],
+  ['reasoning without retries', response({reasoning_content:'thinking'}, 'length', 2), false],
+  ['an empty reply', response({}, 'stop', 2)],
+]) test(`${label} at the completion budget retains the partial outcome`, async () => {
   let requests = 0, executions = 0;
   const outMeta = {};
-  const result = await runChild(async function* () {
+  const result = await runChild(async function* ({max_tokens}) {
     requests++;
+    assert(max_tokens > 0, `attempt ${requests} has max_tokens=${max_tokens}`);
     if (requests === 1) yield toolCall('completed-write', 'tool_calls', 3);
-    else yield toolCall('budget-cut-write', 'length', 2);
-  }, { outMeta, budgetTokens: 5, tools: [{ name: 'test_tool', description: 'Record a write receipt', input_schema: { type: 'object' },
+    else yield terminal;
+  }, { outMeta, budgetTokens: 5, retryEmptyReplies, tools: [{ name: 'test_tool', description: 'Record a write receipt', input_schema: { type: 'object' },
     modifiesFiles: true, async execute() {
       executions++;
       return { content: 'COMMITTED_RECEIPT', exitCode: 0, isError: false };
@@ -158,12 +164,20 @@ for (const message of ['net::ERR_HTTP2_PROTOCOL_ERROR', 'fetch failed', 'network
     let requests = 0;
     const notices = [];
     const bus = { emit(name, event) { if (name === 'ui:info') notices.push(event.message); }, emitTransform() {} };
-    await assert.rejects(runChild(async function* () { requests++; throw proxyError(false, message); }, { bus }),
+    await assert.rejects(runChild(async function* () { requests++; throw proxyError(false, message); }, { bus, contextWindow: 32000 }),
       error => error.message.includes(message));
     assert.equal(requests, 1);
     assert.deepEqual(notices, []);
   });
 }
+
+test('unknown child context window warns once, without replaying requests', async () => {
+  const notices=[];
+  const bus={emit(name,event){ if(name==='ui:info') notices.push(event.message); },emitTransform(){}};
+  let attempts=0;
+  await runChild(async function* () { attempts++; yield response({content:'ready'}, 'stop'); }, {bus});
+  assert.equal(attempts,1); assert.equal(notices.length,1); assert.match(notices[0], /declares no contextWindow/);
+});
 
 test('persistent transient errors respect the child engine request limit', async () => {
   let requests = 0;

@@ -151,7 +151,7 @@
     renderer.checkbox = ({ checked }) => checked ? '☑ ' : '☐ ';
     renderer.html = ({ text }) => escape(restore(text));
     const tags = ['p','strong','em','del','code','pre','ul','ol','li','blockquote','br','hr','table','thead','tbody','tr','th','td'];
-    const attrs = ['start'];
+    const attrs = ['start', 'align']; // Preserve Markdown table alignment on replay.
     if (history) {
       // Only the owning client can bind a workspace file. No href or src is
       // present while parsing; reopening a transcript never fetches an image.
@@ -194,8 +194,13 @@
     const cacheHit = count(usage.prompt_cache_hit_tokens), cacheMiss = count(usage.prompt_cache_miss_tokens);
     const cacheTotal = cacheHit + cacheMiss;
     const cacheRatio = cacheTotal > 0 ? cacheHit / cacheTotal : 0;
+    // A grouped receipt reports cumulative input. Explicit null means the
+    // request estimate is unavailable; only ungrouped receipts use input.
+    const estimate = usage.estimated_context_tokens;
+    const contextEstimated = estimate !== undefined;
+    const contextTokens = contextEstimated ? (finite(estimate) ? estimate : null) : input;
     return {
-      input, output,
+      input, output, contextTokens, contextEstimated,
       // Some providers include additional billable tokens in the total.
       total: finite(usage.total_tokens) ? usage.total_tokens : input + output,
       cacheHit, cacheMiss, cacheRatio,
@@ -203,8 +208,111 @@
       hasCache: cacheTotal > 0,
       // A near-perfect hit rate must not round up to a perfect 100%.
       cachePercent: Math.floor(cacheRatio * 1000) / 10,
-      contextPercent: finite(contextWindow) && contextWindow > 0 ? Math.round(input / contextWindow * 100) : null,
+      contextPercent: contextTokens !== null && finite(contextWindow) && contextWindow > 0 ? Math.round(contextTokens / contextWindow * 100) : null,
     };
+  }
+
+  function notePart(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // Only the kernel's exact terminal notice, never arbitrary UI info or model prose.
+  function backgroundJob(message, locale = 'zh') {
+    if (typeof message !== 'string' || !message.startsWith('Background job #')) return null;
+    const match = /^Background job #(\d+) \(([\s\S]*)\) (done|failed|cancelled); the agent sees it on your next message\.$/.exec(message);
+    if (!match) return null;
+    const [, id, label, state] = match;
+    const zh = locale === 'zh';
+    const status = zh ? { done: '已完成', failed: '失败', cancelled: '已取消' }[state]
+      : { done: 'Completed', failed: 'Failed', cancelled: 'Cancelled' }[state];
+    const count = /^(\d+) parallel: /.exec(label)?.[1];
+    const name = count ? (zh ? `${count} 项并行` : `${count} parallel tasks`)
+      : /^resume s\d+$/.test(label) ? (zh ? '续跑子代理' : 'Resumed agent')
+      : label.startsWith('$ ') ? (zh ? '终端命令' : 'Shell command') : label;
+    const row = notePart('details', 'job-note');
+    row.dataset.status = state;
+    const head = notePart('summary', 'job-summary');
+    head.append(notePart('span', 'job-id', `${zh ? '后台任务' : 'Background job'} #${id}`),
+      notePart('span', 'job-status', status), notePart('span', 'job-name', name));
+    row.append(head, notePart('div', 'job-label', label), notePart('div', 'job-hint', zh
+      ? '下次发送消息时，模型可查看任务结果。' : 'The agent can check the result on your next message.'));
+    return row;
+  }
+
+  // Keep member prose separate from the original wire data. The diagnostic
+  // Markdown renderer escapes HTML and never fetches linked resources.
+  function deliveryProse(text, className = '') {
+    const node = notePart('div', className);
+    renderProse(node, text, null);
+    return node;
+  }
+
+  // Task transcripts separate tool steps with a blank line. Hide just the
+  // exact submitted echo, not a quote in the middle or a later correction.
+  function deliveryPreamble(text, summary) {
+    if (typeof summary !== 'string' || !summary) return;
+    const end = text.endsWith(summary) ? text.length : text.endsWith(summary + '\n') ? text.length - 1 : -1;
+    if (end < 0) return;
+    const prefix = text.slice(0, end - summary.length);
+    if (!prefix || prefix.endsWith('\n\n')) return prefix;
+  }
+
+  // Only host-confirmed deliveries, not JSON examples or query prefixes.
+  // A member report is not coordinator approval.
+  function renderDelivery(target, text, locale, confirmed) {
+    if (confirmed !== true) return false;
+    if (typeof text !== 'string' || text.length > 2000 || !text.trimStart().startsWith('{')) return false;
+    let report;
+    try { report = JSON.parse(text); } catch { return false; }
+    const { checks, roundResult: round } = report;
+    const only = (item, keys) => item && Object.keys(item).every(k => keys.includes(k));
+    if (!only(report, ['checks', 'roundResult']) || !Array.isArray(checks) || !checks.length || checks.length > 8) return false;
+    const zh = locale === 'zh';
+    const states = zh ? { met: '符合预期', unmet: '不符合预期', unverified: '未验证' }
+      : { met: 'Met', unmet: 'Not met', unverified: 'Unverified' };
+    const rounds = zh ? { met: '本轮达标', progress: '本轮有进展', stalled: '本轮无新进展' }
+      : { met: 'Round target met', progress: 'Progress made', stalled: 'No new progress' };
+    if (round !== undefined && (!only(round, ['outcome', 'progressKey']) || typeof round.outcome !== 'string' || !Object.hasOwn(rounds, round.outcome) ||
+        (round.outcome === 'progress' ? typeof round.progressKey !== 'string' || !/^[A-Za-z0-9._:-]{1,96}$/.test(round.progressKey) : 'progressKey' in round))) return false;
+    const seen = new Set();
+    for (const item of checks) {
+      if (!only(item, ['criterion', 'outcome', 'observation', 'evidence']) || !Number.isInteger(item.criterion) ||
+          item.criterion < 1 || item.criterion > 8 || seen.has(item.criterion) || typeof item.outcome !== 'string' || !Object.hasOwn(states, item.outcome) ||
+          typeof item.observation !== 'string' || !item.observation.trim() || typeof item.evidence !== 'string' ||
+          (item.outcome !== 'unverified' && !item.evidence.trim())) return false;
+      seen.add(item.criterion);
+    }
+    const view = notePart('div', 'delivery-report');
+    const title = notePart('div', 'delivery-heading', zh ? '成员自评' : 'Member report');
+    if (round) title.append(notePart('span', 'delivery-round', rounds[round.outcome]));
+    view.append(title);
+    for (const item of checks) {
+      const line = notePart('div', 'delivery-check');
+      line.dataset.outcome = item.outcome;
+      line.append(notePart('span', 'delivery-index', `${zh ? '检查' : 'Check'} ${item.criterion}`),
+        notePart('span', 'delivery-outcome', states[item.outcome]));
+      const observation = item.observation;
+      const long = observation.length > 280;
+      const lead = long && observation.match(/^.{1,220}?(?:[。！？]|[.!?](?=\s)|(?=\n))/u)?.[0];
+      const preview = long ? lead || Array.from(observation).slice(0, 160).join('') + '…' : observation;
+      view.append(line, deliveryProse(preview, 'delivery-observation'));
+      if (long || item.evidence) {
+        const detail = notePart('details', 'delivery-detail');
+        const label = long ? (zh ? '完整分析' : 'Full analysis') : (zh ? '核查依据' : 'Evidence');
+        detail.append(notePart('summary', '', label));
+        if (long) detail.append(deliveryProse(observation));
+        if (item.evidence) detail.append(notePart('div', '', (long ? (zh ? '依据：' : 'Evidence: ') : '') + item.evidence));
+        view.append(detail);
+      }
+    }
+    const original = notePart('details', 'delivery-detail delivery-original');
+    original.append(notePart('summary', '', zh ? '原始 JSON' : 'Original JSON'), notePart('div', '', text));
+    view.append(original);
+    target.replaceChildren(view);
+    return true;
   }
 
   function parseCompactionNotice(message) {
@@ -214,6 +322,26 @@
     const beforeTokens = Number(match[1].replaceAll(',', '')), afterTokens = Number(match[2].replaceAll(',', ''));
     return Number.isSafeInteger(beforeTokens) && beforeTokens > 0 && Number.isSafeInteger(afterTokens) && afterTokens >= 0
       ? { beforeTokens, afterTokens } : null;
+  }
+
+  // Chunks and their replay segment share a sequence space. Keep one
+  // high-water mark per epoch, not per event type, message or text value.
+  const responseEvents = new Set(['agent:response-chunk', 'agent:response-segment', 'agent:response-done']);
+  function responseText(payload) {
+    return payload.blocks.map(b => b?.type === 'text' ? b.text : b?.type === 'code-block'
+      ? `\n\`\`\`${b.language ?? ''}\n${b.code ?? ''}\n\`\`\`\n` : '').join('');
+  }
+  function consumeResponse(watermarks, meta, payload) {
+    // A content-free delta must not consume the sequence of its saved text.
+    if (meta?.name === 'agent:response-chunk' && payload !== undefined &&
+        (!Array.isArray(payload?.blocks) || !payload.blocks.some(b => b?.type === 'code-block' || (b?.type === 'text' && b.text)))) return 'empty';
+    const stamp = meta?.timeline;
+    if (!stamp || !responseEvents.has(meta.name)) return 'legacy';
+    const { epoch, seq } = stamp;
+    if (typeof epoch !== 'string' || !epoch || !Number.isSafeInteger(seq) || seq < 1) return 'legacy';
+    if (seq <= (watermarks.get(epoch) ?? 0)) return 'duplicate';
+    watermarks.set(epoch, seq);
+    return 'new';
   }
 
   const compactionStates = new WeakMap();
@@ -259,6 +387,7 @@
       ? pick('整理只影响模型上下文，不会删除聊天记录。Token 为估算值。','Compaction changes the model context, not the saved chat. Token counts are estimates.')
       : pick('Token 为上下文估算值，不代表实际计费。','Token counts estimate context size, not billed usage.');
     body.append(note);node.replaceChildren(summary,body);node.open=opened;
+    node.onCompactionUpdate?.();
     if (focused) summary.focus({preventScroll:true});
   }
 
@@ -395,6 +524,49 @@
     return root;
   }
 
+  // One per open /tasks list. Buffer SSE while the first RPC is in flight.
+  function taskReport(zh) {
+    const rows = new Map();
+    let node, epoch, synced = false;
+    const live = t => t.status === 'running' || t.status === 'queued';
+    function paint() {
+      if (!node) return;
+      const lines = [...rows.values()].map(t => {
+        const status = zh && ({queued:'排队中',running:'运行中',done:'已完成',cancelled:'已取消',failed:'失败',stopped:'已停止'})[t.status] || t.status;
+        return [t.id, status, t.background && (zh?'后台':'background'), t.label, `${t.tokens ?? 0} tokens`, t.activity?.slice(0,160),
+          t.pendingSteers && `${t.pendingSteers} ${zh?'条补充待消费':'pending'}`,
+          t.undelivered && `${t.undelivered} ${zh?'条补充未消费':'undelivered'}`].filter(Boolean).join(' · ');
+      });
+      node.textContent = lines.length ? lines.join('\n') + '\n\n/tasks transcript <id> | /tasks cancel <id> | /tasks steer <id> <text>' : zh ? '当前会话暂无任务' : 'No tasks in this conversation.';
+    }
+    function put(t) {
+      if (!t?.id || t.epoch !== epoch) return;
+      const prev = rows.get(t.id);
+      if (prev && ((!live(prev) && live(t)) || (prev.revision != null && prev.revision >= (t.revision ?? 0)))) return;
+      rows.set(t.id,t);
+      const ended = [...rows.values()].filter(r => !live(r));
+      if (ended.length > 40) rows.delete(ended.reduce((a,b) => a.endedAt < b.endedAt ? a : b).id);
+    }
+    return {
+      mount(target, result) {
+        node = target;
+        if (!synced) epoch = result.epoch;
+        const pending = [...rows.values()]; rows.clear();
+        if (result.epoch === epoch) {
+          for (const t of result.tasks) if (!synced || synced.has(t.id)) put(t);
+        }
+        pending.forEach(put);
+        paint();
+        return epoch === result.epoch;
+      },
+      update(t) { epoch ??= t.epoch; put(t); paint(); },
+      sync(p) {
+        synced = new Set(p.ids); epoch = p.epoch;
+        for (const [id,t] of rows) if (t.epoch !== epoch || !synced.has(id)) rows.delete(id);
+        paint();
+      }
+    };
+  }
   // A classic script on remote and a side-effect ESM import on desktop.
-  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, renderHistoryContent, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
+  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, taskReport, consumeResponse, responseText, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, renderHistoryContent, backgroundJob, renderDelivery, deliveryPreamble, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
 })();

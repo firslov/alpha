@@ -3,12 +3,19 @@ import { t, lang } from './i18n.js';
 import { createUserBox } from './actions.js';
 import { extractMath, renderMathIn } from './math.js';
 import { artifactLink } from './links.js';
-import { addReplyCopyBtn } from './stream/reply.js';
+import { addReplyCopyBtn, enableReplyExcerpt } from './stream/reply.js';
 import { embedActivity } from './stream/activity.js';
 
 const cursor = value => typeof value === 'string' && value ? value : null;
 const element = (tag, className) => Object.assign(document.createElement(tag), { className });
 let nextRoleId = 0;
+
+function releaseOffscreenActions(event) {
+  const host = event.currentTarget;
+  if (host.contains(event.relatedTarget)) return;
+  host.removeEventListener('focusout', releaseOffscreenActions);
+  host.querySelector('.reply-actions')?.remove();
+}
 
 // History prose is deliberately not replayed through the activity reducers.
 // A single nested section keeps it out of turn compaction and live append.
@@ -54,6 +61,19 @@ export class ConversationHistory {
       change: fn => this.mutate(fn), language: lang.value,
       onRecords: (card, items) => this.pairOriginals(card, items),
     });
+  }
+
+  plans = new Map();
+
+  attachPlan(id, block) {
+    if (!/^[a-f0-9]{8}$/.test(id)) return false;
+    const selector = `.history-user[data-history-id="${id}"]`;
+    const user = this.messages.querySelector(selector) || this.pinned.querySelector(selector);
+    if (!user && !this.before) return false;
+    this.plans.set(id, block);
+    if (user) user.after(block);
+    else this.messages.before(block);
+    return true;
   }
 
   attachActivity(id, box) {
@@ -156,6 +176,13 @@ export class ConversationHistory {
     for (const restore of this.restoreOriginals.splice(0)) restore();
     for (const boxes of this.replayActivity.values()) for (const box of boxes) box.remove();
     this.replayActivity.clear();
+    for (const plan of this.plans.values()) {
+      plan._stickyWatch?.disconnect();
+      const marker = plan.previousElementSibling;
+      if (marker?.classList.contains('todo-sticky-sentinel')) marker.remove();
+      plan.remove();
+    }
+    this.plans.clear();
     this.activityReads.abort();
     this.activityReads = new AbortController();
     const before = cursor(metadata.before);
@@ -165,6 +192,8 @@ export class ConversationHistory {
       const overlap = [...this.messages.children].some(node => incoming.has(node.dataset.historyId));
       if (!this.earlierLoaded || !overlap) {
         for (const node of [...this.messages.children]) if (!incoming.has(node.dataset.historyId)) {
+          const actions = node.querySelector('.conversation-history-copy');
+          if (actions) this.actionObserver?.unobserve(actions);
           this.ids.delete(node.dataset.historyId); node.remove();
         }
         this.earlierLoaded = false;
@@ -184,6 +213,7 @@ export class ConversationHistory {
   dispose() {
     this.activityReads.abort();
     this.requests.abort();
+    this.actionObserver?.disconnect();
     this.disposeLanguage();
     this.root.remove();
   }
@@ -236,16 +266,30 @@ export class ConversationHistory {
       const addCopy = () => {
         if (user || !text.trim() || article.querySelector('.conversation-history-copy')) return;
         const actions = element('div', 'conversation-history-copy');
-        addReplyCopyBtn(actions, text);
-        const button = actions.firstElementChild;
-        button.type = 'button';
-        button.dataset.i18nTitle = 'copy';
+        if (typeof IntersectionObserver === 'undefined') addReplyCopyBtn(actions, text);
+        else {
+          enableReplyExcerpt(actions);
+          actions._replyText = text;
+          this.actionObserver ??= new IntersectionObserver(entries => {
+            for (const { target, isIntersecting } of entries) {
+              if (isIntersecting) {
+                target.removeEventListener('focusout', releaseOffscreenActions);
+                addReplyCopyBtn(target, target._replyText);
+              } else if (target.matches(':focus-within')) {
+                // The observer won't fire again when focus leaves offscreen.
+                target.addEventListener('focusout', releaseOffscreenActions);
+              } else target.querySelector('.reply-actions')?.remove();
+            }
+          }, { root: this.view.streamEl ?? null, rootMargin: '400px 0px' });
+          this.actionObserver.observe(actions);
+        }
         const time = article.querySelector('.conversation-history-time');
         if (time) actions.prepend(time);
         article.append(actions);
       };
       const render = () => {
         if (user || !presentation?.renderHistoryContent) { content.textContent = text; return; }
+        if (message.delivery && presentation.renderDelivery?.(content, text, lang.value, true)) return;
         const owner = `/${this.view.id}/`;
         presentation.renderHistoryContent(content, text, (a, href) => {
           const file = artifactLink(href, location.origin + owner, true);
@@ -330,6 +374,12 @@ export class ConversationHistory {
       }
       if (!user) for (const box of this.replayActivity.get(message.id) ?? []) this.mountActivity(article, box);
       batch.append(article);
+      const plan = user && !pin && this.plans.get(message.id);
+      if (plan) {
+        const marker = plan.previousElementSibling;
+        if (marker?.classList.contains('todo-sticky-sentinel')) batch.append(marker);
+        batch.append(plan);
+      }
     }
     if (prepend) target.prepend(batch);
     else target.append(batch);

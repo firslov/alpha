@@ -11,6 +11,46 @@ function focusedQuestion(query: string) {
     && /是否|能否|为何|为什么|原因|兼容|[?？]|\b(why|whether|compatibility)\b/i.test(q)
     && !/[\n`]|全面|完整|逐|所有|全部|深入|详细|每个|遍历|调研|修|改|实现功能|开发|增加|优化|执行|测试|验证|写|部署|提交|迭代|并行|协作|成员|工作流|\b(all|each|every|deep|full|comprehensive|fix|change|update|test|implement|write|run|add|build|deploy)\b/i.test(q);
 }
+// Compare delivered lines, not requested intervals: a truncated request does not
+// cover its missing tail. This is advisory only, never a cache or a stop rule.
+function measureOverlap(known: Map<string, string>, name: string, args: Record<string, unknown>, content: string) {
+  let parts: { path: string; text: string }[];
+  if (name === 'read_file' && typeof args.path === 'string' && content.length <= 12_000) {
+    // Longer single reads can be projected to a head/tail preview on the wire.
+    parts = [{ path: args.path, text: content }];
+  } else if (name === 'read_files' && Array.isArray(args.files)) {
+    const files = args.files;
+    try {
+      const rows = JSON.parse(content);
+      if (!Array.isArray(rows) || rows.length !== files.length || !rows.every((r, i) =>
+        r?.ok === true && typeof r.text === 'string' && typeof r.path === 'string' && r.path === files[i]?.path)) return;
+      parts = rows;
+    } catch { return; }
+  } else return;
+
+  let matched = 0, lines = 0, fresh = 0;
+  const updates = new Map<string, string>();
+  for (const { path, text } of parts) {
+    if (text.endsWith('[Excerpt truncated within a line; use read_file for this line if needed.]')) continue;
+    const file = createHash('sha256').update(path).digest('hex');
+    for (const match of text.matchAll(/^(\d+)\t[^\n]*/gm)) {
+      const key = `${file}:${match[1]}`;
+      const digest = createHash('sha256').update(match[0]).digest('hex');
+      if (known.get(key) === digest) matched++;
+      else fresh += match[0].length;
+      lines++;
+      updates.set(key, digest);
+    }
+  }
+  // Ranges in one parallel batch have no ordering or visibility guarantees.
+  for (const [key, digest] of updates) {
+    known.delete(key);
+    known.set(key, digest);
+    if (known.size > 2048) known.delete(known.keys().next().value!);
+  }
+  if (lines) return { matched, lines, fresh };
+}
+
 export class ReadProgress {
   private focused: boolean;
   private evidence = 0;
@@ -18,13 +58,14 @@ export class ReadProgress {
   private pendingRead = false;
   private followups = 0;
   constructor(query = '') { this.focused = focusedQuestion(query); }
-  opening(batch: boolean) {
+  get opening() {
     if (!this.focused) return '';
-    return 'Answer this focused question from representative evidence, not a repository inventory. Locate the entry point and decisive constraints. ' +
-      (batch ? 'Use read_files for independent source excerpts. ' : 'Group independent reads in one response. ') +
-      'Give a provisional finding early, check only gaps that could change it, then answer.';
+    return 'Answer this focused question from representative evidence, not a repository inventory. Locate the entry point and decisive constraints. Give a provisional finding early, check only gaps that could change it, then answer.';
   }
   private recent = new Map<string, string>();
+  private knownLines = new Map<string, string>();
+  private overlap = false;
+  private pathsOnly = false;
   // Separate advisory window: intervening planning or writes must still reset
   // the consecutive-read guard. Keep only digests, never file contents.
   private window = new Map<string, string>();
@@ -36,10 +77,14 @@ export class ReadProgress {
   private consecutive = 0;
   private stalled = 0;
   record(name: string, args: Record<string, unknown> | undefined, content: string, error: boolean) {
-    this.duplicate = false;
+    // A recall or rejected delivery during finalization must not reopen the
+    // entire tool catalog. A consumed steer creates a fresh ReadProgress.
+    if (this.finish && (name === 'conversation_history' || name === 'conversation_deliver')) return;
+    this.duplicate = this.overlap = this.pathsOnly = false;
     if (!reads.has(name) || !args || error || typeof content !== 'string') {
       if (!reads.has(name)) this.focused = false;
       this.recent.clear();
+      this.knownLines.clear();
       this.repeats = this.consecutive = this.stalled = 0;
       this.warned = false;
       return;
@@ -76,13 +121,16 @@ export class ReadProgress {
       this.pendingRead = true;
     }
     this.consecutive++;
+    const coverage = measureOverlap(this.knownLines, name, args, content);
+    this.overlap = !!coverage && coverage.matched >= 8 && coverage.matched * 4 >= coverage.lines * 3;
+    this.pathsOnly = name === 'grep' && (args.output_mode ?? 'files_with_matches') === 'files_with_matches' && content.trim().includes('\n');
     if (prior === result) {
       this.duplicate = true;
       this.repeats++;
       if (this.warned) this.stalled++;
     } else {
       if ((name === 'read_file' || name === 'read_files' || (name === 'grep' && args.output_mode === 'content')) && !content.startsWith('File unchanged')) {
-        this.evidence += Math.min(8000, content.length);
+        this.evidence += Math.min(8000, coverage?.fresh ?? content.length);
       }
       this.stalled = 0;
       this.repeats = Math.max(0, this.repeats - 1);
@@ -98,7 +146,9 @@ export class ReadProgress {
     if (this.review) return 'Several reads returned the same evidence across steps. Record progress, source IDs and remaining gaps. Reuse verified findings; recheck only when needed. If authorized, split independent gaps across workers without duplicating their review.';
     if (this.checkpoint) return `State your preliminary finding now, then answer. Only check a specific missing fact that might reverse it (${5 - this.followups} follow-up rounds left).`;
     if (this.focused && this.rounds === 4) return 'State the strongest finding so far and what remains uncertain before reading more.';
-    if (this.consecutive >= 12) return 'Give a brief progress update. Reuse evidence, batch independent reads and finish when sufficient.';
+    if (this.pendingRead && this.overlap) return 'Most returned lines match earlier reads. Reuse them if available; check only missing lines, changed code or required verification.';
+    if (this.pendingRead && this.pathsOnly) return 'These are paths only. If you need matching lines, use grep with output_mode:"content" and a little context instead of scanning files.';
+    if (this.consecutive >= 12) return 'Give a brief progress update. Reuse evidence; check only specific gaps and finish when sufficient.';
     return '';
   }
   sent() {

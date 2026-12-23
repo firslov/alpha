@@ -5,14 +5,14 @@ import { insertStreamNode } from "./tool-group.js";
 
 const VALID_STATUS = new Set(["pending", "in_progress", "done"]);
 
-// One card per session view. The reference must still live in the current
+// One card per turn. The reference must still live in the current
 // render root (replay fragment or streamEl) — after a resync/branch reset
 // it points at detached DOM and must be treated as missing.
 const liveBlock = (session) => {
   const block = session?._todoBlock;
   if (!block) return null;
   const root = (session.state.replaying && session._replayFrag) || session.streamEl;
-  return root?.contains(block) ? block : null;
+  return root?.contains(block) || (block._planOwner && session.conversationHistory?.plans?.get(block._planOwner) === block) ? block : null;
 };
 
 // Hidden sessions and replay fragments have no measurable layout. Let CSS
@@ -69,10 +69,20 @@ const ensureStickyWatch = (session, block) => {
  * position in the stream. No-op when a live card already exists — later
  * events update it in place via updateTodoBlock.
  */
-export const createTodoBlock = (session) => {
+export const createTodoBlock = (session, owner) => {
   const existing = liveBlock(session);
-  if (existing) return existing;
+  const turn = session.state.currentTurn;
+  if (existing && existing._todoTurn === turn && (!owner || existing._planOwner === owner)) return existing;
+  if (existing) {
+    settleTodoBlock(session);
+    existing._stickyWatch?.disconnect();
+    existing._stickyWatch = null;
+    existing.classList.remove('stuck');
+    const marker = existing.previousElementSibling;
+    if (marker?.classList.contains('todo-sticky-sentinel')) marker.remove();
+  }
   const block = document.createElement("div");
+  block._todoTurn = turn;
   block.className = "todo-block";
   block.innerHTML =
     `<button type="button" class="todo-head" aria-expanded="true">` +
@@ -91,7 +101,8 @@ export const createTodoBlock = (session) => {
     setTodoCollapsed(block, !block.classList.contains("collapsed"));
   });
   hideEmptyState(session);
-  insertStreamNode(session, block);
+  if (owner && session.conversationHistory?.attachPlan(owner, block)) block._planOwner = owner;
+  else insertStreamNode(session, block);
   session._todoBlock = block;
   ensureStickyWatch(session, block);
   return block;

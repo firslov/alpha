@@ -82,6 +82,10 @@ test('installed discovery uses the compatibility view without changing files or 
   const definitions = installedApplicationDefinitions(settings, { enableBrowserPages: (id, signal) => calls.push({ id, signal }) });
   const definition = definitions.find(entry => entry.capabilities?.includes('browser-pages'));
   assert(definition, 'legacy native browser activation remains discoverable');
+  assert.equal(definition.compatibilityError, undefined);
+  const withoutBrowser = installedApplicationDefinitions(settings).find(d => d.pluginId === definition.pluginId);
+  assert.match(withoutBrowser.compatibilityError, /Unsupported host capability: browser-pages/);
+  assert.equal(withoutBrowser.create, undefined);
   assert.equal(definition.ui, undefined);
   const controller = new AbortController();
   await definition.create({ signal: controller.signal, onDispose() {} });

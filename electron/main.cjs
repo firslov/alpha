@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen, powerMonitor, safeStorage, net, Tray, nativeImage, powerSaveBlocker, session: electronSession, systemPreferences } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen, powerMonitor, Tray, nativeImage, powerSaveBlocker, session: electronSession, systemPreferences } = require("electron");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
@@ -402,7 +402,11 @@ function setupIPC() {
   ipcMain.on('desktop:browser-control', (event, id, action, pageId) => {
     if (trustedDesktop(event)) browserPages.control(id, action, pageId);
   });
-  ipcMain.handle('desktop:file', (event, request) => performFileAction({trusted:trustedDesktop, resolve:resolveArtifactRef, shell}, event, request));
+  ipcMain.handle('desktop:file', (event, request) => performFileAction({
+    trusted:trustedDesktop, resolve:resolveArtifactRef, shell,
+    // The macOS HTML file association may be a code editor rather than the browser.
+    browserForWeb: process.platform === 'darwin' ? () => app.getApplicationInfoForProtocol('https://example.com') : undefined,
+  }, event, request));
   ipcMain.handle('desktop:background:get', event => {
     if (!trustedDesktop(event)) throw new Error('Untrusted desktop sender');
     return background.snapshot();
@@ -475,6 +479,8 @@ function setupIPC() {
       if (res.ok) return { ok: true, manual: true };
       return { ok: false, manual: true, error: res.error };
     }
+    let quitStarted = false;
+    const onWillQuit = () => { quitStarted = true; };
     try {
       // Save before handing control to the native update installer.
       await prepareShutdown();
@@ -487,23 +493,20 @@ function setupIPC() {
       // graceful shutdown on the next normal Cmd+Q.  The 250ms grace covers
       // the native hand-off; on success the process is quitting anyway, so
       // this continuation (and its reply) simply never matters.
-      let quitStarted = false;
-      const onWillQuit = () => { quitStarted = true; };
       app.once("will-quit", onWillQuit);
       autoUpdater.quitAndInstall();
       await new Promise((resolve) => setTimeout(resolve, 250));
-      if (!quitStarted) {
-        app.removeListener("will-quit", onWillQuit);
-        _installOnQuit = false;
-        console.error("[updater] quitAndInstall returned without quitting");
-        restartHubRef?.();
-        return { ok: false, error: "Update installer did not start" };
-      }
+      if (!quitStarted) throw Error("Update installer did not start");
       return { ok: true };
     } catch (err) {
+      app.removeListener("will-quit", onWillQuit);
       console.error("[updater] quit-and-install failed:", err.message);
-      try { if (shutdownPromise) restartHubRef?.(); } catch (restartError) { console.error("[updater] backend recovery failed:", restartError); }
       _installOnQuit = false;
+      try { if (!quitStarted && shutdownPromise) restartHubRef?.(); }
+      catch (restartError) {
+        console.error("[updater] backend recovery failed:", restartError);
+        return { ok: false, error: `${err.message}; Hub recovery failed. Please restart alpha.` };
+      }
       return { ok: false, error: err.message };
     }
   });
@@ -695,18 +698,12 @@ async function startServer() {
   const webRoot = resolveWebRoot();
   const distRoot = path.join(__dirname, "..", "dist");
 
-  let startHub, AshBridge, desktopIntegrations;
+  let launch;
   try {
-    await import(pathToFileURL(path.join(distRoot, "windows-bootstrap.js")).href);
-    await import(pathToFileURL(path.join(distRoot, "network-bootstrap.js")).href);
-    const { createPolicyFetch } = await import(pathToFileURL(path.join(distRoot, "network-policy.js")).href);
-    const { nodeFetch } = await import(pathToFileURL(path.join(distRoot, "network.js")).href);
-    globalThis.fetch = createPolicyFetch(require("./network.cjs").createDesktopFetch(net.fetch.bind(net), nodeFetch), nodeFetch);
-    const hubMod = await import(pathToFileURL(path.join(distRoot, "hub.js")).href);
-    startHub = hubMod.startHub;
-    ({ AshBridge } = await import(pathToFileURL(path.join(distRoot, "bridges", "ash.js")).href));
-    const { createDesktopIntegrations } = await import(pathToFileURL(path.join(distRoot, "integrations.js")).href);
-    desktopIntegrations = await createDesktopIntegrations(url => electronSession.defaultSession?.resolveProxy?.(url));
+    const { prepareDesktopHub } = await import(pathToFileURL(path.join(distRoot, 'host-runtime.js')).href);
+    const { desktopServices } = require('./host-services.cjs');
+    const services = desktopServices(require('electron'), { port: HUB_PORT, browser: browserPages, revealPluginResource });
+    launch = await prepareDesktopHub({ webRoot, port: HUB_PORT }, services);
   } catch (err) {
     console.error("[electron] failed to import dist modules:", err);
     dialog.showErrorBox(
@@ -719,77 +716,26 @@ async function startServer() {
 
   let server;
   try {
-    const credentialFile = path.join(app.getPath("userData"), "mobile-access.bin");
-    const secureStorage = safeStorage.isEncryptionAvailable()
-      && (process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text");
-    const remoteSecretStore = secureStorage ? {
-      read() { return fs.existsSync(credentialFile) ? safeStorage.decryptString(fs.readFileSync(credentialFile)) : null; },
-      write(value) {
-        if (value === null) { fs.rmSync(credentialFile, { force: true }); return; }
-        const temp = credentialFile + ".tmp";
-        fs.writeFileSync(temp, safeStorage.encryptString(value), { mode: 0o600 });
-        fs.renameSync(temp, credentialFile);
-      },
-    } : undefined;
-    const backendWindows = new Map();
-    const pluginSecretsDir = path.join(app.getPath("userData"), "plugin-secrets");
-    const pluginSecretStore = secureStorage ? {
-      read(key) {
-        if (!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid credential key');
-        const file=path.join(pluginSecretsDir,key+'.bin');
-        return fs.existsSync(file)?safeStorage.decryptString(fs.readFileSync(file)):null;
-      },
-      write(key,value) {
-        if (!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid credential key');
-        fs.mkdirSync(pluginSecretsDir,{recursive:true,mode:0o700});const file=path.join(pluginSecretsDir,key+'.bin');
-        if(value===null){fs.rmSync(file,{force:true});return;}
-        fs.writeFileSync(file+'.tmp',safeStorage.encryptString(value),{mode:0o600});fs.renameSync(file+'.tmp',file);
-      },
-    } : undefined;
-    const hubOptions = {
-      remoteSecretStore, pluginSecretStore, revealPluginResource,
-      async openBackendWorkspace(id,label) {
-        if(!/^[a-f0-9]{32}$/.test(id))throw Error('Invalid backend');
-        const old=backendWindows.get(id);if(old&&!old.isDestroyed()){if(old.isMinimized())old.restore();old.show();old.focus();return;}
-        // Trusted local UI only, without the native file/browser/admin preload.
-        const win=new BrowserWindow({width:1280,height:860,minWidth:760,minHeight:560,title:label+' · alpha',backgroundColor:nativeTheme.shouldUseDarkColors?'#272824':'#f3f0e8',webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true}});
-        backendWindows.set(id,win);win.on('closed',()=>backendWindows.delete(id));
-        const url=`http://127.0.0.1:${HUB_PORT}/backend.html?connection=${id}`;
-        win.webContents.on('will-navigate',(event,target)=>{if(target!==url)event.preventDefault();});
-        win.webContents.setWindowOpenHandler(({url:target})=>{try{const parsed=new URL(target);if(['http:','https:'].includes(parsed.protocol)&&!['127.0.0.1','localhost','[::1]'].includes(parsed.hostname))void shell.openExternal(target);}catch{}return {action:'deny'};});
-        try { await win.loadURL(url); } catch (error) { if (!win.isDestroyed()) win.destroy(); throw error; }
-      },
-      enableBrowserPages: browserPages.enable,
-      onConversationTurnSettled: browserPages.turnSettled,
-      port: HUB_PORT,
-      host: "127.0.0.1",
-      webRoot,
-      desktopIntegrations,
-      makeBridge: (opts) => new AshBridge({
-        ...opts, bindBrowserPages: opts.kind === 'agent' && opts.sessionId
-          ? (plugin, approve) => browserPages.bind(opts.sessionId, plugin, approve, opts.cwd) : undefined,
-      }),
+    const install = () => {
+      const hub = launch();
+      shutdownHubRef = hub.shutdown;
+      remoteStatusRef = hub.remoteStatus;
+      remoteSettingsTargetRef = hub.remoteSettingsTarget;
+      resolveArtifactRef = hub.resolveArtifact;
+      return hub.server;
     };
-    const hub = startHub(hubOptions);
+    server = install();
     restartHubRef = () => {
-      const recovered = startHub(hubOptions);
-      server = recovered.server;
-      shutdownHubRef = recovered.shutdown;
-      remoteStatusRef = recovered.remoteStatus;
-      remoteSettingsTargetRef = recovered.remoteSettingsTarget;
-      resolveArtifactRef = recovered.resolveArtifact;
+      server = install();
       shutdownPromise = null;
       _shuttingDown = false;
       server.on("error", err => dialog.showErrorBox("Server Error", String(err)));
-      server.on("listening", () => {
+      const reload = () => {
         for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.reload();
-      });
+      };
+      if (server.listening) reload();
+      else server.once("listening", reload);
     };
-    server = hub.server;
-    shutdownHubRef = hub.shutdown;
-    remoteStatusRef = hub.remoteStatus;
-    remoteSettingsTargetRef = hub.remoteSettingsTarget;
-    resolveArtifactRef = hub.resolveArtifact;
   } catch (err) {
     console.error("[electron] failed to start hub:", err);
     dialog.showErrorBox(

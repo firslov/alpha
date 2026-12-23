@@ -79,11 +79,12 @@ test('build skips excluded TS inputs and leaves no old modules, assets, or kerne
   write('src/builtin-plugins/sample/integration.ts', 'export const integration = 1;');
   write('src/builtin-plugins/sample/assets/sample.txt', 'asset');
   write('src/builtin-plugins/sample/kernel-patches/runtime.json', '{}');
-  for (const file of ['build.cjs', 'builtin-integrations.cjs']) {
+  for (const file of ['build.cjs', 'build-native-subagents.cjs', 'builtin-integrations.cjs']) {
     write(`scripts/${file}`, fs.readFileSync(path.join(__dirname, '../scripts', file)));
   }
   fs.mkdirSync(path.join(root, 'node_modules'));
   fs.symlinkSync(path.dirname(require.resolve('typescript/package.json')), path.join(root, 'node_modules/typescript'), 'junction');
+  fs.symlinkSync(path.resolve(__dirname, '../node_modules/agent-sh'), path.join(root, 'node_modules/agent-sh'), 'junction');
   const run = (exclude, ...flags) => spawnSync(process.execPath, ['scripts/build.cjs', ...flags], {
     cwd: root, env: { ...process.env, ASHUB_EXCLUDE_INTEGRATIONS: exclude }, encoding: 'utf8',
   });
@@ -93,6 +94,8 @@ test('build skips excluded TS inputs and leaves no old modules, assets, or kerne
   assert(!exists('dist'));
   let result = run('');
   assert.equal(result.status, 0, result.stderr);
+  for (const entry of ['index.js', 'agents/reviewer.md', 'agents/worker.md', 'research.js', 'review-loop.js'])
+    assert(exists(`dist/native-subagents/${entry}`), `missing native module or role: ${entry}`);
   assert(exists(`${integration}/integration.js`));
   assert(exists(`${integration}/assets/sample.txt`));
   assert(!exists(`${integration}/kernel-patches`));

@@ -45,6 +45,8 @@ const pendingSteer = (notice: TaskSignal) => notice.mode === "steer" && notice.s
 export interface CollaborationTask {
   id: string; sourceId: string; recipientId: string; message: string; query: string;
   revision?: number; signals?: TaskSignal[]; delivery?: TaskDelivery; supplements?: TaskSupplement[]; queueId?: string;
+  /** Only true for a queue composed entirely of the original dispatch and host supplements. */
+  queueComposed?: boolean;
   state: TaskState; createdAt: number; updatedAt: number; text: string; error?: string;
   startedAt?: number; finishedAt?: number;
   projectId?: string;
@@ -235,6 +237,20 @@ export class CollaborationTasks {
     }
     return exact ?? fallback;
   }
+  /** Header text is only an index. Never classify edits, pasted fragments or
+   * pending inputs as closed assignments on the strength of an ID alone. */
+  previousAssignment(recipient: string, text: string) {
+    const id = /^\[(?:Cross-conversation message \/ 来自其他对话的消息|Task supplement \/ 任务补充)\]\nTask: ([\w-]{1,160})\n/.exec(text)?.[1];
+    const task = id && this.tasks.get(id);
+    if (!task || task.recipientId !== recipient || !taskTerminal(task.state)) return;
+    // A later supplement may have persisted an edited queue body as task.query.
+    // Keep ambiguous legacy merges visible as well.
+    if (task.query === text && this.uneditedQuery(task)) return task.id;
+    if (task.supplements?.some(s => s.mode === 'steer' && s.state === 'consumed' && s.text === text)) return task.id;
+  }
+  private uneditedQuery(task: CollaborationTask) {
+    return task.queueComposed === true || !task.supplements?.some(s => s.mode === 'queue');
+  }
   activeTaskId(recipient: string) {
     const id = this.active.get(recipient);
     return id && this.tasks.get(id)?.state === 'running' ? id : undefined;
@@ -248,7 +264,8 @@ export class CollaborationTasks {
     const task = this.get(id);
     if ((task.supplements?.length ?? 0) >= 32) throw new Error("Task supplement limit reached (32)");
     if (task.supplements?.some(u => u.requestKey === update.requestKey)) throw new Error("Duplicate supplement key");
-    const next = { ...task, ...(query === undefined ? {} : {query}), supplements: [...(task.supplements ?? []), update],
+    const merged = query === undefined ? {} : { query, queueComposed: this.uneditedQuery(task) && query === `${task.query}\n\n${update.text}` };
+    const next = { ...task, ...merged, supplements: [...(task.supplements ?? []), update],
       revision: (task.revision ?? 0) + 1, updatedAt: Date.now() };
     // Persist before injection so recovery can detect a missing consumption receipt.
     this.save(next, true); Object.assign(task, next);

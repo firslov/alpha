@@ -1,5 +1,5 @@
 .live-wrap .agent-reply p {
-  line-height: 1.8;
+  line-height: 1.72;
   text-wrap: pretty;
 }
 .live-wrap .agent-reply p + p { margin-top: .8em; }
@@ -31,10 +31,6 @@
   padding: .65em 1em;
   border-radius: 0 8px 8px 0;
 }
-.live-wrap .agent-reply table { font-variant-numeric: tabular-nums; }
-.live-wrap .agent-reply th { background: var(--accent-soft); font-weight: 650; }
-.live-wrap .agent-reply tbody tr:nth-child(even) { background: var(--accent-glow); }
-.live-wrap .agent-reply :is(th,td) { padding: .55em .85em; vertical-align: top; }
 
 .live-wrap .agent-box:not(.pending) {
   background: var(--ui-message-bg-color, color-mix(in srgb, var(--surface-message) 92%, var(--accent)));
@@ -42,11 +38,6 @@
   box-shadow: none;
 }
 .live-wrap .agent-box:not(.pending) .msg-time { color: var(--text-muted); }
-
-.live-input:not([data-ui-input-gradient="true"]):focus-within {
-  border-color: color-mix(in srgb, var(--accent) 75%, var(--border-mid));
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 
 .live-input .send-btn:enabled:not(.busy):hover {
   background: var(--accent-hover);
@@ -104,6 +95,11 @@
   font-size: var(--fs-sm);
   font-weight: 550;
 }
+.subagent-task { color: var(--text-dim); font: var(--fs-xs)/1.6 var(--font-sans); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.native-task-report { max-width: min(680px, 90vw); max-height: 75vh; padding: 20px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-code); color: inherit; border: 1px solid var(--border); border-radius: 12px; line-height: 1.65; }
+.native-task-report button { float: right; margin-inline-start: 10px; }
+.subagent-task:empty { display: none; }
+.subagent-task span { color: var(--warning); }
 .live-wrap .execution-activity :is(.execution-activity-count, .execution-activity-time,
   .execution-activity-changes, .thinking-preview, .tool-group-names, .tool-detail, .tool-mark) {
   font-size: var(--fs-xs);
@@ -116,7 +112,7 @@
 .live-wrap .execution-activity[data-state="waiting"] .execution-activity-label { color: var(--warning); }
 .live-wrap .execution-activity :is(.execution-activity-head, .execution-activity-more,
   .tool-body-btn, .thinking-block-head, .tool-group-head, .reasoning-phase-head):hover {
-  background-color: var(--accent-soft);
+  background-color: var(--border-light);
 }
 .live-wrap .execution-activity :is(.tool-body-btn, .thinking-block-head,
   .tool-group-head, .reasoning-phase-head):focus-visible {

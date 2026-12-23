@@ -530,8 +530,6 @@ let doSave = async (jsonStr, revision = "") => {
     });
     if (!r.ok) throw new Error(await r.text());
     const generation = invalidateModelCache();
-    // Broadcast so other model-catalog consumers (subagent-panel.js keeps
-    // its own copy — sse.js exposes no getter) can drop their caches too.
     document.dispatchEvent(new CustomEvent("ash:models-changed"));
     // OpenRouter fetches models asynchronously after re-registration.
     // Poll for up to 12 seconds, then cache whatever is available.

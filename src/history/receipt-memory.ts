@@ -1,5 +1,5 @@
 import type { MessageEntry } from './session-store.js';
-import { SUMMARY_LIMITS, type MemoryItem, type WorkingMemory } from './context-memory.js';
+import { isEarlierUnresolved, SUMMARY_LIMITS, type MemoryItem, type WorkingMemory } from './context-memory.js';
 import { clipHeadTail } from '../unicode.js';
 
 const marker = 'Workflow history (recheck; not authorization): ';
@@ -119,7 +119,10 @@ export function withReceipts(memory: WorkingMemory, notes: MemoryItem[], prior?:
   const state = Object.values(memory.state).flat(), history: MemoryItem[] = [];
   const fresh = memory.history.filter(item => isVisual(item) || item.text.startsWith('assistant (unverified):'));
   let room = SUMMARY_LIMITS.maxTotalText - state.reduce((sum,item)=>sum+item.text.length,0);
-  for (const item of [...notes].reverse().concat(fresh, carry, memory.history)) {
+  // A correction moved these out of active state. Reserve their historical
+  // slots before adding receipts, even when the previous batch filled the cap.
+  const pending = memory.history.filter(isEarlierUnresolved);
+  for (const item of pending.concat([...notes].reverse(), fresh, carry, memory.history)) {
     if (history.some(existing => existing.text === item.text && existing.sourceIds.join() === item.sourceIds.join())) continue;
     if (history.length >= Math.min(SUMMARY_LIMITS.maxItemsPerArray, SUMMARY_LIMITS.maxItems-state.length)) break;
     if (item.text.length > room) continue;

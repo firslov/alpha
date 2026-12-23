@@ -157,3 +157,99 @@ test('subagent retry patch validates every target before writing and is idempote
   assert.equal(retryPatch(), originals.length);
   assert.equal(retryPatch(), 0);
 });
+
+test('native task cancellation settles only the selected rows and reports consumed steering', async t => {
+  const project = path.resolve(__dirname, '..');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-native-cancel-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const spec = require('../scripts/patches/background-job-cancellation.json');
+  for (const file of spec.files) {
+    const target = path.join(root, file.path);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    let source = fs.readFileSync(path.join(project, 'node_modules/agent-sh', file.path), 'utf8');
+    for (const { before, after } of file.hunks) source = source.replace(after, before);
+    fs.writeFileSync(target, source);
+  }
+  assert.equal(applyHunks(root, spec, 'background job cancellation'), spec.files.length);
+  assert.equal(applyHunks(root, spec, 'background job cancellation'), 0);
+  fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+  fs.symlinkSync(path.join(project, 'node_modules'), path.join(root, 'node_modules'), 'junction');
+  require('../scripts/build-native-subagents.cjs')(project, root);
+  const load = file => import(require('node:url').pathToFileURL(path.join(root, file)));
+  const { JobTable } = await load('dist/utils/jobs.js');
+  const { default: activate } = await load('native-subagents/index.js');
+  const noop = () => {};
+  const jobs = new JobTable(noop);
+  const handlers = new Map([
+    ['jobs:service', () => ({ start: jobs.start.bind(jobs), setWake: noop })],
+    ['cwd', () => root], ['llm:get-client', () => ({ model: 'fixture' })], ['config:settings', () => ({ get: () => ({}) })],
+  ]);
+  const rows = new Map(), calls = new Map(), consumed = [];
+  let spawn;
+  activate({
+    bus: { emitPipe: (_, data) => data, emit(name, data) {
+      if (name === 'agent:task-update') rows.set(data.id, data);
+      if (name === 'alpha:steer-consumed') consumed.push(data);
+    } },
+    agent: { adviseToolSchema: noop, registerInstruction: noop, registerSkill: noop, getTools: () => [],
+      registerTool(tool) { if (tool.name === 'spawn_agent') spawn = tool; } },
+    registerCommand: noop, getStoragePath: () => root, getExtensionSettings: (_, defaults) => ({ ...defaults, maxConcurrency: 1 }),
+    list: () => [...handlers.keys()], define: (key, fn) => handlers.set(key, fn), hasBase: key => handlers.has(key),
+    call: (key, ...args) => handlers.get(key)?.(...args),
+  }, {
+    roles: agents => agents, namespace: id => id, bind: noop, validate: noop, capacity: () => ({}), failed: noop,
+    withPolicy: (signal, specs, execute) => execute(signal),
+    invoke: (_, spec, next, options) => new Promise((resolve, reject) => {
+      calls.set(options.nativeTaskId, { ...options, resolve, reject });
+    }),
+  });
+  const cancel = handlers.get('agent:task-cancel');
+  const steer = handlers.get('agent:task-steer');
+  const start = async (...tasks) => {
+    const result = await spawn.execute({ background: true, tasks: tasks.map(task => ({ task })) });
+    assert.equal(result.isError, false);
+    return jobs.list().at(-1);
+  };
+  const single = await start('check\n\u001b\u202e this ' + 'a'.repeat(120));
+  assert.equal(rows.get('t1').label, 'ad-hoc · check this ' + 'a'.repeat(69));
+  const first = calls.get('t1');
+  assert.equal(steer('t1', 'one'), true);
+  assert.equal(steer('t1', 'two'), true);
+  assert.deepEqual(consumed, []);
+  assert.deepEqual(first.steer(), ['one', 'two']);
+  assert.deepEqual(first.steer(), []);
+  assert.deepEqual(consumed, [{ id: 't1', count: 2 }]);
+  assert.equal(cancel('t1'), true);
+  assert.equal(first.signal.aborted, true);
+  first.reject(new Error('arbitrary transport error'));
+  await jobs.wait([single], 1000);
+  assert.equal(single.status, 'cancelled');
+  assert.equal(rows.get('t1').status, 'cancelled');
+  assert.doesNotMatch(single.result, /failed|Subagent error/);
+
+  const mixed = await start('keep', 'queued');
+  assert.equal(rows.get('t3').status, 'queued');
+  assert.equal(cancel('t3'), true);
+  assert.equal(calls.get('t2').signal.aborted, false);
+  calls.get('t2').resolve('retained answer');
+  await jobs.wait([mixed], 1000);
+  assert.equal(mixed.status, 'done');
+  assert.match(mixed.result, /^2 subagents: 1 done, 1 cancelled\.[\s\S]*retained answer[\s\S]*\(cancelled\)/);
+
+  const all = await start('running', 'waiting');
+  cancel('t4');
+  cancel('t5');
+  calls.get('t4').resolve('discard this partial answer');
+  await jobs.wait([all], 1000);
+  assert.equal(all.status, 'cancelled');
+  assert.match(all.result, /^2 subagents: 0 done, 2 cancelled\./);
+  assert.doesNotMatch(all.result, /failed|partial answer/);
+
+  const failed = await start('provider', 'cancel');
+  cancel('t7');
+  calls.get('t6').reject(new Error('cancelled by the user'));
+  await jobs.wait([failed], 1000);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.result, /^2 subagents: 0 done, 1 cancelled, 1 failed\./);
+  assert.deepEqual([...calls.keys()], ['t1', 't2', 't4', 't6']);
+});

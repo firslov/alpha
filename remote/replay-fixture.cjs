@@ -48,7 +48,9 @@ const { once } = require('node:events');
     reader=(await fetch(base+`/events?subs=${sid}:all`,{signal:AbortSignal.timeout(10000)})).body.getReader();
     const frames=await framesFrom(reader)('hub:replay-done');
     const parts=frames.filter(d=>['agent:response-segment','agent:response-done'].includes(d.meta.name));
-    assert(parts.length===3 && parts[0].payload.text==='First part. ' && parts[2].payload.text==='Final part.','unexpected Hub replay order');
+    assert(parts.length===3 && parts[0].meta.name==='agent:response-segment' && parts[0].payload.text==='First part. ' &&
+      parts[1].meta.name==='agent:response-segment' && parts[1].payload.text==='Final part.' &&
+      parts[2].meta.name==='agent:response-done','unexpected Hub replay order');
     console.log('REPLAY '+JSON.stringify(frames));
   } finally { proceed(); await reader?.cancel(); await hub.shutdown(); fs.rmSync(e.dir,{recursive:true,force:true}); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

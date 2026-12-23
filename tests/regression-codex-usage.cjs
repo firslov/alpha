@@ -133,8 +133,8 @@ test('desktop quotas share requests by provider and ignore late results after sw
   reply:(remaining,updatedAt=now,resetAt=null)=>resolve({ok:true,json:()=>({is_available:true,updatedAt,credits:null,windows:[{seconds:604800,remaining,resetAt}]})})
  }));
  const {syncQuota,cachedQuotaWindows,invalidateQuota}=e.load('web/js/extensions/codex-quota.js');
- function chat(provider,kind='agent'){
-  const session={kind,agentInfo:{provider},modelEl:new El()};
+ function chat(provider,kind='agent',id){
+  const session={id,kind,agentInfo:{provider},modelEl:new El()};
   const picker={parentElement:{querySelector:()=>session.button?.isConnected?session.button:null},after(button,panel){
    session.button=button;button.nextElementSibling=panel;button.getClientRects=()=>[{}];panel.matches=()=>false;
   }};
@@ -176,6 +176,12 @@ test('desktop quotas share requests by provider and ignore late results after sw
  refresh.onclick();
  invalidateQuota();assert(pending[6].signal.aborted);pending[6].reply(99);await tick();
  assert.equal(cachedQuotaWindows('antigravity'),'');assert.equal(cachedQuotaWindows(),'');assert(changes.length>0);
+ const x=chat('codex','agent','aaaa'),y=chat('codex','agent','bbbb');
+ assert.deepEqual(pending.slice(7).map(p=>p.url),['/api/balance?provider=codex&session=aaaa','/api/balance?provider=codex&session=bbbb']);
+ pending[8].reply(27); pending[7].reply(91); await tick();
+ assert.equal(x.button.textContent,'7d 91%'); assert.equal(y.button.textContent,'7d 27%');
+ assert.equal(cachedQuotaWindows(),'','no implicit profile for project-wide usage');
+ invalidateQuota();
 });
 
 test('request diagnostics measure UTF-8 JSON bytes and phases without inspecting content',async()=>{

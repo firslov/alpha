@@ -4,12 +4,14 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http
 const root=process.env.ASHUB_TEST_ROOT||path.resolve(__dirname,'..');
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-activity-ui-'));
 app.setPath('userData',profile);let win,server;
-const watchdog=setTimeout(()=>app.exit(2),30000);
+const benchmark=process.env.ASHUB_ACTIVITY_BENCH==='1';
+const watchdog=setTimeout(()=>app.exit(2),benchmark?120000:30000);
 const html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
 const styles=[...html.matchAll(/<link\b[^>]*href="([^\"]+\.css)"[^>]*>/g)].map(m=>`<link rel="stylesheet" href="${m[1]}">`).join('');
 const fixture=`<!doctype html><meta charset="utf-8">${styles}
 <style>body{display:block;overflow:auto;padding:36px 24px}.live-wrap{max-width:900px;margin:auto;height:auto}.session-stream{padding:0;height:auto;overflow:visible}.sample-reply{font-size:16px;line-height:1.8;margin-bottom:22px}*{animation:none!important;transition:none!important}</style>
 <script src="/vendor/marked.min.js"></script><script src="/vendor/dompurify.min.js"></script><script src="/js/markdown-compat.js"></script>
+<script src="/vendor/katex/katex.min.js"></script><script src="/js/conversation-presentation.js"></script>
 <div class="live-wrap"><div class="session-stream"></div></div>
 <script type="module">
 import * as activity from '/js/stream/activity.js';
@@ -32,6 +34,81 @@ app.whenReady().then(async()=>{
  await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
  const run=s=>win.webContents.executeJavaScript(s);
  for(let i=0;i<50&&!await run('!!window.fixture');i++)await new Promise(r=>setTimeout(r,50));
+ if(benchmark){
+  // Same synchronous burst before/after: include terminal flush and layout,
+  // exclude session setup, IPC, network and the model. No wall-clock CI gate.
+  for(const open of [false,true])for(const n of [20,100,500,1000]){
+   const result=await run(`(()=>{
+    const {activity,groups,buildToolRow,lang}=fixture;lang.value='zh';
+    const stream=document.querySelector('.session-stream');stream.replaceChildren();
+    const s={streamEl:stream,state:{replaying:false,currentTurn:1},toolGroup:{},scroll:{stickToBottom:true}};
+    activity.resetActivity(s);void stream.offsetHeight;
+    const query=Element.prototype.querySelectorAll;let scans=0,visited=0;
+    Element.prototype.querySelectorAll=function(selector){
+     const nodes=query.call(this,selector);
+     if(selector==='.tool-row'&&this.classList.contains('execution-activity-body')){scans++;visited+=nodes.length;}
+     return nodes;
+    };
+    try {
+     const start=performance.now();
+     for(let i=0;i<${n};i++){
+      const row=buildToolRow({toolCallId:String(i),name:'read_file',kind:'read',rawInput:{path:'src/'+i+'.ts'}});
+      groups.appendToGroup(s,row);groups.bumpToolCount(s);
+      if(${open}&&!i)stream.querySelector('.execution-activity-head').click();
+      row.classList.add(i===${n}-1?'err':'ok');groups.refreshToolSummaries(row);
+     }
+     groups.closeToolGroup(s);activity.activityEvent(s,'agent:processing-done');void stream.offsetHeight;
+     return {ms:performance.now()-start,scans,visited,count:stream.querySelector('.execution-activity-count').textContent,
+      state:stream.querySelector('.execution-activity').dataset.state,errorHidden:stream.querySelector('.tool-row.err').parentNode.hidden};
+    } finally {Element.prototype.querySelectorAll=query;activity.disposeActivity(s);}
+   })()`);
+   assert.equal(result.count,n+' 次调用');assert.equal(result.state,'settled');assert(!result.errorHidden);
+   if(n>20)console.log('activity burst',JSON.stringify({open,n,...result}));
+  }
+  return;
+ }
+ const burst=await run(`(async()=>{
+  const {activity,groups,buildToolRow,lang}=fixture;lang.value='zh';
+  const stream=document.querySelector('.session-stream');stream.replaceChildren();
+  const s={streamEl:stream,state:{replaying:false,currentTurn:1},toolGroup:{},scroll:{stickToBottom:false}};
+  activity.resetActivity(s);
+  const frame=ts=>activity.beginActivityFrame(s,{ts:1700000000000+ts});
+  const add=(i,status='ok')=>{
+   frame(i);
+   const row=buildToolRow({toolCallId:String(i),name:'read_file',kind:'read'});
+   groups.appendToGroup(s,row);groups.bumpToolCount(s);
+   if(status){row.classList.add(status);groups.refreshToolSummaries(row);}
+   return row;
+  };
+  const first=add(0),box=first.closest('.execution-activity'),body=box.querySelector('.execution-activity-body');
+  const count=()=>box.querySelector('.execution-activity-count').textContent;
+  const query=body.querySelectorAll;let scans=0;
+  body.querySelectorAll=function(selector){if(selector==='.tool-row')scans++;return query.call(this,selector);};
+  for(let i=1;i<50;i++)add(i);
+  const bounded=scans<15;
+  box.querySelector('.execution-activity-head').click();
+  const flushed=count()==='50 次调用';
+  first.tabIndex=0;first.focus();scans=0;
+  for(let i=50;i<60;i++)add(i,'err');
+  const deferred=!scans&&box.querySelector('.tool-row.err').parentNode.hidden;
+  await new Promise(resolve=>setTimeout(resolve,50));
+  const ranked=scans===1&&count()==='60 次调用'&&!box.querySelector('.tool-row.err').parentNode.hidden&&
+    !first.parentNode.hidden&&document.activeElement===first;
+  const pending=add(60,null),more=box.querySelector('.execution-activity-more');more.click();
+  const all=count()==='61 次调用'&&!box.querySelector('.activity-call[hidden]');more.click();
+  add(61);frame(40);groups.append(s,document.createElement('p'));
+  frame(70);pending.classList.add('partial');groups.refreshToolSummaries(pending);
+  const time=box.querySelector('time'),sealed=time.dateTime===new Date(1700000000070).toISOString();
+  activity.activityEvent(s,'agent:processing-done');activity.activityEvent(s,'agent:processing-start');
+  for(let i=71;i<=90;i++)add(i);
+  frame(80);activity.activityEvent(s,'agent:error');frame(99);activity.activityEvent(s,'agent:processing-done');
+  const failed=stream.querySelectorAll('.execution-activity')[1];
+  const terminal=failed.dataset.attention==='true'&&failed.querySelector('time').dateTime===new Date(1700000000090).toISOString();
+  activity.disposeActivity(s);
+  return {bounded,flushed,deferred,ranked,all,sealed,terminal};
+ })()`);
+ assert.deepEqual(burst,{bounded:true,flushed:true,deferred:true,ranked:true,all:true,sealed:true,terminal:true});
+ console.log('PASS live activity batching, focus, preview, late results and terminal timestamps');
  for(const replaying of [false,true]) {
   const order=await run(`(()=>{
    const {activity,thinking,groups,replyApi}=fixture;
@@ -44,20 +121,73 @@ app.whenReady().then(async()=>{
    replyApi.fillFinalReply(session,'**Opening complete** Final tail.');replyApi.closeReply(session);
    const first=stream.querySelector('.execution-activity');
    const tool=document.createElement('div');tool.className='tool-row';tool.dataset.toolName='read_file';groups.appendToGroup(session,tool);groups.bumpToolCount(session);
-   replyApi.appendReplyChunk(session,'After tool.');replyApi.closeReply(session);activity.activityEvent(session,'agent:processing-done');
+   replyApi.appendReplyChunk(session,'After tool.');replyApi.closeReply(session,true);activity.activityEvent(session,'agent:processing-done');
    const replies=[...stream.querySelectorAll('.agent-reply')];
    return {order:[...stream.children].map(n=>n.className),sameNode:replies[0]===original,
     firstText:replies[0].querySelector('p').textContent,secondText:replies[1].querySelector('p').textContent,
     paragraphs:first.querySelectorAll('.thinking-block-inner p').length,
     summaries:[...first.querySelectorAll('.thinking-block-inner strong')].map(n=>n.textContent),
-    toolsBeforeReply:first.querySelectorAll('.tool-row').length,copyButtons:replies[0].querySelectorAll('.reply-copy-btn').length};
+    toolsBeforeReply:first.querySelectorAll('.tool-row').length,
+    actions:replies.map(r=>[...r.querySelectorAll('.reply-actions button')].map(b=>b.className))};
   })()`);
   assert.deepEqual(order.order,['execution-activity','agent-reply','execution-activity','agent-reply']);
-  assert(order.sameNode&&order.paragraphs===2&&order.toolsBeforeReply===0&&order.copyButtons===1);
+  assert(order.sameNode&&order.paragraphs===2&&order.toolsBeforeReply===0);
+  assert.deepEqual(order.actions,[[],['reply-quote-btn','reply-copy-btn','reply-share-btn']]);
   assert.deepEqual(order.summaries,['First summary','Second summary']);
   assert.equal(order.firstText,'Opening complete Final tail.');assert.equal(order.secondText,'After tool.');
  }
  console.log('PASS interleaved thinking order, intact reply/final reconciliation, separated summaries and tool boundaries');
+ const closing=await run(`(async()=>{
+  const {activity,replyApi}=fixture;
+  const stream=document.querySelector('.session-stream');stream.replaceChildren();
+  const s={id:'fixture',streamEl:stream,state:{replaying:false,currentTurn:1},toolGroup:{},reply:{text:''},scroll:{stickToBottom:false}};
+  activity.resetActivity(s);
+  const raf=window.requestAnimationFrame,now=Date.now,frames=[];
+  try {
+   window.requestAnimationFrame=cb=>frames.push(cb);
+   Date.now=()=>1000;
+   const {mdToHtml}=await import('/js/utils.js');
+   const prefix='**正文** example.\\n\\n'.repeat(200);
+   for(const suffix of ['继续正文','段落\\n---','标题\\n\\n|a|b|\\n|-|-|\\n|1|2|','[链接][x]\\n\\n[x]: https://example.com']) {
+    replyApi.appendReplyChunk(s,prefix);
+    frames.shift()();
+    if(!s.reply._paragraphPrefix)throw Error('No stable prefix');
+    const node=s.reply.current,first=node.firstElementChild;
+    replyApi.appendReplyChunk(s,suffix);s.reply._lastParseTime=0;frames.shift()();
+    const ref=document.createElement('div');ref.innerHTML=mdToHtml(prefix+suffix);
+    const markup=n=>Array.from(n.children,b=>b.outerHTML).join('');
+    if(markup(node)!==markup(ref)||node.firstElementChild!==first)throw Error('Tail mismatch: '+suffix);
+    replyApi.closeReply(s);
+    if(markup(node)!==markup(ref))throw Error('Close mismatch: '+suffix);
+   }
+   const fence=String.fromCharCode(96).repeat(3);
+   const mixed=prefix+'## 标题\\n\\n|a|b|\\n|-|-|\\n|1|2|\\n\\n'+fence+'js\\nconst x = 1;\\n'+fence+'\\n\\n';
+   replyApi.appendReplyChunk(s,mixed);frames.shift()();
+   const live=s.reply.current,table=live.querySelector('table'),code=live.querySelector('pre code');
+   if(!s.reply._paragraphPrefix||!table||!code||!live.querySelector('h2'))throw Error('Missing mixed prefix');
+   for(const tail of ['后续','正文','\\n\\n[x][ref]\\n\\n[ref]: https://example.com']) {
+    replyApi.appendReplyChunk(s,tail);s.reply._lastParseTime=0;frames.shift()();
+    if(live.querySelector('table')!==table||live.querySelector('pre code')!==code)throw Error('Mixed prefix rebuilt');
+   }
+   replyApi.closeReply(s);
+   if(!live.querySelector('a[href]')||!code.textContent.includes('const x = 1;'))throw Error('Mixed close mismatch');
+   replyApi.appendReplyChunk(s,'Formula: ');
+   frames.shift()();
+   const paragraph=s.reply.current.querySelector('p');
+   replyApi.appendReplyChunk(s,'$x^2$');
+   replyApi.closeReply(s);
+   const json=JSON.stringify({checks:[{criterion:1,outcome:'met',observation:'Verified',evidence:'Test'}]});
+   replyApi.appendReplyChunk(s,json,true);
+   const delivery=s.reply.current;
+   frames.shift()();
+   const blank=!delivery.hasChildNodes();
+   replyApi.closeReply(s,true);
+   return {math:!!paragraph?.isConnected&&!!paragraph.querySelector('.math-tex .katex'),blank,
+    report:delivery.querySelector('.delivery-observation')?.textContent,original:delivery.querySelector('.delivery-original div')?.textContent===json};
+  } finally {window.requestAnimationFrame=raf;Date.now=now;}
+ })()`);
+ assert.deepEqual(closing,{math:true,blank:true,report:'Verified\n',original:true});
+ console.log('PASS same-paragraph math on immediate close and isolated confirmed delivery');
  const review = await run(`(()=>{
   const {activity,thinking,lang}=fixture;
   const stream=document.querySelector('.session-stream');stream.replaceChildren();
@@ -192,6 +322,12 @@ app.whenReady().then(async()=>{
    }
    const box=stream.querySelector('.execution-activity');box.querySelector('.execution-activity-head').click();
    thought.querySelector('.thinking-block-head').click();
+   const job=AsHubConversationPresentation.backgroundJob('Background job #7 ($ set -e; run-tests) failed; the agent sees it on your next message.');
+   groups.insertStreamNode(session,job);
+   if(!box.contains(job)||box.querySelector('.execution-activity-failures').textContent!=='1 项后台任务失败'||job.querySelector('summary').textContent.includes('set -e')) throw Error('job summary');
+   job.querySelector('summary').click();
+   if(!job.open||!job.querySelector('.job-label').textContent.includes('run-tests')) throw Error('missing job detail');
+   job.querySelector('summary').click();
    const report={names:[...stream.querySelectorAll('.tool-name')].map(n=>n.textContent.trim()),
     preview:thought.querySelector('.thinking-preview').textContent,formatted:!!thought.querySelector('.thinking-block-inner strong'),
     label:box.querySelector('.execution-activity-label').textContent,count:box.querySelector('.execution-activity-count').textContent,
@@ -391,6 +527,24 @@ app.whenReady().then(async()=>{
    const first=queued('first'),second=queued('second');
    mount.call(s,frag);
    const {handlers}=await import('/js/sse.js');
+   const child = {taskEpoch:'session',nativeTaskId:'t1',subagentId:'s1',type:'plan',task:'one'};
+   const snap = {epoch:'session',id:'t1',status:'running',tokens:123};
+   const update = x=>handlers['agent:task-update'].call(s,x);
+   const report = document.createElement('div');
+   s.taskReport = globalThis.AsHubConversationPresentation.taskReport(false);
+   update(snap);
+   s.taskReport.mount(report,{epoch:'session',tasks:[]});
+   if(!report.textContent.includes('123 tokens')) throw Error('snapshot lost during list load');
+   handlers['subagent:started'].call(s,child);
+   const line = s._nativeTasks.active.get(JSON.stringify(['session','t1']));
+   if (!line?.textContent.includes('123 tokens')) throw Error('early snapshot missing');
+   handlers['subagent:done'].call(s,{subagentId:'s1',resumable:false});
+   update({...snap,status:'done',undelivered:1}); update(snap);
+   if(line.dataset.status!=='done'||!line.querySelector('span')||s._nativeTasks.active.size) throw Error('late task update');
+   if(!report.textContent.includes('undelivered')) throw Error('missing list warning');
+   handlers['hub:task-sync'].call(s,{epoch:'next',ids:[]}); update(snap);
+   if(report.textContent.includes('t1')) throw Error('stale list after reconnect');
+   s.taskReport = null;
    handlers['agent:query'].call(s,{query:'first consumed',queueId:'first'},{ts:Date.UTC(2026,0,1)});
    while(next.length) next.shift()();
    const boxes=[...stream.querySelectorAll('.agent-box')];

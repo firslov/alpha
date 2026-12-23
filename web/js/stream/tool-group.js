@@ -167,8 +167,11 @@ export const appendToGroup = (session, node) => {
     call.className = "activity-call";
     call.appendChild(node);
     body.appendChild(call);
-  } else body.appendChild(node);
-  refreshActivity(g);
+    refreshActivity(call);
+  } else {
+    body.appendChild(node);
+    refreshActivity(g);
+  }
   maybeScroll(session);
 };
 

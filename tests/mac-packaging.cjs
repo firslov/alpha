@@ -7,6 +7,25 @@ const crypto = require('node:crypto');
 const { getFileMatchers } = require('app-builder-lib/out/fileMatcher.js');
 const { prepare, verify, checkPackage, beforePack, afterPack } = require('../scripts/mac-ripgrep.cjs');
 const macTest = process.platform === 'win32' ? test.skip : test;
+for (const platform of ['win32','linux']) test(`afterPack checks packaged ${platform} ripgrep in a Unicode path`,async t=>{
+  const appOutDir=fs.mkdtempSync(path.join(os.tmpdir(),'alpha 打包 '));
+  t.after(()=>fs.rmSync(appOutDir,{recursive:true,force:true}));
+  const hook=require('../scripts/after-pack.cjs'), ctx={electronPlatformName:platform,arch:1,appOutDir};
+  const base=path.join(appOutDir,'resources/app/node_modules/@vscode');
+  const name=`ripgrep-${platform}-x64`, exe=platform==='win32'?'rg.exe':'rg';
+  fs.cpSync('node_modules/@vscode/ripgrep',path.join(base,'ripgrep'),{recursive:true});
+  const bin=path.join(base,name,'bin',exe);
+  await assert.rejects(hook(ctx),/Cannot find module|outside packaged app/);
+  if(process.platform===platform && process.arch==='x64') fs.cpSync(`node_modules/@vscode/${name}`,path.join(base,name),{recursive:true});
+  else {
+    fs.mkdirSync(path.dirname(bin),{recursive:true});
+    const pkg=JSON.parse(fs.readFileSync(path.join(base,'ripgrep/package.json'),'utf8'));
+    fs.writeFileSync(path.join(base,name,'package.json'),JSON.stringify({name:`@vscode/${name}`,version:pkg.optionalDependencies[`@vscode/${name}`]}));
+    fs.writeFileSync(bin,'fixture',{mode:0o755});
+  }
+  await hook(ctx);
+  fs.truncateSync(bin); await assert.rejects(hook(ctx),/Empty/);
+});
 const arches = { x64: 0x01000007, arm64: 0x0100000c };
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-pack-test-'));
