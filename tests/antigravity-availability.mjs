@@ -7,18 +7,26 @@ import test from 'node:test';
 test('Antigravity availability follows the desktop build, not plugin preferences', {timeout:30000}, async t => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ashub-agy-avail-'));
   const home = path.join(dir, 'home'), cwd = path.join(dir, 'project');
-  const savedEnv = process.env;
+  // Keep Windows' case-insensitive environment and normal shell discovery.
+  // The fake backend below already prevents launching an actual CLI.
+  const overrides = { TMPDIR: dir, AGENT_SH_HOME: home, ASHUB_TOKEN: 'agy-project-test' };
+  const savedEnv = Object.keys(overrides).map(key => [key, process.env[key]]);
   let hub;
   t.after(async () => {
     try { await hub?.shutdown(); }
-    finally { process.env = savedEnv; await fsp.rm(dir, { recursive: true, force: true }); }
+    finally {
+      for (const [key,value] of savedEnv) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
   await Promise.all([fsp.mkdir(home), fsp.mkdir(cwd)]);
   const omitted = process.env.ASHUB_TEST_EXCLUDED === '1';
   await fsp.writeFile(path.join(home, 'settings.json'), JSON.stringify({
     disabledBuiltins: ['codex-provider'], 'ashub.integrations.disabled': ['google-antigravity'],
   }));
-  process.env = { ...savedEnv, PATH: dir, TMPDIR: dir, AGENT_SH_HOME: home, ASHUB_TOKEN: 'agy-project-test' };
+  Object.assign(process.env, overrides);
   const { startHub } = await import('../dist/hub.js');
   const { AshBridge } = await import('../dist/bridges/ash.js');
   const { createDesktopIntegrations } = await import('../dist/integrations.js');
@@ -26,8 +34,12 @@ test('Antigravity availability follows the desktop build, not plugin preferences
   // Distinguish a registered backend failing to launch from an omitted backend, without running a real CLI.
   const backends = registry.backends.map(b => b.kind === 'antigravity'
     ? { ...b, makeBridge() { throw Error('fixture CLI unavailable'); } } : b);
+  let failInit = false;
+  class FailingBridge extends AshBridge {
+    async init() { throw Error('fixture initialization failed'); }
+  }
   hub = startHub({ host: '127.0.0.1', port: 0, webRoot: path.resolve(import.meta.dirname, '../web'),
-    desktopIntegrations: { ...registry, backends }, makeBridge: opts => new AshBridge(opts),
+    desktopIntegrations: { ...registry, backends }, makeBridge: opts => failInit ? new FailingBridge(opts) : new AshBridge(opts),
   });
   if (!hub.server.listening) await once(hub.server, 'listening');
   const request = async (route, body, status = 200, method = body === undefined ? 'GET' : 'POST') => {
@@ -48,6 +60,10 @@ test('Antigravity availability follows the desktop build, not plugin preferences
       assert.equal(await available(), !omitted);
     }
   }
+  failInit = true;
+  assert.match(await request('/sessions', { cwd }, 500), /fixture initialization failed/);
+  assert.deepEqual(await request('/sessions'), []);
+  failInit = false;
   const { instanceId } = await request('/sessions', { cwd });
   for (const route of ['/sessions', `/${instanceId}/backend`]) {
     const error = await request(route, { kind: 'antigravity', cwd }, omitted ? 403 : 422);

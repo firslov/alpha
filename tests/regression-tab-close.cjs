@@ -70,7 +70,7 @@ async function recovery({count=20,url=true,missing=false,failed=false,hold=false
    'hub:capabilities'(p){this.state.readOnlyContext=p.readOnlyContext;this.backendAvailability.value=p.backendUnavailable??null;},
    'shell:cwd-change'(p){this.state.cwd=p.cwd;},'agent:info'(p){this.agentInfo.model=p.model;},
   },seedSessionInfo(s,i){calls.seeds.push(s.id);s.agentInfo.model||=i.model;s.state.cwd||=i.cwd;if(i.readOnlyContext)s.state.readOnlyContext=true;}}});
- e.context.AsHubConversationPresentation={observeCompaction(){},resetCompactions(){}};
+ e.load('web/js/conversation-presentation.js');
  const manager=e.load('web/js/session-manager.js');
  e.load('web/js/session-view.js');
  const View=registry.get('session-view');

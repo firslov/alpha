@@ -261,13 +261,15 @@ export class AshBridge extends EventEmitter implements Bridge {
     // Discovery may activate Codex after another conversation signs in. Its
     // HTTP server must retain this scope for child requests and token refresh.
     this.getModels = scoped(this.getModels);
-    this.initPromise = withNetworkSession(sessionId, () => this.init()).catch(err => {
+    // Race ready() against closure using the original promise. Chaining cleanup
+    // into ready() lets the synchronous closed event mask the rejection.
+    this.initPromise = withNetworkSession(sessionId, () => this.init());
+    void this.initPromise.catch(() => {
       // An extension/backend may finish after close(). Drain resources again
       // when initialization settles, without emitting a second closed event.
       if (this.closed) this.releaseResources();
       else this.close();
-      throw err;
-    });
+    }).catch(() => console.error('[ash] initialization cleanup failed'));
   }
 
   private assertOpen(): void {
