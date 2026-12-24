@@ -1,0 +1,74 @@
+{
+  "files": [
+    {
+      "path": "src/agent/tools/bash.ts",
+      "hunks": [
+        {
+          "before": "Do NOT use bash for file searching — use grep/glob instead. ",
+          "after": "For ordinary file searches and reads use grep/glob and read_file, not shell commands or scripts. "
+        },
+        {
+          "before": "Do NOT use bash for reading files — use read_file instead.",
+          "after": "For batch calculations or aggregation, a bounded local program may process known, authorized inputs directly instead of retyping data. Return compact results and checks, not raw dumps. Respect all permissions and approvals; never bypass a denial. Answer simple requests directly when the context suffices; do not run commands just to print the answer."
+        }
+      ]
+    },
+    {
+      "path": "src/agent/tools/pwsh.ts",
+      "hunks": [
+        {
+          "before": "Do NOT use pwsh for file searching — use grep/glob instead. ",
+          "after": "For ordinary file searches and reads use grep/glob and read_file, not shell commands or scripts. "
+        },
+        {
+          "before": "Do NOT use pwsh for reading files — use read_file instead.",
+          "after": "For batch calculations or aggregation, a bounded local program may process known, authorized inputs directly instead of retyping data. Return compact results and checks, not raw dumps. Respect all permissions and approvals; never bypass a denial. Answer simple requests directly when the context suffices; do not run commands just to print the answer."
+        }
+      ]
+    },
+    {
+      "path": "src/agent/tools/read-file.ts",
+      "hunks": [
+        {
+          "before": "Read a file's contents with line numbers. Use offset and limit for large files.",
+          "after": "Read a file with line numbers. Use known paths directly without rediscovery; use offset and limit for large files. For 2–5 independent, already located text ranges, prefer read_files if available."
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/tools/bash.js",
+      "hunks": [
+        {
+          "before": "Do NOT use bash for file searching — use grep/glob instead. ",
+          "after": "For ordinary file searches and reads use grep/glob and read_file, not shell commands or scripts. "
+        },
+        {
+          "before": "Do NOT use bash for reading files — use read_file instead.",
+          "after": "For batch calculations or aggregation, a bounded local program may process known, authorized inputs directly instead of retyping data. Return compact results and checks, not raw dumps. Respect all permissions and approvals; never bypass a denial. Answer simple requests directly when the context suffices; do not run commands just to print the answer."
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/tools/pwsh.js",
+      "hunks": [
+        {
+          "before": "Do NOT use pwsh for file searching — use grep/glob instead. ",
+          "after": "For ordinary file searches and reads use grep/glob and read_file, not shell commands or scripts. "
+        },
+        {
+          "before": "Do NOT use pwsh for reading files — use read_file instead.",
+          "after": "For batch calculations or aggregation, a bounded local program may process known, authorized inputs directly instead of retyping data. Return compact results and checks, not raw dumps. Respect all permissions and approvals; never bypass a denial. Answer simple requests directly when the context suffices; do not run commands just to print the answer."
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/tools/read-file.js",
+      "hunks": [
+        {
+          "before": "Read a file's contents with line numbers. Use offset and limit for large files.",
+          "after": "Read a file with line numbers. Use known paths directly without rediscovery; use offset and limit for large files. For 2–5 independent, already located text ranges, prefer read_files if available."
+        }
+      ]
+    }
+  ]
+}

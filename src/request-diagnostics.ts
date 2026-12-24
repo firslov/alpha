@@ -6,6 +6,9 @@ export interface RequestDiagnostic {
   requestId: string;
   phase: RequestPhase;
   elapsedMs: number;
+  firstEventMs?: number;
+  firstTextMs?: number;
+  firstArgsMs?: number;
   requestBytes?: number;
   responseBytes?: number;
   status?: number;
@@ -38,7 +41,8 @@ export function requestFailure(error: unknown, signal?: AbortSignal | null): { p
 export function logRequest(directory: string, sessionId: string, attempt: number, event: RequestDiagnostic): void {
   if (!/^[\w-]{1,80}$/.test(sessionId) || !/^[\w-]{1,80}$/.test(event.requestId) || !phases.has(event.phase)) return;
   const row: Record<string, unknown> = { ts: new Date().toISOString(), sessionId, requestId: event.requestId, phase: event.phase };
-  for (const [key, value] of Object.entries({ attempt, elapsedMs: event.elapsedMs, requestBytes: event.requestBytes, responseBytes: event.responseBytes, status: event.status })) {
+  for (const [key, value] of Object.entries({ attempt, elapsedMs: event.elapsedMs, requestBytes: event.requestBytes, responseBytes: event.responseBytes, status: event.status,
+    firstEventMs: event.firstEventMs, firstTextMs: event.firstTextMs, firstArgsMs: event.firstArgsMs })) {
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) row[key] = Math.round(value);
   }
   if (event.code && codes.has(event.code)) row.code = event.code;
@@ -57,13 +61,13 @@ function appendDiagnostic(directory: string, name: 'requests.jsonl' | 'model-tim
   } catch { /* Diagnostics must never interrupt a model request. */ }
 }
 
-type ActiveTiming = { admittedAt?: number; firstReplyAt?: number; signal?: AbortSignal };
+type ActiveTiming = { admittedAt?: number; firstDeltaAt?: number; firstReplyAt?: number; signal?: AbortSignal };
 /** Model-attempt wall time, separate from transport, compaction, tool and UI
  * timings. No payload, model/account identity or exception text is stored. */
 export class ModelTiming {
   private active = new Set<ActiveTiming>();
   constructor(private directory:string, private sessionId:string, private clock:()=>number = ()=>performance.now()) {}
-  firstReply() {
+  private currentAttempt() {
     let current: ActiveTiming | undefined;
     for (const attempt of this.active) {
       if (attempt.admittedAt===undefined || attempt.signal?.aborted) continue;
@@ -71,6 +75,22 @@ export class ModelTiming {
       if (current) return;
       current=attempt;
     }
+    return current;
+  }
+  // An assistant role, keepalive or usage-only chunk is not generated output.
+  firstDelta(chunk: unknown) {
+    const current=this.currentAttempt();
+    if (!current || current.firstDeltaAt!==undefined) return;
+    const delta=(chunk as {choices?: {delta?: Record<string,unknown>}[]} | null)?.choices?.[0]?.delta;
+    if (!delta) return;
+    const text=(x:unknown)=>typeof x==='string' && x.length>0;
+    if (text(delta.content) || text(delta.reasoning_content) || text(delta.reasoning) ||
+        (Array.isArray(delta.tool_calls) && delta.tool_calls.some(c=>text(c?.function?.name)||text(c?.function?.arguments)))) {
+      current.firstDeltaAt=this.clock();
+    }
+  }
+  firstReply() {
+    const current=this.currentAttempt();
     if (current && current.firstReplyAt===undefined) current.firstReplyAt=this.clock();
   }
   async *measure<T>(open:(onAdmitted:()=>void)=>AsyncIterable<T>, signal?:AbortSignal):AsyncGenerator<T> {
@@ -91,6 +111,7 @@ export class ModelTiming {
         appendDiagnostic(this.directory,'model-timing.jsonl',{
           ts:new Date().toISOString(),sessionId:this.sessionId,outcome,elapsedMs:Math.round(ended-started),
           ...(admittedAt===undefined ? {} : {queueMs:Math.round(admittedAt-started),streamMs:Math.round(ended-admittedAt),
+            ...(attempt.firstDeltaAt===undefined ? {} : {firstDeltaMs:Math.round(attempt.firstDeltaAt-admittedAt)}),
             ...(firstReplyAt===undefined ? {} : {firstReplyMs:Math.round(firstReplyAt-admittedAt)})}),
         });
       }

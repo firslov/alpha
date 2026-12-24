@@ -12,14 +12,15 @@ export interface CodexUsage {
   output_tokens_details?: { reasoning_tokens?: number };
 }
 
-const count = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 export function usageCounters(value: any): CodexUsage {
   const out: CodexUsage = {};
   for (const key of ["input_tokens", "output_tokens", "total_tokens"] as const) {
     if (count(value?.[key])) out[key] = value[key];
   }
   for (const key of ["cached_tokens", "cache_write_tokens"] as const) {
-    if (count(value?.input_tokens_details?.[key])) {
+    if (count(value?.input_tokens_details?.[key]) &&
+        (out.input_tokens === undefined || value.input_tokens_details[key] <= out.input_tokens)) {
       (out.input_tokens_details ??= {})[key] = value.input_tokens_details[key];
     }
   }
@@ -30,7 +31,9 @@ export function usageCounters(value: any): CodexUsage {
 }
 
 /** A bounded, observational SSE parser; parse failures never interrupt output. */
-export function usageObserver(onUsage: (usage: CodexUsage) => void, onTerminal?: (failed: boolean) => void, onLimit?: () => void) {
+export function usageObserver(onUsage: (usage: CodexUsage) => void, onTerminal?: (failed: boolean) => void, onLimit?: () => void,
+  onFirst?: (key: 'firstEventMs' | 'firstTextMs' | 'firstArgsMs') => void) {
+  let seenEvent = false, seenText = false, seenArgs = false;
   const decoder = new TextDecoder();
   const limit = 4 * 1024 * 1024;
   let buffer = "", skipping = false;
@@ -42,6 +45,15 @@ export function usageObserver(onUsage: (usage: CodexUsage) => void, onTerminal?:
       // event. A bare [DONE] is ignored by the kernel and cannot prove success.
       if (!data || data === "[DONE]") return;
       const event = JSON.parse(data);
+      if (onFirst && typeof event?.type === 'string' && event.type) {
+        try {
+          if (!seenEvent) { seenEvent = true; onFirst('firstEventMs'); }
+          if (typeof event.delta === 'string' && event.delta.length) {
+            if (!seenText && event.type === 'response.output_text.delta') { seenText = true; onFirst('firstTextMs'); }
+            if (!seenArgs && event.type === 'response.function_call_arguments.delta') { seenArgs = true; onFirst('firstArgsMs'); }
+          }
+        } catch { /* Timing must never suppress usage or terminal events. */ }
+      }
       if (["response.completed", "response.done", "response.incomplete"].includes(event.type)
           && event.response?.usage && typeof event.response.usage === "object") {
         onUsage(usageCounters(event.response.usage));
@@ -101,6 +113,7 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       const matches = [...observers].filter(o => o.url === requestUrl && headers.get("session_id") === o.sessionId);
       if (!matches.length) return original(input, init);
       const requestId = randomUUID(), started = Date.now();
+      const milestones: Pick<RequestDiagnostic,'firstEventMs'|'firstTextMs'|'firstArgsMs'> = {};
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
       // The kernel sends a JSON string. Never consume or clone a Request body
       // just to measure it; unknown body sizes remain unknown.
@@ -113,7 +126,7 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       const finish = (phase: "complete" | "error" | "cancelled" | "unobserved", extra: Partial<RequestDiagnostic> = {}) => {
         if (settled) return;
         settled = true;
-        notify(phase, extra);
+        notify(phase, { ...extra, ...milestones });
       };
       const fail = (error: unknown) => {
         const { phase, ...details } = requestFailure(error, signal);
@@ -137,7 +150,9 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       let limited = false;
       const inspect = usageObserver(usage => {
         for (const o of matches) if (observers.has(o)) { try { o.receive(usage); } catch {} }
-      }, failed => finish(failed ? "error" : "complete", failed ? { code: "UPSTREAM_ERROR" } : {}), () => { limited = true; });
+      }, failed => finish(failed ? "error" : "complete", failed ? { code: "UPSTREAM_ERROR" } : {}), () => { limited = true; }, key => {
+        if (!limited && !settled) milestones[key] = Date.now() - started;
+      });
       const reader = response.body.getReader();
       let first = true, cancelled = false;
       const body = new ReadableStream<Uint8Array>({

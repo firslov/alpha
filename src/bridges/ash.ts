@@ -126,7 +126,7 @@ type SubagentToolScope = Pick<ToolDefinition, "name" | "execute" | "modifiesFile
 interface ChildAuthority {
   id: string; type?: string; scope: SubagentScope; model: string; cacheId: string;
   tools: SubagentToolScope[]; provided?: ToolDefinition[]; custom?: CustomSubagentBinding;
-  systemPrompt?: string; budget: SubagentBudget; budgetTokens?: number;
+  systemPrompt?: string; budget: SubagentBudget; budgetTokens?: number; batchReads?: boolean;
   reasoningParams?: SubagentOptions['reasoningParams'];
 }
 type SubagentCompletion = {
@@ -734,7 +734,10 @@ export class AshBridge extends EventEmitter implements Bridge {
       core.bus.on(event, finishLocalTurn.reset);
     core.bus.on('agent:processing-done', finishLocalTurn);
     core.bus.on('conversation:message-appended', finishLocalTurn.record);
-    core.bus.on('llm:chunk', ({chunk}) => finishLocalTurn.consumed(chunk));
+    core.bus.on('llm:chunk', ({chunk}) => {
+      this.modelTiming?.firstDelta(chunk);
+      finishLocalTurn.consumed(chunk);
+    });
     guardClient(primary);
     configureDeepSeek(extCtx);
     this.localRevision = integrationAvailabilityRevision();
@@ -1062,7 +1065,7 @@ export class AshBridge extends EventEmitter implements Bridge {
     };
 
     const withHostPolicy = async (run: NativeRun, id: string, type: string | undefined,
-      opts: SubagentOptions & {signal: AbortSignal; reportActivity: (tool: string) => void}, previous: ChildAuthority | undefined,
+      opts: SubagentOptions & {signal: AbortSignal; batchReads?: boolean; reportActivity: (tool: string) => void}, previous: ChildAuthority | undefined,
       custom: CustomSubagentBinding | undefined, usage: SubagentUsage, submit?: ToolDefinition) => {
       const parent: LlmClient = core.handlers.call("llm:get-client");
       const stage = workflowStage.getStore();
@@ -1090,12 +1093,24 @@ export class AshBridge extends EventEmitter implements Bridge {
       if (previous && !originalModelAvailable(previous)) throw new Error(resumeModelError);
       const scope = getSubagentScope(parent);
       const toolScopes = opts.tools.map(subagentToolScope);
+      const localRun = localProvider(scope.provider) ? new AbortController() : undefined;
+      if (localRun) opts = { ...opts, signal: AbortSignal.any([opts.signal, localRun.signal]) };
+      const childTools = wrapSubagentTools(opts.tools, opts.signal, id, previous, custom, opts.reportActivity);
+      // Never delegate the parent batch reader. Every range goes through this child's
+      // existing, revocable read_file dispatch and its own cache/permission checks.
+      const reader = childTools.find(t => t.name === 'read_file');
+      if (opts.batchReads && !stage && !custom && reader && !reader.modifiesFiles &&
+          opts.tools.some(t => t.name === reader.name && t.execute === debugBuiltins.get('read_file')?.execute)) {
+        const batch = readFiles(async range => {
+          const result = await reader.execute(range);
+          return { ...result, exitCode: result.exitCode ?? 1 };
+        });
+        childTools.push({ ...batch, execute: args => batch.execute(args, undefined, { signal: opts.signal }) });
+      }
       // The kernel forks before opening its child engine. Apply the same
       // request protections to that independent client, not the parent twice.
       const fork = parent.fork;
       let finishChild: ReturnType<typeof bindLocalModels> | undefined;
-      const localRun = localProvider(scope.provider) ? new AbortController() : undefined;
-      if (localRun) opts = { ...opts, signal: AbortSignal.any([opts.signal, localRun.signal]) };
       const llmClient: LlmClient = typeof fork === "function" ? Object.create(parent, {
         fork: { value: (overrides: Parameters<LlmClient["fork"]>[0]) => {
           const child = fork.call(parent, overrides);
@@ -1162,7 +1177,7 @@ export class AshBridge extends EventEmitter implements Bridge {
         // A valid but empty completion must not start another retry budget.
         retryEmptyReplies: !active?.provider || active.provider !== this.codexHost?.lastRegisteredProviderId,
         task: withBudgetNote(history ? `${opts.task}\n\nReuse recorded tool results and execute only what this follow-up requires.` : opts.task, opts.budgetTokens),
-        tools: wrapSubagentTools(opts.tools, opts.signal, id, previous, custom, opts.reportActivity).concat(submit ?? []),
+        tools: childTools.concat(submit ?? []),
         onUsage: sample => {
           usage.report(sample);
           opts.onUsage?.(sample);
@@ -1298,7 +1313,11 @@ export class AshBridge extends EventEmitter implements Bridge {
         const model = stage?.agent?.model ?? resolveHostModel(req?.model) ?? parent.model;
         const reasoningParams = !stage && model === parent.model ? sessionReasoning() : undefined;
         // Supplying a tool list may only narrow a bundled role's rights.
+        // Local workers don't need the parent's conversation schemas by default.
+        // Explicit subsets still intersect the live grants; resume uses its snapshot.
+        const localWorker = role?.name === 'worker' && !req && !stage && !spec.tools;
         const tools = (req?.tools ?? getSubagentTools()).filter(t =>
+          !(localWorker && t.name.startsWith('conversation_')) &&
           (!role?.tools || role.tools.includes(t.name)) && (!spec.tools || spec.tools.includes(t.name)) &&
           !stopTools.has(t.name) && !t.name.startsWith('desktop_'));
         spec.model = model;
@@ -1306,6 +1325,7 @@ export class AshBridge extends EventEmitter implements Bridge {
         if (req?.systemPrompt) spec.system = req.systemPrompt;
         if (stage?.terminal) spec.schema = stage.terminal.schema;
         spec[binding] = { id, type, scope, model, reasoningParams, custom: req?.custom, tools: tools.map(subagentToolScope),
+          batchReads: !!role && !req && !stage && !spec.tools,
           budget: batchBudget.getStore()!.pop()!, cacheId: id,
           // Native roles own step limits. Bound each ordinary run so even a
           // full 16-task batch can reserve its share of the 640k output cap.
@@ -1343,6 +1363,7 @@ export class AshBridge extends EventEmitter implements Bridge {
             taskEpoch: this.nativeTasks?.epoch, ...(custom ? { label: custom.label } : {}),
           });
           const { result, toolScopes, cacheId } = await withHostPolicy(run, id, type, { ...options, signal, tools, model,
+            batchReads: grant.batchReads,
             systemPrompt: grant.systemPrompt ?? options.systemPrompt,
             reasoningParams: grant.reasoningParams ?? (localProvider(scope.provider) ? {} : options.reasoningParams),
             budgetTokens: grant.budgetTokens,
@@ -1808,15 +1829,9 @@ export class AshBridge extends EventEmitter implements Bridge {
     (extCtx as unknown as { agent: { registerTool(t: ToolDefinition): void } }).agent.registerTool({
       name: "todolist",
       description:
-        `Track YOUR OWN multi-step work (3+ steps). Assigned workflow members use their step's progress instead unless explicitly asked. ` +
-        `This tool only drives a small work-tracking card in the UI — it is NOT a content format. ` +
-        `When the user asks you to produce a list, checklist, itinerary, plan, or "todo list" as the ANSWER ` +
-        `(e.g. a travel checklist), do NOT use this tool — write the list as normal Markdown in your reply instead. ` +
-        `For a single step use only if explicitly requested. ` +
-        `Replace the whole list with {"todos":[{"title":"Read","status":"done"}]}. ` +
-        `Query with {} only; clear with {"todos":[]}. ` +
-        `Guidelines: keep exactly one item in_progress while work is underway; mark an item done ` +
-        `immediately when finished instead of batching completions at the end; keep titles short and actionable.`,
+        `UI progress for your own 3+ independent milestones, not tool calls. A short batch with one verified delivery counts as one. ` +
+        `For simpler work or assigned workflow steps use only on explicit request. Answer lists in Markdown, not here. ` +
+        `Keep one in_progress while working; mark each done immediately. Query {}, clear {"todos":[]}.`,
       input_schema: {
         type: "object", additionalProperties: false,
         properties: {

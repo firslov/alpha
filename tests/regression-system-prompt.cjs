@@ -12,6 +12,8 @@ test('alpha prompt describes the unified conversation surface without shared mut
   const limited = buildAshubFrontendPrompt(new Set());
   assert.doesNotMatch(limited, /定向回归|隔离判断|\b(?:glob|grep|read_files?)\b/);
   assert.match(chat, /用户指定的工具与范围/);
+  assert.match(chat, /已读且互不依赖的不同文件.*多个 edit_file.*失败不重放成功项/);
+  assert.doesNotMatch(limited, /edit_file/);
   assert.match(chat, /glob.*grep.*output_mode:"content".*read_file .*已定位.*read_files/);
   const search = buildAshubFrontendPrompt(new Set(['grep']));
   assert.match(search, /grep.*output_mode:"content"/);
@@ -22,6 +24,9 @@ test('alpha prompt describes the unified conversation surface without shared mut
   const native = buildAshubFrontendPrompt(new Set(['read_file','spawn_agent']));
   assert.equal(native, buildAshubFrontendPrompt(new Set(['spawn_agent','read_file','project_work_plan'])));
   assert.match(native, /隔离判断[\s\S]*spawn_agent\(\{agent,task\}\).*tasks:.*resume:"s1"/);
+  assert.match(native, /独立里程碑.*短任务不另建清单.*用户明确要求除外/);
+  assert.match(native, /最小回执.*缺项、冲突或校验失败则停止交付/);
+  assert.doesNotMatch(limited, /最小回执/);
   assert.doesNotMatch(native, /background:true|subagent_custom/);
   assert.match(chat, /background:true.*jobs/);
   assert.match(chat, /subagent_custom.*保存到项目须获授权/);

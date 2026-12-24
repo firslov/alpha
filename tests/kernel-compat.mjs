@@ -206,6 +206,8 @@ try {
       const rows=(await timing()).slice(initial);
       assert.equal(rows.length,2);
       assert.equal(rows[0].firstReplyMs,undefined,'tool-only stream must not become a visible answer');
+      for (const row of rows) assert(row.firstDeltaMs>=0 && row.firstDeltaMs<=row.streamMs);
+      assert(rows[1].firstDeltaMs<=rows[1].firstReplyMs);
       assert(Number.isFinite(rows[1].firstReplyMs));
       assert(rows[1].queueMs>=0&&rows[1].streamMs>=rows[1].firstReplyMs);
       await bridge.complete([{role:'user',content:'Auxiliary completion fixture'}]);
@@ -349,6 +351,50 @@ try {
   await check('bridge subagent delegates through the installed upstream runner', async () => {
     const result = await within(bridge.core.handlers.call('subagent:run', { task: 'compatibility child', systemPrompt: 'Reply briefly', tools: [], maxIterations: 2 }));
     assert.match(typeof result === 'string' ? result : JSON.stringify(result), /KERNEL_REPLY_OK/);
+  });
+  await check('native inspection roles batch through child reads without gaining execution or escaping a tool subset', async () => {
+    const spawn = bridge.extCtx.agent.getTools().find(t => t.name === 'spawn_agent');
+    const launch = async spec => {
+      const before = requests.length;
+      await within(spawn.execute({task:'Inspect fixture', ...spec}, undefined, {signal:new AbortController().signal}));
+      const first = requests[before];
+      return first.tools.map(t => t.function.name);
+    };
+    try {
+      await fs.writeFile(path.join(dir,'pair-a.txt'),'LEFT_RECEIPT');
+      await fs.writeFile(path.join(dir,'pair-b.txt'),'RIGHT_RECEIPT');
+      let call = 0;
+      modelReply = () => ++call === 1 ? {tool_calls:[{index:0,id:'child-pair',type:'function',function:{name:'read_files',arguments:JSON.stringify({files:[{path:'pair-a.txt'},{path:'pair-b.txt'}]})}}]} : {content:'DONE'};
+      const tools = await launch({agent:'explore'});
+      assert.deepEqual(tools.sort(), ['glob','grep','ls','read_file','read_files']);
+      assert.equal(call,2);
+      assert.match(JSON.stringify(requests.at(-1).messages), /LEFT_RECEIPT.*RIGHT_RECEIPT/);
+      assert.deepEqual(await launch({agent:'explore',tools:['bash','read_file']}), ['read_file']);
+      assert.deepEqual(await launch({agent:'worker',tools:['bash']}), ['bash']);
+    } finally { modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
+  });
+  await check('independent edits in one model reply retain separate decisions and receipts', async () => {
+    const paths = ['left.txt','right.txt'].map(name => path.join(dir,name));
+    for (const file of paths) await fs.writeFile(file,'before');
+    const ids = new Set();
+    const off = bridge.onEvent(event => {
+      if (event.name !== 'permission:request') return;
+      const id = event.payload.requestId;
+      ids.add(id);
+      queueMicrotask(() => bridge.decidePermission(id, ids.size === 1 ? 'approved' : 'denied'));
+    });
+    let turn = 0;
+    modelReply = () => {
+      const name = ['read_file','edit_file'][turn++];
+      return !name ? {content:'END_BATCH'} : {tool_calls:paths.map((file,index) => ({index, id:`fixture_${name}_${index}`, type:'function', function:{name, arguments:JSON.stringify(name==='read_file'?{path:file}:{path:file,old_text:'before',new_text:'after'})}}))};
+    };
+    try {
+      await within(bridge.submit('Edit the two fixture files'));
+      assert.equal(ids.size,2);
+      assert.deepEqual((await Promise.all(paths.map(p=>fs.readFile(p,'utf8')))).sort(),['after','before']);
+      const receipts = requests.at(-1).messages.filter(m=>m.role==='tool' && m.tool_call_id.startsWith('fixture_edit_file_'));
+      assert.equal(new Set(receipts.map(m=>m.tool_call_id)).size,2);
+    } finally { off(); modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
   });
   const committedTool = {
     name: 'fixture_append_once', description: 'Append a receipt in the test directory', modifiesFiles: true,

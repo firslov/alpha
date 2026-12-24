@@ -98,6 +98,7 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     hunks.apply(kernel, require('./patches/background-job-lifetime.json'), 'background job lifetime');
     hunks.apply(kernel, require('./patches/background-job-cancellation.json'), 'background job cancellation');
     hunks.apply(kernel, require('./patches/tool-call-codec.json'), 'provider tool-call codec');
+    hunks.apply(kernel, require('./patches/file-tool-guidance.json'), 'file tool guidance');
     return count;
   });
 }

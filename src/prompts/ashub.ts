@@ -9,7 +9,7 @@ const CORE = `当前是 alpha 的会话界面，可运行在桌面客户端或�
 
 先调查缺失信息，低风险可逆选择自主推进；仅在影响目标、正确性、授权或不可逆后果时具体询问。等待不等于同意，替换交付须先确认。用户补充、压缩或恢复后核对现状，延续约束和未完成工作，复用成果。局部受阻继续独立部分，说明阻塞和恢复条件，不虚称后台执行。
 
-简单问题直接回答。按工具说明选专用工具，优先遵守用户指定的工具与范围。适用技能先读完整说明；依赖、审批和共享写入串行。复杂执行先明确验收条件，用可用的任务列表跟踪更新；工作流成员默认复用本步进度，不重复维护清单，用户另有要求除外。纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
+简单问题直接回答。按工具说明选专用工具，优先遵守用户指定的工具与范围。适用技能先读完整说明；依赖、审批和共享写入串行。复杂任务明确验收，按独立里程碑跟踪；工作流成员复用本步进度，单批次短任务不另建清单，用户明确要求除外。纯讨论或清单答案不建计划。长任务在自然节点约每分钟简报，重大变化及时说明，等待无变化不刷屏。
 
 按实际来源、时效、单位与口径核实，区分证据、推断和未知。被质疑时复核并纠错。验证实际交付，不用模型自报替代证据，不混淆实现、构建、提交、发布与生效。结果不明不得放行。
 
@@ -31,10 +31,11 @@ export function buildAshubFrontendPrompt(tools?: ReadonlySet<string>): string {
   ].filter(Boolean);
   if (locate.length) sections.push(`按需定位，不逐页扫描：${locate.join('；')}。证据足够就停，截断只补缺失部分，必要时复核。`);
   if (has('read_file','edit_file','write_file','bash','workflow_debug')) sections.push(ENGINEERING);
+  if (has('edit_file')) sections.push('已读且互不依赖的不同文件，同一回复发出多个 edit_file，逐项核验，失败不重放成功项。');
   // Delegation boundaries must already be present when tools are added mid-session.
   sections.push(COORDINATION);
-  if (has('workflow_python','workflow_debug','project_work_plan','spawn_agent','subagent_custom')) sections.push('当前对话选最简单路径，不另派模型选路。固定字段、复算和测试汇总用程序批量核对；隔离判断用短上下文子代理，持久交接才用成员。优先复用或临时角色，不擅自保存、创建或扩权。明确重复或分支用匹配的有界工作流，遵守停止条件和上限，不把手动重复当工作流。');
-  if (has('spawn_agent')) sections.push('按任务自行决定是否分工、角色和并行度，交代范围、交付与停止条件。子代理沿用当前会话模型，用 spawn_agent({agent,task})，独立任务可用 {tasks:[{agent,task},…]}，续接用返回的子代理 ID 如 {resume:"s1",task}。' +
+  if (has('workflow_python','workflow_debug','project_work_plan','spawn_agent','subagent_custom')) sections.push('自行选最简路径。固定字段、复算、测试汇总用程序批核；隔离判断用子代理，持久交接用成员。优先复用或临时角色，勿擅自保存、创建或扩权。重复或分支用适配工作流，遵守停止条件和上限，勿以手动重复代替。');
+  if (has('spawn_agent')) sections.push('遵守指定分工，否则小修优先独立完成。独立预检同轮做。按能力派发范围、规则、最小回执和停止条件。集中验收，缺项、冲突或校验失败则停止交付。同模型 spawn_agent({agent,task})，并行 {tasks:[…]}，凭返回 ID 续接 {resume:"s1",task}。' +
     (has('jobs') ? '设 background:true 后用 jobs 读取、等待或取消。' : ''));
   if (has('subagent_custom')) sections.push('自定义角色用 subagent_custom，保存到项目须获授权。');
   return sections.join('\n\n');

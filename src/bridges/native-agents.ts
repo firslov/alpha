@@ -175,7 +175,19 @@ export async function installNativeAgents(core: AgentShellCore, ctx: ExtensionCo
     roles(agents: Map<string, NativeRole>) {
       for (const [name, role] of agents) {
         // A shell is not a read-only tool, even for the upstream reviewer.
-        if (name !== 'worker') role.tools = (role.tools ?? []).filter(t => ['read_file','ls','grep','glob'].includes(t));
+        if (name === 'worker') {
+          role.description = 'Authorized execution, tests and batch calculations. Limit scope; shell is NOT read-only. For conversation_* include explicit tools.';
+          role.systemPrompt += '\nFor authorized batch calculations use one bounded local program on the given inputs. Respect read-only instructions, avoid side effects and return compact verified results. If required tools are unavailable, report the blocker instead of manual bulk calculation.';
+          continue;
+        }
+        role.tools = (role.tools ?? []).filter(t => ['read_file','ls','grep','glob'].includes(t));
+        role.description = ({
+          explore: 'Locate files and extract facts', plan: 'Plan implementation from local evidence',
+          reviewer: 'Static review of local files or supplied diffs', research: 'Research local documents with citations',
+        } as Record<string,string>)[name] + ' (local inspection only; no shell, programs or bulk computation)';
+        // Upstream prompts assume access to bash/git, removed by this host.
+        role.systemPrompt = role.systemPrompt.replace(/ For code changes in a git repository, start from `git diff` \/ `git show` via bash\.| Use bash only for read-only inspection\.|; use bash only for read-only commands \(like git\)/g, '') +
+          '\nLocal inspection only. If the task needs execution, unavailable tools or bulk arithmetic, immediately return BLOCKED with the missing capability and any findings. Do not emulate programs by repeated searches or mental arithmetic.';
       }
       if (agents.size !== 5) throw Error('Incomplete agent-sh role catalog');
       return agents;

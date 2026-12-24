@@ -53,6 +53,22 @@ test('partial prior patch can be completed safely', t => {
   assert.equal(apply(root), 0);
 });
 
+test('installed file tools distinguish inspection from bounded batch computation', async () => {
+  const { createBashTool } = await import('../node_modules/agent-sh/dist/agent/tools/bash.js');
+  const { createReadFileTool } = await import('../node_modules/agent-sh/dist/agent/tools/read-file.js');
+  const { createPwshTool } = await import('../node_modules/agent-sh/dist/agent/tools/pwsh.js');
+  assert.match(createPwshTool({}).description, /bounded local program.*never bypass a denial/);
+  const bash = createBashTool({ background: false }).description;
+  assert.match(bash, /check the returned exit code/);
+  assert.match(bash, /ordinary file searches and reads use grep\/glob and read_file, not shell commands or scripts/);
+  assert.match(bash, /bounded local program.*authorized inputs directly.*instead of retyping data/);
+  assert.match(bash, /compact results.*never bypass a denial.*Answer simple requests directly/);
+  assert.doesNotMatch(bash, /Do NOT use bash for reading files/);
+  const read = createReadFileTool(() => process.cwd()).description;
+  assert.match(read, /known paths directly.*offset and limit.*2–5 independent.*read_files if available/);
+  assert.match(read, /Always read a file before editing it/);
+});
+
 test('shell patch rolls back the source when publishing the runtime fails', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-shell-patch-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

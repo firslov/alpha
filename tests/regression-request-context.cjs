@@ -161,6 +161,20 @@ test('model timing separates admission, first answer text and end; cancellation 
   assert(!JSON.stringify(rows).includes('SECRET'));
 });
 
+test('turn timing subtracts overlapping approvals once, excludes failures and rejects damaged frames', async () => {
+  const {summarize}=require('../scripts/turn-timing.cjs');
+  const frame=(name,ts,id)=>['id: '+ts,'data: '+JSON.stringify({meta:{name,ts,source:'private'},payload:{requestId:id,toolCallId:id}}),''];
+  const start=frame('agent:processing-start',0), done=frame('agent:processing-done',100);
+  const run=async (...events)=>Array.fromAsync(summarize([...start,...events.flat(),...done]));
+  assert.deepEqual(await run(frame('agent:tool-started',10,'a'),frame('permission:request',20,'b'),
+    frame('permission:request',30,'c'),frame('agent:tool-started',40,'d'),frame('permission:resolved',50,'b'),
+    frame('permission:resolved',60,'c'),frame('agent:tool-completed',70,'a'),frame('agent:tool-completed',80,'d')),
+    [{complete:true,elapsedMs:100,permissionMs:40,netMs:60,toolMs:30,otherMs:30,calls:2,usageEvents:0}]);
+  for (const name of ['agent:error','agent:cancelled','permission:request','agent:tool-completed'])
+    assert.deepEqual(await run(frame(name,20,'secret')), [{complete:false}]);
+  await assert.rejects(run(['id: 10','bad: PRIVATE']), /Invalid replay frame/);
+});
+
 test('reconnecting receives current request status even outside the replay tail; terminal and late events clear it', async () => {
   const e = env(), h = e.load('src/hub.ts', 'export const audit={createSession,routeEvent,pushFrame,openSseMulti,deleteSessionFiles};').audit;
   const sessions = new Map(), s = await h.createSession(sessions, { makeBridge: o => new Bridge(o) }, e.dir);

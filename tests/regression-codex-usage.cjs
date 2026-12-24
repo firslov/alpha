@@ -7,12 +7,24 @@ function fixture(fetch=async()=>new Response('unchanged')) {
  return {e,mod:e.load('src/providers/codex-usage.ts')};
 }
 const frame=usage=>'data: '+JSON.stringify({type:'response.completed',response:{usage}})+'\r\n\r\n';
+test('first SSE milestones ignore keepalives and empty deltas without retaining content',async()=>{
+ const events=[],wire=': ping\n\ndata: bad\n\n'+['','private','later'].map(delta=>'data: '+JSON.stringify({type:'response.function_call_arguments.delta',delta})+'\n\n').join('')+frame({input_tokens:1});
+ const {e,mod}=fixture(async()=>new Response(wire));
+ const close=mod.observeCodexUsage('https://codex.test/responses','a',()=>{},ev=>events.push(ev));
+ try {
+  assert.equal(await (await e.context.fetch('https://codex.test/responses',{headers:{session_id:'a'}})).text(),wire);
+  const end=events.at(-1);assert.equal(end.phase,'complete');
+  assert(end.firstEventMs>=0 && end.firstArgsMs>=end.firstEventMs && end.elapsedMs>=end.firstArgsMs);
+  assert.equal(end.firstTextMs,undefined);assert(!JSON.stringify(events).includes('private'));
+ } finally {close();}
+});
 test('raw Codex diagnostics keep only valid numeric counters and preserve missing versus zero',()=>{
  const {mod}=fixture();
  const clean=mod.usageCounters({input_tokens:10,input_tokens_details:{cached_tokens:0,cache_write_tokens:10,secret:'hidden'},output_tokens:NaN,total_tokens:-1,credential:'hidden'});
  assert.equal(JSON.stringify(clean),'{"input_tokens":10,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":10}}');
  assert.equal(mod.usageCounters({}).input_tokens_details,undefined);
  assert.equal(mod.usageCounters({input_tokens_details:{cached_tokens:null}}).input_tokens_details,undefined);
+ for(const cached_tokens of [11,1.5,Number.MAX_SAFE_INTEGER+1]) assert.equal(mod.usageCounters({input_tokens:10,input_tokens_details:{cached_tokens}}).input_tokens_details,undefined);
 });
 test('usage observer handles fragmented UTF-8 and CRLF, malformed frames and final data without a separator',()=>{
  const {mod}=fixture(),seen=[];const consume=mod.usageObserver(u=>seen.push(u));

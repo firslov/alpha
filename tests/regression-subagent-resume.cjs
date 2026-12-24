@@ -172,8 +172,10 @@ test('native background jobs, read-only roles, alias and parent-only tools', {ti
     assert.equal(result.isError,false,result.content);
     assert(!JSON.stringify(requests.at(-1).body.messages).includes('NOT_THE_BUNDLED_ROLE'));
     assert(toolNames().includes('read_file'),agent);
-    assert(toolNames().every(t=>['read_file','grep','glob','ls'].includes(t)));
-    if (agent==='plan') assert.deepEqual(toolNames().sort(), ['glob','grep','ls','read_file']);
+    assert.deepEqual(toolNames().sort(), ['glob','grep','ls','read_file','read_files'], agent);
+    const messages = JSON.stringify(requests.at(-1).body.messages);
+    assert.match(messages,/BLOCKED/);
+    assert.doesNotMatch(messages,/Use bash only|via bash/);
   }
   const restricted = await tool.execute({agent:'plan',tools:[],task:'Plan from supplied text only'});
   assert.equal(restricted.isError,false,restricted.content);
@@ -182,7 +184,11 @@ test('native background jobs, read-only roles, alias and parent-only tools', {ti
   assert.deepEqual(toolNames(),[]);
   await tool.execute({agent:'scout',tools:['write_file','read_file'],task:'Only read'});
   assert.deepEqual(toolNames(),['read_file']);
+  registerFixtureTool(bridge, 'conversation_fixture');
+  await tool.execute({agent:'worker',tools:['conversation_fixture','jobs'],task:'Explicit subset'});
+  assert.deepEqual(toolNames(),['conversation_fixture']);
   const worker = await tool.execute({agent:'worker',task:'worker fixture'});
+  assert(!toolNames().some(name=>name.startsWith('conversation_')));
   assert.equal(worker.exitCode, 0, worker.content);
   const body = requests.at(-1).body;
   assert.equal(body.model, 'fixture-model', 'legacy implement preset cannot select a different model');
