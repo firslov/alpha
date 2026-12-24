@@ -80,10 +80,11 @@ app.whenReady().then(async () => {
       await import('/js/prefs.js');
       await import('/js/extensions/feature-state.js').then(m=>m.featuresReady());`);
     await run(`document.getElementById('plugins-toggle').click()`);
-    await wait(`document.querySelectorAll('#plugins-overlay [data-feature-id]').length === 5`, 'feature controls');
+    await wait(`document.querySelector('#plugins-overlay [data-feature-id="fixture-ui"] button')`, 'external feature control');
+    assert.deepEqual(await js(`[...document.querySelectorAll('#plugins-overlay [data-feature-id]')].map(n=>n.dataset.featureId)`), ['fixture-ui']);
     assert.equal(await js(`document.querySelector('[data-feature-id="fixture-ui"]').closest('.plugin-bound-features')?.dataset.pluginId`), 'fixture-bound-id',
       'installed feature controls belong to their local extension');
-    assert.equal(await js(`document.querySelectorAll('#features-list [data-feature-id]').length`), 4);
+    assert.equal(await js(`document.querySelectorAll('#features-list [data-feature-id]').length`), 0);
     await run(`document.getElementById('plugins-close').click()`);
     assert.equal(await js(`document.querySelectorAll('.extension-menu').length`), 3);
     assert.equal(await js(`Boolean(window.pwned)`), false);
@@ -98,7 +99,9 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.getElementById('mobile-access-toggle')`),null,'old mobile entry is replaced by the optional interconnect plugin');
     await run(`document.getElementById('prompt-toggle').click()`);
     await wait(`!document.getElementById('prompt-overlay').hidden && document.getElementById('prompt-list').textContent.includes('Review')`, 'lazy prompts');
-    await run(`document.querySelector('[data-feature-id="quick-prompts"] button').click()`);
+    // A legacy host can still report an unavailable bundled feature, but the panel cannot toggle it.
+    Object.assign(builtins.find(f=>f.id==='quick-prompts'), {enabled:false,state:'unavailable'});
+    await run(`await import('/js/extensions/feature-state.js').then(m=>m.refreshFeatures())`);
     await wait(`document.getElementById('prompt-toggle').hidden && document.getElementById('prompt-overlay').hidden`, 'disable prompts');
     assert.equal(await js(`getComputedStyle(document.getElementById('prompt-toggle')).display`), 'none', 'disabled prompt toolbar button must actually disappear, not only set hidden');
     assert.equal(await js(`document.getElementById('prompt-toggle').getClientRects().length`), 0, 'disabled prompt must not leave an empty toolbar slot');
@@ -169,8 +172,12 @@ app.whenReady().then(async () => {
     legacy = true;
     const reloaded = once(window.webContents, 'did-finish-load'); window.reload(); await reloaded;
     await run(`await import('/js/extensions/feature-ui.js').then(m=>m.initializeFeatureUI());await import('/js/plugins-panel.js');await import('/js/extensions/feature-state.js').then(m=>m.featuresReady());`);
-    await wait(`document.querySelectorAll('#features-list button').length === 3`, 'old host defaults');
-    assert.equal(await js(`[...document.querySelectorAll('#features-list button')].every(button=>button.disabled) && !document.getElementById('prompt-toggle').hidden`), true);
+    await run(`document.getElementById('plugins-toggle').click()`);
+    await wait(`!document.getElementById('plugins-overlay').hidden`, 'old host plugin panel');
+    assert.equal(await js(`document.querySelectorAll('#plugins-overlay [data-feature-id]').length`), 0);
+    assert.equal(await js(`['prompt-toggle','skills-toggle'].every(id=>!document.getElementById(id).hidden && !document.getElementById(id).disabled)`), true);
+    assert.deepEqual(writes.filter(w=>w.type==='feature').map(w=>[w.id,w.enabled]), [['fixture-ui',false],['fixture-ui',true]]);
+    await run(`document.getElementById('plugins-close').click()`);
     assert.equal(writes.filter(write => write.type === 'config').length, 3);
     await run(`const {mountResource}=await import('/js/extensions/resource-view.js');
       const host=document.createElement('div');host.id='choice-fixture';document.body.append(host);

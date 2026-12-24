@@ -1,4 +1,4 @@
-const {env,Res,req,Bridge,check,assert,results,root,ts,vm,fs,path}=require('./harness.cjs');
+const {env,Res,req,Bridge,check:runCheck,assert,results,root,ts,vm,fs,path}=require('./harness.cjs');
 const {ui,El,signal}=require('./ui-harness.cjs');
 const {EventEmitter}=require('node:events');
 const tick=()=>new Promise(r=>setImmediate(r));
@@ -7,7 +7,11 @@ function find(sf,pred){let found;function walk(n){if(!found&&pred(n))found=n;if(
 function method(file,name,context){const sf=ast(file);const n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text===name);return vm.runInContext(ts.transpileModule('({'+n.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);}
 const create=async()=>{const e=env(),h=e.hub(),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir);return {e,h,ss,s};};
 const frame=f=>JSON.parse(f.split('data: ')[1]);
-const timeout=setTimeout(()=>{console.error('Regression suite hung');process.exit(1);},20000);
+// A slow runner can spend 20s on healthy checks in aggregate. Guard each one instead.
+async function check(name,fn){
+ const timeout=setTimeout(()=>{console.error('Regression check hung:',name);process.exit(1);},20000);
+ try { return await runCheck(name,fn); } finally { clearTimeout(timeout); }
+}
 (async()=>{
 await check('01 remote auth, login and Origin boundary',async()=>{
  const e=env(),{createAccessGuard}=e.load('src/http-auth.ts');const guard=createAccessGuard('0.0.0.0','test-token');
@@ -161,6 +165,5 @@ await check('update install failure recovers stopped backend',async()=>{
  const c=vm.createContext({hasDownloadedUpdate:()=>true,isAdhocSigned:false,prepareShutdown:async()=>stopped=true,restartHubRef:()=>restarted=true,app:{once(){},removeListener(){}},autoUpdater:{quitAndInstall(){}},setTimeout:f=>{f();},console:{log(){},error(){}},shutdownPromise:true});
  const result=await vm.runInContext('('+n.arguments[1].getText(sf)+')',c)();assert(stopped&&restarted&&result.ok===false,'failed installer leaves dead backend');
 });
-clearTimeout(timeout);
 console.log(JSON.stringify({checks:results.length,passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length}));
-})().catch(e=>{clearTimeout(timeout);console.error(e);process.exitCode=1;});
+})().catch(e=>{console.error(e);process.exitCode=1;});
