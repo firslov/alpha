@@ -10,7 +10,7 @@ const credentials = ['AGY_ADC_AUTH', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE
 test('agy probes preserve arguments in spaced Unicode paths and reject overflow', async t => {
   const {probeAgy} = await import('../dist/builtin-plugins/google-antigravity/probe.js');
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alpha 中文 CLI '));
-  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  t.after(() => fs.rm(dir, {recursive:true, force:true, maxRetries:5, retryDelay:100}));
   for (const ext of process.platform === 'win32' ? ['.cmd','.bat'] : ['']) {
     const exe = path.join(dir, 'agy' + ext);
     await fs.writeFile(exe, ext ? '@echo off\r\necho %*\r\n' : '#!/bin/sh\necho "$@"\n', {mode:0o755});
@@ -19,7 +19,17 @@ test('agy probes preserve arguments in spaced Unicode paths and reject overflow'
       const r = await probeAgy(exe,args,opts);
       assert.equal(r.ok,true); assert.equal(r.stdout.trim().replaceAll('"',''),args.join(' '));
     }
-    assert.equal((await probeAgy(exe,['--version'],{...opts,maxBuffer:2})).ok,false);
+    for (let i=0; i<3; i++) {
+      assert.equal((await probeAgy(exe,['--version'],{...opts,maxBuffer:2})).ok,false);
+    }
+    // Keep the shell itself alive, without starting any grandchildren.
+    await fs.writeFile(exe, ext ? '@echo off\r\n:wait\r\ngoto wait\r\n' : '#!/bin/sh\nwhile :; do :; done\n');
+    assert.equal((await probeAgy(exe,['--version'],{...opts,timeout:80})).ok,false);
+    const controller = new AbortController();
+    const pending = probeAgy(exe,['--version'],{...opts,signal:controller.signal});
+    controller.abort();
+    assert.equal((await pending).ok,false);
+    await fs.unlink(exe);
   }
 });
 
