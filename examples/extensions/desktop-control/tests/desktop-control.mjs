@@ -3324,6 +3324,41 @@ test('native inspect reuses the last PNG and maps zoomed pixels back through the
  await assert.rejects(pending,/screenshot/i);
 });
 
+test('editor clicks confirm unique focus, settle once on delay and never replay',async t=>{
+ const field={id:'draft',role:'TextArea',name:'Draft',actions:['CLICK','TYPE_TEXT']};
+ const focused={...field,focused:true};
+ for(const [first,last,expected] of [[[focused],null,'verified'],[[field],[focused],'verified'],[[field],[field],'pending'],[[focused,{...focused,id:'other'}],null,'conflict'],[[{...focused,id:'other'}],null,'conflict']]){
+  const f=await session(t,{elements:[field],call:name=>name==='act'?reply({status:'done',fresh:view('post',first)}):name==='settle'?reply(view('later',last)):undefined});
+  const r=await f.invoke('act',{snapshot:f.snapshot,action:'CLICK',element:'draft'});
+  assert(!r.isError,r.content);const info=JSON.parse(r.content).feedback;
+  assert.equal(info.editorFocus,expected);assert.equal(Boolean(info.check),expected!=='verified');
+  assert.equal(f.calls.filter(c=>c.name==='act').length,1);assert.equal(f.calls.filter(c=>c.name==='settle').length,last?1:0);
+ }
+});
+
+test('raw typing refuses a focus change inside the dispatch lock',async t=>{
+ const editor={id:'draft',role:'TextArea',focused:true,value:'',actions:['TYPE_TEXT']};
+ let moved=false;
+ const f=await session(t,{elements:[editor],call:name=>moved && name==='observe'?reply(view('changed',[{...editor,id:'other'}])):undefined});
+ const shot=await f.invoke('screenshot',{snapshot:f.snapshot});assert(!shot.isError,shot.content);
+ moved=true;
+ const r=await f.invoke('pointer',{snapshot:f.snapshot,operation:'type_text',text:'hello'});
+ assert(!r.isError,r.content);assert.equal(JSON.parse(r.content).feedback.input,'not_sent');
+ assert(!f.calls.some(c=>c.name==='type_text'));
+});
+
+test('editor receipts require the same field, not a changed sidebar or shifted focus',async t=>{
+ const editor={id:'draft',role:'TextArea',focused:true,value:'ab',actions:['TYPE_TEXT']};
+ for(const [patch,expected] of [[{value:'a中文b'},'verified'],[{},'unverified'],[{value:'a中文b',focused:false},'unverified'],[{id:'other',value:'中文'},'unverified']]){
+  const elements=[editor];
+  const f=await session(t,{elements,call:name=>name==='type_text'?reply({status:'done',fresh:view('after',[{...editor,...patch},{id:'news',role:'StaticText',name:'中文'}])}):undefined});
+  const shot=await f.invoke('screenshot',{snapshot:f.snapshot});assert(!shot.isError,shot.content);
+  const r=await f.invoke('pointer',{snapshot:f.snapshot,operation:'type_text',text:'中文'});
+  assert(!r.isError,r.content);assert.equal(JSON.parse(r.content).feedback.textEcho,expected);
+  assert.equal(f.calls.filter(c=>c.name==='type_text').length,1);
+ }
+});
+
 test('unverified text cannot be repeated in the same field by switching to raw input',async t=>{
  const elements=[{id:'search',role:'SearchField',name:'Search',actions:['TYPE_TEXT','SET_VALUE'],focused:true}];
  const f=await session(t,{elements,call:name=>name==='act'?reply({status:'done',fresh:view('after',elements)}):undefined});
@@ -3363,6 +3398,25 @@ test('frame validity is checked after slow window discovery at input dispatch',a
  const r=await f.invoke('pointer',{snapshot:f.snapshot,operation:'scroll_at',x:20,y:20,dx:0,dy:-1});
  assert(r.isError,r.content);assert.match(r.content,/screenshot/i);assert(!f.calls.some(c=>c.name==='scroll_at'));
 });
+test('focused web canvas waits only for an exact return outside the click area',{skip:process.platform!=='darwin'},async t=>{
+ // 200x32 black canvas, then one white pixel at x=180 or x=20.
+ const base='iVBORw0KGgoAAAANSUhEUgAAAMgAAAAgCAIAAADYLaAmAAAAKklEQVR4nO3BMQEAAADCoPVPbQ0PoAAAAAAAAAAAAAAAAAAAAAAAAKAbA0sgAAE2Cz3IAAAAAElFTkSuQmCC';
+ const far='iVBORw0KGgoAAAANSUhEUgAAAMgAAAAgCAIAAADYLaAmAAAAMElEQVR4nO3NAQkAAAwDoPUvvbcYHLSACQAAAAAAAANtFw0AAAAAAAAAAAAAAEDeO1c0Av7zAXysAAAAAElFTkSuQmCC';
+ const near='iVBORw0KGgoAAAANSUhEUgAAAMgAAAAgCAIAAADYLaAmAAAAMElEQVR4nO3OMQEAAAwCIPuXdjHcAQlIAAAAAACAJ9quCwAAAAAAAAAAAAAAAJC5A/HfAv5o8vGhAAAAAElFTkSuQmCC';
+ const elements=[{id:'web',role:'WebArea'},{id:'input',role:'TextArea',actions:['TYPE_TEXT'],focused:true},{id:'btn',role:'Button',name:'Delete'}];
+ for(const [frames,change,clicks] of [[[base,far,base],false,1],[[base,near],false,0],[[base,far,far,far,far],false,0],[[base,far,base],true,0]]){
+  let n=0;
+  const f=await session(t,{elements,call(name){
+   if(name==='observe'&&change&&n===3)return reply(view('changed',elements.slice(0,1)));
+   if(name!=='screenshot')return;
+   const r=imageReply({window_id:100,width:200,height:32,scale:2});r.content[0].data=frames[n++];return r;
+  }});
+  const snapshot=f.snapshot;await f.invoke('screenshot',{snapshot});
+  const r=await f.invoke('pointer',{operation:'click_at',snapshot,x:20,y:10});
+  assert.equal(n,frames.length,r.content);assert.equal(f.calls.filter(c=>c.name==='click_at').length,clicks,r.content);
+ }
+});
+
 test('canvas consent is bound to the exact full image, even with unchanged AX and geometry',async t=>{
  for(const automatic of [false,true])for(const changed of [true,false]){
   let captures=0;

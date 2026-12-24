@@ -39,6 +39,19 @@ function visibleRows(state:Screen) {
 
 // Fingerprint the full AX view, never the filtered projection or volatile
 // snapshot/timing fields. No frame history or raw input is written to disk.
+// An editor may insert at the caret, or replace a fully selected value.
+// Check a single insertion even when the same text occurs earlier in the field.
+function echoes(old:unknown, value:unknown, text?:string) {
+  if (!text || typeof value!=='string' || value===old) return false;
+  if (value===text) return true;
+  if (typeof old!=='string' || value.length!==old.length+text.length) return false;
+  let prefix=0, suffix=0;
+  while (prefix<old.length && old[prefix]===value[prefix]) prefix++;
+  while (suffix<old.length && old.at(-1-suffix)===value.at(-1-suffix)) suffix++;
+  const start=value.indexOf(text,old.length-suffix);
+  return start>=0 && start<=prefix;
+}
+
 function view(data: any) {
   const controls: Control[] = (data.elements ?? []).map((e: Control) => secure(e) ? { ...e, value: undefined, actions: [] } : e);
   const title = typeof data.window === 'string' ? data.window : '';
@@ -580,7 +593,7 @@ export class WindowLoop {
     signal.throwIfAborted();
     // Approval may take time. Never re-target a changed control, dialog or
     // focused field. Raw typing cannot rely on an old keyboard focus either.
-    if (pointer && !repeatable) {
+    if (pointer && !repeatable && name!=='type_text') {
       const current = dataOf(await this.call('observe',{},signal));
       if (view(current).signature !== before.signature) {
         this.frame = undefined;
@@ -589,11 +602,32 @@ export class WindowLoop {
     }
     checkFrame();
     this.frame = undefined;
+    let recoveredFrame=false;
     if (detail && pointer) {
       // A canvas can change without AX events. Compare the whole authorized
       // PNG (also for a zoomed crop), locally, without granting a new frame.
-      const verified = await this.capture(args.snapshot,signal);
-      if (verified.hash !== this.lastImage) throw new Reobserve('Image changed during approval. No input sent; take a fresh screenshot.');
+      let verified = await this.capture(args.snapshot,signal);
+      // A blinking caret can produce two alternating frames. Only wait for
+      // an exact return, never accept a masked or merely similar image.
+      if (frame && verified.hash!==this.lastImage && name==='click_at' && focus.length===1 &&
+          focus[0].actions?.includes('TYPE_TEXT') && !secure(focus[0]) &&
+          before.controls.some(e=>e.role==='WebArea') && !before.controls.some(isModal) &&
+          frame.width===verified.width && frame.height===verified.height &&
+          frame.scale===verified.scale && frame.scaleY===verified.scaleY) {
+        const x=Math.max(0,Math.floor(args.x)-64), y=Math.max(0,Math.floor(args.y)-64);
+        const region={x,y,width:Math.min(frame.width-x,129),height:Math.min(frame.height-y,129),zoom:1};
+        const [oldTarget,newTarget]=await Promise.all([frame.png,verified.png].map(p=>inspectPNG(p,region,signal)));
+        const alternate=verified.hash;
+        for (let i=0; oldTarget===newTarget && i<3 && verified.hash===alternate; i++) {
+          await delay(170,undefined,{signal});
+          checkFrame();
+          const state=view(dataOf(await this.call('observe',{},signal)));
+          if (state.signature!==before.signature) break;
+          verified=await this.capture(args.snapshot,signal);
+          recoveredFrame=verified.hash===this.lastImage;
+        }
+      }
+      if (verified.hash !== this.lastImage) throw new Reobserve('Image changed during approval. No input sent; prefer an offered control or take a fresh screenshot.');
       checkFrame();
     }
     const admitted=performance.now();
@@ -632,7 +666,13 @@ export class WindowLoop {
     // A verified LOOKUP or table has its own postcondition. Do not wait for
     // window-wide silence on a busy page. Keep edit debounce and raw PLAN.
     const settle=options.settle ?? (destination || searchEnter || linkExpect ? 'target' : undefined);
-    const admission = pointer && frame ? {deadline:frame.at+30_000} : verify ? {verify,settle,onDispatch:options.onDispatch} : undefined;
+    // Raw typing must recheck focus inside the same service lock as dispatch,
+    // after any approval and image checks. Never infer focus from a click.
+    const verifyFocus = name==='type_text' || recoveredFrame ? (fresh:any)=>{
+      checked=performance.now();
+      return view(fresh).signature===before.signature;
+    } : undefined;
+    const admission = pointer && frame ? {deadline:frame.at+30_000,verify:verifyFocus} : verify ? {verify,settle,onDispatch:options.onDispatch} : undefined;
     const result = dataOf(await this.call(name,args,signal,admission));
     const returned=performance.now();
     const sent = result.status === 'done';
@@ -645,7 +685,22 @@ export class WindowLoop {
       .some(e=>[e.name,e.value].some(v=>typeof v==='string' && normalized(v).includes(needle)));
     const probe=options.probe ?? (destination && trackArrival(dispatchedFrom,destination.from,destination.hop,before));
     let arrival:Verdict|undefined;
+    // For an explicit editor click only, allow one read-only settle. A raw
+    // coordinate has no field identity and cannot prove the intended focus.
+    const editor = this.bundle!==safari && args.action==='CLICK' && !probe && !args.modifier
+      ? dispatchedFrom.controls.find(e=>e.id===args.element && /^(AX)?(TextArea|TextField|SearchField|ComboBox)$/.test(e.role??'') &&
+          !secure(e) && e.actions?.some(a=>a==='TYPE_TEXT' || a==='SET_VALUE')) : undefined;
+    const focusState=(state:Screen)=>{
+      const fields=keyboardFocus(state,this.bundle);
+      if (!editor || state.title!==dispatchedFrom.title || state.controls.some(isModal)) return 'conflict';
+      const matches=state.controls.filter(e=>e.id===editor.id);
+      const e=matches[0];
+      if (matches.length!==1 || e.role!==editor.role || e.parent!==editor.parent || e.name!==editor.name ||
+          e.enabled===false || secure(e) || !e.actions?.some(a=>a==='TYPE_TEXT'||a==='SET_VALUE')) return 'conflict';
+      return !fields.length ? 'pending' : fields.length===1 && fields[0]===e ? 'verified' : 'conflict';
+    };
     const waiting=(state:Screen)=>{
+      if (editor && focusState(state)!=='verified') return focusState(state)==='pending';
       if (!probe) return !!expect && !visible(state,expect);
       arrival=probe(state);
       if (arrival.status!=='ready') return arrival.status==='pending';
@@ -659,7 +714,7 @@ export class WindowLoop {
       if (destination?.section) return !hasStart(page(state)!,destination.section);
       return !!destination?.nextLabel && !links(page(state)!,destination.nextLabel).length;
     };
-    if (sent && (expect || probe) && fresh && !result.settled?.cancelled && !result.settled?.timed_out) {
+    if (sent && (expect || probe || editor) && fresh && !result.settled?.cancelled && !result.settled?.timed_out) {
       try {
         if (this.bundle===safari && !pointer) {
           const first=fresh;
@@ -690,16 +745,28 @@ export class WindowLoop {
       ((args.action==='CLICK' && localTarget(dispatchedFrom,this.state,args)) ||
        (chord==='ENTER' && dispatchedFrom.title===this.state.title &&
         isDeepStrictEqual(visibleRows(dispatchedFrom),visibleRows(this.state))));
-    const missingEcho=!probe && args.action==='SET_VALUE' &&
+    // A live sidebar or a different field changing is not an editor receipt.
+    const typed = name==='type_text' || args.action==='TYPE_TEXT';
+    const field = typed && (pointer ? focus[0] : dispatchedFrom.controls.find(e=>e.id===args.element));
+    const echo = field && !uncertain && this.state.controls.filter(e=>e.id===field.id);
+    const after = echo && echo.length===1 && echo[0];
+    const verified = field && after && after.role===field.role && after.parent===field.parent &&
+      !secure(after) && after.enabled!==false && typeof after.value==='string' && after.value!==field.value &&
+      (!pointer || (keyboardFocus(this.state,this.bundle).length===1 && after.focused)) &&
+      echoes(field.value,after.value,text);
+    const missingEcho=typed ? !verified : !probe && args.action==='SET_VALUE' &&
       !this.state.controls.some(e=>e.id===args.element && e.value===args.value);
-    const needsCheck=uncertain || missingEcho || (expect || probe ? match!=='appeared' : change!=='changed' || unrelated);
+    const editorFocus=editor ? (refused ? 'not_sent' : uncertain ? 'unverified' : focusState(this.state)) : undefined;
+    const needsCheck=uncertain || missingEcho || (editor && editorFocus!=='verified') ||
+      (expect || probe ? match!=='appeared' : !editor && (change!=='changed' || unrelated));
     if (!refused && !repeatable && needsCheck) {
       this.blocked.add(signature);
       if (this.blocked.size > 16) this.blocked.delete(this.blocked.values().next().value!);
     }
     const diagnostic=needsCheck && (probe || options.preflight || (refused && preflightReason));
     return { status:result.status, rechecked:reobserved || undefined, feedback:{ input:refused ? 'not_sent' : wait ? 'none' : sent ? 'sent' : 'unknown',
-      ax:change, expect:match, delayed:delayed || reobserved || undefined,
+      ax:change, expect:match, editorFocus, delayed:delayed || reobserved || undefined,
+      textEcho:typed ? (refused ? 'not_sent' : verified ? 'verified' : 'unverified') : undefined,
       phase:diagnostic ? (options.phase ?? (destination ? 'navigation' : 'preflight')) : undefined,
       arrival:diagnostic ? (refused ? preflightReason ?? 'preflight_changed' : uncertain ? 'driver_unverified' : arrival?.reason) : undefined,
       tabs:sent ? arrival?.tabs : undefined, frame:sent ? arrival?.frame : undefined,

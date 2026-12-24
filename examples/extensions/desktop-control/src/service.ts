@@ -296,7 +296,7 @@ export class DesktopService {
       // Keep the preflight and act in one exclusive section. Never reuse this
       // check across an approval, a queued action, or another window.
       const verify = preflight?.verify;
-      if (name === 'act' && verify) {
+      if ((name === 'act' || name === 'type_text' || name === 'click_at') && verify) {
         const observe=async()=>{
           combined.throwIfAborted();
           const fresh = dataOf(await this.rpc('observe', { pid: task.pid, window_id: task.window }, combined));
@@ -316,7 +316,8 @@ export class DesktopService {
           this.task(owner);
           return {content:[], structuredContent:{status:'changed', fresh:check.fresh}};
         }
-        args.snapshot = check.fresh.snapshot;
+        // Coordinate inputs stay bound to the exact capture, not the AX recheck.
+        if (name !== 'click_at') args.snapshot = check.fresh.snapshot;
       }
       if (['click_at', 'drag', 'scroll_at'].includes(name)) {
         const capture = task.capture;
