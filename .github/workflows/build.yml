@@ -12,18 +12,29 @@ jobs:
     uses: ./.github/workflows/core-checks.yml
     with:
       ref: ${{ github.sha }}
+      scope: core
+  desktop-checks:
+    uses: ./.github/workflows/core-checks.yml
+    with:
+      ref: ${{ github.sha }}
+      scope: desktop
       macos_kernel: true
-  kernel-compat:
+  kernel-win:
     uses: ./.github/workflows/kernel-compat.yml
     with:
       ref: ${{ github.sha }}
-      macos_via_desktop: true
+      target: windows
+  kernel-linux:
+    uses: ./.github/workflows/kernel-compat.yml
+    with:
+      ref: ${{ github.sha }}
+      target: linux
   windows-compat:
     uses: ./.github/workflows/windows-compat.yml
     with:
       ref: ${{ github.sha }}
   build-mac:
-    needs: [core-checks, kernel-compat, windows-compat]
+    needs: [core-checks, desktop-checks]
     runs-on: macos-latest
 
     steps:
@@ -77,7 +88,7 @@ jobs:
           if-no-files-found: error
 
   build-win:
-    needs: [core-checks, kernel-compat, windows-compat]
+    needs: [core-checks, kernel-win, windows-compat]
     runs-on: windows-latest
 
     steps:
@@ -121,7 +132,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    needs: [core-checks, kernel-compat, windows-compat]
+    needs: [core-checks, kernel-linux]
     runs-on: ubuntu-latest
 
     steps:

@@ -13,6 +13,10 @@ on:
       version:
         type: string
         default: ''
+      scope:
+        description: 'Verification builds call core and desktop separately; default runs both'
+        type: string
+        default: 'all'
       macos_kernel:
         description: 'Also run the macOS kernel gate in the desktop job'
         type: boolean
@@ -23,6 +27,7 @@ permissions:
 
 jobs:
   core:
+    if: inputs.scope != 'desktop'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -45,7 +50,9 @@ jobs:
       - run: npm run test:debug-workflow
 
   desktop-ui:
-    runs-on: macos-latest
+    if: inputs.scope != 'core'
+    # Keep the combined release gate on ARM; standalone UI checks use Intel.
+    runs-on: ${{ inputs.macos_kernel && inputs.scope != 'desktop' && 'macos-latest' || 'macos-26-intel' }}
     # The combined gate gets the sum of the original job execution budgets.
     timeout-minutes: ${{ inputs.macos_kernel && 40 || 20 }}
     steps:

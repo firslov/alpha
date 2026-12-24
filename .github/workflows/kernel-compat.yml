@@ -13,6 +13,10 @@ on:
       version:
         type: string
         default: ''
+      target:
+        description: 'Run a single verification platform (windows or linux); default uses the full gate'
+        type: string
+        default: ''
       macos_via_desktop:
         description: 'The caller runs the macOS kernel gate in Core checks / desktop-ui'
         type: boolean
@@ -26,7 +30,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.macos_via_desktop && '["windows-latest", "ubuntu-latest"]' || '["macos-latest", "windows-latest", "ubuntu-latest"]') }}
+        os: >-
+          ${{ fromJSON(
+            inputs.target == 'windows' && '["windows-latest"]' ||
+            inputs.target == 'linux' && '["ubuntu-latest"]' ||
+            inputs.macos_via_desktop && '["windows-latest", "ubuntu-latest"]' ||
+            '["macos-latest", "windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
