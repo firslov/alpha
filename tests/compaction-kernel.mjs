@@ -134,6 +134,11 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
         input_schema:{type:'object',properties:{}},execute:async()=>{throw Error('Fixture tool must not run')}});
       return {short,tree,file};
     };
+    // These two boundary probes measure usage calibration and recall, not shell
+    // availability. A Windows host may advertise both Bash and PowerShell.
+    const withoutShells=short=>short.core.bus.onPipe('agent:tools:visible',view=>({
+      ...view,tools:view.tools.filter(t=>t.name!=='bash' && t.name!=='pwsh'),
+    }));
     const summarize=(data,res)=>{
       const input=JSON.parse(data.messages[1].content),id=input.records.at(-1).id;
       respond(res,JSON.stringify({state:{goal:[],open:[],next:[],blockers:[]},history:[{text:'Fixture evidence retained',sourceIds:[id]}]}));
@@ -194,10 +199,9 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
     });
     await t.test('provider-reported prompt usage informs the next request; explicit threshold remains in effect',async st=>{
       const {requestBudget}=await import('../dist/history/compaction-strategy.js');
-      // Leave room for platform-specific tool and system prompt overhead.
-      // Keep both turns, with shorter evidence, and prove both sides of the boundary.
       const contextWindow=8192;
       const run=await openShort(st,contextWindow,shortHistory(6144,2),false);
+      withoutShells(run.short);
       const settings=run.short.core.handlers.call('config:settings');
       settings.setSessionOverlay({autoCompact:false,autoCompactThreshold:0.9});
       assert.equal(run.short.core.handlers.call('agent:get-compaction-state').autoCompactThreshold,0.9);
@@ -301,7 +305,8 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       const source=[{role:'user',content:'Read a synthetic file'}, {role:'assistant',content:null,tool_calls:[call]},
         {role:'tool',tool_call_id:call.id,content:log}];
       const {short,tree,file}=await openShort(st,8192,source,false,true), at=requests.length;
-      const settings=short.core.handlers.call('config:settings');settings.setSessionOverlay({autoCompact:true});
+      withoutShells(short);
+      const settings=short.core.handlers.call('config:settings');settings.setSessionOverlay({autoCompact:true,autoCompactThreshold:0.85});
       const read=createHistoryReader(()=>tree);
       const get=(data)=>data.messages.find(m=>m.tool_call_id===call.id).content;
       handle=(data,res)=>data.tools?respond(res,'Reply kept'):summarize(data,res);

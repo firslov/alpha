@@ -6,7 +6,9 @@ const { once } = require('node:events');
 const root = path.resolve(__dirname, '../web');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-project-create-ui-'));
 app.setPath('userData', tmp);
-const watchdog = setTimeout(() => app.exit(1), 30000);
+let phase = 'creation';
+const watchdog = setTimeout(() => { console.error('Project UI timeout:', phase); app.exit(1); }, 30000);
+const beginPhase = name => { phase = name; watchdog.refresh(); };
 app.whenReady().then(async () => {
  let server, win;
  const sessions = [{ instanceId:'fixture',title:'资料整理',kind:'agent',cwd:'/workspace/research',model:'gpt-6-astra',thinkingLevel:'high' }];
@@ -282,6 +284,7 @@ app.whenReady().then(async () => {
   assert.equal(await js(`!!document.querySelector('#sessions .session-title-edit')`),false);
   console.log('PASS project creation, confirmed deletion/failure/retry/tab cleanup, sidebar creation/activity/buckets/pinning/rename order');
 
+  beginPhase('directory search and navigation');
   const refreshedSelection = await js(`(async()=>{
     const {initUnifiedSidebarSearch}=await import('/js/sidebar-unified-search.js');
     const host=document.createElement('div'), input=document.createElement('input'), results=document.createElement('div');
@@ -434,6 +437,7 @@ app.whenReady().then(async () => {
   assert(await js(`document.querySelector('[data-project-id="scale-29"]').getAttribute('aria-expanded')==='true' && document.querySelector('.project-chat.current')?.pathname===location.pathname`));
   console.log('PASS 40-project / 432-conversation directory, same-name navigation, Escape and scroll restoration, live focus, 200px and narrow layouts', JSON.stringify(result));
 
+  beginPhase('pinned conversations and workflow layouts');
   win.setContentSize(1180,850);
   await wait(`innerWidth>700`);
   assert(await js(`document.querySelector('[data-project-group="scale-29"] .project-other-toggle').getAttribute('aria-expanded')==='true'`), 'search must expand a folded match');

@@ -79,6 +79,7 @@ app.whenReady().then(async()=>{try{
    await js(`document.querySelector('.job-note[data-status=failed]').open=true;document.querySelector('.delivery-detail').open=true`);
   }
  }
+ timer.refresh(); // Reconnect and branch replay have their own 30s watchdog.
  await win.loadURL(base);await js(`(async()=>{(await import('/js/session-manager.js')).openTab(${JSON.stringify(instanceId)})})()`);
  await wait('document.querySelectorAll(".compaction-marker").length===3');
  assert.equal(await js('document.querySelector(".cm-metrics").textContent'),'累计覆盖 29 条记录 · ~34.2k → ~19.6k');
@@ -130,6 +131,8 @@ app.whenReady().then(async()=>{try{
  await wait('document.querySelector(".stream")?.textContent.includes("新分支正文") || [...document.querySelectorAll(".q-text")].some(n=>n.textContent==="新分支正文")');
  assert.equal(await js('document.querySelectorAll(".compaction-marker").length'), 1);
  assert.equal(await js('[...document.querySelectorAll(".q-text")].some(n=>n.textContent.startsWith("旧分支正文"))'), false);
+ timer.refresh(); // Bound shutdown separately from rendering and replay.
+ win.destroy();await hub.shutdown();clearTimeout(timer);
  console.log('PASS compaction UI: real HTTP/SSE, receipt merge, unrelated info, replay, details and 320/390/1280 themes');
- win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
+ app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});
