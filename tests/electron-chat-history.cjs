@@ -427,6 +427,8 @@ app.whenReady().then(async()=>{try{
    await js(`document.querySelector('#archive-close').click()`);
    await wait(`document.querySelector('#archive-panel').hidden`);
  }
+ // Keep the 30s watchdog per scenario; earlier UI interactions don't count against replay.
+ timer.refresh();
  // Same prose and provider call IDs in different turns must not join a different reply.
  const {instanceId:orderId}=await post('/sessions',{cwd:e.dir,kind:'agent'});
  const orderSession=h.owners.get(orderId), orderView=`document.querySelector('session-view[session-id="${orderId}"]')`;
@@ -542,6 +544,7 @@ app.whenReady().then(async()=>{try{
  assert.deepEqual(await js(topOrder),[...expectedOrder,...Array(12).fill('reply')]);
  console.log('PASS saved tool activity before replies: 117 calls, failure, diff, child, reused IDs, repeated reconnect, 440/1100px and older pages');
  console.log('PASS desktop history: bounded transcript, paging/focus, queue, stop and rewind, inert resources, math, code literals, session-owned result links, recall and late submit focus');
+ timer.refresh();
  // Seed old, untagged reply frames directly so changes to live capture cannot
  // hide a regression when reopening an existing journal.
  const {instanceId:legacyId}=await post('/sessions',{cwd:e.dir,kind:'agent'});

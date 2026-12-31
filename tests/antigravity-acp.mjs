@@ -74,6 +74,9 @@ async function fixtureCli() {
   };
   const call = async (name, args = {}) => {
     await checkPermission(name);
+    return invoke(name, args);
+  };
+  const invoke = async (name, args) => {
     const res = await rpc('tools/call', { name, arguments: args });
     assert(!res.error, name + ': ' + JSON.stringify(res.error));
     return res.result.content.map(b => b.text).join('');
@@ -171,7 +174,14 @@ async function fixtureCli() {
       } else if (task.includes('Tools are paused')) {
         assert(!tools); emit('bounded report');
       } else if (task.includes('READ_PAIR_PROBE')) {
-        const pair=await Promise.all(['first','second'].map(path=>call('read_file',{path})));
+        // Authorize both reads before offering them together. Independent permission
+        // round trips can otherwise put the second frame outside the batch window.
+        const paths = ['first','second'];
+        await Promise.all(paths.map(() => checkPermission('read_file')));
+        child.stdin.cork();
+        const replies = paths.map(path => invoke('read_file', {path}));
+        child.stdin.uncork();
+        const pair = await Promise.all(replies);
         assert.deepEqual(pair,['first:ok','second:ok']);
         emit('pair returned');
       } else if (task.includes('PREVIEW_PROBE')) {
@@ -1117,7 +1127,10 @@ test("Antigravity is an opt-in interactive desktop session that resumes by ACP I
   const { AshBridge } = await import("../dist/bridges/ash.js");
   let hub;
   t.after(async () => {
-    try { await hub?.shutdown(); } finally { await fs.rm(home, { recursive: true, force: true }); }
+    // Windows taskkill and the release of the child's cwd can outlive hub shutdown.
+    try { await hub?.shutdown(); } finally {
+      await fs.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
   const calls = async () => {
     const content = await fs.readFile(logFile, "utf8");
