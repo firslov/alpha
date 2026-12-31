@@ -574,8 +574,14 @@ app.whenReady().then(async () => {
   workflowFeature = {id:'fixture-progress',name:'Fixture progress',scope:'application',state:'active',enabled:true,
     pluginId:'fixture',projectResources:[{id:'fixture-progress',placement:'project-progress'}]};
   large.activities = [{sessionId:coordinator,pluginId:'fixture',state:'running',label:'review · 第 3 轮 · 已验收 1/2 步',progress:{resourceId:'fixture-progress',running:1,confirmation:0}}];
-  await js(`(async () => { await (await import('/js/extensions/feature-state.js')).refreshFeaturesForNavigation();
-    await (await import('/js/projects.js')).loadSidebarProjects(); })()`);
+  // Fixture writes bypass the host. Invalidate reads taken before each change,
+  // or loadSidebarProjects() can join an older in-flight foreground poll.
+  const reload = () => js(`import('/js/projects.js').then(async m => {
+    document.dispatchEvent(new CustomEvent('ash:host-state-changed',{detail:{domains:['projects']}}));
+    await m.loadSidebarProjects(); return true;
+  })`);
+  await js(`import('/js/extensions/feature-state.js').then(m=>m.refreshFeaturesForNavigation())`);
+  await reload();
   await js(`${group}.querySelector('.project-heading .project-more').click()`);
   assert(await js(`!!document.querySelector('dialog[open] .project-section-head .project-add-conversation')`));
   assert.equal(await js(`!!${group}.querySelector('.project-group-actions,.project-sidebar-progress,.project-workflows,.project-usage,.project-history,.project-graph')`),false);
@@ -601,7 +607,6 @@ app.whenReady().then(async () => {
   await js(`document.querySelector('${quick} .extension-resource-confirm .p-btn').click()`);
   await wait(`document.querySelector('${quick} [data-resource-action="clear-work"]')`);
   await js(`document.querySelector('${quick}').close()`); await wait(`!document.querySelector('dialog')`);
-  const reload = () => js(`import('/js/projects.js').then(m => m.loadSidebarProjects()).then(()=>true)`);
   large.activities[0].state='paused'; large.activities[0].progress.running=0;
   await reload();
   assert(await js(`${flow}.matches('.paused:not([hidden])') && !${flow}.getAnimations({subtree:true}).length`));
