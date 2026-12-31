@@ -22,7 +22,10 @@ export function readEntryIdTags(messages: unknown[]): (string | null)[] {
 }
 
 export interface Capture {
-  flush(): Promise<void>;
+  /** A transient error left the previous snapshot uncommitted. */
+  readonly retryPending: boolean;
+  /** False when the snapshot cannot be aligned with the persisted tree. */
+  flush(): Promise<boolean>;
   getEntryIdAt(messageIndex: number): string | null;
   resetTo(ids: (string | null)[]): void;
   truncateTo(n: number): void;
@@ -32,6 +35,8 @@ export interface Capture {
 export interface CaptureOpts {
   onWarn?(msg: string): void;
   onFlushResult?(failure?: { error: unknown }): void;
+  /** Pin the replay boundary before snapshot I/O; notify only after durable user writes. */
+  beforeSnapshot?(): (ids: readonly string[]) => void;
   shutdownSignal?: AbortSignal;
 }
 
@@ -59,6 +64,7 @@ export function createCapture(
     opts?.shutdownSignal?.throwIfAborted();
     const store = getStore();
     if (!store || desynced) return false;
+    const committed = opts?.beforeSnapshot?.();
     let snap;
     try {
       // Only the message list is needed — skip the kernel's full-conversation
@@ -127,14 +133,21 @@ export function createCapture(
     let ai = 0;
     const aligned = newMessages.map((m) => (isSystemNoteMessage(m) ? null : newIds[ai++]));
     liveEntryIds = [...liveEntryIds, ...aligned];
+    if (committed && toAppend.some(m => m.role === 'user')) committed(newIds);
     return true;
   };
 
+  let retryPending = false;
   return {
+    get retryPending() { return retryPending; },
     async flush() {
       try {
-        if (await captureMessages()) opts?.onFlushResult?.();
+        const captured = await captureMessages();
+        retryPending = false;
+        if (captured) opts?.onFlushResult?.();
+        return captured;
       } catch (error) {
+        retryPending = true;
         opts?.onFlushResult?.({ error });
         throw error;
       }

@@ -95,17 +95,12 @@
 #config-overlay .config-apikey-toggle:hover { background: var(--bg3); color: var(--text); }
 #config-overlay .config-apikey-toggle.showing { color: var(--accent); }
 
-/* ── Model / cwd rows (input + trailing icon button) ────────────────── */
-#config-overlay .config-model-wrap,
 #config-overlay .config-cwd-wrap {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-#config-overlay .config-model-wrap .p-input,
 #config-overlay .config-cwd-wrap .p-input { flex: 1; min-width: 0; }
-/* Keep refresh/browse buttons at p-icon-btn size inside the input rows. */
-#config-overlay #config-model-refresh { width: 26px; height: 26px; flex-shrink: 0; }
 #config-overlay #config-cwd-pick { flex-shrink: 0; }
 
 /* ── Switch (auto-approve / notifications) ──────────────────────────── */
@@ -121,9 +116,9 @@
 #config-overlay .config-toggle-slider {
   position: relative;
   flex-shrink: 0;
-  width: 36px;
-  height: 20px;
-  background: var(--bg4);
+  width: 32px;
+  height: 18px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
   border-radius: var(--radius-pill);
   transition: background var(--dur-fast) var(--ease-out-expo);
 }
@@ -132,18 +127,18 @@
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-sm);
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 18%);
   transition: transform var(--dur-fast) var(--ease-out-expo);
 }
 #config-overlay .config-toggle input:checked + .config-toggle-slider {
   background: var(--accent);
 }
 #config-overlay .config-toggle input:checked + .config-toggle-slider::after {
-  transform: translateX(16px);
+  transform: translateX(14px);
 }
 #config-overlay .config-toggle-label {
   font-size: var(--fs-sm);
@@ -206,7 +201,20 @@
 #config-invalid { color: var(--error); }
 
 /* A readable form rhythm, with quiet section dividers and generous fields. */
-#config-body-simple { gap: 18px; }
+#config-body-simple { gap:12px; padding:12px 16px; container:settings / inline-size; }
+#config-overlay .config-group { padding:12px; flex:none; margin:0; min-width:0; }
+.config-group > .p-group-title { margin:0 0 10px; font-size:var(--fs-sm); font-weight:600; color:var(--text); }
+.config-group .config-field + .config-field { margin-top:10px; }
+.config-group.config-trust { border-color:rgba(var(--red-rgb),.23); }
+.config-interface-grid { display:grid; gap:10px; grid-template-columns:minmax(0,1fr); }
+.config-interface-grid .config-field { min-width:0; }
+.config-interface-grid .config-field + .config-field { margin:0; }
+@container settings (min-width:320px) { .config-interface-grid { grid-template-columns:minmax(0,1fr) 110px; } }
+#config-overlay .config-footer { justify-content:space-between; gap:6px; padding:10px 14px; }
+#config-overlay .config-footer .config-actions { margin:0 0 0 auto; padding:0; border:0; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
+#config-overlay .config-footer .cfg-status-row { padding:0; }
+#config-overlay .cfg-status-row:not(:has(> :not([hidden]))) { display:none; }
+#config-unsaved::before { content:''; display:inline-block; width:6px; height:6px; margin-right:5px; border-radius:50%; background:var(--accent); }
 #config-overlay .p-section { margin: 10px 0 0; padding-top: 20px; border-top: 1px solid var(--border-light); }
 #config-overlay .p-section:first-child { padding-top: 0; margin-top: 2px; border: 0; }
 #config-overlay .config-field { gap: 8px; }
@@ -220,7 +228,6 @@
 #config-overlay .config-toggle input { display: block; position: absolute; width: 36px; height: 20px; opacity: 0; margin: 0; }
 #config-overlay .config-toggle input:focus-visible + .config-toggle-slider { outline: 2px solid var(--accent); outline-offset: 3px; }
 #config-overlay .config-actions { padding-top: 16px; border-top: 1px solid var(--border-light); margin-top: 4px; }
-#config-overlay #config-model-refresh { width: 32px; height: 32px; }
 #config-overlay .config-apikey-toggle { width: 30px; height: 30px; }
 #config-overlay .config-apikey-wrap .p-input { padding-right: 38px; }
 #config-editor { min-height: 240px; padding: 14px; background: var(--bg2); border-color: var(--border); border-radius: 10px; line-height: 1.8; }
@@ -233,7 +240,7 @@
 #config-body-simple[inert], #config-body-advanced[inert] { opacity: .45; }
 
 /* Desktop lifecycle settings stay separate from the provider configuration. */
-#config-overlay .desktop-background { flex-shrink: 0; margin: 0 20px; border-bottom: 1px solid var(--border-light); }
+#config-overlay .desktop-background { padding-block: 0; }
 #config-overlay .desktop-background[hidden] { display: none; }
 #config-overlay .desktop-background summary { display: flex; align-items: center; justify-content: space-between; padding: 12px 0; cursor: pointer; color: var(--text-dim); font-size: var(--fs-sm); list-style: none; }
 #config-overlay .desktop-background summary::-webkit-details-marker { display: none; }

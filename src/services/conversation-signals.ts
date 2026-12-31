@@ -34,14 +34,12 @@ export async function notifyTaskSource(coordinator: Session, store: Collaboratio
     store.prepareSignal(id,notice); // Durable before a potentially ambiguous side effect.
     if (!busy) { dispatch=notice; return null; }
     const item = {id:queueId,query:text,delivery:'steer' as const,queuedAt:notice.createdAt};
-    (coordinator.queuedItems ??= new Map()).set(queueId,item);(coordinator.queuedQueries ??= []).push(text);
+    (coordinator.queuedItems ??= new Map()).set(queueId,item);
     let accepted: boolean | undefined;
     try { accepted=coordinator.bridge.steer!(text,queueId); }
     catch { accepted=undefined; }
     if (!accepted) {
-      if (coordinator.queuedItems.delete(queueId)) {
-        const index=coordinator.queuedQueries.indexOf(text);if(index>=0)coordinator.queuedQueries.splice(index,1);
-      }
+      coordinator.queuedItems.delete(queueId);
       return store.updateSignal(id,requestKey,{state:accepted===undefined?'uncertain':'rejected'});
     }
     if (coordinator.queuedItems.has(queueId)) runtime.publishQueue(coordinator,'agent:queued',{...item,queueId});

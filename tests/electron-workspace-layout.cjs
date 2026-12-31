@@ -60,44 +60,47 @@ app.whenReady().then(async () => {
       assert(response.ok, await response.clone().text());
       return response.json();
     }
-    const fresh = (await request('/api/plugins')).plugins.filter(plugin => plugin.includedApp);
-    assert.equal(fresh.length, process.platform === 'darwin' ? 8 : 7);
+    const { plugins, restorable } = await request('/api/plugins');
+    const fresh = plugins.filter(plugin => plugin.includedApp);
+    assert.equal(fresh.length, process.platform === 'darwin' ? 3 : 2);
     assert(fresh.some(plugin => plugin.manifest.id === 'ashub-personal-assistant'));
-    assert(fresh.every(plugin => plugin.bundled && !plugin.enabled && !plugin.autoApprove));
-    const bundledBrowser = fresh.find(plugin => plugin.manifest.id === 'ashub-browser-automation');
-    const bundledOwner = pages.bind('bundled-test-session', bundledBrowser.id, async () => false);
-    assert(!bundledOwner.available());
-    await request('/api/plugins','PUT',{id:bundledBrowser.id,enabled:true});
-    assert(bundledOwner.available(),'bundled browser uses the native service without installing a ZIP');
+    assert(fresh.every(plugin => plugin.bundled && !plugin.autoApprove && !plugin.enabled));
+    const { pluginCatalog, pluginHost } = fixture.load('src/plugins.ts');
+    const catalog = pluginCatalog(path.join(fixture.dir, 'settings.json'), pluginHost(true));
+    const managed = ['ashub-project-management', 'ashub-image-display', 'ashub-browser-automation', 'ashub-scheduled-tasks', 'ashub-voice-input'].map(id => {
+      const entry = catalog.find(p => p.manifest?.id === id);
+      assert(entry?.appManaged && entry.enabled, id + ' is built in and enabled by default');
+      assert(!plugins.some(p => p.manifest?.id === id) && !restorable.some(p => p.id === id));
+      return entry;
+    });
+    const { features } = await request('/api/extensions');
+    const projectFeature = features.find(f=>f.name==='项目管理');
+    assert(projectFeature?.enabled && projectFeature.state==='active' && projectFeature.ui.panels.some(p=>p.id==='continuation'));
+    const browserFeature = features.find(f => f.name === '会话浏览器');
+    assert(browserFeature?.pluginId && browserFeature.enabled && browserFeature.state === 'active');
+    assert(!browserFeature.ui?.panels?.length, 'the native browser has no toolbar panel');
+    const bundledOwner = pages.bind('bundled-test-session', browserFeature.pluginId, async () => false);
+    assert(bundledOwner.available(),'built-in browser uses the native service without installing a ZIP');
     await assert.rejects(bundledOwner.run({op:'open',url:'https://docs.example/lesson'}),/permission denied/i);
-    await request('/api/plugins','PUT',{id:bundledBrowser.id,enabled:false});
-    assert(!bundledOwner.available());
     bundledOwner.close();
-    const plugin = path.join(root, 'examples/extensions/browser-automation');
+    const plugin = path.join(root, 'examples/extensions/personal-assistant');
     const pkg = JSON.parse(fs.readFileSync(path.join(plugin, 'package.json')));
-    const archive = process.env.ASHUB_BROWSER_TEST_ZIP
-      ? fs.readFileSync(process.env.ASHUB_BROWSER_TEST_ZIP)
-      : zip(
-          Object.fromEntries(
-            ['package.json', ...pkg.files].map((f) => [f, fs.readFileSync(path.join(plugin, f), 'utf8')]),
-          ),
-        );
-    const preview = await request('/api/plugins/install?action=preview', 'POST', archive);
-    assert(preview.canInstall);
-    const job = await request('/api/plugins/install?action=confirm', 'POST', { token: preview.token });
-    await until(async () => {
-      const j = await request('/api/plugins/install?id=' + job.id);
-      assert.notEqual(j.state, 'failed', j.error);
-      return j.state === 'succeeded';
-    }, 'install');
-    // Install the current project extension, including its application entry.
-    const projectRoot = path.join(root, 'examples/extensions/project-management');
-    const projectZip = process.env.ASHUB_PROJECT_TEST_ZIP ? fs.readFileSync(process.env.ASHUB_PROJECT_TEST_ZIP) :
-      zip(require('./project-package-fixture.cjs').projectPackageFiles(projectRoot));
-    const projectPreview = await request('/api/plugins/install?action=preview','POST',projectZip);
-    assert(projectPreview.canInstall);
-    const projectJob = await request('/api/plugins/install?action=confirm','POST',{token:projectPreview.token});
-    await until(async()=>{const j=await request('/api/plugins/install?id='+projectJob.id); assert.notEqual(j.state,'failed',j.error);return j.state==='succeeded';},'project plugin installed');
+    const archive = zip(Object.fromEntries(
+      ['package.json', ...pkg.files].map((f) => [f, fs.readFileSync(path.join(plugin, f), 'utf8')]),
+    ));
+    async function installZip(bytes) {
+      const preview = await request('/api/plugins/install?action=preview', 'POST', bytes);
+      assert(preview.canInstall, JSON.stringify(preview.checks));
+      const job = await request('/api/plugins/install?action=confirm', 'POST', { token: preview.token });
+      const route = '/api/plugins/install?id=' + job.id;
+      await until(async () => {
+        const result = await request(route);
+        assert.notEqual(result.state, 'failed', result.error);
+        return result.state === 'succeeded';
+      }, 'install ' + preview.name);
+      await request(route, 'DELETE');
+    }
+    await installZip(archive);
     // An unrelated plugin contributes a real toolbar panel. Its local panel ID
     // deliberately matches the retired browser panel to exercise plugin scoping.
     const toolsZip = zip({
@@ -106,15 +109,9 @@ app.whenReady().then(async () => {
         ui:{version:1,panels:[{id:'browser',title:'资料',components:[{type:'text',text:'资料'}]}]}}),
       'index.mjs':'export default () => {}',
     });
-    const toolPreview = await request('/api/plugins/install?action=preview','POST',toolsZip);
-    assert(toolPreview.canInstall,JSON.stringify(toolPreview));
-    const toolJob = await request('/api/plugins/install?action=confirm','POST',{token:toolPreview.token});
-    await until(async()=>{const j=await request('/api/plugins/install?id='+toolJob.id);assert.notEqual(j.state,'failed',j.error);return j.state==='succeeded';},'extra panel installed');
-    await request('/api/plugins/install?id='+toolJob.id,'DELETE');
-    for(const installed of (await request('/api/plugins')).plugins.filter(p=>p.includedApp && !p.bundled)){
-      assert(!installed.enabled,'ZIP upgrade preserves disabled bundled state');
-      await request('/api/plugins','PUT',{id:installed.id,enabled:true});
-    }
+    await installZip(toolsZip);
+    const assistantPlugin = (await request('/api/plugins')).plugins.find(p => p.manifest?.id === pkg.name);
+    assert(assistantPlugin?.includedApp && !assistantPlugin.bundled && !assistantPlugin.enabled, 'assistant ZIP upgrade preserves disabled bundled state');
     let delayNextStatus;
     ipcMain.handle('desktop:browser-status', (_e, id) => {
       const result = pages.status(id), delay = delayNextStatus;
@@ -165,8 +162,7 @@ app.whenReady().then(async () => {
     await js("localStorage.setItem('ash.lang','zh')");
     await win.loadURL(base);
     await until(() => js("!!document.querySelector('.extension-menu[aria-label=资料]')"), 'extension menu');
-    const browserInstallId = (await request('/api/plugins')).plugins.find(p=>p.manifest?.id==='ashub-browser-automation').id;
-    const browserFeatureId = 'plugin-'+browserInstallId;
+    const browserFeatureId = browserFeature.id;
     const retiredKey = 'extension-'+browserFeatureId.length+'-'+browserFeatureId+'-panel-7-browser';
     async function assertRetiredEntryAbsent() {
       assert(await js(`!document.getElementById(${JSON.stringify(retiredKey+'-toggle')}) &&
@@ -325,6 +321,61 @@ app.whenReady().then(async () => {
         await capture('chat-' + width + '-' + mode);
       }
     }
+    if (!baseline) {
+      const chrome = await js(`(()=>{
+        const height = selector => document.querySelector(selector).offsetHeight;
+        const row = document.querySelector('#sessions li.current');
+        const tray = row.querySelector('.session-actions');
+        const buttons = [...tray.querySelectorAll('button')].filter(b=>b.offsetWidth);
+        const title = row.querySelector('.session-title');
+        const time = row.querySelector('.session-time');
+        const resting = row.getBoundingClientRect();
+        const center = r=>r.top + r.height/2;
+        const inline = resting.height<=36 && time.offsetWidth>0 &&
+          Math.abs(center(time.getBoundingClientRect())-center(title.getBoundingClientRect()))<1 &&
+          title.getBoundingClientRect().right<=time.getBoundingClientRect().left;
+        buttons.find(b=>!b.disabled).focus();
+        const rect = tray.getBoundingClientRect();
+        const icons = [...document.querySelectorAll('#toolbar > button[id]:not(.extension-menu) > svg')];
+        const chip = document.querySelector('.connection-chip'), version = chip.querySelector('#version-current');
+        const status = getComputedStyle(chip.querySelector('#conn')), label = getComputedStyle(version);
+        return {
+          unified: !document.querySelector('.title-bar #spinner') && label.fontFamily===status.fontFamily &&
+            label.fontSize===status.fontSize && label.color===status.color && label.borderWidth==='0px' &&
+            version.getBoundingClientRect().right<=chip.getBoundingClientRect().right,
+          heights: ['.title-bar','#session-tabs','.session-tab.active','.connection-chip','#version-current'].map(height),
+          icons: icons.filter(s=>s.getAttribute('viewBox')==='0 0 24 24' && s.getAttribute('stroke-width')==='1.55').length,
+          tray: buttons.length===3 && buttons[0].matches('.session-pin-btn') && buttons[1].matches('.session-edit') && buttons[2].matches('.session-more') &&
+            inline && !time.offsetWidth && row.offsetHeight===resting.height && title.offsetWidth>0 &&
+            new Set(buttons.map(b=>b.offsetTop)).size===1 && rect.left>=title.getBoundingClientRect().right &&
+            rect.right<=resting.right && Math.abs(center(rect)-center(resting))<1 && getComputedStyle(tray).pointerEvents==='auto'
+        };
+      })()`);
+      await capture('sidebar-actions');
+      assert.deepEqual(chrome,{unified:true,heights:[52,32,26,24,24],icons:10,tray:true});
+      await js('document.activeElement.blur()');
+      const debug = win.webContents.debugger;
+      debug.attach();
+      try {
+        await debug.sendCommand('Emulation.setTouchEmulationEnabled', {enabled:true});
+        const touch = await js(`(()=>{
+          const row=document.querySelector('#sessions li.current'), get=s=>row.querySelector(s);
+          const more=get('.session-more'), edit=get('.session-edit'), pin=get('.session-pin-btn');
+          const compact=row.offsetHeight===44 && more.offsetWidth>=40 && !edit.offsetWidth && !pin.offsetWidth;
+          more.click();
+          const menu=get('.session-menu:popover-open');
+          const usable=[pin,edit].every(b=>menu.contains(b) && b.offsetHeight>=40) && menu.querySelector('.session-cwd').offsetWidth>0;
+          edit.click();
+          const editing=document.activeElement===get('.session-title-edit') && !menu.matches(':popover-open');
+          document.activeElement.blur();
+          return {compact,usable,editing};
+        })()`);
+        assert.deepEqual(touch,{compact:true,usable:true,editing:true});
+      } finally {
+        await debug.sendCommand('Emulation.setTouchEmulationEnabled', {enabled:false});
+        debug.detach();
+      }
+    }
     const keyboard = (keyCode) => {
       win.webContents.sendInputEvent({type:'keyDown', keyCode});
       if (keyCode === 'Enter') win.webContents.sendInputEvent({type:'char', keyCode:'\r'});
@@ -361,6 +412,27 @@ app.whenReady().then(async () => {
         });
         assert(await js(`(()=>{const r=document.querySelector('#config-overlay').getBoundingClientRect();return r.left>=0 && r.right<=innerWidth;})()`));
         if (width === 960 || width === 1440) await capture('settings-' + width + '-dark');
+        if (width === 1440) {
+          await until(() => js(`!document.querySelector('#config-body-simple').inert`), 'Settings ready');
+          assert(await js(`(()=>{
+            const get=id=>document.getElementById('config-'+id);
+            const cwd=get('default-cwd'), original=cwd.value, body=get('body-simple');
+            const footer=get('save-simple').getBoundingClientRect();
+            body.scrollTop=body.scrollHeight;
+            if(footer.bottom>innerHeight || footer.top!==get('save-simple').getBoundingClientRect().top || !get('unsaved').hidden) return false;
+            cwd.value='draft-directory';cwd.dispatchEvent(new Event('input'));
+            if(get('unsaved').hidden)return false;
+            get('reset').click();
+            if(!get('unsaved').hidden || cwd.value!==original)return false;
+            get('mode-tabs').querySelector('[data-mode=advanced]').click();
+            const editor=get('editor'), previous=editor.value;
+            editor.value='{';editor.dispatchEvent(new Event('input'));
+            const valid=!get('invalid').hidden && get('save-simple').hidden && !get('format').hidden && !get('save').hidden;
+            editor.value=previous;editor.dispatchEvent(new Event('input'));
+            get('mode-tabs').querySelector('[data-mode=simple]').click();
+            return valid && get('invalid').hidden && get('valid').hidden && !get('save-simple').hidden;
+          })()`), 'Sticky footer, dirty/reset state and JSON feedback');
+        }
         if (width === 960) await js(`document.querySelector('#config-close').click()`);
         else keyboard('Escape');
         await until(() => js(`document.querySelector('#config-overlay').hidden && document.activeElement.id==='config-toggle'`), 'Settings returns focus');
@@ -392,7 +464,7 @@ app.whenReady().then(async () => {
         } finally { void setConfigOpen(false); }
       })()`);
       assert(!rail.docked.hidden && rail.docked.railWidth === 52 && rail.docked.cssReserve !== '0px' &&
-        !rail.overlaid.hidden && rail.overlaid.railWidth === 160 && rail.overlaid.cssReserve === '0px' &&
+        !rail.overlaid.hidden && rail.overlaid.railWidth === 164 && rail.overlaid.cssReserve === '0px' &&
         !rail.redocked.hidden && rail.redocked.railWidth === 52 && rail.redocked.cssReserve === rail.docked.cssReserve,
       JSON.stringify(rail));
       await resize(1440);
@@ -425,22 +497,49 @@ app.whenReady().then(async () => {
         .map(button=>button.id)`);
       const railNames = (plugins, settings) => js(`['plugins-toggle','config-toggle'].every((id,i)=>{
         const button=document.getElementById(id), name=${JSON.stringify([plugins, settings])}[i];
-        return button.ariaLabel===name && getComputedStyle(button,'::after').content.includes(name);
+        const content=getComputedStyle(button,'::after').content;
+        const expanded=document.getElementById('toolbar').offsetWidth===164;
+        return button.ariaLabel===name && button.title===name && (expanded ? content.includes(name) :
+          content==='none' && button.offsetWidth===34 && button.offsetHeight===34);
       })`);
       const compactOrder = await railOrder();
+      assert.equal(compactOrder.at(-1), 'contact-author');
+      assert(!compactOrder.includes('export-btn'));
+      const checkContact = async (name, dismiss) => {
+        const info = await js(`(async()=>{
+          const button = document.getElementById('contact-author');
+          button.focus(); button.click();
+          const dialog = document.querySelector('dialog.author-contact:modal');
+          const image = dialog.querySelector('img'); await image.decode();
+          const bounds = dialog.getBoundingClientRect(), code = image.getBoundingClientRect();
+          return [button.title, button.ariaLabel, dialog.querySelector('h2').textContent,
+            document.activeElement === dialog.querySelector('button'), image.naturalWidth === 732,
+            code.width >= 172 && code.width === code.height, bounds.left >= 0 && bounds.right <= innerWidth &&
+              bounds.top >= 0 && bounds.bottom <= innerHeight && dialog.scrollWidth <= dialog.clientWidth];
+        })()`);
+        assert.deepEqual(info, [name,name,name,true,true,true,true]);
+        await captureToolbar('contact-'+dismiss);
+        if (dismiss === 'escape') {
+          for (const type of ['keyDown','keyUp']) win.webContents.sendInputEvent({type,keyCode:'Escape'});
+        } else if (dismiss === 'backdrop') {
+          for (const type of ['mouseDown','mouseUp']) win.webContents.sendInputEvent({type,button:'left',x:20,y:100,clickCount:1});
+        } else await js(`document.querySelector('.author-contact button').click()`);
+        await until(()=>js(`!document.querySelector('.author-contact') && document.activeElement.id==='contact-author'`),'contact closes and restores focus: '+dismiss);
+      };
       const sidebarWasCollapsed = await js("document.querySelector('.app').classList.contains('sidebar-collapsed')");
       assert(await railNames('插件', '设置'), 'key tools are named in the compact rail');
       await theme('light');
       await captureToolbar('toolbar-1440-light-compact');
       win.focus();
       win.webContents.focus();
+      await checkContact('联系作者', 'escape');
       await js("document.getElementById('rail-labels-toggle').focus()");
       for (const type of ['keyDown','char','keyUp']) win.webContents.sendInputEvent({type,keyCode:type==='char'?'\r':'Enter'});
       await until(()=>js("document.getElementById('rail-labels-toggle').ariaPressed==='true'"),'keyboard expands tool names');
       const expandedRail = await js(`({focused:document.activeElement.id, keyboard:document.activeElement.matches(':focus-visible'),
         width:document.querySelector('#toolbar').offsetWidth, name:getComputedStyle(document.getElementById('files-toggle'),'::after').content,
         title:document.getElementById('files-toggle').title, settingsDirection:getComputedStyle(document.getElementById('config-toggle')).flexDirection})`);
-      assert(expandedRail.focused==='rail-labels-toggle' && expandedRail.keyboard && expandedRail.width===160 &&
+      assert(expandedRail.focused==='rail-labels-toggle' && expandedRail.keyboard && expandedRail.width===164 &&
         expandedRail.name.includes(expandedRail.title) && expandedRail.settingsDirection==='row', JSON.stringify(expandedRail));
       assert.deepEqual(await railOrder(), compactOrder, 'label mode keeps the visible entry order');
       await captureToolbar('toolbar-1440-light-expanded');
@@ -448,6 +547,7 @@ app.whenReady().then(async () => {
       await js("import('/js/i18n.js').then(m=>m.setLang('en'))");
       assert(await railNames('Plugins', 'Settings'));
       await captureToolbar('toolbar-1440-dark-expanded');
+      await checkContact('Contact author', 'backdrop');
       await js("document.getElementById('config-toggle').click()");
       await until(()=>js("!document.getElementById('config-overlay').hidden"),'settings opens from the named rail');
       await js("document.getElementById('config-close').click()");
@@ -458,9 +558,10 @@ app.whenReady().then(async () => {
         assert(await js(`document.getElementById('rail-labels-toggle').offsetWidth===0 && document.querySelector('#toolbar').offsetWidth===52 &&
           document.documentElement.scrollWidth<=innerWidth && document.querySelector('#toolbar').scrollWidth<=52`), 'compact rail fits at '+width);
         await captureToolbar('toolbar-'+width+'-dark-compact');
+        if (width === 320) await checkContact('Contact author', 'close');
       }
       await resize(1440);
-      assert(await js("document.querySelector('#toolbar').offsetWidth===160"), 'wide layout restores the saved mode');
+      assert(await js("document.querySelector('#toolbar').offsetWidth===164"), 'wide layout restores the saved mode');
       await js("document.getElementById('rail-labels-toggle').click()");
       assert(await js("document.querySelector('#toolbar').offsetWidth===52 && document.getElementById('rail-labels-toggle').ariaPressed==='false' && localStorage.getItem('ash.toolbar.labels')==='0'"));
       assert.deepEqual(await railOrder(), compactOrder);
@@ -483,11 +584,39 @@ app.whenReady().then(async () => {
       await until(()=>js("!document.querySelector("+JSON.stringify(badge(other))+")"),'viewed error acknowledged');
       await js("import('/js/session-manager.js').then(m=>m.switchTo("+JSON.stringify(id)+"))");
       await js("import('/js/sse.js').then(m=>m.setModelCache({providers:[{name:'fixture',models:[{id:'long-model-name'.repeat(10)}]}]}))");
-      await js("document.querySelector('session-view:not([hidden]) .usage-model-balance').focus()");
+      emit('agent:info',{contextWindow:10000});
+      emit('agent:usage',{prompt_tokens:7500,prompt_cache_hit_tokens:6000,prompt_cache_miss_tokens:1500});
+      const meter = `document.getElementById('composer-telemetry-btn')`;
+      const details = `document.getElementById('composer-telemetry')`;
+      await until(()=>js(`${meter}.dataset.level==='warn' && ${meter}.textContent.includes('75%')`),'context warning at 75%');
+      await js(`${meter}.click()`);
+      assert(await js(`${details}.matches(':popover-open') && ${details}.innerText.includes('80.0%') && ${details}.getBoundingClientRect().bottom < ${meter}.getBoundingClientRect().top`),'usage opens above the rail');
+      emit('agent:usage',{prompt_tokens:9100,cache_reported:false});
+      await until(()=>js(`${meter}.dataset.level==='hot' && ${details}.innerText.includes('—') && !${details}.innerText.includes('80.0%')`),'live cache state');
+      await js("import('/js/session-manager.js').then(m=>m.switchTo("+JSON.stringify(other)+"))");
+      assert(await js(`!${details}.matches(':popover-open') && (${meter}.hidden || !${meter}.textContent.includes('91%'))`),'switch closes details and clears previous usage');
+      await js("import('/js/session-manager.js').then(m=>m.switchTo("+JSON.stringify(id)+"))");
+      await until(()=>js(`${meter}.textContent.includes('91%')`),'usage restored');
+      assert.deepEqual(await js(`(async()=>{
+        const {state}=await import('/js/state.js'), running=state.isProcessing, original=window.fetch;
+        const field=document.getElementById('query'); let cancellations=0;
+        const escape=(target,isComposing=false)=>target.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true,isComposing}));
+        try {
+          state.isProcessing=true;
+          window.fetch=(url,...args)=>String(url).endsWith('/cancel') ? (cancellations++, Promise.resolve(new Response())) : original(url,...args);
+          field.focus(); escape(field,true);
+          ${meter}.click(); escape(${details});
+          const closed=!${details}.matches(':popover-open') && document.activeElement===${meter};
+          const chip=document.querySelector('.composer-model-btn');chip.focus();chip.click();escape(chip);
+          const before=cancellations;field.focus();escape(field);
+          return [closed,before,cancellations];
+        } finally {window.fetch=original;state.isProcessing=running;}
+      })()`),[true,0,1],'IME, telemetry and loading picker consume Escape; plain Escape still interrupts');
+      await js("document.querySelector('#form .usage-model-balance').focus()");
       win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
       win.webContents.sendInputEvent({type:'char',keyCode:'\r'});
       win.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
-      await until(()=>js("document.querySelector('session-view:not([hidden]) .usage-model-balance').ariaExpanded==='true'"),'keyboard model picker');
+      await until(()=>js("document.querySelector('#form .usage-model-balance').ariaExpanded==='true'"),'keyboard model picker');
       for (const type of ['keyDown','keyUp']) win.webContents.sendInputEvent({type,keyCode:'Escape'});
       await until(()=>js("document.activeElement.matches('.usage-model-balance') && document.activeElement.ariaExpanded==='false'"),'model focus returned');
       for (const width of [390, 1440]) {
@@ -560,9 +689,7 @@ app.whenReady().then(async () => {
           { headers: { 'content-type': 'text/html; charset=utf-8' } },
         ),
     );
-    const lifetime = new AbortController();
-    pages.enable('layout-test', lifetime.signal);
-    const owner = pages.bind(id, 'layout-test', async () => true);
+    const owner = pages.bind(id, browserFeature.pluginId, async () => true);
     await owner.run({ op: 'open', url: site + '/lesson' });
     const view = () => win.contentView.children[0]?.webContents;
     await until(() => view()?.getURL() === site + '/lesson', 'initial native view');
@@ -759,10 +886,10 @@ app.whenReady().then(async () => {
       emit('agent:info',{model:'fixture-long-model-'.repeat(18),provider:'fixture'});
       const windowsLeaf = 'long-path-'.repeat(20);
       emit('shell:cwd-change',{cwd:'C:\\courses\\'+windowsLeaf});
-      await until(()=>js("document.querySelector('session-view:not([hidden]) .usage-location').textContent==="+JSON.stringify(windowsLeaf)),'Windows leaf is displayed');
-      assert(await js(`(()=>{const box=document.querySelector('session-view:not([hidden]) .usage-strip'),m=box.querySelector('.usage-model-balance'),cwd=box.querySelector('.usage-location');
-        return m.title.includes('fixture-long-model-') && cwd.title.includes('long-path-') && m.scrollWidth>m.clientWidth &&
-          m.getBoundingClientRect().right<=innerWidth && cwd.getBoundingClientRect().right<=innerWidth;})()`),'long identity and directory stay within the narrow strip');
+      await until(()=>js("document.querySelector('#session-cwd-meta.usage-location').textContent.split(' · ')[0]==="+JSON.stringify(windowsLeaf)),'Windows leaf is displayed');
+      assert(await js(`(()=>{const box=document.querySelector('#form .composer-rail'),m=box.querySelector('.usage-model-balance'),name=m.querySelector('.cm-name'),cwd=document.querySelector('#session-cwd-meta');
+        return m.title.includes('fixture-long-model-') && cwd.title.includes('long-path-') && name.scrollWidth>name.clientWidth &&
+          box.scrollWidth <= box.clientWidth && m.getBoundingClientRect().right<=innerWidth && cwd.clientWidth>0 && cwd.getBoundingClientRect().right<=innerWidth;})()`),'long identity and directory stay within the rail and header');
       await resize(1440);
       await js("document.querySelector('.app').classList.remove('sidebar-collapsed')");
       await until(()=>!!view(),'split page reattached');
@@ -941,72 +1068,82 @@ app.whenReady().then(async () => {
       assert(!await js("!!document.querySelector('.toast')"),'no stale handoff error on replacement page');
     }
     pages.control(id, 'close');
+    await request('/api/plugins', 'PUT', { id: assistantPlugin.id, enabled: true });
     await js("document.getElementById('plugins-toggle').click()");
     await until(
       () => js("!!document.querySelector('.plugin-item:not([data-builtin]) .plugin-configure')"),
       'plugin manager',
     );
     const inventory = (await request('/api/plugins')).plugins;
-    const browserPlugin = inventory.find(p=>p.manifest?.id==='ashub-browser-automation');
-    const projectPlugin = inventory.find(p=>p.manifest?.id==='ashub-project-management');
-    assert(browserPlugin && projectPlugin);
+    for (const { id, manifest } of managed) {
+      assert(!inventory.some(p=>p.id===id || p.manifest?.id===manifest.id));
+      assert(await js(`!document.querySelector('#plugin-toggle-${id}, #plugin-approval-toggle-${id}, #plugin-configure-${id}, .plugin-bound-features[data-plugin-id="${id}"], [data-feature-id="plugin-${id}"], [data-restore="${manifest.id}"]')`),
+        manifest.id + ' has no plugin, approval or service controls');
+    }
     assert(!await js("!!document.querySelector('#features-list .plugin-toggle')"),'no package management entries in App features');
     for (const plugin of inventory.filter(p=>p.includedApp)) {
       const selector = '#plugin-toggle-'+plugin.id;
       assert(await js("document.querySelector('#plugins-list').contains(document.querySelector("+JSON.stringify(selector)+")) && document.querySelectorAll("+JSON.stringify(selector)+").length===1"));
     }
     assert(!inventory.some(p=>p.manifest?.id==="ashub-kimi-coding-plan"));
-    const image = inventory.find(p=>p.bundled && p.manifest?.id==="ashub-image-display");
-    const imageToggle = '#plugin-toggle-'+image.id;
-    const imageRow='.plugin-item:has('+imageToggle+')';
-    assert(await js("(()=>{const e=document.querySelector("+JSON.stringify(imageRow+' .plugin-name')+");return e.offsetHeight<=2*parseFloat(getComputedStyle(e).lineHeight)+1})()"),
+    const optional = inventory.find(p=>p.bundled && p.manifest?.id==='ashub-multi-machine');
+    const toggle = '#plugin-toggle-'+optional.id;
+    const row='.plugin-item:has('+toggle+')';
+    assert(await js("(()=>{const e=document.querySelector("+JSON.stringify(row+' .plugin-name')+");return e.offsetHeight<=2*parseFloat(getComputedStyle(e).lineHeight)+1})()"),
       'the bundled source label must leave enough room for the plugin name');
-    await js("document.querySelector("+JSON.stringify(imageToggle)+").click()");
-    await until(()=>js("document.querySelector("+JSON.stringify(imageToggle)+").getAttribute('aria-checked')==='true'"),'enable Image Display from Local extensions');
-    await js("document.querySelector("+JSON.stringify(imageToggle)+").click()");
-    await until(()=>js("document.querySelector("+JSON.stringify(imageToggle)+").getAttribute('aria-checked')==='false'"),'disable Image Display from Local extensions');
-    // Two independent renderers observe a session-only switch and its consent.
+    for (const enabled of [true,false]) {
+      await js(`document.querySelector('${toggle}').click()`);
+      await until(()=>js(`document.querySelector('${toggle}').getAttribute('aria-checked')==='${enabled}'`),'toggle optional bundled plugin');
+    }
+    // Two independent renderers observe an optional plugin's switch and consent.
+    const toolsPlugin=inventory.find(p=>p.manifest?.id==='layout-tools');
+    assert(toolsPlugin && !toolsPlugin.bundled && toolsPlugin.enabled);
     const primary=win;
     await openWindow(base);
     const secondary=win;win=primary;
     const peer=source=>secondary.webContents.executeJavaScript(source);
     try {
       await peer("document.getElementById('plugins-toggle').click()");
-      const selector=JSON.stringify('#plugin-toggle-'+projectPlugin.id);
-      const consent=JSON.stringify('#plugin-approval-toggle-'+projectPlugin.id);
+      const selector=JSON.stringify('#plugin-toggle-'+toolsPlugin.id);
+      const consent=JSON.stringify('#plugin-approval-toggle-'+toolsPlugin.id);
       await until(()=>peer("!!document.querySelector("+selector+")"),'second plugin manager loaded');
-      const configure = '#plugins-list .plugin-item:has(#plugin-toggle-'+projectPlugin.id+') .plugin-configure';
+      const configure = '#plugins-list .plugin-item:has(#plugin-toggle-'+toolsPlugin.id+') .plugin-configure';
       await js("document.querySelector("+JSON.stringify(configure)+").focus()");
+      assert(await peer(`(()=>{
+        const button = document.querySelector(${JSON.stringify(configure)});
+        button.click();
+        const row = button.closest('.plugin-item'), approval = row.querySelector(${consent});
+        return approval?.offsetHeight > 0 && approval.getAttribute('aria-checked') === 'false' && !!row.querySelector('.plugin-uninstall-open');
+      })()`), 'ordinary plugin configuration exposes approval and uninstall');
       await peer("document.querySelector("+selector+").click()");
-      await until(()=>js("document.querySelector("+selector+")?.getAttribute('aria-checked')==='false'"),'remote window sees project disable');
-      assert(await js("document.activeElement===document.querySelector("+JSON.stringify(configure)+")"),'peer update preserves focus on the project configuration button');
-      const browserConfigure=JSON.stringify('#plugin-configure-'+browserPlugin.id);
-      const browserService=JSON.stringify('[data-plugin-id="'+browserPlugin.id+'"] .feature-toggle');
-      await js("document.querySelector("+browserConfigure+").click();document.querySelector("+browserService+").focus()");
+      await until(()=>js("document.querySelector("+selector+")?.getAttribute('aria-checked')==='false'"),'remote window sees plugin disable');
+      assert(await js("document.activeElement===document.querySelector("+JSON.stringify(configure)+")"),'peer update preserves focus on the plugin configuration button');
+      const assistantConfigure=JSON.stringify('#plugin-configure-'+assistantPlugin.id);
+      const assistantService=JSON.stringify('[data-plugin-id="'+assistantPlugin.id+'"] .feature-toggle');
+      await js("document.querySelector("+assistantConfigure+").click();document.querySelector("+assistantService+").focus()");
       await peer("document.querySelector("+consent+").click()");
       await until(()=>js("document.querySelector("+consent+")?.getAttribute('aria-checked')==='true'"),'remote window sees changed consent');
-      assert(await js("document.activeElement===document.querySelector("+browserService+")"),'cross-window consent change keeps focus on a reused feature switch');
-      await js("document.querySelector("+browserConfigure+").click()");
-      await request('/api/plugins','PUT',{id:projectPlugin.id,autoApprove:false});
-      await request('/api/plugins','PUT',{id:projectPlugin.id,enabled:true});
+      assert(await js("document.activeElement===document.querySelector("+assistantService+")"),'cross-window consent change keeps focus on a reused feature switch');
+      await js("document.querySelector("+assistantConfigure+").click()");
+      await request('/api/plugins','PUT',{id:toolsPlugin.id,autoApprove:false});
+      await request('/api/plugins','PUT',{id:toolsPlugin.id,enabled:true});
       await until(()=>js("document.querySelector("+selector+")?.getAttribute('aria-checked')==='true' && document.querySelector("+consent+")?.getAttribute('aria-checked')==='false'"),'remote window sees revocation and re-enable');
     } finally {secondary.destroy();}
-    const browserRow = '.plugin-item:has(.plugin-bound-features[data-plugin-id="'+browserPlugin.id+'"])';
-    await js("document.querySelector("+JSON.stringify(browserRow+' .plugin-configure')+").click()");
-    await until(()=>js("!!document.querySelector("+JSON.stringify(browserRow+' .feature-toggle')+")"),'browser service remains configurable');
-    assert(!await js("!!document.querySelector("+JSON.stringify(browserRow+' .plugin-entry-toggle')+")"));
-    const toolsPlugin=inventory.find(p=>p.manifest?.id==='layout-tools');
+    const assistantRow = '.plugin-item:has(.plugin-bound-features[data-plugin-id="'+assistantPlugin.id+'"])';
+    await js("document.querySelector("+JSON.stringify(assistantRow+' .plugin-configure')+").click()");
+    await until(()=>js("!!document.querySelector("+JSON.stringify(assistantRow+' .feature-toggle')+")"),'assistant service remains configurable');
+    assert(!await js("!!document.querySelector("+JSON.stringify(assistantRow+' .plugin-entry-toggle')+")"));
     const toolsRow='.plugin-item:has(.plugin-bound-features[data-plugin-id="'+toolsPlugin.id+'"])';
     await js("document.querySelector("+JSON.stringify(toolsRow+' .plugin-configure')+").click()");
+    assert(await js(`!!document.querySelector(${JSON.stringify(toolsRow+' .plugin-uninstall-open')})`), 'ordinary ZIP plugins remain removable');
     await until(()=>js("!!document.querySelector("+JSON.stringify(toolsRow+' .plugin-entry-toggle')+")"),'other plugin keeps its placement control');
-    assert(await js("document.querySelector('#plugins-list').contains(document.querySelector("+JSON.stringify(browserRow)+"))"),'browser appears in Local extensions');
-    assert(await js("!document.querySelector('#features-list [data-feature-id=mobile-access]') && document.querySelectorAll("+JSON.stringify(browserRow)+").length===1"),'no duplicate browser row');
-    assert.equal(await js("!!document.querySelector('.plugin-bound-features[data-plugin-id=\""+projectPlugin.id+"\"] .plugin-entry-toggle')"),!!projectPlugin.manifest.ui?.panels?.length);
+    assert(await js("document.querySelector('#plugins-list').contains(document.querySelector("+JSON.stringify(assistantRow)+"))"),'assistant appears in Local extensions');
+    assert(await js("!document.querySelector('#features-list [data-feature-id=mobile-access]') && document.querySelectorAll("+JSON.stringify(assistantRow)+").length===1"),'no duplicate assistant row');
     await js("document.querySelector("+JSON.stringify(toolsRow+' .plugin-entry-toggle')+").click()");
     await until(()=>js("!document.querySelector('.extension-menu[aria-label=资料]').classList.contains('rail-unpinned')"),'plugin entry pin without granting consent');
     assert(!((await request('/api/plugins')).plugins.find(p=>p.id===toolsPlugin.id).autoApprove));
-    assert(!((await request('/api/plugins')).plugins.find(p=>p.id===browserPlugin.id).autoApprove));
-    await js("document.querySelector("+JSON.stringify(toolsRow+' .plugin-entry-toggle')+").click();document.querySelector("+JSON.stringify(browserRow+' .plugin-approval')+").scrollIntoView({block:'center'})");
+    assert(!((await request('/api/plugins')).plugins.find(p=>p.id===assistantPlugin.id).autoApprove));
+    await js("document.querySelector("+JSON.stringify(toolsRow+' .plugin-entry-toggle')+").click();document.querySelector("+JSON.stringify(assistantRow+' .plugin-approval')+").scrollIntoView({block:'center'})");
 
     await js("window.initialStorageWrite=Storage.prototype.setItem; Storage.prototype.setItem=function(k,v){if(k==='ash.toolbar.unpinned')throw Error('storage full');return window.initialStorageWrite.call(this,k,v)};true");
     await js("document.querySelector("+JSON.stringify(toolsRow+' .plugin-entry-toggle')+").click()");
@@ -1017,21 +1154,17 @@ app.whenReady().then(async () => {
     await theme('dark');
     await capture('plugins-dark');
     if (!baseline) {
-      const installed = (await request('/api/plugins')).plugins.find(
-        (p) => p.manifest?.id === 'ashub-browser-automation',
-      );
-      assert(installed);
-      await request('/api/plugins', 'DELETE', { id: installed.id });
-      const restoreSelector='[data-restore="ashub-browser-automation"]';
+      await request('/api/plugins', 'DELETE', { id: assistantPlugin.id });
+      const restoreSelector='[data-restore="ashub-personal-assistant"]';
       await until(()=>js("!!document.querySelector("+JSON.stringify(restoreSelector)+")"),'offline reinstall is available after uninstall');
-      assert(!(await request('/api/plugins')).plugins.some(p=>p.manifest?.id==='ashub-browser-automation'));
+      assert(!(await request('/api/plugins')).plugins.some(p=>p.manifest?.id===pkg.name));
       await js("document.querySelector("+JSON.stringify(restoreSelector)+").focus()");
-      await request('/api/plugins','PUT',{id:projectPlugin.id,autoApprove:true});
-      await until(()=>js("document.getElementById("+JSON.stringify('plugin-approval-toggle-'+projectPlugin.id)+")?.getAttribute('aria-checked')==='true'"),'catalog changes while the restore button is focused');
+      await request('/api/plugins','PUT',{id:toolsPlugin.id,autoApprove:true});
+      await until(()=>js("document.getElementById("+JSON.stringify('plugin-approval-toggle-'+toolsPlugin.id)+")?.getAttribute('aria-checked')==='true'"),'catalog changes while the restore button is focused');
       assert(await js("document.activeElement===document.querySelector("+JSON.stringify(restoreSelector)+")"),'peer changes keep focus on available offline reinstall');
-      await request('/api/plugins','PUT',{id:projectPlugin.id,autoApprove:false});
+      await request('/api/plugins','PUT',{id:toolsPlugin.id,autoApprove:false});
       await js("document.querySelector("+JSON.stringify(restoreSelector)+").click()");
-      await until(async()=>(await request('/api/plugins')).plugins.some(p=>p.manifest?.id==='ashub-browser-automation' && p.bundled && !p.enabled && !p.autoApprove),'offline restore stays disabled');
+      await until(async()=>(await request('/api/plugins')).plugins.some(p=>p.manifest?.id===pkg.name && p.bundled && !p.enabled && !p.autoApprove),'offline restore stays disabled');
       await assertRetiredEntryAbsent();
       assert(await js("!!document.querySelector('.extension-menu[aria-label=资料].rail-unpinned')"),'uninstall preserves unrelated plugin');
       await js(
@@ -1044,17 +1177,14 @@ app.whenReady().then(async () => {
       assert(!(await js("document.querySelector('#rail-tool-menu').textContent.includes('会话浏览器')")));
       await assertRetiredEntryAbsent();
       await js("document.querySelector('#rail-tool-menu').hidePopover()");
-      const reinstall = await request('/api/plugins/install?action=preview', 'POST', archive);
-      const rejob = await request('/api/plugins/install?action=confirm', 'POST', { token: reinstall.token });
-      await until(async () => {
-        const j = await request('/api/plugins/install?id=' + rejob.id);
-        assert.notEqual(j.state, 'failed', j.error);
-        return j.state === 'succeeded';
-      }, 'reinstall');
+      await installZip(archive);
       await until(
         () => js("!!document.querySelector('.extension-menu[aria-label=资料].rail-unpinned')"),
         'unrelated tool retains saved placement',
       );
+      const removed = await request('/api/plugins', 'DELETE', { id: toolsPlugin.id });
+      assert(!removed.plugins.some(p => p.id === toolsPlugin.id));
+      await until(() => js("!document.querySelector('.extension-menu[aria-label=资料]')"), 'uninstall removes the ZIP plugin toolbar entry');
     }
     await assertRetiredEntryAbsent();
     async function checkHeaderActions() {

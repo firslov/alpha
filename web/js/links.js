@@ -2,7 +2,8 @@ import { toast } from "./toast.js";
 import { t, lang } from "./i18n.js";
 
 const downloads = new WeakSet();
-const pending = new WeakSet();
+const pendingDownloads = new WeakSet();
+const pendingLaunches = new WeakSet();
 let attachmentRevision = 0;
 
 // Resolve against the message's conversation, including background tabs.
@@ -43,8 +44,10 @@ export function previewArtifact(url) {
 }
 
 async function downloadArtifact(a, url) {
-  if (pending.has(a)) return;
-  pending.add(a);
+  if (pendingDownloads.has(a)) return;
+  // A download supersedes openWeb fallback, even on the same link.
+  attachmentRevision++;
+  pendingDownloads.add(a);
   try {
     const response = await fetch(url.href, { method: 'HEAD' });
     if (!response.ok || !response.headers.get('Content-Disposition')?.startsWith('attachment;')) throw new Error(String(response.status));
@@ -55,7 +58,7 @@ async function downloadArtifact(a, url) {
     link.target = '_blank'; link.rel = 'noopener';
     downloads.add(link); document.body.append(link); link.click(); link.remove();
   } catch { toast(t('files.downloadFailed'), { type: 'error' }); }
-  finally { pending.delete(a); }
+  finally { pendingDownloads.delete(a); }
 }
 
 const handleLink = (ev) => {
@@ -93,11 +96,11 @@ const handleLink = (ev) => {
       // Only explicit user clicks on message links may launch a local page.
       // Alt/Option-click, the file panel and browser clients keep the inert preview.
       if (ev.isTrusted && sid && file.pathname === `/${sid}/artifacts` && !ev.altKey && !middle && /\.html?$/i.test(path) && window.electronAPI?.fileAction) {
-        if (pending.has(a)) return;
-        pending.add(a);
+        if (pendingLaunches.has(a)) return;
+        pendingLaunches.add(a);
         const revision = ++attachmentRevision;
         void Promise.resolve().then(() => window.electronAPI.fileAction({session:sid, path, action:'openWeb'}))
-          .finally(() => pending.delete(a))
+          .finally(() => pendingLaunches.delete(a))
           .catch(() => {
             const owner = a.closest('session-view');
             if (revision === attachmentRevision && owner?.getAttribute('session-id') === sid && !owner.hidden &&

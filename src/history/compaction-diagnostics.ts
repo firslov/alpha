@@ -9,6 +9,13 @@ export interface CompactionDiagnostic {
   outcome: "unchanged" | "applied" | "cancelled" | "stale" | "failed";
   reason?: typeof reasons[number];
   summaryValidation?: SummaryValidationReason;
+  summaryFit?: 'merge' | 'evidence' | 'budget' | 'savings' | 'elastic';
+  summaryWait?: 'first-text' | 'after-text' | 'hard-limit';
+  firstTextMs?: number;
+  summaryMs?: number;
+  summaryOverTarget?: number;
+  omittedRecords?: number;
+  adaptiveTarget?: number;
   mode?: "semantic" | "fallback";
   sourceLeaf?: string;
   revision?: number;
@@ -35,9 +42,12 @@ export function logCompaction(directory: string, sessionId: string, event: Compa
     row.summaryValidation = event.summaryValidation;
   }
   if (event.mode === "semantic" || event.mode === "fallback") row.mode = event.mode;
+  if (event.summaryFit && ['merge','evidence','budget','savings','elastic'].includes(event.summaryFit)) row.summaryFit = event.summaryFit;
+  if (event.reason === 'summary-timeout' && event.summaryWait && ['first-text','after-text','hard-limit'].includes(event.summaryWait)) row.summaryWait = event.summaryWait;
   if (event.sourceLeaf && /^[\w-]{1,80}$/.test(event.sourceLeaf)) row.sourceLeaf = event.sourceLeaf;
   if (event.trigger === "auto" || event.trigger === "overflow" || event.trigger === "manual") row.trigger = event.trigger;
-  for (const key of ["revision", "before", "after", "target", "window", "promptLimit", "outputReserve", "threshold", "opaqueReasoningBytes", "inputTokens", "elapsedMs"] as const) {
+  for (const key of ["revision", "before", "after", "target", "window", "promptLimit", "outputReserve", "threshold", "opaqueReasoningBytes", "inputTokens", "elapsedMs",
+    "firstTextMs", "summaryMs", "summaryOverTarget", "omittedRecords", "adaptiveTarget"] as const) {
     const n = event[key];
     if (typeof n === "number" && Number.isFinite(n) && n >= 0) row[key] = Math.round(n);
   }

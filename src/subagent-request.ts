@@ -21,6 +21,8 @@ export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum:
     if (error instanceof SubagentBudgetError) onBudgetStop(error);
     throw error;
   }
+  let outcome: 'ended'|'error'|'closed' = 'closed';
+  const attempt = usage.timing?.start();
   try {
     usage.recordClientAttempt();
     const stream = await open();
@@ -31,6 +33,8 @@ export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum:
     }
     for await (const chunk of stream) {
       signal?.throwIfAborted();
+      usage.acceptSample(stream);
+      if (attempt) usage.timing?.chunk(attempt, chunk);
       const raw = (chunk as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown;
         prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
         completion_tokens_details?: { reasoning_tokens?: unknown } } } | null)?.usage;
@@ -55,5 +59,12 @@ export async function* runSubagentModelAttempt<T>(usage: SubagentUsage, maximum:
       yield chunk;
     }
     signal?.throwIfAborted();
-  } finally { settle(); }
+    outcome = 'ended';
+  } catch (error) {
+    outcome = 'error';
+    throw error;
+  } finally {
+    settle();
+    if (attempt) usage.timing?.end(attempt, signal?.aborted ? 'cancelled' : outcome);
+  }
 }

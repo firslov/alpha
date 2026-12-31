@@ -30,6 +30,11 @@ const {once}=require('node:events');
   assert.equal((await fetch(base+'/api/projects/session',{method:'POST',headers:{...headers,Origin:'https://foreign.invalid'},body:'{}'})).status,403);
   const direct=await api('/api/projects/session',{projectId:p.id,isolated:false});
   assert.equal(p.cwd,e.dir);
+  bridges[0].emit('event',{name:'agent:usage',payload:{prompt_tokens:100,completion_tokens:20}});
+  assert.equal(fs.existsSync(path.join(e.dir,'hub-sessions','usage.sqlite')),false,'normal usage must not create project accounting data');
+  for (const report of ['usage','graph']) {
+    assert.equal((await fetch(`${base}/api/projects/${p.id}/${report}`,{headers})).status,404);
+  }
   assert.equal(direct.cwd,e.dir);assert((await api('/api/projects'))[0].sessionIds.includes(direct.instanceId));
   assert.equal((await api('/sessions')).find(s=>s.instanceId===direct.instanceId).projectId,p.id);
   assert.equal((await api('/sessions')).find(s=>s.instanceId===a.instanceId).projectId,p.id);
@@ -48,11 +53,32 @@ const {once}=require('node:events');
   assert.deepEqual((await api('/api/projects'))[0].pinnedSessionIds,[]);
   assert.equal((await api('/sessions')).find(s=>s.instanceId===a.instanceId).projectId,null);
   await api('/api/projects',{action:'members',id:p.id,add:[a.instanceId]});
-  await api('/'+direct.instanceId+'/',null,'DELETE');
+  const legacyFile=path.join(e.dir,'hub-sessions','usage.sqlite');
+  const ledger=new (require('node:sqlite').DatabaseSync)(legacyFile);
+  try {
+    for (const table of ['samples','projections']) {
+      ledger.exec(`CREATE TABLE ${table}(member TEXT)`);
+      ledger.prepare(`INSERT INTO ${table} VALUES(?),(?)`).run(direct.instanceId,a.instanceId);
+    }
+    await api('/'+direct.instanceId+'/',null,'DELETE');
+    for (const table of ['samples','projections']) {
+      assert.deepEqual(ledger.prepare(`SELECT member FROM ${table}`).all().map(r=>r.member),[a.instanceId]);
+    }
+  } finally { ledger.close(); fs.unlinkSync(legacyFile); }
   const empty=(await api('/api/projects',{action:'create',cwd:e.dir,name:'Empty'})).find(p=>p.name==='Empty');
   const first=await api('/api/projects/session',{projectId:empty.id});
   assert((await api('/api/projects')).find(p=>p.id===empty.id).sessionIds.includes(first.instanceId));
   await api('/'+first.instanceId+'/',null,'DELETE');await api('/api/projects',{action:'delete',id:empty.id});
+  // Trim-equivalent names can be different directories. Windows also supports a trailing NBSP.
+  const plain=path.join(e.dir,'workspace'),exact=plain+(process.platform==='win32'?'\u00a0':' ');
+  fs.mkdirSync(plain);fs.mkdirSync(exact);
+  const named=(await api('/api/projects',{action:'create',cwd:exact,name:'Exact'})).find(g=>g.name==='Exact');
+  assert.equal(named.cwd,exact);
+  const namedChat=await api('/api/projects/session',{projectId:named.id,cwd:exact});
+  assert.equal(namedChat.cwd,exact);
+  await assert.rejects(api('/api/projects/session',{projectId:named.id,cwd:plain}),/400.*project root directory/);
+  await api('/'+namedChat.instanceId+'/',null,'DELETE');await api('/api/projects',{action:'delete',id:named.id});
+  console.log('PASS project session accepts the exact displayed directory but not its trimmed sibling');
   const projectFile=path.join(e.dir,'hub-sessions','projects.json');
   const savedGroups=JSON.parse(fs.readFileSync(projectFile,'utf8'));
   fs.writeFileSync(projectFile,JSON.stringify([...savedGroups,{id:'legacy',name:'Legacy',sessionIds:[]}]));
@@ -128,7 +154,7 @@ const {once}=require('node:events');
   hub=e.hub().startHub(opts); await once(hub.server,'listening');base=`http://127.0.0.1:${hub.server.address().port}`;
   await new Promise(r=>setTimeout(r,100));
   assert.equal((await api('/api/projects'))[0].id,p.id);assert.equal((await api('/api/projects'))[0].cwd,e.dir);
-  await api(`/${a.instanceId}/export`);
+  await api(`/${a.instanceId}/autocomplete`);
   const restored=bridges.at(-1).opts.conversationAccess;
   assert.equal(bridges.at(-1).opts.sessionId,a.instanceId,'lazy restore must keep the Hub session identity');
   assert.equal(restored.list().conversations.length,2);
@@ -178,8 +204,8 @@ const {once}=require('node:events');
   assert.equal(local.candidate.head,run('rev-parse','HEAD').trim());
   await api('/'+local.instanceId+'/',null,'DELETE');
   await api('/'+gitChat.instanceId+'/',null,'DELETE');
-  const ctx=await api(`/${b.instanceId}/export`);
-  assert(JSON.stringify(ctx).includes('Restored communication'));
+  const replay=await require('./replay-fixture.cjs')(await fetch(`${base}/events?subs=${b.instanceId}:all`,{headers}));
+  assert(replay.some(e=>e.meta.name==='agent:query'&&e.payload.query.includes('Restored communication')));
   await api('/api/projects',{action:'delete',id:p.id});
   assert.equal((await api('/sessions')).length,2);
   assert.equal((await api('/api/projects')).length,0);

@@ -59,7 +59,7 @@ for (const remote of hasRemote ? [false, true] : [false]) {
   });
   test(`${label}: Chinese bold labels before Latin text render without rewriting the source`, () => {
     const { marked } = load(remote);
-    for (const suffix of ['OBJ 包必须完整解压', 'API 返回值', 'STL 不含颜色', 'abc', 'gpt-6', 'UTF-8']) {
+    for (const suffix of ['OBJ 包必须完整解压', 'API 返回值', 'STL 不含颜色', 'abc', 'gpt-6', 'UTF-8', 'C++', 'C++17 与 C++20']) {
       const raw = `**注意：**${suffix}`;
       assert.equal(marked.parse(raw), `<p><strong>注意：</strong>${suffix}</p>\n`);
       const token = marked.lexer(raw)[0].tokens[0];
@@ -69,6 +69,7 @@ for (const remote of hasRemote ? [false, true] : [false]) {
     }
     assert.equal(marked.parse('- **注意：**OBJ 包\n- **接口：**API'), '<ul>\n<li><strong>注意：</strong>OBJ 包</li>\n<li><strong>接口：</strong>API</li>\n</ul>\n');
     assert.match(marked.parse('| 提示 |\n| --- |\n| **注意：**OBJ 包 |'), /<td><strong>注意：<\/strong>OBJ 包<\/td>/);
+    assert.equal(marked.parse('C++ **注意：**API'), '<p>C++ <strong>注意：</strong>API</p>\n');
     assert.equal(marked.parse('**注意：**OBJ **接口：**API'), '<p><strong>注意：</strong>OBJ <strong>接口：</strong>API</p>\n');
     assert.equal(marked.parse('**包含 `code` 和 *说明*：**API'), '<p><strong>包含 <code>code</code> 和 <em>说明</em>：</strong>API</p>\n');
   });
@@ -144,6 +145,7 @@ for (const remote of hasRemote ? [false, true] : [false]) {
       '<span title="**注意：**OBJ">内容</span>',
       '[文档](https://example.com/**注意：**OBJ)', '![图](image.png "**注意：**OBJ")',
       '<https://example.com/**注意：**OBJ>', '$**注意：**OBJ$',
+      '$**注意：**C++$', String.raw`**注意：**C++\*`, String.raw`**注意\*\*说明：**C++`,
       String.raw`\(**注意：**OBJ\)`, String.raw`\[**注意：**OBJ\]`,
       '**第一行\n第二行。**后文',
       '收益 **7.53%**。', '**55%**next', '**x%**的含义',

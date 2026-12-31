@@ -158,7 +158,9 @@ test('legacy ZIP import does not execute package lifecycle or arbitrary installa
 });
 test('rejects traversal, symlinks, duplicate portable paths, node_modules, malformed and oversized archives',async()=>{
  const f=fixture();
- for(const extra of [{'../escape':'x'},{'/absolute':'x'},{'release/link':{data:'../escape',mode:0o120777}},{'release/INDEX.MJS':'x'},{'release/node_modules/a.js':'x'},{'release/C:evil':'x'},{'release/bomb':{data:'x',size:140*1024*1024}}]){
+ for(const extra of [{'release/a':'x','release/A/b':'x'},{'release/A/b':'x','release/a':'x'},{'release/ς':'x','release/σ/b':'x'}])
+  await assert.rejects(f.i.preview(zip(plugin(extra))),/Duplicate archive path/);
+ for(const extra of [{'../escape':'x'},{'/absolute':'x'},{'release/link':{data:'../escape',mode:0o120777}},{'release/INDEX.MJS':'x'},{'release/node_modules/a.js':'x'},{'release/NODE_MODULES/a.js':'x'},{'release/sub/.GiT/config':'x'},{'release/C:evil':'x'},{'release/LPT² .txt':'x'},{'release/bomb':{data:'x',size:140*1024*1024}}]){
   await assert.rejects(f.i.preview(zip(plugin(extra))));
  }
  await assert.rejects(f.i.preview(Buffer.from('invalid')));await assert.rejects(f.i.preview(Buffer.alloc(32*1024*1024+1)));
@@ -179,7 +181,16 @@ test('setup failure leaves old package and config intact, upgrades retain a reco
  const target=path.join(f.e.dir,'extensions/sample-plugin');fs.mkdirSync(target,{recursive:true});fs.writeFileSync(path.join(target,'package.json'),JSON.stringify({name:'sample-plugin',version:'0.9.0'}));fs.writeFileSync(path.join(target,'index.mjs'),'old');fs.writeFileSync(f.file,'{"sample":{"enabled":true}}');
  const bytes=zip(plugin({'release/setup.mjs':'console.log("setup")'}, {...manifest,setup:{script:'setup.mjs',description:'fixture setup'}}));
  const p=await f.i.preview(bytes);assert.equal(p.previousVersion,'0.9.0');const failed=await finish(f.i,f.i.confirm(p.token).id);assert.equal(failed.state,'failed');assert.equal(fs.readFileSync(path.join(target,'index.mjs'),'utf8'),'old');assert.equal(f.i.confirm(p.token).state,'failed');f.i.discard(p.token);
- fail=false;const next=await f.i.preview(bytes);const done=await finish(f.i,f.i.confirm(next.token).id);assert.equal(done.state,'succeeded');assert.equal(fs.readFileSync(path.join(done.backup,'index.mjs'),'utf8'),'old');assert.equal(JSON.parse(fs.readFileSync(f.file)).sample.enabled,true);await f.i.close();
+ fail=false;
+ const blocked=await f.i.preview(bytes),rename=fs.renameSync;
+ let attempts=0,job;
+ try {
+  fs.renameSync=(from,to)=>{if(to===target)throw Error(++attempts===1?'placement blocked':'restore blocked');return rename(from,to);};
+  job=await finish(f.i,f.i.confirm(blocked.token).id);
+ } finally {fs.renameSync=rename;}
+ assert.equal(attempts,2);assert.equal(job.state,'failed');assert.match(job.error,/placement blocked.*restore blocked/);
+ assert.equal(fs.readFileSync(path.join(job.backup,'index.mjs'),'utf8'),'old');rename(job.backup,target);
+ const next=await f.i.preview(bytes);const done=await finish(f.i,f.i.confirm(next.token).id);assert.equal(done.state,'succeeded');assert.equal(fs.readFileSync(path.join(done.backup,'index.mjs'),'utf8'),'old');assert.equal(JSON.parse(fs.readFileSync(f.file)).sample.enabled,true);await f.i.close();
 });
 test('revalidates stale previews, serializes installations, and waits for cancellation',async()=>{
  let release;const f=fixture(async(_s,_a,_c,_h,_d,signal)=>new Promise((resolve,reject)=>{release=resolve;signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true});}));
@@ -259,7 +270,15 @@ test('preview recovery reuses capacity without authorization and expires normall
  f.i.discard(second.token);f.i.discard(third.token);
  f.i.confirm(p.token);assert.equal((await f.i.listPreviews('preview-request-0001')).length,0);await assert.rejects(f.i.previewStatus(p.token),e=>e.status===409);
  assert.equal((await finish(f.i,p.token)).state,'succeeded');assert.equal(calls,1);
- const pending=await f.i.preview(zip(plugin()));f.e.clock(pending.expiresAt+1);
+ const pending=await f.i.preview(zip(plugin()));f.e.clock(pending.expiresAt-500);
+ const fresh=await f.i.preview(zip(plugin()));f.e.clock(pending.expiresAt+1);
+ const remove=fs.rmSync;
+ try {
+  fs.rmSync=()=>{throw Error('locked preview');};
+  assert.equal((await f.i.previewStatus(fresh.token)).token,fresh.token);
+  assert.throws(()=>f.i.confirm(pending.token),/expired/);
+  assert.throws(()=>f.i.confirm(pending.token,pending.environmentRevision),{message:/expired/,status:404});
+ } finally {fs.rmSync=remove;}
  await assert.rejects(f.i.previewStatus(pending.token),e=>e.status===404);await f.i.close();
 });
 
@@ -311,7 +330,13 @@ test('runtime loss after preview blocks all side effects and repeated confirm st
  const f=fixture(async()=>{calls++;},{runtimes}),deps={'release/package.json':JSON.stringify({name:'sample-plugin',version:'1.0.0',dependencies:{sample:'1.0.0'}}),'release/package-lock.json':'{}'};
  const preview=await f.i.preview(zip(plugin(deps)));assert(preview.canInstall);available=false;
  const job=f.i.confirm(preview.token);assert.equal(f.i.confirm(preview.token).id,job.id);const result=await finish(f.i,job.id);
- assert.equal(result.state,'failed');assert.match(result.error,/prerequisites/);assert.equal(calls,0);assert(!fs.existsSync(preview.target));await f.i.close();
+ assert.equal(result.state,'failed');assert.match(result.error,/prerequisites/);assert.equal(calls,0);assert(!fs.existsSync(preview.target));
+ available=true;
+ await assert.rejects(f.i.previewStatus(preview.token),e=>e.status===409);
+ assert.equal(f.i.confirm(preview.token).id,job.id);assert.equal(calls,0);
+ assert.match(result.error,/select the ZIP again/);
+ const fresh=await f.i.preview(zip(plugin(deps)));assert.notEqual(fresh.token,preview.token);
+ assert.equal((await finish(f.i,f.i.confirm(fresh.token).id)).state,'succeeded');assert(calls>0);await f.i.close();
 });
 
 test('declared macOS and Python requirements gate setup and inject the selected runtime',async()=>{

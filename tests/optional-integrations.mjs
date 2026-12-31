@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import readReplay from './replay-fixture.cjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,8 +72,19 @@ async function checkStartup(spec) {
       assert.equal(allowsProvider('gemini'), !spec.omitted);
       if (spec.directory) assert((await fs.stat(file)).isDirectory());
       else {
-        assert.equal(await fs.readFile(file, 'utf8'), spec.raw);
-        if (!config.ok) {
+        const stored = await fs.readFile(file, 'utf8');
+        if (config.ok) {
+          // The retired preference is opaque, not a corrupt profile. Only the
+          // three managed identities may be added to this fresh installation.
+          const { bundledPluginId } = await import('./dist/plugins.js');
+          assert.deepEqual(JSON.parse(stored), {
+            ...JSON.parse(spec.raw),
+            'ashub.plugins.projectManagementId': bundledPluginId('ashub-project-management'),
+            'ashub.plugins.scheduledTasksId': bundledPluginId('ashub-scheduled-tasks'),
+            'ashub.plugins.voiceInputId': bundledPluginId('ashub-voice-input'),
+          });
+        } else {
+          assert.equal(stored, spec.raw);
           const rejected = await request('/api/config', 'PUT', {});
           assert.equal(rejected.status, 500);
           assert.equal(await fs.readFile(file, 'utf8'), spec.raw);
@@ -387,12 +399,11 @@ test(omitted ? 'Google-free build preserves history and runs another provider' :
     const unavailable = omitted || kind === "antigravity";
     assert.equal(!!row.backendUnavailable, unavailable);
     if (unavailable) assert.equal(row.readOnlyContext, true);
-    const history = await json(`/${id}/export`);
-    assert.deepEqual(Object.keys(history), ['messages']);
-    assert.equal(history.messages[0].content, `saved-${id}`);
+    const events = await readReplay(await call(`/events?subs=${id}:all`));
+    assert.deepEqual(events.filter(e => e.meta.name === 'agent:response-segment').map(e => e.payload.text), [`saved-${id}`]);
     if (unavailable) assert.equal((await call(`/${id}/submit`, 'POST', { query: 'do not send' })).status, 503);
   }
-  const restored = omitted ? 0 : 2; // Export opens the two installed Gemini sessions, never the retired worker.
+  const restored = omitted ? 0 : 2; // Replay opens the two installed Gemini sessions, never the retired worker.
   assert.equal(launches, restored);
   assert.equal(calls, 0, "history access must not submit model requests");
   const streamSignal = AbortSignal.timeout(3000);

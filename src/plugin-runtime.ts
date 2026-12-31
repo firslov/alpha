@@ -236,7 +236,7 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
       const releases = subscriptions.get(event)?.get(fn);
       // Retain the empty entry: repeated off calls must not target the host.
       if (releases) releases[0]?.();
-      else (ctx.bus as any)[off](event, fn);
+      else if (!disposing) (ctx.bus as any)[off](event, fn);
     });
   }
   bus.onAny = guard((fn) => {
@@ -291,7 +291,7 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
     }
     const owned = event === 'command:unregister' && typeof payload?.name === 'string' ? commands.get(commandKey(payload.name)) : undefined;
     if (owned) { for (const release of owned.splice(0).reverse()) release(); }
-    else (ctx.bus.emit as any)(event, payload);
+    else if (!disposing || event !== 'command:unregister') (ctx.bus.emit as any)(event, payload);
   });
   const scoped: any = { ...ctx, bus, onDispose: remember, advise: tracked(ctx, 'advise'), adviseCommand: tracked(ctx, 'adviseCommand'),
     define: guard((name, fn) => {
@@ -340,7 +340,7 @@ export function pluginScope(ctx: Context, defineOwned?: ScopedDefine) {
         const releases = owned.get(key);
         // Explicit onDispose cleanup must obey the same ownership rules.
         if (releases) { for (const release of releases.splice(0).reverse()) release(); }
-        else (source as any)[remove](key);
+        else if (!disposing) (source as any)[remove](key);
       });
     }
     for (const method of ['adviseTool', 'adviseToolSchema', 'adviseInstruction', 'adviseSkill', 'registerContextProducer']) agent[method] = tracked(ctx.agent, method);
@@ -361,6 +361,10 @@ export class PluginRuntime {
   private closed = false;
   readonly status: PluginStatus[] = [];
   private desktopTools = new WeakSet<Tool['execute']>();
+  // Allow the foreground catalog to defer *only* unchanged first-party guidance.
+  // In particular the external-browser override and third-party advice stay live.
+  private bundledRules = new Map<string, string>();
+  ownsInstruction(name: string, text: string) { return !!text && this.bundledRules.get(name) === text; }
   ownsDesktopTool(tool: Tool): boolean { return this.desktopTools.has(tool.execute); }
   constructor(private file: string, private timeout = 10_000,
     private bindBrowser?: (plugin: string) => ReturnType<NonNullable<import('./bridges/types.js').BridgeOpts['bindBrowserPages']>>,
@@ -394,6 +398,8 @@ export class PluginRuntime {
     for (const plugin of entries) {
       if (this.closed) break;
       if (this.uninstalled.has(plugin.id)) continue;
+      // Headless kernels without a conversation image store cannot publish snapshots.
+      if (plugin.appManaged && !this.imageResources && plugin.manifest?.requires.capabilities.includes('image-resources')) continue;
       // Decide before importing the session entry or attaching any hooks. Ordinary
       // conversations do not count as having loaded this scoped plugin.
       const entryKeys = plugin.manifest?.sessionScope?.conversationEntries;
@@ -407,6 +413,14 @@ export class PluginRuntime {
       }
       if (!plugin.sessionEnabled) { state.state = plugin.manifest?.ui ? 'frontend' : 'registered'; continue; }
       const scope = pluginScope(ctx, this.defineOwned); this.scopes.set(plugin.id, scope);
+      if ((plugin.appManaged || plugin.bundled) && scope.ctx.agent) {
+        const register = scope.ctx.agent.registerInstruction;
+        scope.ctx.agent.registerInstruction = (name, text) => {
+          register(name, text);
+          this.bundledRules.set(name, text);
+          scope.ctx.onDispose(() => this.bundledRules.delete(name));
+        };
+      }
       const call = scope.ctx.call;
       scope.ctx.call = ((...args: Parameters<typeof call>) =>
         withPluginIdentity(plugin.id, () => call(...args))) as typeof call;
@@ -428,7 +442,9 @@ export class PluginRuntime {
           registerTool: (tool: Tool) => {
             lifetime.signal.throwIfAborted();
             scope.ctx.agent!.registerTool(tool);
-            this.desktopTools.add(tool.execute);
+            const execute = tool.execute;
+            this.desktopTools.add(execute);
+            scope.ctx.onDispose(() => { this.desktopTools.delete(execute); });
           },
           ...(this.desktopPlanner ? {openPlanner: (selection:string, instruction:string) => {
             const check = () => {
@@ -475,7 +491,11 @@ export class PluginRuntime {
             if (typeof activate !== 'function') throw new Error('Missing activate(ctx) export');
             await activate(scope.ctx);
           })(),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Plugin activation timed out (${this.timeout}ms)`)), this.timeout); }),
+          new Promise<void>((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`Plugin activation timed out (${this.timeout}ms)`)), this.timeout);
+            // Closing or uninstalling also ends the host's wait for a stuck activation.
+            scope.ctx.onDispose(resolve);
+          }),
         ]);
         if (this.closed) { scope.dispose(); break; }
         if (!this.uninstalled.has(plugin.id)) state.state = 'loaded';

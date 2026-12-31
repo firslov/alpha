@@ -254,15 +254,15 @@ test('logout during a slow request body prevents a later desktop operation', asy
   let output=''; for await(const part of res) output+=part;
   assert.equal(res.statusCode,401,output); assert.equal(operations,0);
 });
-test('revoked browser login cannot receive a delayed project task result', async t => {
+test('revoked browser login cannot receive a delayed project catalog', async t => {
   const f = await loginRaceFixture(t); let release;
   f.connector.execute = async () => new Promise(resolve=>{release=resolve;});
-  const pending = fetch(f.base+f.route,{method:'POST',headers:{...f.headers,Cookie:f.cookie},body:JSON.stringify({op:'project-tasks',args:{projectId:'p'}})});
+  const pending = fetch(f.base+f.route,{method:'POST',headers:{...f.headers,Cookie:f.cookie},body:JSON.stringify({op:'project-groups',args:{progress:true}})});
   await waitFor(()=>typeof release==='function');
   const newer = await f.login();
   const revoked = await fetch(f.base+'api/logout-others',{method:'POST',headers:{...f.headers,Cookie:newer},body:'{}'});
   assert.equal(revoked.status,200); await revoked.arrayBuffer();
-  release({text:'private task content'});
+  release([{name:'private project'}]);
   const res = await pending; const output = await res.text();
-  assert.equal(res.status,401,output); assert.ok(!output.includes('private task content'));
+  assert.equal(res.status,401,output); assert.ok(!output.includes('private project'));
 });

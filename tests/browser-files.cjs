@@ -173,6 +173,19 @@ test('actual-file confirmation timeout aborts consent and late approval cannot p
  answer(true);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fs.readdirSync(root),[]);
 });
 
+test('confirmed download survives staging cleanup beyond the consent timer',async t=>{
+ const root=context(t),{page,g}=grant(root,{timeoutMs:10}),a=item();
+ g.accept(event(),a,page.contents);fs.writeFileSync(a.file,'data');
+ const stage=path.dirname(a.file),rm=fs.promises.rm;
+ t.mock.method(fs.promises,'rm',async(dir,...args)=>{
+  if(dir===stage)await new Promise(resolve=>setTimeout(resolve,30));
+  return rm(dir,...args);
+ });
+ a.emit('done',{},'completed');const result=await g.promise;
+ assert.equal(result.status,'completed');assert.equal(fs.readFileSync(result.path,'utf8'),'data');
+ assert(!fs.existsSync(stage));
+});
+
 test('failed cleanup waits for both paths and reports only files still needing removal',async t=>{
  for(const failure of ['staging','published','both']) {
   const root=context(t),{page,g}=grant(root),a=item();g.accept(event(),a,page.contents);fs.writeFileSync(a.file,'data');

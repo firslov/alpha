@@ -13,14 +13,17 @@ const watchdog=setTimeout(()=>{console.error('HTTP lazy shutdown timeout');proce
  }});
  await once(app.server,'listening');
  const url=`http://127.0.0.1:${app.server.address().port}`;
- for (const route of ['tree','branch','context']) {
+ for (const route of ['tree','branch','context','export']) {
    const gone=await fetch(url+`/${seed.id}/${route}`,{signal:AbortSignal.timeout(3000)});
    assert(gone.status===404,'retired route woke a dormant conversation: '+route);
  }
- const request=fetch(url+`/${seed.id}/export`).then(async r=>({status:r.status,data:await r.json()}));
- await ready;await app.shutdown();
- const result=await request;assert(closed===1,'lazy backend was not closed before ready');
- assert(result.status===200&&Object.keys(result.data).join()==='messages'&&result.data.messages.some(m=>m.content==='saved conversation'),'saved history unavailable during cancellation');
+ const response=await fetch(url+`/events?view=mobile-paged&subs=${seed.id}:recent`,{signal:AbortSignal.timeout(5000)});
+ assert(response.status===200,'saved history request failed');
+ const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();let page='';
+ while(!page.includes('saved conversation')){const {value,done}=await reader.read();assert(!done,'saved history unavailable during cancellation');page+=value;}
+ assert(page.includes('hub:conversation-history'),'missing initial page');
+ await ready;await reader.cancel();await app.shutdown();
+ assert(closed===1,'lazy backend was not closed before ready');
  release();await new Promise(r=>setImmediate(r));assert(closed===1,'late ready revived or reclosed backend');
  console.log('PASS real HTTP lazy initialization cancellation, shutdown and saved-history fallback');
  app.server.closeAllConnections?.();clearTimeout(watchdog);

@@ -15,9 +15,7 @@ const { once } = require('node:events');
   } } };
   const e = env({ modules: { 'node:fs': hostFs }, globals: { fetch, WebSocket, setTimeout, clearTimeout, setInterval, clearInterval,Response,ReadableStream } });
   const gateway = createGateway({ database: path.join(e.dir, 'gateway.sqlite'), publicUrl: 'http://127.0.0.1/mobile/', testing: true });
-  gateway.server.listen(0, '127.0.0.1'); await once(gateway.server, 'listening');
-  const remote = `http://127.0.0.1:${gateway.server.address().port}/mobile/`;
-  e.context.process.env.NODE_ENV = 'test'; e.context.process.env.ASHUB_REMOTE_URL = remote; e.context.process.env.ASHUB_TOKEN = 'test-local-token';
+  let hub, reader;
   let saved, received = 0, startedBridges = 0, bridge, decision;
   class TestBridge extends Bridge {
     constructor(opts) { super(opts); startedBridges++; bridge = this; this.level = 'high'; }
@@ -32,22 +30,24 @@ const { once } = require('node:events');
     }
   }
   const body = { username: 'hub-integration', password: 'hub integration password', create: true, roots: [e.dir], deviceName: 'Integration' };
-  const enrolled=await (await fetch(remote+'api/device/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
-  saved=JSON.stringify({...enrolled,roots:body.roots.map(r=>fs.realpathSync(r)),deviceName:body.deviceName});const vault=new Map();
-  const currentHost = fs.realpathSync(root) === fs.realpathSync(path.join(__dirname, '..'));
-  const historyHub = currentHost
-    ? e.load('src/hub.ts', 'export const historyCheck = {startHub, _replayOwners, rebuildReplay, publishCompaction};').historyCheck
-    : e.hub();
-  const hub = historyHub.startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'), makeBridge: o => new TestBridge(o), pluginSecretStore:{read:k=>vault.get(k)||null,write:(k,v)=>vault.set(k,v)}, remoteSecretStore: { read: () => saved, write: value => { saved = value; } } });
-  await once(hub.server, 'listening'); const local = `http://127.0.0.1:${hub.server.address().port}`;
-  const headers = { Authorization: 'Bearer test-local-token', 'X-Ashub-Local': '1', 'Content-Type': 'application/json' };
-  async function call(route, body, cookie) {
-    const res = await fetch(remote + route, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1', ...(cookie ? { Cookie: cookie } : {}) }, body: body ? JSON.stringify(body) : undefined });
-    assert(res.ok, `${route}: ${res.status}`); return { data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
-  }
-  async function wait(fn) { for (let i = 0; i < 100; i++) { const r = await fn(); if (r) return r; await new Promise(r => setTimeout(r, 30)); } throw Error('timed out'); }
-  let reader;
   try {
+    gateway.server.listen(0, '127.0.0.1'); await once(gateway.server, 'listening');
+    const remote = `http://127.0.0.1:${gateway.server.address().port}/mobile/`;
+    e.context.process.env.NODE_ENV = 'test'; e.context.process.env.ASHUB_REMOTE_URL = remote; e.context.process.env.ASHUB_TOKEN = 'test-local-token';
+    const enrolled=await (await fetch(remote+'api/device/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+    saved=JSON.stringify({...enrolled,roots:body.roots.map(r=>fs.realpathSync(r)),deviceName:body.deviceName});const vault=new Map();
+    const currentHost = fs.realpathSync(root) === fs.realpathSync(path.join(__dirname, '..'));
+    const historyHub = currentHost
+      ? e.load('src/hub.ts', 'export const historyCheck = {startHub, _replayOwners, rebuildReplay, publishCompaction};').historyCheck
+      : e.load('src/hub.ts');
+    hub = historyHub.startHub({ host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'), makeBridge: o => new TestBridge(o), pluginSecretStore:{read:k=>vault.get(k)||null,write:(k,v)=>vault.set(k,v)}, remoteSecretStore: { read: () => saved, write: value => { saved = value; } } });
+    await once(hub.server, 'listening'); const local = `http://127.0.0.1:${hub.server.address().port}`;
+    const headers = { Authorization: 'Bearer test-local-token', 'X-Ashub-Local': '1', 'Content-Type': 'application/json' };
+    async function call(route, body, cookie) {
+      const res = await fetch(remote + route, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1', ...(cookie ? { Cookie: cookie } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      assert(res.ok, `${route}: ${res.status}`); return { data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
+    }
+    async function wait(fn) { for (let i = 0; i < 100; i++) { const r = await fn(); if (r) return r; await new Promise(r => setTimeout(r, 30)); } throw Error('timed out'); }
     assert((await fetch(local + '/api/mobile')).status === 401, 'mobile setup requires local authentication');
     assert((await fetch(local + '/api/mobile', { headers: { Authorization: headers.Authorization } })).status === 403, 'mobile setup requires custom header');
     const resource=await require('./interconnect-fixture.cjs')(local,headers,wait);
@@ -99,7 +99,8 @@ const { once } = require('node:events');
     const grouped = await fetch(local + '/api/projects', { method: 'POST', headers, body: JSON.stringify({ action: 'create', cwd: e.dir, name: 'Remote project', add: [sid] }) });
     assert(grouped.ok, 'create local project');
     const groups = await rpc('project-groups'); assert(groups.length === 1 && groups[0].sessionIds.includes(sid), 'remote project membership');
-    assert((await rpc('project-tasks', {projectId: groups[0].id})).length === 0, 'empty project tasks');
+    const retired = await fetch(remote + `api/devices/${device}/rpc`, {method:'POST',headers:{Origin:'http://127.0.0.1',Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({op:'project-tasks',args:{projectId:groups[0].id}})});
+    assert(retired.status===403,'the gateway must reject retired task reads even with older connectors');
     const filename = '成果 #1 🟡.zip', bytes = Buffer.alloc(7 * 1024 * 1024 + 19, 153);
     fs.writeFileSync(path.join(e.dir, filename), bytes);
     const download = new URL(`api/devices/${device}/artifact`, remote); download.searchParams.set('session',sid);download.searchParams.set('path',filename);
@@ -115,13 +116,22 @@ const { once } = require('node:events');
     download.searchParams.set('path','../outside');assert((await fetch(download,{headers:{Cookie:cookie}})).status===403,'remote traversal denied');
     fs.writeFileSync(path.join(e.dir,'empty'),'');download.searchParams.set('path','empty');
     assert((await (await fetch(download,{headers:{Cookie:cookie}})).arrayBuffer()).byteLength===0,'empty file completes');
-    const stream = await fetch(remote + `api/devices/${device}/events?session=${sid}`, { headers: { Cookie: cookie } }); reader = stream.body.getReader();
-    let frames = '', timedOut = false; const timer = setTimeout(() => { timedOut = true; reader.cancel(); }, 8000);
-    while (!frames.includes('hub:replay-done')) { const next = await reader.read(); if (next.done) break; frames += new TextDecoder().decode(next.value); }
-    assert(!timedOut, 'initial real Hub replay');
+    const stream = await fetch(remote + `api/devices/${device}/events?session=${sid}`, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
+    assert(stream.ok && stream.body, 'open the live Hub stream');
+    reader = stream.body.getReader();
+    let frames = '';
+    const liveDecoder = new TextDecoder();
+    async function readUntil(marker, label) {
+      while (!frames.includes(marker)) {
+        const next = await reader.read();
+        assert(!next.done, label);
+        frames += liveDecoder.decode(next.value, { stream: true });
+      }
+    }
+    await readUntil('hub:replay-done', 'initial real Hub replay');
     await rpc('submit', { session: sid, query: 'Review this image', images: [{ mimeType: 'image/png', data: 'aW1hZ2U=' }], requestId: 'submit-hub-00000001' });
-    while (!frames.includes('Hello from the desktop')) { const next = await reader.read(); if (next.done) break; frames += new TextDecoder().decode(next.value); }
-    clearTimeout(timer); assert(!timedOut && frames.includes('Review this image'), 'real Hub query and stream');
+    await readUntil('Hello from the desktop', 'real Hub response stream');
+    assert(frames.includes('Review this image'), 'real Hub query and stream');
     assert(received === 1, 'exactly one model invocation');
     const imageId = frames.match(/"id":"([a-f0-9]+_img_[a-z0-9_]+)"/)?.[1]; assert(imageId, 'image persisted into real Hub replay');
     const image = await rpc('image', { session: sid, id: imageId }); assert(image.data === 'aW1hZ2U=', 'image round trip');
@@ -374,5 +384,11 @@ const { once } = require('node:events');
     }
     console.log('Session controls: '+(sessionControls?'new desktop verified':'released desktop fallback verified'));
     console.log('PASS actual Hub: local authentication, bind, create, shared projects, bounded file downloads and account isolation, streaming, image round trip, one-time approvals, disconnect, re-enable, stable identity, per-session VPN, confirmed/idempotent deletion');
-  } finally { await reader?.cancel(); await hub.shutdown(); await gateway.close(); }
+  } finally {
+    try { await reader?.cancel(); }
+    finally {
+      try { await hub?.shutdown(); }
+      finally { await gateway.close(); }
+    }
+  }
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -1,6 +1,7 @@
 // Opt-in for a ready, idle AshBridge. No disk writes or request payload logging.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { channel } from 'node:diagnostics_channel';
+import { isIPv4 } from 'node:net';
 const scope = new AsyncLocalStorage();
 const busy = new WeakSet();
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -60,7 +61,8 @@ export async function profileTurn(bridge, query, {onFailure} = {}) {
     listen('undici:request:create', ({request}) => {
       if (scope.getStore() !== id || request?.method === 'CONNECT') return;
       const url = URL.parse(request?.origin);
-      if (!url || /^(?:127\.|localhost$|\[::1\]$)/.test(url.hostname)) return;
+      if (!url || url.hostname === 'localhost' || url.hostname === '[::1]' ||
+          (url.hostname.startsWith('127.') && isIPv4(url.hostname))) return;
       const row = add(report.http,{startMs:now(),headersMs:null,bodyMs:null,complete:false});
       if (row) requests.set(request,row);
     });
@@ -110,7 +112,6 @@ export async function profileTurn(bridge, query, {onFailure} = {}) {
     // Last observable stage, not a diagnosis. Never copy exceptions or payloads.
     report.stage = active ? 'tool-active' : report.tools ? 'after-tool' : report.usage.length ? 'usage-received' :
       report.firstChunkMs !== null ? 'stream' : report.modelRounds ? 'request' : 'setup';
-    try { await onFailure?.(report); } catch { /* preserve the original error */ }
     throw error;
   } finally {
     // EventEmitter removal hooks can reenter or throw synchronously.
@@ -119,6 +120,9 @@ export async function profileTurn(bridge, query, {onFailure} = {}) {
       try { off(); } catch (error) { errors.push(error); }
     }
     busy.delete(bridge);
-    if (!failed && errors.length) throw errors[0];
+    // A slow diagnostic sink must not observe later turns or keep the bridge busy.
+    if (failed) {
+      try { await onFailure?.(report); } catch { /* preserve the original error */ }
+    } else if (errors.length) throw errors[0];
   }
 }

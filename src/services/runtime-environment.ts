@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { satisfies, valid, validRange } from 'semver';
+import { splitWindowsPath, windowsPathEntry } from '../windows-environment.js';
 
 export interface RuntimeProbe {
   kind: 'npm' | 'python' | 'git' | 'macos';
@@ -61,6 +62,9 @@ function executable(file: string, platform: string) {
 function versionSatisfies(actual: string, range?: string) {
   return !range || (!!valid(actual) && !!validRange(range) && satisfies(actual, range));
 }
+export function gitVersion(stdout: string) {
+  return valid(/(\d+\.\d+\.\d+)/.exec(stdout)?.[1] ?? '');
+}
 function npmNodeRange(cli: string): string | undefined {
   try {
     const range = JSON.parse(fs.readFileSync(path.resolve(path.dirname(cli), '..', 'package.json'), 'utf8'))?.engines?.node;
@@ -86,24 +90,34 @@ export class RuntimeEnvironment implements RuntimeProvider {
     this.nodeVersion = options.nodeVersion ?? process.versions.node;
     this.run = options.run ?? run;
   }
-  private directories(extra: string[] = [], discovered: string[] = []) {
-    const key = pathKey(this.env, this.platform);
-    const inherited = (this.env[key] ?? '').split(path.delimiter)
-      .map(dir => this.platform === 'win32' ? dir.replace(/^"([^"\r\n]+)"$/, '$1') : dir).filter(absolute);
+  private pathEntries() {
+    const raw = this.env[pathKey(this.env, this.platform)] ?? '';
+    const entries = path.delimiter === ';' ? splitWindowsPath(raw) : raw ? raw.split(path.delimiter) : [];
+    const inherited = entries.map(dir => this.platform === 'win32' ? dir.trim().replace(/^"([^"\r\n]+)"$/, '$1') : dir)
+      .filter(absolute).map(dir => path.normalize(dir));
+    return { entries, inherited };
+  }
+  private standardPaths() {
     const home = this.home;
     let standard: string[];
     if (this.standardDirectories) standard = this.standardDirectories;
     else if (this.platform === 'darwin') standard = ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local/bin'), path.join(home, '.pyenv/shims'), '/usr/bin', '/bin'];
     else if (this.platform === 'win32') standard = [this.env.ProgramW6432, this.env.ProgramFiles, this.env.LOCALAPPDATA && path.join(this.env.LOCALAPPDATA, 'Programs')].filter(Boolean).flatMap(root => [path.join(root!, 'nodejs'), path.join(root!, 'Git/cmd'), path.join(root!, 'Git/bin')]);
     else standard = ['/usr/local/bin', path.join(home, '.local/bin'), path.join(home, '.pyenv/shims'), '/usr/bin', '/bin'];
-    return unique([...extra, ...inherited, ...discovered, ...standard].filter(absolute).map(dir => path.normalize(dir)));
+    return unique(standard.filter(absolute).map(dir => path.normalize(dir)));
+  }
+  private directories(extra: string[] = [], discovered: string[] = []) {
+    const { inherited } = this.pathEntries();
+    return unique([...extra, ...inherited, ...discovered, ...this.standardPaths()].filter(absolute).map(dir => path.normalize(dir)));
   }
   private npmCandidates() {
+    // A different package manager's entry (e.g. pnpm-cli.js) can share the suffix.
+    const isNpmCli = (file: string | undefined): file is string => !!file && path.basename(file).toLowerCase() === 'npm-cli.js';
     const override = this.env.ASHUB_NPM_CLI;
     if (override) {
       if (!absolute(override)) return { paths: [], error: `npm CLI override is not an absolute path: ${override}`, searched: [override] };
       const real = realFile(override);
-      if (!real || !real.toLowerCase().endsWith('npm-cli.js')) return { paths: [], error: `npm CLI override is not a readable npm-cli.js: ${override}`, searched: [override] };
+      if (!isNpmCli(real)) return { paths: [], error: `npm CLI override is not a readable npm-cli.js: ${override}`, searched: [override] };
       return { paths: [real], searched: [override] };
     }
     const inheritedHint = this.env.npm_execpath;
@@ -113,7 +127,7 @@ export class RuntimeEnvironment implements RuntimeProvider {
         path.join(dir, 'node_modules/npm/bin/npm-cli.js'), path.join(dir, '../lib/node_modules/npm/bin/npm-cli.js'), path.join(dir, 'npm'),
       ]),
     ];
-    const paths = unique(searched.map(realFile).filter((file): file is string => !!file && file.toLowerCase().endsWith('npm-cli.js')));
+    const paths = unique(searched.map(realFile).filter(isNpmCli));
     return { paths, searched };
   }
   async probeNpm(signal?: AbortSignal): Promise<RuntimeProbe> {
@@ -144,10 +158,11 @@ export class RuntimeEnvironment implements RuntimeProvider {
   }
   commandEnvironment(): NodeJS.ProcessEnv {
     const key = pathKey(this.env, this.platform);
-    const inherited = this.env[key] ? this.env[key]!.split(path.delimiter) : [];
-    const alreadyPresent = new Set(inherited.filter(absolute).map(dir => path.normalize(dir)));
-    const extra = this.directories().filter(dir => !alreadyPresent.has(dir));
-    const child = { ...this.env, [key]: [...inherited, ...extra].join(path.delimiter) };
+    const { entries, inherited } = this.pathEntries();
+    const alreadyPresent = new Set(inherited);
+    const extra = this.standardPaths().filter(dir => !alreadyPresent.has(dir));
+    const additions = path.delimiter === ';' ? extra.map(windowsPathEntry) : extra;
+    const child = { ...this.env, [key]: [...entries, ...additions].join(path.delimiter) };
     if (this.platform === 'win32') {
       for (const alias of Object.keys(child)) if (alias !== key && alias.toLowerCase() === 'path') delete child[alias];
     }
@@ -169,7 +184,9 @@ export class RuntimeEnvironment implements RuntimeProvider {
     if (this.platform === 'darwin') {
       for (const root of ['/Library/Frameworks/Python.framework/Versions', path.join(this.home, 'Library/Frameworks/Python.framework/Versions')]) {
         try {
-          const versions = fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^\d+\.\d+$/.test(entry.name)).map(entry => entry.name).sort().reverse().slice(0, 12);
+          const versions = fs.readdirSync(root, { withFileTypes: true })
+            .filter(entry => entry.isDirectory() && /^\d+\.\d+$/.test(entry.name)).map(entry => entry.name)
+            .sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).slice(0, 12);
           for (const version of versions) discovered.push(path.join(root, version, 'bin'));
         } catch {}
       }
@@ -180,7 +197,7 @@ export class RuntimeEnvironment implements RuntimeProvider {
       for (const root of roots) {
         let versions = ['Python314', 'Python313', 'Python312'];
         try {
-          versions = [...new Set([...versions, ...fs.readdirSync(root!, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^Python\d{3}$/.test(entry.name)).map(entry => entry.name)])].sort().reverse().slice(0, 12);
+          versions = [...new Set([...versions, ...fs.readdirSync(root!, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^Python\d{3}(?:-32|-arm64)?$/i.test(entry.name)).map(entry => entry.name)])].sort().reverse().slice(0, 12);
         } catch {}
         for (const version of versions) discovered.push(path.join(root!, version));
       }
@@ -222,17 +239,21 @@ export class RuntimeEnvironment implements RuntimeProvider {
     const detail = failures.length ? `No Python satisfies ${range}; ${failures.slice(0, 3).join('; ')}` : `Python ${range} was not found in PATH or standard installation locations`;
     return { kind: 'python', ok: false, detail, searched: found.searched };
   }
-  async probeGit(range = '*', signal?: AbortSignal): Promise<RuntimeProbe> {
-    signal?.throwIfAborted();
+  gitCandidates() {
     const searched = this.commandCandidates(this.platform === 'win32' ? 'git.exe' : 'git');
     const candidates = unique(searched.map(file => executable(file, this.platform)).filter((file): file is string => !!file));
+    return { searched, candidates };
+  }
+  async probeGit(range = '*', signal?: AbortSignal): Promise<RuntimeProbe> {
+    signal?.throwIfAborted();
+    const { searched, candidates } = this.gitCandidates();
     const failures: string[] = [], env = this.commandEnvironment();
     for (const candidate of candidates) {
       try {
         const { stdout } = await this.run(candidate, ['--version'], { env, signal });
         signal?.throwIfAborted();
-        const version = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1] ?? '';
-        if (!valid(version)) throw Error(`Unrecognised Git version: ${stdout.trim()}`);
+        const version = gitVersion(stdout);
+        if (!version) throw Error(`Unrecognised Git version: ${stdout.trim()}`);
         if (!versionSatisfies(version, range)) {
           failures.push(`Git ${version} at ${candidate} does not satisfy ${range}`);
           continue;

@@ -55,7 +55,7 @@ export function retainSubagentHistory(messages: SubagentHistory | undefined, con
 
   const groups: HistoryGroup[] = [];
   for (let index = 1; index < messages.length;) {
-    const message = continuationMessage(messages[index++]!);
+    const message = messages[index++]!;
     if (message.role !== "assistant" && message.role !== "user") return undefined;
     const interaction: SubagentHistory = [message];
     if (message.role === "assistant" && message.tool_calls?.length) {
@@ -80,15 +80,20 @@ export function retainSubagentHistory(messages: SubagentHistory | undefined, con
   const notice = group([{ role: "user", content: omittedHistory }]);
   let tokens = taskGroup.tokens + notice.tokens, bytes = taskGroup.bytes + notice.bytes;
   const newestFirst = [...groups].reverse();
-  // Keep real tool evidence before standalone intermediate commentary when
-  // everything cannot fit. Restore chronological order before submission.
-  const candidates = [...newestFirst.filter(item => item.messages.length > 1),
-    ...newestFirst.filter(item => item.messages.length === 1)];
+  // Follow-ups can narrow or supersede the original task. Never offer a
+  // checkpoint without them. Then prefer whole tool groups over commentary.
+  const candidates = [...newestFirst.filter(item => item.messages[0]!.role === "user"),
+    ...newestFirst.filter(item => item.messages.length > 1),
+    ...newestFirst.filter(item => item.messages.length === 1 && item.messages[0]!.role === "assistant")];
   const kept = new Set<HistoryGroup>();
   for (const item of candidates) {
     const first = item.messages[0]!;
-    if (first.role === "user" && first.content === omittedHistory) continue;
-    if (tokens + item.tokens > maxTokens || bytes + item.bytes > MAX_HISTORY_BYTES) continue;
+    // Synthetic notices are only ever inserted immediately after the task.
+    if (item === groups[0] && first.role === "user" && first.content === omittedHistory) continue;
+    if (tokens + item.tokens > maxTokens || bytes + item.bytes > MAX_HISTORY_BYTES) {
+      if (first.role === "user") return undefined;
+      continue;
+    }
     tokens += item.tokens;
     bytes += item.bytes;
     kept.add(item);

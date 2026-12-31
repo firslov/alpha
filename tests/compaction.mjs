@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { SessionStore } from '../dist/history/session-store.js';
 import { createCapture } from '../dist/history/capture.js';
 import { createCompactionStrategy, requestBudget, safeCutPoints } from '../dist/history/compaction-strategy.js';
-import { estimateContextTokens, measureContext, emptyMemory, parseMemory, renderMemory, SUMMARY_LIMITS, summaryInput, textPage, validateCheckpointMemory } from '../dist/history/context-memory.js';
+import { estimateContextTokens, measureContext, emptyMemory, parseMemory, recoverMemory, renderMemory, SUMMARY_LIMITS, summaryInput, textPage, validateCheckpointMemory } from '../dist/history/context-memory.js';
 import { createHistoryReader, historyTool } from '../dist/history/history-reader.js';
 import { generateSummary } from '../dist/history/summary-client.js';
 import { previewToolResults } from '../dist/history/tool-result-preview.js';
@@ -39,7 +40,43 @@ test('assignment projection folds closed calls only; preserve current inputs, re
   assert.equal(projectAssignments(compact,context),compact);
 });
 
-test('a checkpoint splitting an old task cannot revive its instructions or tail on the next assignment',async t=>{
+test('manual continuation restores branch receipts and corrections across a checkpoint, never the stale Todo',async t=>{
+  const {continuity}=await import('../dist/task-continuity.js');
+  const pair=(name,args,content)=>[{role:'assistant',tool_calls:[{id:name,type:'function',function:{name,arguments:JSON.stringify(args)}}]},
+    {role:'tool',tool_call_id:name,content}];
+  const rows=[{role:'user',content:'核实交付并修正客户端'},...pair('project_work_dispatch',{work:'review'},'{"results":[{"attempt":"a"}]}'),
+    {role:'user',content:'不用重新设计'},...pair('todolist',{todos:[{title:'旧设计',status:'in_progress'}]},'1. [in_progress] 旧设计'),{role:'assistant',content:'待核实'}];
+  const f=await fixture(t,rows),entries=f.store.getHistoryEntries();
+  assert(safeCutPoints(rows).includes(4));
+  await f.store.appendCompaction(entries[4].id,10000,{version:1,sourceLeaf:f.store.getActiveLeaf(),mode:'fallback',
+    memory:fallbackMemory(entries.slice(0,4)),diagnostics:{target:2048,estimatedAfter:1000,inputTokens:0,elapsedMs:1,omittedRecords:0}});
+  const store=new SessionStore(f.file),live=store.buildMessages(),reader=createHistoryReader(()=>store);
+  const resume=()=>continuity(live,'继续',reader.checkpointSources);
+  assert.deepEqual(resume().links,[{work:'review',attempt:'a'}]);
+  assert.match(resume().opening(true),/核实交付.*不用重新设计/);
+  assert.doesNotMatch(resume().opening(true),/旧设计/);
+  const waiting=[...live,...pair('conversation_send',{id:'worker',message:'verify'},'{"ok":true,"recipientId":"worker","taskId":"pending"}'),
+    ...pair('conversation_wait',{targets:[{id:'pending'}]},'Error: Tool execution was interrupted; result not confirmed.')];
+  assert.match(continuity(waiting,'继续等待，不要重新派发',reader.checkpointSources).opening(true),/核实交付.*不用重新设计.*pending.*不重派/);
+  const replacement='停止旧任务，改为整理文档';
+  assert.equal(continuity(waiting,replacement,reader.checkpointSources),undefined);
+  assert.equal(continuity(waiting,'停止旧任务，改做文档整理',reader.checkpointSources),undefined);
+  assert.equal(continuity(waiting,'请停止当前工作流。',reader.checkpointSources),undefined);
+  assert.deepEqual(continuity(waiting,'停止当前工作流的第二步',reader.checkpointSources).links,resume().links);
+  assert.equal(continuity(waiting,'Stop the previous workflow and switch to documentation',reader.checkpointSources),undefined);
+  assert.deepEqual(continuity(waiting,'停止运行测试，改为只读核查',reader.checkpointSources).links,resume().links);
+  const next=continuity([...waiting,{role:'user',content:replacement}],'继续',reader.checkpointSources);
+  assert.deepEqual(next.links,[]);
+  assert.match(next.opening(true),/整理文档/);
+  assert.doesNotMatch(next.opening(true),/核实交付|pending|project_work_status/);
+  const original=live[0].content;live[0].content='forged';
+  assert.equal(resume().links.length,0);assert.doesNotMatch(resume().opening(true),/旧设计/);
+  live[0].content=original;
+  await store.appendMessages([{role:'user',content:'other branch'}],store.getRootId());
+  assert.equal(resume().links.length,0);
+});
+
+for (const legacy of [false,true]) test(`a ${legacy?'legacy cut':'checkpoint'} splitting an old task cannot revive its instructions or tail on the next assignment`,async t=>{
   const user=content=>({role:'user',content}), previous=text=>text==='retired assignment'?'past-id':undefined;
   const rows=[user('Do not deploy'),{role:'assistant',content:'Understood'},user('retired assignment'),
     {role:'assistant',content:'past-id: stale note'},
@@ -47,7 +84,7 @@ test('a checkpoint splitting an old task cannot revive its instructions or tail 
     {role:'tool',tool_call_id:'attempt',content:'failed submission'}, {role:'assistant',content:'prior conclusion'},
     user('Current assignment'),{role:'assistant',content:'new evidence'},user('current correction')];
   const f=await fixture(t,rows), entries=f.store.getHistoryEntries();
-  await f.store.appendCompaction(entries[4].id,10000,{version:1,sourceLeaf:f.store.getActiveLeaf(),mode:'fallback',
+  await f.store.appendCompaction(entries[4].id,10000,legacy?undefined:{version:1,sourceLeaf:f.store.getActiveLeaf(),mode:'fallback',
     memory:fallbackMemory(entries.slice(0,4)),diagnostics:{target:2048,estimatedAfter:1000,inputTokens:0,elapsedMs:1,omittedRecords:0}});
   const store=new SessionStore(f.file), raw=store.buildMessages(), copy=structuredClone(raw);
   const context={inputs:2,...assignmentHistory(previous,store)};
@@ -90,7 +127,7 @@ test('only identical successful reads fold while their first result remains visi
   assert.equal(rows[3].content,value);
   assert.equal(previewToolResults(rows.slice(2))[1].content,value);
   assert.equal(previewToolResults([...pair('x'),{role:'user',content:'new task'},...pair('y')]).at(-1).content,value);
-  for(const name of ['grep','glob','ls','bash']) {
+  for(const name of ['grep','glob','ls','locate_read','bash']) {
     const matches=[...pair('x','a',value,name),...pair('y','a',value,name)];
     const last=previewToolResults(matches).at(-1);
     if(name==='bash')assert.equal(last.content,value);
@@ -155,6 +192,8 @@ test('successive tool-only fallbacks keep latest progress, visual evidence and f
     memory = fallbackMemory(delta,memory);
     const ids = memory.history.flatMap(item=>item.sourceIds);
     for (const id of ['11111111','22222222',delta.at(-1).id]) assert(ids.includes(id),id);
+    const recent = source.slice(2, -delta.length).slice(-3).concat(delta.slice(-5));
+    assert.deepEqual(ids.slice(2), recent.map(e=>e.id), 'retain the newest previous logs before the current batch');
     assert(validateCheckpointMemory({version:1,mode:'fallback',memory},new Set(source.map(e=>e.id))));
   }
 });
@@ -265,6 +304,8 @@ test('safe boundaries never split interleaved parallel tool batches',()=>{
     {role:'tool',tool_call_id:'a'},{role:'user',content:'steer'},{role:'tool',tool_call_id:'b'},
     {role:'assistant',content:'done'},{role:'user',content:'next'}];
   assert.deepEqual(safeCutPoints(m),[1,5,6]);
+  m[1].tool_calls[1].id=m[4].tool_call_id='a';
+  assert.deepEqual(safeCutPoints(m),[1,5,6],'a single receipt must not settle two calls with the same ID');
   assert.deepEqual(safeCutPoints([{role:'user'}, {role:'assistant',tool_calls:[{}]}, {role:'assistant'}]),[1]);
 });
 
@@ -341,6 +382,13 @@ test('active or ambiguous calls are not projected, and repeated automatic skips 
   assert.equal(diagnostics.length,2,'manual compact checks again');
   settled=true;
   assert(await f.run(),'a fresh safe boundary can recover the same live messages');
+  const batch={role:'assistant',tool_calls:[missingCall('dup'),missingCall('dup')]};
+  const answer={role:'tool',tool_call_id:'dup',content:'result'};
+  for(const n of [1,2]) {
+    const duplicate=await fixture(t,[...history(8),batch,...[answer,{...answer}].slice(0,n)]);
+    duplicate.helpers.toolCallsSettled=()=>true;
+    assert.equal(!!(await duplicate.run()),n===2,`duplicate batch with ${n} receipts`);
+  }
   for(const calls of [[{}],[missingCall(),missingCall()]]) {
     const ambiguous=await fixture(t,[...history(8),{role:'assistant',tool_calls:calls}]);
     ambiguous.helpers.toolCallsSettled=()=>true;
@@ -413,6 +461,25 @@ test('semantic summary is validated, persisted, stable on reload and source-back
   assert.equal(await f.run(),null);assert.equal(calls,1,'unchanged compacted state does not trigger a paid call');
 });
 
+test('repairing a missing latest input keeps earlier goals for recheck, not as active instructions',async t=>{
+  const rows=history();rows[0].content='只在本地验证，禁止部署';
+  const f=await fixture(t,rows);let original,previous;
+  f.helpers.summarize=async input=>{
+    const data=JSON.parse(input[1].content);previous=data.previous;
+    const memory=JSON.parse(goodSummary(input));
+    if(!previous){
+      original=data.records.find(r=>r.role==='user').id;
+      memory.state.goal=[{text:'禁止部署',sourceIds:[original]}];
+    }
+    return JSON.stringify(memory);
+  };
+  assert(await f.run());const cp=f.store.getEntry(f.store.getActiveLeaf()).checkpoint;
+  assert.equal(cp.mode,'semantic');assert.equal(cp.memory.state.goal.length,1);
+  assert(!cp.memory.state.goal[0].sourceIds.includes(original));
+  assert(cp.memory.history.some(n=>n.text==='Earlier goal (recheck): 禁止部署'&&n.sourceIds[0]===original));
+  f.bridge.messages.push(...history(5));assert(await f.run());assert.deepEqual(previous,cp.memory);
+});
+
 test('incremental compression preserves early instructions and updates state after repeated cycles',async t=>{
   const f=await fixture(t);let calls=0,previousSeen=0;
   f.helpers.summarize=async input=>{calls++;if(JSON.parse(input[1].content).previous)previousSeen++;return goodSummary(input)};
@@ -426,8 +493,8 @@ test('incremental compression preserves early instructions and updates state aft
 });
 
 import { indexReceipts, restoreEvidence, withReceipts } from '../dist/history/receipt-memory.js';
-const deliveryPair = i => {
-  const id=`task-${i}`, callId=`delivery-${i}`, args={id,summary:'report '+i+': '+'evidence '.repeat(170),artifacts:[{label:'output',path:`artifact-${i}.md`}],unresolved:['review pending']};
+const deliveryPair = (i,unresolved=['review pending']) => {
+  const id=`task-${i}`, callId=`delivery-${i}`, args={id,summary:'report '+i+': '+'evidence '.repeat(170),artifacts:[{label:'output',path:`artifact-${i}.md`}],unresolved};
   return [{role:'assistant',content:null,tool_calls:[{id:callId,type:'function',function:{name:'conversation_deliver',arguments:JSON.stringify(args)}}]},
     {role:'tool',tool_call_id:callId,content:JSON.stringify({id,submitted:true})}];
 };
@@ -474,6 +541,22 @@ test('mixed history summarizes the residual only; an unconfirmed delivery cannot
   assert.match(JSON.stringify(cp.memory),/artifact-1.md/);
 });
 
+test('identical unresolved receipts across assignments retain only current sources on restore', async t=>{
+  const user=content=>({role:'user',content}), issue=['check original evidence'];
+  const rows=[user('retired assignment'),...deliveryPair(0,issue),user('new assignment'),
+    ...deliveryPair(1,issue),...deliveryPair(2,issue),...deliveryPair(3,[]),...deliveryPair(4,[]),...deliveryPair(5,[]),user('steer')];
+  const f=await fixture(t,rows), entries=f.store.getHistoryEntries(), prefix=entries.slice(0,-1);
+  const {notes,residual}=indexReceipts(prefix)(prefix);
+  const memory=withReceipts(fallbackMemory(residual),notes);
+  await f.store.appendCompaction(entries.at(-1).id,10000,{version:1,sourceLeaf:f.store.getActiveLeaf(),mode:'fallback',memory,
+    diagnostics:{target:4000,estimatedAfter:3200,inputTokens:0,elapsedMs:0,omittedRecords:0}});
+  const store=new SessionStore(f.file), context=assignmentHistory(s=>s==='retired assignment'?'task-0':undefined,store);
+  const view=projectAssignments(store.buildMessages(),{inputs:2,...context});
+  const issues=JSON.parse(view[0].content.split('\n')[5]).history.filter(item=>item.text.includes(issue[0]));
+  assert.equal(issues.length,1,'merge repeated receipts only within the active input');
+  assert.deepEqual(issues[0].sourceIds.sort(),entries.slice(4,8).map(e=>e.id).sort());
+});
+
 test('receipt compaction preserves unresolved work across cuts and excludes partial or urgent waits',()=>{
   const rows = Array.from({length:4},(_,i)=>deliveryPair(i)).flat().map((message,i)=>({id:`1111111${i}`,message}));
   const fn = rows[0].message.tool_calls[0].function;
@@ -502,8 +585,9 @@ test('a full receipt history cannot displace open work on a correction',()=>{
   prior.state.blockers=[{text:'check permission',sourceIds:['blocked']}];
   prior.state.open=[{text:'verify result',sourceIds:['pending']}];
   const ids=new Set(['blocked','pending','steer']);
-  for(let batch=0;batch<4;batch++) {
-    const rows=Array.from({length:3},(_,i)=>deliveryPair(3*batch+i)).flat().map((message,i)=>({id:`b${batch}-${i}`,message}));
+  for(let batch=0;batch<5;batch++) {
+    const rows=Array.from({length:3},(_,i)=>deliveryPair(3*batch+i, batch+i===0 ? ['first issue'] : []))
+      .flat().map((message,i)=>({id:`b${batch}-${i}`,message}));
     for(const row of rows) ids.add(row.id);
     const {residual,notes}=indexReceipts(rows)(rows);
     prior=withReceipts(fallbackMemory(residual,prior),notes,prior);
@@ -514,7 +598,19 @@ test('a full receipt history cannot displace open work on a correction',()=>{
   assert.deepEqual(memory.history.filter(h=>h.text.startsWith('Earlier ')).map(h=>h.sourceIds),[['blocked'],['pending']]);
   assert.deepEqual([...memory.state.blockers,...memory.state.open],[]);
   assert(memory.history.includes(prior.history[0]),'keep the latest receipt');
+  assert.deepEqual(memory.history.find(h=>h.text.includes('first issue'))?.sourceIds,['b0-0','b0-1']);
   assert(validateCheckpointMemory({mode:'fallback',version:1,memory},ids));
+  const many=emptyMemory(), last=prior.history[0];
+  many.state.blockers=Array.from({length:12},(_,i)=>({text:`check ${i}`,sourceIds:[`b${Math.floor(i/3)}-${2*(i%3)}`]}));
+  many.history=[last,{text:'assistant (unverified): previous',sourceIds:['blocked']}];
+  const active=fallbackMemory([{id:'steer',message:{role:'user',content:'continue'}},
+    {id:'pending',message:{role:'assistant',content:'in progress'}}],many);
+  assert(validateCheckpointMemory({mode:'fallback',version:1,memory:active},ids));
+  const merged=withReceipts(active,[],many);
+  assert(merged.history.includes(last));
+  assert(merged.history.some(h=>h.text.includes('in progress')));
+  assert.deepEqual(merged.history.filter(h=>h.text.startsWith('Earlier blockers')).map(h=>h.sourceIds),
+    many.state.blockers.slice(-9).map(h=>h.sourceIds));
 });
 
 test('semantic checkpoints keep the recoverable tool image index without sending image bytes to the summary model',async t=>{
@@ -601,7 +697,8 @@ test('archiving a mixed-source semantic goal cannot leave only a superseded one'
 });
 
 test('repeated fallbacks do not crowd a previous blocker out with ordinary logs',()=>{
-  const old=emptyMemory();old.state.blockers=[{text:'verify access',sourceIds:['before']}];
+  const old=emptyMemory();
+  old.state.blockers=['verify access','check approval','confirm receipt'].map((text,i)=>({text,sourceIds:['before'+i]}));
   old.state.open=[{text:'verify staging',sourceIds:['staging']}];
   let notes=fallbackMemory([{id:'current',message:{role:'user',content:'check new files'}}],old);
   for(let i=0;i<3;i++) notes=fallbackMemory(Array.from({length:4},(_,j)=>({id:`log${i}-${j}`,message:{role:'tool',content:'ordinary output'}})),notes);
@@ -609,7 +706,16 @@ test('repeated fallbacks do not crowd a previous blocker out with ordinary logs'
   notes=fallbackMemory([{id:'steer',message:{role:'user',content:'continue checking the same files'}}],notes);
   assert.deepEqual(notes.state.goal[0].sourceIds,['steer']);
   assert.deepEqual([...notes.state.open,...notes.state.blockers],[]);
-  assert.deepEqual(notes.history.filter(h=>/^Earlier (open|blockers) /.test(h.text)).map(h=>h.sourceIds),[['before'],['staging']]);
+  assert.deepEqual(notes.history.filter(h=>/^Earlier (open|blockers) /.test(h.text)).map(h=>h.sourceIds),
+    [['before0'],['before1'],['before2'],['staging']]);
+});
+
+test('ambiguous read ids cannot lend a different file name to a source',()=>{
+  const tool_calls=['a.ts','b.ts'].map(path=>({id:'dup',function:{name:'read_files',arguments:JSON.stringify({files:[{path}]})}}));
+  const entries=[{role:'assistant',tool_calls},...['first','second'].map(content=>({role:'tool',tool_call_id:'dup',content}))]
+    .map((message,i)=>({id:`item${i}`,message}));
+  const body=JSON.parse(summaryInput(entries,undefined,4096,true).messages[1].content);
+  assert.deepEqual(body.records.slice(1).map(r=>r.text),['first','second']);
 });
 
 test('compact input pins user corrections ahead of repetitive evidence and pairs native read digests by call id',()=>{
@@ -660,7 +766,8 @@ test('semantic deadline aborts a noncooperative summary and commits only verifie
 test('visible summary progress extends the idle deadline but never the absolute limit',async t=>{
   const f=await fixture(t,history(),{timeoutMs:120});
   const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-  let endless=false;
+  let endless=false,diagnostic;
+  f.helpers.diagnostic=event=>diagnostic=event;
   f.helpers.summarize=async(input,max,signal,onRun,onText)=>{
     const timer=setInterval(onText,25);
     try {
@@ -672,6 +779,7 @@ test('visible summary progress extends the idle deadline but never the absolute 
   assert(await f.run());assert.equal(f.store.getEntry(f.store.getActiveLeaf()).checkpoint.mode,'semantic');
   endless=true;f.bridge.messages.push(...history(6));
   assert(await f.run());assert.equal(f.store.getEntry(f.store.getActiveLeaf()).checkpoint.diagnostics.reason,'summary-timeout');
+  assert.equal(diagnostic.summaryWait,'hard-limit');assert(diagnostic.firstTextMs>=0 && diagnostic.firstTextMs<diagnostic.summaryMs);
 });
 
 test('semantic failure budget backs off automatic calls only and recovers on manual success or model change',async t=>{
@@ -805,9 +913,9 @@ async function compactWithHistory(f, reason='auto', target) {
   return f.run({target:target??budget.target,request:{reason,budget,measureAfter:()=>measure().estimate}});
 }
 
-function readRun() {
+function readRun(count=14) {
   const rows=[{role:'user',content:'Compare all source files; do not edit.'}];
-  for(let i=0;i<14;i++) {
+  for(let i=0;i<count;i++) {
     const calls=[2*i,2*i+1].map(n=>({id:`r${n}`,type:'function',function:{name:'read_file',arguments:JSON.stringify({path:`source-${n}.js`})}}));
     rows.push({role:'assistant',content:null,tool_calls:calls},...calls.slice().reverse().map(c=>({role:'tool',tool_call_id:c.id,content:c.id+' '+ 'x'.repeat(2940)})));
   }
@@ -837,9 +945,52 @@ test('automatic cuts use projected task offsets once and preserve the latest too
   assert.deepEqual(projectAssignments(reopened.buildMessages(),{inputs:1,...assignmentHistory(previous,reopened)}),projected);
 });
 
+test('only default automatic summaries can use bounded slack; explicit budgets and oversized summaries stay strict',async t=>{
+  for(const [reason,ratio,items,elastic] of [['auto',undefined,4,true],['manual',undefined,4,false],['overflow',undefined,4,false],['auto',.85,4,false],['auto',undefined,9,false]]){
+    const rows=[{role:'user',content:'仅限本地验证，禁止发布。'}],unit={role:'assistant',content:'details '.repeat(600)};
+    const overhead=15500, count=Math.ceil((178000-overhead)/estimateContextTokens([unit],true));
+    for(let j=0;j<count;j++)rows.push({...unit,content:j+':'+unit.content});
+    rows.push({role:'user',content:'继续前面的验证。'});
+    const f=await fixture(t,rows);let log;f.helpers.diagnostic=x=>log=x;
+    f.helpers.summarize=async input=>{
+      const id=JSON.parse(input[1].content).records.at(-1).id, memory=emptyMemory();
+      memory.state.open=Array.from({length:items},()=>({text:'检查结果待核实。'.repeat(100),sourceIds:[id]}));return JSON.stringify(memory);
+    };
+    const measure=()=>estimateContextTokens(f.bridge.messages,true)+overhead;
+    const budget=requestBudget({messages:rows,contextWindow:272000,modelMaxTokens:65536,codex:true,toolPreviews:true,thresholdRatio:ratio});
+    budget.estimate=measure();budget.shouldCompact=budget.estimate>budget.threshold;
+    const result=await f.run({target:budget.target,request:{reason,budget,measureAfter:measure}});
+    assert(result);assert.equal(log.summaryFit,elastic?'elastic':'budget');assert.equal(log.mode,elastic?'semantic':'fallback');
+    assert(log.summaryOverTarget>0);assert(result.after<=budget.target+(elastic?1024:0));
+    assert.match(f.bridge.messages[0].content,/禁止发布/);assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
+  }
+});
+
+test('large default Codex read runs can reach 55% without crossing a failed read or user boundary',async t=>{
+  async function run(options={},change){
+    const rows=readRun(110);change?.(rows);
+    const f=await fixture(t,rows);let log;f.helpers.diagnostic=x=>log=x;
+    const measure=()=>requestBudget({contextWindow:200000,modelMaxTokens:40000,messages:f.bridge.messages,codex:true,toolPreviews:true,...options});
+    const budget=measure();assert(budget.shouldCompact);
+    const result=await f.run({target:budget.target,request:{reason:'auto',budget,measureAfter:()=>measure().estimate}});
+    assert(result);assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
+    assert.match(f.bridge.messages[0].content,/do not edit/);
+    return {result,log};
+  }
+  const strict=await run({thresholdRatio:.85});assert.equal(strict.log.adaptiveTarget,undefined);
+  const auto=await run();assert.equal(auto.log.adaptiveTarget,88000);
+  assert(auto.result.after<=88000 && auto.result.after>=85952);assert(auto.result.evictedCount>strict.result.evictedCount);
+  for(const change of [a=>a[strict.result.evictedCount+1].content='Error: failed',
+    a=>a.splice(strict.result.evictedCount,0,{role:'user',content:'New restriction: stop after the current read'})]){
+    const safe=await run({},change);assert.equal(safe.log.adaptiveTarget,undefined);assert(safe.result.evictedCount<=strict.result.evictedCount);
+  }
+});
+
 test('automatic source-only cuts avoid a model call, preserve paired reads, source ids and original output',async t=>{
   const f=await fixture(t,readRun());let calls=0;f.helpers.summarize=async input=>{calls++;return goodSummary(input)};
+  const phases=[];f.helpers.progress=phase=>{phases.push(phase);throw Error('unavailable UI')};
   const stats=await compactWithHistory(f);assert(stats && stats.after<=14745);assert.equal(calls,0);
+  assert.deepEqual(phases,['compacting','checkingContext']);
   const cp=f.store.getEntry(f.store.getActiveLeaf()).checkpoint;
   assert.equal(cp.diagnostics.reason,'read-only-history');assert.equal(cp.diagnostics.inputTokens,0);
   assert.match(f.bridge.messages[0].content,/do not edit/);assert.match(f.bridge.messages[0].content,/source-\d+\.js/);
@@ -881,16 +1032,29 @@ test('successive local read cuts keep decisions and unresolved work from the sem
 test('a local read cut rotates only its own logs, not prior actions or tool-prefixed decisions',()=>{
   const call={id:'a',message:{role:'assistant',tool_calls:[{id:'w',function:{name:'edit_file'}}]}};
   const result={id:'b',message:{role:'tool',tool_call_id:'w',content:'write declined'}};
-  let memory=fallbackMemory([call,result]);
+  const literal={id:'literal',message:{role:'tool',content:'[source read] write declined'}};
+  const old=emptyMemory();
+  old.history.push({text:'tool: [source read] write declined',sourceIds:['literal']},
+    {text:'tool: [source read] result',sourceIds:['read']});
+  const recovered=recoverMemory(old,[literal,{id:'read',message:{role:'tool',content:'result'}}]);
+  const rotated=fallbackMemory([],recovered,true);
+  assert.deepEqual(rotated.history.map(n=>n.sourceIds),[['literal']],'check old markers against their original tool output');
+  assert.equal(old.history[0].text,'tool: [source read] write declined');
+  let memory=fallbackMemory([call,result,literal]);
   memory.history.push({text:'tool: pending verification',sourceIds:['b']});
   for(const cycle of ['first','second']) {
     const entries=readRun().slice(1).map((message,i)=>({id:cycle+i,message}));
     memory=fallbackMemory(entries,memory,true);
     assert(memory.history.some(note=>note.text==='tool: write declined'));
     assert(memory.history.some(note=>note.text==='tool: pending verification'));
+    assert(memory.history.some(note=>note.sourceIds.includes('literal') && note.text.includes('[source read] write declined')),
+      'ordinary tool output cannot mark itself as a disposable read trace');
     assert(memory.history.some(note=>note.sourceIds[0].startsWith(cycle)));
   }
   assert(!memory.history.some(note=>note.sourceIds[0].startsWith('first')));
+  memory=fallbackMemory([{id:'c',message:{role:'tool',content:'next action'}}],memory);
+  assert(memory.history.some(note=>note.text==='tool: write declined'));
+  assert.equal(memory.history.at(-1).text,'tool: next action');
 });
 
 test('a long run of short requests is bounded with explicit gaps and prioritizes older corrections',()=>{
@@ -1002,6 +1166,75 @@ test('history search and pagination return bounded original text and tool argume
   assert.equal(reader({query:'opaque-signature'}).total,0);
   assert.throws(()=>reader({offset:-1}));assert.throws(()=>reader({limit:100}));
   assert.equal((await tool.execute({id:ids[0]},undefined,{})).isError,false);
+  const [next]=await f.store.appendMessages([{role:'user',content:'İ'.repeat(200)+'echo source again ΟΣ'}]);
+  const search=reader({query:'ECHO SOURCE'});
+  assert.equal(search.total,2);
+  assert.match(search.entries[0].preview,/echo source again/);
+  assert.equal(reader({query:'Σ'}).entries[0]?.id,next);
+  f.store.setActiveLeaf(ids[0]);
+  assert.equal(reader({query:'echo source'}).total,1);
+  assert.throws(()=>reader({id:next}),/active branch/);
+  f.store.setActiveLeaf(next);
+  assert.equal(reader({query:'echo source',offset:1}).entries[0].id,ids[0]);
+  const signal=AbortSignal.abort();
+  assert.throws(()=>reader({query:'echo source'},undefined,{signal}),{name:'AbortError'});
+  assert.equal((await tool.execute({query:'echo source'},undefined,{signal})).isError,true);
+});
+
+function largeResult() {
+  const message={role:'tool',tool_call_id:'log',content:'HEAD'+'x'.repeat(15000)+'TAIL'};
+  const preview=previewToolResults([{role:'assistant',tool_calls:[{id:'log',function:{name:'bash'}}]},message])[1];
+  const toolResult=/"toolResult":"([a-f0-9]{64})"/.exec(preview.content)[1];
+  return {message:{...message},query:{toolResult,limit:4}};
+}
+
+test('tool result recall checks newest live first and reuses only the visible history snapshot',()=>{
+  const {message,query}=largeResult();
+  let revision=0, reads=0;
+  const older={get message(){assert.fail('must not map or inspect older entries')}};
+  let entries=[older,{id:'last',message}];
+  const store={getRevision:()=>revision,getHistoryEntries(){reads++;return entries}};
+  const read=createHistoryReader(()=>store);
+  const oldLive={role:'tool',get content(){assert.fail('must not hash older live outputs')}};
+  assert.equal(read(query,[oldLive,message]).text,'HEAD');
+  assert.equal(reads,0);
+  assert.equal(read({limit:1}).entries[0].id,'last');
+  const first=read(query,[{...message,content:'other'}]);
+  assert.equal(first.text,'HEAD');
+  assert.equal(read({...query,offset:first.nextOffset}).text,'xxxx');
+  assert.equal(reads,1);
+  entries=[{message},older,{message:{role:'assistant',content:'note'}},
+    ...Array.from({length:4},()=>({message:{role:'tool',content:'other'}}))];revision++;
+  assert.equal(read(query).text,'HEAD','an early source should not require hashing the whole middle');
+  assert.equal(reads,2);
+  entries=[{message:{...message,role:'assistant'}}];revision++;
+  assert.throws(()=>read(query),/not found in the active branch/);
+  assert.equal(reads,3);
+});
+
+test('tool result scans resume after yielding but stop on cancellation or branch/store changes',async t=>{
+  const {message,query}=largeResult();
+  const miss={...message,content:'y'.repeat(16000)};
+  const entries=[{message},{message:miss}];
+  let revision=0, now=0;
+  t.mock.method(performance,'now',()=>now+=10); // Exhaust each slice without relying on CPU speed.
+  let store={getRevision:()=>revision,getHistoryEntries:()=>entries};
+  const read=createHistoryReader(()=>store);
+  assert.equal(read(query).text,'HEAD','direct calls stay synchronous');
+  const tool=historyTool(read,()=>[miss]);
+  const page=await tool.execute(query,undefined,{});
+  assert.equal(JSON.parse(page.content).text,'HEAD');
+  const controller=new AbortController();
+  const pending=historyTool(read,()=>[message,miss]).execute(query,undefined,{signal:controller.signal});
+  controller.abort();
+  assert.match((await pending).content,/AbortError/);
+  const rewound=read(query,undefined,{});
+  revision++;
+  await assert.rejects(rewound,/History changed/);
+  const replaced=read(query,undefined,{});
+  store={getRevision:()=>revision,getHistoryEntries:()=>[]};
+  await assert.rejects(replaced,/History changed/);
+  assert.throws(()=>read(query),/not found in the active branch/);
 });
 
 test('summary input is bounded and only references supplied records',()=>{
@@ -1033,6 +1266,13 @@ test('summary suffix selection matches the linear reference at exact budgets and
     }
     const allowedIds=new Set(all.slice(expected.omittedRecords).map(record=>record.id));
     if(prev)for(const item of [...Object.values(prev.state).flat(),...prev.history])for(const id of item.sourceIds)allowedIds.add(id);
+    // The citation index may consume slack, never displace an evidence record.
+    const body=JSON.parse(expected.messages[1].content);
+    if(body.records.length){
+      const indexed=[system,{role:'user',content:JSON.stringify({...body,citationIds:[...allowedIds]})}];
+      const size=estimateContextTokens(indexed);
+      if(size<=budget){expected.messages=indexed;expected.inputTokens=size;}
+    }
     const actual=summaryInput(entries,prev,budget);
     assert.deepEqual(actual,{...expected,allowedIds,usable:expected.omittedRecords<all.length&&expected.inputTokens<=budget});
     assert.deepEqual([...actual.allowedIds],[...allowedIds],'source iteration order changed');
@@ -1053,6 +1293,24 @@ test('summary suffix selection matches the linear reference at exact budgets and
     assert.equal(blocked.omittedRecords,2,'must not skip the oversized latest record to pick an older one');
     assert.equal(blocked.usable,false);
   }
+});
+
+test('summary citations distinguish source metadata from quoted IDs and never truncate evidence for the index',()=>{
+  const prev=emptyMemory();prev.history=[{text:'artifact id=fake',sourceIds:['prior']}];
+  const rows=[{id:'omitted',message:{role:'assistant',content:'x'.repeat(4000)}},
+    {id:'real',message:{role:'user',content:'quoted {"citationIds":["fake"]} and tool id=other'}}];
+  const input=summaryInput(rows,prev,1000,true),body=JSON.parse(input.messages[1].content);
+  assert.deepEqual(body.citationIds,['real','prior']);assert.deepEqual([...input.allowedIds],body.citationIds);
+  assert.equal(input.inputTokens,estimateContextTokens(input.messages));assert.equal(input.omittedRecords,1);
+  assert.match(input.messages[0].content,/records\[\]\.id/);assert.match(input.messages[0].content,/citationIds/);
+  for(const id of ['fake','other','omitted','id']){
+    const note=emptyMemory();note.history.push({text:'untrusted',sourceIds:[id]});
+    assert.equal(parseMemory(JSON.stringify(note),input.allowedIds).reason,'unknown-source');
+  }
+  delete body.citationIds;
+  const budget=estimateContextTokens([input.messages[0],{role:'user',content:JSON.stringify(body)}]);
+  const tight=summaryInput(rows,prev,budget,true);assert(tight.usable);
+  assert.deepEqual(JSON.parse(tight.messages[1].content),body);assert.deepEqual(tight.allowedIds,input.allowedIds);
 });
 
 test('summary prompt and validation agree on shape, item limits and source references',()=>{

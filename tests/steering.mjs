@@ -7,6 +7,59 @@ import http from 'node:http';
 import {once} from 'node:events';
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 async function until(fn) { for(let i=0;i<1000;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}throw Error('Timed out waiting for fixture'); }
+const frame=(name,payload={})=>`id: fixture\ndata: ${JSON.stringify({meta:{name},payload})}\n\n`;
+const parse=f=>JSON.parse(f.split('data: ')[1]);
+async function replayFixture(t) {
+ const {SessionStore}=await import('../dist/history/session-store.js');
+ const {desktopHistory,historyPage}=await import('../dist/history/desktop-history.js');
+ const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'ashub-steer-replay-'));
+ t.after(()=>fs.rm(cwd,{recursive:true,force:true}));
+ const store=new SessionStore(path.join(cwd,'journal.jsonl'),{create:{cwd,sessionId:'root'}});
+ const call={id:'pre-steer',function:{name:'read_file',arguments:'{}'}};
+ const [a,,,b,c]=await store.appendMessages([{role:'user',content:'A'},{role:'assistant',tool_calls:[call]},
+   {role:'tool',tool_call_id:call.id,content:'ok'},{role:'user',content:'B'},{role:'user',content:'C'}]);
+ const index=store.getTranscript();
+ return {a,b,c,call,replay:(frames,view)=>desktopHistory(frames,f=>parse(f).meta.name,index,false,view),
+   records:cursor=>historyPage(index,cursor,true).records};
+}
+
+test('steering replay keeps the first plan owner across a cut on either side of the steer',async t=>{
+ const {a,b,c,replay}=await replayFixture(t);
+ const query=frame('agent:query',{entryId:a}), steer=entryId=>frame('agent:query',{entryId,steering:true});
+ const plan=title=>frame('agent:todo',{todos:[{title}]});
+ const cut=frame('agent:tool-completed',{rawOutput:'x'.repeat(50000)});
+ for(const view of ['desktop','mobile']) {
+  const owners=frames=>replay(frames,view).frames.map(parse).filter(f=>f.meta.name==='agent:todo').map(f=>f.meta.planOwner);
+  assert.deepEqual(owners([query,plan('first'),steer(b),plan('update')]),[a,undefined]);
+  for(const middle of [[cut,steer(b)],[steer(b),cut],[steer(b),plan('second'),steer(c),cut]]) {
+   assert.deepEqual(owners([query,plan('first'),...middle,plan('update')]),[a]);
+  }
+  assert.deepEqual(owners([query,cut,steer(b),plan('new')]),[b]);
+  const gap=Array(2050).fill(frame('agent:tool-output'));
+  const huge=frame('agent:query',{entryId:a,query:'x'.repeat(50000)});
+  for (const prefix of [[plan('orphan')],[huge,plan('old')],[query,plan('old'),...gap],
+    [query,plan('old'),...gap,steer(b),plan('middle')]]) {
+   assert.deepEqual(owners([...prefix,cut,steer(c),plan('update')]),[undefined]);
+  }
+  assert.deepEqual(owners([query,plan('old'),cut,frame('agent:query',{entryId:c}),plan('new')]),[c]);
+ }
+});
+
+test('steering replay shows a verified completed text tool once and keeps differing diagnostics',async t=>{
+ const {a,b,call,replay,records}=await replayFixture(t);
+ const query=frame('agent:query',{entryId:a}), steer=frame('agent:query',{entryId:b,steering:true});
+ const start=frame('agent:tool-started',{toolCallId:call.id,name:call.function.name});
+ const end=rawOutput=>frame('agent:tool-completed',{toolCallId:call.id,rawOutput,exitCode:0});
+ const run=tools=>replay([query,...tools,steer,frame('agent:processing-done')],'mobile');
+ const result=run([start,end('ok')]);
+ const desktop=replay([query,start,end('ok'),steer,frame('agent:processing-done')],'desktop');
+ assert.deepEqual(desktop.frames.filter(f=>parse(f).meta.name.startsWith('agent:tool-')),[start,end('ok')]);
+ const row=result.metadata.context.find(m=>m.id===b);
+ assert.deepEqual(records(row.activity.cursor).map(r=>[r.callId,r.output.text]),[[call.id,'ok']]);
+ assert.deepEqual(result.frames.filter(f=>parse(f).meta.name.startsWith('agent:tool-')),[]);
+ for(const tools of [[start],[start,end('different')]]) assert(run(tools).frames.includes(start));
+});
+
 test('real kernel steers at model/tool boundaries, keeps IDs, images and queue semantics', {timeout:45000}, async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'ashub-steering-'));
  process.env.AGENT_SH_HOME=dir;process.env.HISTFILE=path.join(dir,'history');
@@ -49,6 +102,35 @@ test('real kernel steers at model/tool boundaries, keeps IDs, images and queue s
   assert(JSON.stringify(second).includes(image));assert(!JSON.stringify(second).includes('Later task'));
   assert.deepEqual(requests[0].messages[0],second[0],'stable system prefix');assert.deepEqual(requests[0].tools,requests[1].tools,'stable tools');
   const snapshot=await bridge.snapshot();assert.equal(snapshot.messages.filter(m=>m.role==='user'&&JSON.stringify(m.content).includes('same')).length,1);
+  // Exercise the kernel's actual addUserMessage → query ordering and a cold
+  // manual follow-up. The reminder must never enter the persistent journal.
+  const pause=deferred(), at=requests.length;
+  handle=async(data,res)=>{if(requests.length===at+1)await pause.promise;respond(res,{content:'OK'});};
+  const work=bridge.submit('核查实施交付');await until(()=>requests.length===at+1);
+  assert(bridge.steer('不用重新设计','correct'));
+  assert(bridge.steer('[Task notification / 任务通知]\nTask: test\nFrom: member','notice'));
+  pause.resolve();await work;
+  const reminder=requests.at(-1).messages.at(-1).content;
+  assert.match(reminder,/协作通知不是用户指令/);assert.match(reminder,/核查实施交付/);assert.match(reminder,/不用重新设计/);
+  await bridge.submit('继续完成前面任务');
+  assert.match(requests.at(-1).messages.at(-1).content,/不用重新设计/);
+  assert(!JSON.stringify((await bridge.snapshot()).messages).includes('接续线索'));
+  // Without the broker, the same admissions must fall back to a scoped
+  // reminder, never a fabricated ledger. See antigravity-acp for broker data.
+  bridge.extCtx.agent.registerTool({name:'project_work_status',description:'Fixture',input_schema:{type:'object',properties:{}},execute:async()=>({content:'{}'})});
+  bridge.core.handlers.call('conversation:replace-messages',[
+    {role:'user',content:'核查实施交付'},
+    {role:'assistant',content:'',tool_calls:[{id:'work1',type:'function',function:{name:'project_work_dispatch',arguments:'{"work":"fixture"}'}}]},
+    {role:'tool',tool_call_id:'work1',content:'{"results":[{"attempt":"a1"}]}'}]);
+  const gate=deferred(), offset=requests.length;
+  handle=async(data,res)=>{if(requests.length===offset+1)await gate.promise;respond(res,{content:'OK'});};
+  const first=bridge.submit('继续');await until(()=>requests.length===offset+1);
+  assert.equal((await bridge.submit('接着来','pending-resume')).stopReason,'queued');
+  assert(bridge.steer('继续一下','resume-steer'));gate.resolve();await first;
+  await until(()=>events.some(e=>e.name==='agent:queued-done'&&e.payload.queueId==='pending-resume'));
+  assert.equal(requests.length-offset,3);
+  for(const request of requests.slice(offset)) assert.match(request.messages.at(-1).content,/project_work_status.*fixture/);
+  assert(!JSON.stringify((await bridge.snapshot()).messages).includes('接续线索'));
   // A text-only final answer must also yield to a pending follow-up.
   const textGate=deferred(),textStart=requests.length;
   handle=async(data,res)=>{if(requests.length===textStart+1)await textGate.promise;respond(res,{content:'Text response'});};
@@ -90,5 +172,17 @@ test('real kernel steers at model/tool boundaries, keeps IDs, images and queue s
   assert.equal(bridge.steering.size,0);cancelledRes.destroy();
   handle=async(data,res)=>respond(res,{content:'After cancel'});
   await bridge.submit('After cancel');assert(!JSON.stringify(requests.at(-1).messages).includes('must not leak'));
+  // Two stream indices can share an ID. The kernel pairs results by ID, not index.
+  const start=requests.length,ran=[];
+  bridge.extCtx.agent.registerTool({name:'receipt_probe',description:'Fixture',input_schema:{type:'object',properties:{n:{type:'number'}}},
+    execute:async args=>{ran.push(args.n);return {content:`result-${args.n}`};}});
+  handle=async(_,res)=>requests.length===start+1 ? respond(res,{tool_calls:[0,1].map(index=>({index,id:'collision',type:'function',
+    function:{name:'receipt_probe',arguments:JSON.stringify({n:index})}}))}) : respond(res,{content:'Done'});
+  const outcome=await bridge.submit('Duplicate call ids').then(()=>null,e=>e.message);
+  const receipts=requests.at(-1).messages.filter(m=>m.tool_call_id==='collision').map(m=>m.content);
+  assert.deepEqual({ran,receipts},{ran:[],receipts:[]},'an ambiguous batch must not execute');
+  assert.match(outcome,/duplicate tool call id/i);
+  await bridge.submit('Continue after invalid response');
+  assert(!JSON.stringify(requests.at(-1).messages).includes('collision'));
  }finally{bridge?.close();globalThis.fetch=originalFetch;server.closeAllConnections();await new Promise(r=>server.close(r));await fs.rm(dir,{recursive:true,force:true});}
 });

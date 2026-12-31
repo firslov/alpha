@@ -6,90 +6,51 @@ import path from 'node:path';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-installed-compat-'));
 process.env.AGENT_SH_HOME = home;
-const { adaptInstalledApplicationUI } = await import('../dist/extensions/installed-compatibility.js');
-const { parsePluginManifest } = await import('../dist/extensions/manifest.js');
 const { installedApplicationDefinitions } = await import('../dist/extensions/installed.js');
+const { bundledPluginId, pluginCatalog, pluginHost, restorableApps } = await import('../dist/plugins.js');
+const { canAutoApprovePlugin, setPluginAutoApproval } = await import('../dist/plugin-approvals.js');
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
-const legacy = () => ({
-  schemaVersion: 2, id: 'ashub-browser-automation', entries: { session: 'index.mjs' },
-  requires: { capabilities: ['session-extensions', 'browser-pages'] },
-  ui: { version: 1, panels: [{ id: 'browser', title: '会话浏览器', components: [
+test('old browser shortcuts and consent cannot override the native browser or unrelated panels', async () => {
+  const settings = path.join(home, 'settings.json'), browser = 'ashub-browser-automation', id = bundledPluginId(browser);
+  const panels = [{ id: 'browser', title: '会话浏览器', components: [
     { type: 'action', label: '打开网页', action: 'composer.insert', value: '打开网页 https://' },
-  ] }] },
-});
-const normalize = raw => parsePluginManifest(raw, raw.id, 'index.mjs');
-function freeze(value) {
-  if (value && typeof value === 'object') {
-    Object.values(value).forEach(freeze);
-    Object.freeze(value);
+  ] }, { id: 'other', title: 'Additional tools', components: [{ type: 'text', text: 'Keep this panel' }] }];
+  function install(folder, name) {
+    const root = path.join(home, 'extensions', folder);
+    fs.mkdirSync(root, { recursive: true });
+    const manifest = { schemaVersion: 2, id: name, entries: { session: 'index.mjs' }, ui: { version: 1, panels } };
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name, version: '1.0.0', type: 'module' }));
+    fs.writeFileSync(path.join(root, 'index.mjs'), 'throw Error("must not import")');
+    const file = path.join(root, 'ashub-plugin.json');
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    return file;
   }
-  return value;
-}
-
-test('legacy browser shortcut is hidden without modifying any manifest fields', () => {
-  const manifest = normalize(legacy()), before = structuredClone(manifest);
-  freeze(manifest);
-  assert.equal(adaptInstalledApplicationUI(manifest), undefined);
-  assert.deepEqual(manifest, before);
-});
-
-test('legacy adaptation preserves unrelated panels and their contents', () => {
-  const raw = legacy();
-  raw.ui.panels.push({ id: 'other', title: 'Additional tools', components: [{ type: 'text', text: 'Keep this panel' }] });
-  const manifest = freeze(normalize(raw)), before = structuredClone(manifest);
-  const ui = adaptInstalledApplicationUI(manifest);
-  assert.deepEqual(ui.panels.map(panel => panel.id), ['other']);
-  assert.equal(ui.panels[0], manifest.ui.panels[1]);
-  assert.deepEqual(manifest, before);
-});
-
-test('matching content from another plugin is not treated as legacy browser UI', () => {
-  const raw = legacy(); raw.id = 'another-browser';
-  const manifest = freeze(normalize(raw));
-  assert.equal(adaptInstalledApplicationUI(manifest), manifest.ui);
-});
-
-test('browser panels with different IDs, values or richer contents remain unchanged', () => {
-  for (const change of [
-    raw => { raw.ui.panels[0].id = 'open-page'; },
-    raw => { raw.ui.panels[0].components[0].value = '打开网页 https://example.com'; },
-    raw => { raw.ui.panels[0].components = [{ type: 'resource', id: 'browser' }]; },
-    raw => { raw.ui.panels[0].components.push({ type: 'text', text: 'Additional explanation' }); },
-  ]) {
-    const raw = legacy(); change(raw);
-    const manifest = freeze(normalize(raw));
-    assert.equal(adaptInstalledApplicationUI(manifest), manifest.ui);
-  }
-});
-
-test('current bundled browser manifest does not need the legacy adaptation', () => {
-  const raw = JSON.parse(fs.readFileSync(new URL('../examples/extensions/browser-automation/ashub-plugin.json', import.meta.url), 'utf8'));
-  const manifest = freeze(normalize(raw));
-  assert.equal(manifest.ui, undefined);
-  assert.equal(adaptInstalledApplicationUI(manifest), manifest.ui);
-});
-
-test('installed discovery uses the compatibility view without changing files or browser activation', async () => {
-  const dir = fs.mkdtempSync(path.join(home, 'profile-')), settings = path.join(dir, 'settings.json');
-  const root = path.join(dir, 'extensions', 'legacy-browser');
-  fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(settings, '{}');
-  const raw = legacy(), manifestFile = path.join(root, 'ashub-plugin.json');
-  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: raw.id, version: '1.0.0', type: 'module' }));
-  fs.writeFileSync(manifestFile, JSON.stringify(raw));
-  fs.writeFileSync(path.join(root, 'index.mjs'), 'export default () => {}');
-  const before = fs.readFileSync(manifestFile, 'utf8'), calls = [];
+  const file = install('legacy-browser', browser), before = fs.readFileSync(file, 'utf8');
+  install('second-copy', browser);
+  install('another-browser', 'another-browser');
+  const old = JSON.stringify({'ashub.plugins.bundledRemoved':[browser], 'ashub.plugins.disabled':[id],
+    'ashub.plugins.autoApprove':[id], 'ashub.permissions.autoApprove':true, 'ashub.permissions.autoApproveScope':'files'});
+  fs.writeFileSync(settings, old);
+  const host = pluginHost(true), calls = [];
+  const copies = pluginCatalog(settings,host).filter(p=>p.packageName===browser);
+  assert.equal(copies.length,1);
+  assert(copies[0].appManaged && copies[0].enabled && copies[0].sessionEnabled && copies[0].id===id);
+  assert.deepEqual(restorableApps(settings),[]);
+  assert(!canAutoApprovePlugin(settings,id,host));
+  assert.throws(()=>setPluginAutoApproval(settings,id,true));
   const definitions = installedApplicationDefinitions(settings, { enableBrowserPages: (id, signal) => calls.push({ id, signal }) });
-  const definition = definitions.find(entry => entry.capabilities?.includes('browser-pages'));
-  assert(definition, 'legacy native browser activation remains discoverable');
-  assert.equal(definition.compatibilityError, undefined);
-  const withoutBrowser = installedApplicationDefinitions(settings).find(d => d.pluginId === definition.pluginId);
+  const definition = definitions.find(entry => entry.pluginId===id);
+  assert(definition.appManaged && definition.initiallyEnabled && !definition.compatibilityError);
+  assert.equal(definition.ui, undefined);
+  assert.deepEqual(definitions.find(d=>d.ui?.panels.some(p=>p.id==='other')).ui.panels.map(p=>p.id),['browser','other']);
+  const withoutBrowser = installedApplicationDefinitions(settings).find(d => d.pluginId === id);
   assert.match(withoutBrowser.compatibilityError, /Unsupported host capability: browser-pages/);
   assert.equal(withoutBrowser.create, undefined);
-  assert.equal(definition.ui, undefined);
+  assert.equal(withoutBrowser.initiallyEnabled,false);
   const controller = new AbortController();
   await definition.create({ signal: controller.signal, onDispose() {} });
-  assert.deepEqual(calls, [{ id: definition.pluginId, signal: controller.signal }]);
-  assert.equal(fs.readFileSync(manifestFile, 'utf8'), before);
-  assert.equal(fs.readFileSync(settings, 'utf8'), '{}');
+  assert.deepEqual(calls, [{ id, signal: controller.signal }]);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(fs.readFileSync(settings, 'utf8'), old);
 });

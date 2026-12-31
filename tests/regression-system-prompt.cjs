@@ -2,6 +2,24 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { env } = require('./harness.cjs');
 
+test('Codex only projects the exact host reference, without touching rules, assignments, user text or history', () => {
+  const { ASHUB_IDENTITY, ASHUB_ACTION_SCOPE, frontendLayers, codexReferenceMessages } = env().load('src/prompts/ashub.ts');
+  const layers = frontendLayers(new Set(['read_file', 'spawn_agent']));
+  const prefix = `${ASHUB_IDENTITY}\n\n${layers.text}\n\n`;
+  const tail = `${ASHUB_ACTION_SCOPE}\n# Tools\nproject copy: ${layers.reference}\nActive assignment: example`;
+  const messages = Object.freeze([Object.freeze({role:'system',content:prefix+tail}),Object.freeze({role:'user',content:prefix})]);
+  const wire = codexReferenceMessages(messages,layers);
+  assert.equal(wire[0].content,`${ASHUB_IDENTITY}\n\n${layers.top}\n\n${tail}`);
+  assert.match(wire[0].content,/未决失败不自动放行.*停止交付/s);
+  assert.equal(wire[1].content,layers.reference);
+  assert.equal(wire[1].role,'developer');assert.equal(wire[1].alpha_reference,true);
+  assert.equal(wire[2],messages[1]);assert.deepEqual(codexReferenceMessages(messages,layers),wire);
+  assert.equal(codexReferenceMessages(wire,layers),undefined);
+  assert.equal(codexReferenceMessages(messages.slice(1),layers),undefined);
+  assert.equal(codexReferenceMessages(messages,frontendLayers(new Set())),undefined);
+  assert.equal(codexReferenceMessages([{role:'system',content:'custom '+prefix}],layers),undefined);
+});
+
 test('alpha prompt describes the unified conversation surface without shared mutation', () => {
   const { ASHUB_IDENTITY, ASHUB_ACTION_SCOPE, buildAshubFrontendPrompt } = env().load('src/prompts/ashub.ts');
   const chat = buildAshubFrontendPrompt();
@@ -13,7 +31,28 @@ test('alpha prompt describes the unified conversation surface without shared mut
   assert.doesNotMatch(limited, /定向回归|隔离判断|\b(?:glob|grep|read_files?)\b/);
   assert.match(chat, /用户指定的工具与范围/);
   assert.match(chat, /已读且互不依赖的不同文件.*多个 edit_file.*失败不重放成功项/);
-  assert.doesNotMatch(limited, /edit_file/);
+  assert.doesNotMatch(limited, /edit_file|checked_run/);
+  assert.match(chat,/补测与已知终检用 checked_run 成功串行.*新建 JSON/);
+  assert.match(chat,/edit_file.*同轮末尾.*checked_run.*失败即停/);
+  assert.match(chat,/验证已知.*默认同轮末尾.*checked_run.*依赖结果.*分轮/);
+  assert.match(chat,/read_files.*说明与源码.*不猜路径/);
+  assert.match(chat,/单目录找读首选 locate_read.*已知路径 read_file 直读/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['ls','read_file','glob'])),/locate_read/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['edit_file'])),/默认同轮末尾|checked_run|说明与源码/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['checked_run'])),/edit_file/);
+  const legacy = env().load('src/prompts/ashub.ts').frontendLayers(new Set(['edit_file','checked_run']), false).text;
+  assert.doesNotMatch(legacy,/同轮末尾/); assert.match(legacy,/多个 edit_file/);
+  const plans = new Set(['edit_batch','edit_file','checked_run']);
+  assert.match(buildAshubFrontendPrompt(plans),/优先.*edit_batch.*command/);
+  assert.match(buildAshubFrontendPrompt(plans),/edit_batch.*补测.*onSuccess.*终检.*需判断.*分轮/);
+  assert.doesNotMatch(env().load('src/prompts/ashub.ts').frontendLayers(plans,false).text,/edit_batch/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['edit_file','checked_run'])),/edit_batch/);
+  const logging = buildAshubFrontendPrompt(new Set(['glob','read_file','checked_run']));
+  assert.match(logging,/独立的规范查找与首读同轮/);
+  assert.match(logging,/日志聚合与校验同程序.*onSuccess/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['read_file','bash'])),/规范查找与首读|onSuccess/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['glob'])),/规范查找与首读/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['bash','write_file'])),/checked_run/);
   assert.match(chat, /glob.*grep.*output_mode:"content".*read_file .*已定位.*read_files/);
   const search = buildAshubFrontendPrompt(new Set(['grep']));
   assert.match(search, /grep.*output_mode:"content"/);
@@ -34,7 +73,11 @@ test('alpha prompt describes the unified conversation surface without shared mut
   assert.match(chat, /优先复用或扩展[\s\S]*定向回归[\s\S]*不机械重复全量/);
   assert.match(chat, /用例身份、失败原因和输入版本[\s\S]*同数或同错不证明是假红/);
   assert.match(chat, /未决失败不自动放行，未运行不算通过/);
-  assert.match(chat, /最终回复在保留重要信息的前提下尽量精炼/);
+  for (const prompt of [chat, limited]) {
+    assert.match(prompt, /先给结论或交付物.*简单问题通常一两句.*几条要点.*说清即止/);
+    assert.match(prompt, /保留必要依据、重要风险、限制和未完成项/);
+    assert.match(prompt, /简报验证结论，仅用户要求或影响判断时列分工、步骤和测试明细/);
+  }
   assert.match(chat, /用户指定的篇幅、格式和深度优先/);
   assert.match(ASHUB_ACTION_SCOPE, /明确的创建、修改、修复或交付请求/);
   assert.match(ASHUB_ACTION_SCOPE, /实际工具权限、审批结果与用户设置始终有效/);

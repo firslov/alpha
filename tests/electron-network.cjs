@@ -19,21 +19,50 @@ app.whenReady().then(async () => {
     return server.address().port;
   };
   try {
-    let calls = 0;
+    const lost = [];
+    app.on('child-process-gone', (_event, details) => lost.push([details.name, details.reason, details.exitCode]));
+    let calls = 0, streamClosed;
     const proxyPort = await listen(async (req, res) => {
       calls++;
       assert.equal(req.headers.cookie, undefined);
+      if (req.url.endsWith('/fail')) {
+        let body = ''; for await (const c of req) body += c;
+        assert.equal(body, 'no retry');
+        return req.socket.destroy();
+      }
+      if (req.url.endsWith('/empty')) { res.writeHead(204); return res.end(); }
+      if (req.url.endsWith('/back')) {
+        res.writeHead(302, { location: `http://127.0.0.1:${localPort}/` });
+        return res.end();
+      }
+      if (req.url.endsWith('/bounce')) {
+        res.writeHead(302, { location: 'http://ashub-network.invalid/api' });
+        return res.end();
+      }
       if (req.url.endsWith('/stream')) {
+        streamClosed = new Promise(resolve => res.once('close', resolve));
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('data: first\n\n'); return;
       }
       let body = ''; for await (const c of req) body += c;
       res.end(JSON.stringify({ body, authorization: req.headers.authorization }));
     });
+    const tunnels = [];
+    const pending = Promise.withResolvers();
+    servers.at(-1).on('connect', (req, socket) => {
+      tunnels.push(req.url);
+      if (req.url === 'pending.invalid:443') {
+        // CONNECT hands the server a half-open socket. Reply to the client's
+        // FIN so both sides close; the proxy never sends a CONNECT response.
+        socket.once('end', () => socket.end());
+        socket.resume();
+        pending.resolve({ closed: once(socket, 'close') });
+      } else socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    });
     const isolated = session.fromPartition('ashub-network-test');
     await isolated.setProxy({ proxyRules: `http://127.0.0.1:${proxyPort}`, proxyBypassRules: '<-loopback>' });
     await isolated.cookies.set({ url: 'http://ashub-network.invalid/', name: 'browser-cookie', value: 'must-not-leak' });
-    const fetch = createDesktopFetch(isolated.fetch.bind(isolated), globalThis.fetch, {});
+    const fetch = createDesktopFetch(isolated.fetch.bind(isolated), globalThis.fetch, {}, isolated.resolveProxy.bind(isolated));
     const request = new Request('http://ashub-network.invalid/api', {
       method: 'POST', headers: { Authorization: 'Bearer isolated-fixture' }, body: 'payload',
     });
@@ -43,8 +72,21 @@ app.whenReady().then(async () => {
     const reader = response.body.getReader();
     assert.match(new TextDecoder().decode((await reader.read()).value), /data: first/);
     controller.abort(); await assert.rejects(reader.read());
-    const localPort = await listen((_req, res) => res.end('local'));
+    const localPort = await listen((req, res) => {
+      if (req.url === '/models') res.writeHead(302, { location: 'http://ashub-network.invalid/api' });
+      if (req.url === '/tls') res.writeHead(302, { location: 'https://ashub-network.invalid/api' });
+      if (req.url === '/pending') res.writeHead(302, { location: 'https://pending.invalid/api' });
+      if (req.url === '/keep') res.writeHead(307, { location: 'http://ashub-network.invalid/api' });
+      if (req.url === '/here') res.writeHead(302, { location: '/' });
+      if (['/back', '/stream', '/empty', '/fail'].includes(req.url)) res.writeHead(307, { location: 'http://ashub-network.invalid' + req.url });
+      if (req.url.startsWith('/chain/')) {
+        const count = Number(req.url.split('/').at(-1));
+        res.writeHead(302, { location: count > 1 ? `/chain/${count - 1}` : 'http://ashub-network.invalid/bounce' });
+      }
+      res.end('local');
+    });
     assert.equal(await (await fetch(`http://127.0.0.1:${localPort}/`)).text(), 'local');
+    assert.equal(await (await fetch(`http://[::ffff:127.0.0.1]:${localPort}/`)).text(), 'local');
     assert.equal(calls, 2, 'loopback must bypass even a system proxy configured to intercept localhost');
     const { createPolicyFetch, withNetworkSession } = await import('../dist/network-policy.js');
     const scoped = createPolicyFetch((input, init) => isolated.fetch(input, { ...init, credentials: 'omit' }), globalThis.fetch,
@@ -56,6 +98,67 @@ app.whenReady().then(async () => {
     ]);
     assert.equal(directResult, 'local'); assert.deepEqual(proxyResult, { body: '' });
     assert.equal(calls, 3, 'only the enabled conversation should use Chromium proxy');
+    // Even with an explicit system proxy that intercepts localhost, the first
+    // hop must stay local. Reject any off-host Node lookup without doing DNS.
+    const { Agent, getGlobalDispatcher, setGlobalDispatcher } = require('undici');
+    const previous = getGlobalDispatcher();
+    const localOnly = new Agent({ connect: { lookup(_host, _options, cb) { cb(Error('unexpected direct lookup')); } } });
+    setGlobalDispatcher(localOnly);
+    try {
+      const headers = { authorization: 'Bearer local-fixture', cookie: 'private=1' };
+      assert.equal((await fetch(localUrl + 'models', { redirect: 'manual' })).status, 302);
+      await assert.rejects(fetch(localUrl + 'models', { redirect: 'error' }));
+      const here = await fetch(localUrl + 'here');
+      assert.equal(await here.text(), 'local'); assert.equal(here.redirected, true);
+      assert.equal(calls, 3);
+      const listed = await fetch(localUrl + 'models', { headers });
+      assert.deepEqual(await listed.json(), { body: '' });
+      assert.equal(calls, 4);
+      const kept = await fetch(new Request(localUrl + 'keep', { method: 'POST', headers, body: 'model' }));
+      assert.deepEqual(await kept.json(), { body: 'model' });
+      assert.equal(kept.redirected, true);
+      assert.equal(kept.url, 'http://ashub-network.invalid/api');
+      assert.equal(calls, 5);
+      console.log('PASS local redirects: manual, error, local, external 302/307 via system proxy without cookies or local authorization');
+      assert.deepEqual(await (await fetch(localUrl + 'chain/19')).json(), { body: '' });
+      assert.equal(calls, 7);
+      await assert.rejects(fetch(localUrl + 'chain/20'), TypeError);
+      assert.equal(calls, 8, 'the proxy must not receive redirect 21');
+      assert.equal(await (await fetch(localUrl + 'back')).text(), 'local');
+      assert.equal(calls, 9, 'a bounce to localhost must not enter the proxy again');
+      const cancel = new AbortController();
+      const stream = await fetch(localUrl + 'stream', { signal: cancel.signal });
+      assert.equal(stream.headers.get('content-type'), 'text/event-stream');
+      const events = stream.body.getReader();
+      assert.match(new TextDecoder().decode((await events.read()).value), /data: first/);
+      cancel.abort(); await assert.rejects(events.read());
+      await streamClosed;
+      assert.equal(calls, 10);
+      console.log('PASS loopback and Chromium share one 20-redirect limit, return to local, and cancel a redirected stream');
+      const empty = await fetch(localUrl + 'empty');
+      assert.equal(empty.status, 204); assert.equal(empty.body, null);
+      await assert.rejects(fetch(localUrl + 'fail', { method: 'POST', body: 'no retry' }),
+        error => error instanceof TypeError && error.cause?.code === 'UND_ERR_SOCKET');
+      assert.equal(calls, 12, 'a failed redirected POST must not be repeated');
+      assert.deepEqual(await (await fetch(localUrl + 'models')).json(), { body: '' });
+      assert.deepEqual(lost, [], 'the proxy disconnect must not terminate the Chromium network service');
+      console.log('PASS empty response, single attempt after proxy failure and healthy network service');
+      // Node Fetch wraps the CONNECT rejection in its network-cancelled DOMException.
+      await assert.rejects(fetch(localUrl + 'tls'), error => error instanceof TypeError &&
+        error.cause?.cause?.code === 'UND_ERR_ABORTED' && error.cause.cause.message === 'Proxy response (403) !== 200 when HTTP Tunneling');
+      const stop = new AbortController();
+      const request = fetch(localUrl + 'pending', { signal: stop.signal });
+      const { closed } = await pending.promise;
+      stop.abort();
+      await assert.rejects(request, { name: 'AbortError' });
+      await closed;
+      assert.deepEqual(tunnels, ['ashub-network.invalid:443', 'pending.invalid:443']);
+      console.log('PASS redirected HTTPS reaches CONNECT once; cancellation closes a pending tunnel');
+      const aborted = new Request(localUrl + 'models', { signal: AbortSignal.abort() });
+      await assert.rejects(fetch(aborted), { name: 'AbortError' });
+      assert.deepEqual(await (await fetch(aborted, { signal: null })).json(), { body: '' });
+      assert.equal(calls, 14, 'only an explicit signal override can detach from the aborted Request');
+    } finally { setGlobalDispatcher(previous); await localOnly.destroy(); }
     console.log('PASS per-conversation proxy isolation with real Chromium and Node transports');
     console.log('PASS Chromium proxy routing, POST/auth, cookie isolation, streaming, cancellation and local bypass');
     if (process.env.ASHUB_NETWORK_PROBE === '1') {

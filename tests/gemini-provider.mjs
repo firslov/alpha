@@ -47,6 +47,13 @@ test('Google Gemini enrolls, runs an installed tool, restores its signature, and
     assert([endpoint, otherEndpoint].includes(request.url), request.url);
     const body = await request.json();
     requests.push({ url: request.url, auth: request.headers.get('authorization'), body });
+    if (request.url === endpoint && body.messages.at(-1)?.content === 'Conflicting call indices') {
+      return stream([
+        ...['first', 'second'].map(id => [{ tool_calls: [{ id, index: 0, type: 'function', function: { name: 'conversation_list', arguments: '{' } }] }, null]),
+        [{ tool_calls: [{ index: 0, function: { arguments: '"limit":1}' } }] }, null],
+        [{}, 'stop'],
+      ]);
+    }
     if (request.url === endpoint && body.messages.some(message => message.content === 'Run the fixture lookup')
       && !body.messages.some(message => message.role === 'tool' && message.tool_call_id === 'fixture-call')) {
       return stream([
@@ -159,6 +166,9 @@ test('Google Gemini enrolls, runs an installed tool, restores its signature, and
   assert.equal(switched.status, 200, await switched.text());
   await active.submit('Use the rotated key');
   assert.equal(requests.at(-1).auth, 'Bearer fixture-rotated');
+  const beforeConflict = requests.length;
+  await assert.rejects(active.submit('Conflicting call indices'), /ambiguous Gemini tool arguments/i);
+  assert.equal(requests.length, beforeConflict + 1, 'do not retry or submit results for calls with ambiguous arguments');
   await active.execCommand('/model', 'other-model@other');
   await active.submit('Continue with another provider');
   const other = requests.at(-1);

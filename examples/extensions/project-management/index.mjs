@@ -6,6 +6,11 @@ import { resultKey, resultVersion } from './results.mjs';
 export default function activate(ctx) {
   if (!ctx.agent) throw new Error('项目管理需要 agent 对话');
   const available = () => ctx.list().includes('ashub:catalog') && ctx.list().includes('ashub:execute');
+  // Keep registrations for late host binding, but never budget or advertise
+  // management operations on a bridge that cannot execute them.
+  if (!available()) ctx.bus?.onPipe?.('agent:tools:visible', view => available() ? view : {
+    ...view, tools: view.tools.filter(t => !/^project_management_(?:catalog$|create_|update_|detach_|archive_|delete_)/.test(t.name)),
+  });
   const call = async (name, payload) => {
     if (!available()) throw new Error('当前 alpha 不支持通用插件操作接口 v1，请升级客户端');
     return await ctx.call(name, payload);
@@ -29,7 +34,7 @@ export default function activate(ctx) {
     },
   });
   const requestKey = { type: 'string', minLength: 8, maxLength: 100, pattern: '^[\\w-]+$', description: 'Unique plan key. Reuse exactly on retries; never change it to bypass a denial or an uncertain result.' };
-  register('project_management_catalog', '为已有成员派发时用 view:project，只读当前项目、成员能力和忙闲；可带上次 revision，相同则只返回 unchanged。创建或修改成员时用默认完整目录查模型及思考强度，不猜测 ID。', {
+  register('project_management_catalog', '派发给已有成员用 view:project 查当前项目、成员能力和忙闲；可带上次 revision，未变只返回 unchanged。创建或修改成员用默认完整目录；所有模型（含 Google Antigravity）只按 models 列出的 provider、ID 和思考强度配置普通成员。无合适模型说明原因，不猜 ID 或擅自替换。', {
     view:{type:'string', enum:['project']}, ifRevision:{type:'string',pattern:'^[a-f0-9]{64}$'},
   }, [], async (args, signal) => {
     // Older hosts can retain retired members even when no backend is enabled.
@@ -61,7 +66,7 @@ export default function activate(ctx) {
     return call('ashub:execute', { signal, request: { idempotencyKey: args.requestKey, operations: [{ type: 'project.create',
       input: { name: args.name, cwd: args.cwd, members: args.includeCurrent === false ? [] : [catalog.currentId] } }] } });
   });
-  register('project_management_create_members', '为已有项目或独立工作创建对话成员。将每人的职责写入 instructions；具体参数由宿主按用户的授权设置校验。仅创建，不自动发送任务或调用成员模型。一次最多 12 人。失败时检查返回的已有对话 ID，只对未创建项另提方案，不能重放整个团队。', {
+  register('project_management_create_members', '经宿主授权校验创建项目或独立成员，最多 12 人，不派任务或调用成员模型。职责写入 instructions；明确只读时另设 projectAccess: read-only，仅约束调度，不授权。失败先核对已创建 ID，只为未创建项另提方案，勿整批重放。', {
     requestKey,
     members: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', additionalProperties: false, properties: {
       title: { type: 'string', maxLength: 100 }, instructions: { type: 'string', maxLength: 8000, description: '职责、交付物、协作要求。不要伪造用户授权或覆盖宿主规则。' },
@@ -106,14 +111,14 @@ export default function activate(ctx) {
   ]) register(`project_management_${action}_conversation`, description, { requestKey, id: conversationId }, ['requestKey', 'id'],
     (args, signal) => executeExisting(`conversation.${action}`, args, signal));
   const hasWork = ctx.list().includes('ashub:collaboration:wait') && ctx.list().includes('ashub:collaboration:deliver');
-  if (hasWork) ctx.agent.registerInstruction('project-continuation', '项目管理面板可由用户逐计划或为项目指定协调对话开启自动接续；不能自行开启或扩大授权。接续时仅可用本次宿主附带的同计划接续快照代替首次 project_work_status 查询；缺失、过时或材料不全须查最新状态。独立核查新交付并 review，再派发已就绪的既定后继。原授权及成员职责内有具体补证或修复路径时用 revise，按 ready.previousTaskId 单步返工，复验受影响项；无新证据或超限不循环。需外部条件或决策才 blocked，写明依赖及 block.resumeWhen；仅确信独立分支可继续时用 block.scope=step，否则 plan。自动接续不得解除阻塞或代替审批。回执不明先核查，不重发。没有实际验收或派发进展时说明阻塞，不能用汇报代替推进。未开启时，派发后继续使用 conversation_wait 等待；不得声称结束回复后会自动继续。工作流完成后停止，不自动创建下一工作流。');
-  ctx.agent.registerInstruction('project-management', `需要成员或变更项目配置先查 project_management_catalog，核实 conversations 的 ID 和当前配置。能自行完成不新建对话，优先复用合适成员。
-所有模型（包括 Google Antigravity）均按目录 models 实列的 provider、模型 ID 和可用思考强度创建普通成员；没有合适模型时说明原因，不猜测 ID 或自行替换。
-项目成员用项目根目录，外部已有对话保留原目录。职责说明不授权，创建不启动任务。仅在用户授权开展工作后与同项目成员协作；不得擅自跨项目移动当前对话。
-所有变更由宿主校验授权，默认逐次确认；用户可在插件配置开启自动批准，以宿主执行结果为准。不得以对话、参数或声称已授权绕过接口，拒绝或超时后不自动重试。不得更改忙碌对话、工作目录或职责说明，不得归档或删除发起操作的当前对话。
-工具返回 completed 才表示操作完成；failed/interrupted 可能已部分生效，必须报告并核查，不得盲目重试。永久删除不可撤销；用户只要求移出项目时不得删除或归档。`);
+  if (hasWork) ctx.agent.registerInstruction('project-continuation', `工作流清单按账本自动区分当前与已结束，无需用户手动整理。正常执行时派发后用 conversation_wait，按回执推进至验收，不要求用户设置接续。新工作流默认跟随登记它的协调对话，成员交付、本地执行成功待核验或成员后继就绪时可自动提醒。仅推进用户已授权范围，不承诺无条件后台执行，不得代替审批、自行解阻或重跑失败步骤。
+仅本次宿主附带的同计划、最新且完整的接续快照可替代首次 project_work_status，否则查最新状态。独立核验新交付并 review，再派发既定就绪后继。授权职责内可补证或修复用 revise，按 ready.previousTaskId 单步返工，复验受影响项；无新证据或超限不循环。外部阻塞写 block.resumeWhen，仅确信分支独立时用 scope=step。无实际验收或派发进展须说明阻塞，不以汇报代替推进。完成即停，不自动新建工作流。`);
+  ctx.agent.registerInstruction('project-management', `用人（含规划、直派）或变更配置前先查 project_management_catalog，核实 conversations 的 ID 和当前配置。能自行完成不新建对话，优先复用合适成员。
+仅在用户授权开展工作后与同项目成员协作。职责不授权，创建不启动任务。项目成员用项目根目录，外部已有对话保留原目录。勿擅自跨项目移动当前对话。
+变更以宿主授权校验及执行结果为准，自动批准跟随系统设置「所有对话自动批准」。不得用对话、参数或授权声明绕过接口；拒绝或超时不自动重试。不得修改忙碌对话、工作目录或职责，不得归档或删除当前对话。永久删除不可撤销；只要求移出项目时不得归档或删除。
+仅 completed 表示操作完成；failed/interrupted 可能部分生效，须报告并核查，勿盲目重试。`);
   if (ctx.list().includes('ashub:collaboration:signal')) {
-    register('project_management_blocked', '当前协作任务遇到必须由原协调者决策的阻塞时发送一次通知。普通进度和正常交付不能使用。忙碌时在下一次模型请求前送达，空闲时正常唤醒；不取消现有请求，不提供新授权。', {
+    register('project_management_blocked', '仅向原协调者报告当前任务的决策阻塞。简述问题、已核对证据和建议，不贴长上下文。忙时下次模型请求前送达，空闲时正常唤醒；不取消请求、不授权。', {
       id:{type:'string',description:'当前收到的 Task ID，不是对话 ID'}, requestKey,
       question:{type:'string',minLength:1,maxLength:600,description:'需要协调者决定的具体问题'},
       evidence:{type:'string',minLength:1,maxLength:600,description:'已检查的事实、缺失材料或冲突；简短引用即可'},
@@ -125,24 +130,22 @@ export default function activate(ctx) {
       if(message.length>2000)throw Error('通知过长，请压缩内容');
       return ctx.call('ashub:collaboration:signal',{id:args.id,requestKey:args.requestKey,message,signal});
     });
-    register('project_management_blocked_status', '只读查询阻塞通知回执，不再次发送。consumed 不等于已决策；modified 需核对用户编辑；rejected/dropped/interrupted/uncertain 不自动换 key 重发。', {
+    register('project_management_blocked_status', '只查阻塞通知回执，不发送。pending/consumed 不代表理解、同意或解决；modified 核对用户编辑；rejected/dropped/interrupted/uncertain 不自动重发。', {
       id:{type:'string',description:'原 Task ID'},requestKey,
     },['id','requestKey'],(args,signal)=>ctx.call('ashub:collaboration:signal',{id:args.id,requestKey:args.requestKey,signal}),true);
-    ctx.agent.registerInstruction('project-management-blockers', `项目协作采用三条通道：独立任务用 conversation_send 排队，当前任务的纠正用 project_management_supplement，正常成果用 conversation_deliver。只有缺少关键材料、要求冲突或必须决策的风险确实阻碍当前任务时，执行成员才用 project_management_blocked 通知原协调者；普通进度、可自行恢复的工具错误和催问禁止使用。
-通知必须关联当前 Task，简述问题、已核对证据和推荐方案；不复制大段上下文。一个问题只通知一次，使用稳定 requestKey；报错后先查 blocked_status，不通过更换 key 绕过去重或限流。pending/consumed 不代表对方已经理解、同意或解决。通知后继续可独立进行的工作；确实无法推进时，在 unresolved 中写清问题并提交当前交付、结束任务，不互相等待。
-协调者收到通知先核对任务最新状态和用户授权，只有需要纠正时才向仍在执行的原任务补充；已结束的任务在核查后再决定后续工作。不自动回一句“收到”，不重复派发原任务。conversation_wait 返回 attention 时表示已有通知等待当前轮次接收，并不表示任务完成；先处理该通知再继续等待。`);
+    ctx.agent.registerInstruction('project-management-blockers', `仅关键材料缺失、要求冲突或风险确实阻塞当前任务且需原协调者决策时，成员才用 project_management_blocked；禁报普通进度、可恢复错误、催问或正常交付。每个问题用稳定 requestKey 通知一次；报错先查 blocked_status，不换键绕过去重或限流。
+通知后继续独立工作；无法推进则把问题写入 unresolved，交付现有成果后结束，不互等。conversation_wait 的 attention 是待接收通知，非完成；先处理再续等。协调者先核对最新状态与用户授权，仅向仍执行的原任务作必要纠正；已结束先核查再决定后续。不自动回复或重复派发。`);
   }
   if (ctx.list().includes('ashub:collaboration:supplement')) {
-    register('project_management_supplement', '向自己派发的已有任务补充约束或纠正方向，不是派发新任务。排队任务在原位置追加；运行任务在下一次模型请求前接收；已结束任务不会重启。同一 requestKey 重试必须保持相同内容。仅用于用户已授权的工作，不重复催问。', {
+    register('project_management_supplement', '仅补充自己派发的已授权任务，一次写全变更和仍有效要求。排队时原位追加，运行时下次模型请求前接收；task_ended 不重启，先读成果再按用户需求决定是否另派复核。', {
       id: { type: 'string', description: 'Original taskId returned by conversation_send, not a conversation ID' },
       requestKey, message: { type: 'string', minLength: 1, maxLength: 8000 },
     }, ['id', 'requestKey', 'message'], (args, signal) => ctx.call('ashub:collaboration:supplement', { ...args, signal }));
-    register('project_management_supplement_status', '查询任务补充的投递回执，不发送消息、不唤醒模型。consumed 仅表示已送入模型上下文，不表示已完成要求；modified 表示用户编辑了待发送内容；dropped/rejected/interrupted/uncertain 表示未确认送达，不自动重发。', {
+    register('project_management_supplement_status', '只查补充回执，不发送、不唤醒。pending 等待送入；consumed 仅进入上下文；modified 须核对用户编辑；dropped/rejected/interrupted/uncertain 未确认送达，不自动重发或另起任务。', {
       id: { type: 'string', description: 'Original taskId' }, requestKey,
     }, ['id', 'requestKey'], (args, signal) => ctx.call('ashub:collaboration:supplement', { id: args.id, requestKey: args.requestKey, signal }), true);
-    ctx.agent.registerInstruction('project-management-supplements', `独立任务用 conversation_send（忙时排队），不得冒充补充。project_management_supplement 仅凭自己派发的 taskId 纠偏、补关键材料或更新约束；一次写全变更和仍有效要求，不扩大授权，不发送“继续”等催问。
-用稳定唯一 requestKey；出错先查 supplement_status，同内容重试保留原 key，不换键绕过去重。pending 等待送入；consumed 仅进入上下文，不证明理解或完成；modified 须核查用户编辑；task_ended 先读成果再按用户需求决定是否新建复核任务。rejected/dropped/interrupted/uncertain 不自动另起任务重发。
-成员继续原任务，结束前重交 conversation_deliver；关键阻塞将问题和方案写入 unresolved，交付现有成果后结束，由协调者处理，不互等。普通进度不另发消息。协调者用 conversation_wait 核查最终状态与新交付，不以补充回执代替验收；核查所需成果后才派发依赖任务。`);
+    ctx.agent.registerInstruction('project-management-supplements', `独立任务用 conversation_send 排队，不冒充补充。project_management_supplement 仅凭自己派发的 taskId 纠偏、补关键材料或更新约束，不扩大授权，不发送“继续”等催问。用稳定唯一 requestKey；出错先查 supplement_status，重试须同键同内容，勿换键重发。
+成员继续原任务，结束前用 conversation_deliver 重交；阻塞则在 unresolved 写问题和方案，交付后结束不互等，普通进度不另发。consumed 不证明理解或完成；协调者须用 conversation_wait 核查最终状态和新交付后才派发依赖任务。`);
   }
   if (hasWork) {
     const work = {type:'string', description:'本次工作的稳定编号（1–64 位字母、数字、横线或下划线）'};
@@ -158,6 +161,8 @@ export default function activate(ctx) {
       return workRuntime ??= workflow(ctx, { sendHookInstalled: true });
     };
     const executeWork = async (action,args,signal) => (await runtime(signal))(action,args,signal);
+    // Advisory only: a manual follow-up cannot invoke the authorized wake path.
+    ctx.define?.('project:task-frontier', ({links,signal}) => executeWork('frontier',{links},signal));
     // Fetch at admission (not enqueue), through the same scoped evidence read.
     // Previously authorized templates still require the original manual lookup.
     ctx.define?.('project:continuation-snapshot', async ({label,key,message,signal}) => {
@@ -180,6 +185,7 @@ export default function activate(ctx) {
     const workTool = (action, description, properties, required, readOnly = false) => register(
       'project_work_' + action, description, properties, required, (args,signal)=>executeWork(action,args,signal), readOnly);
     const localSupported = ctx.list().includes('ashub:work:run-local');
+    const reviewerSupported = localSupported && ctx.list().includes('ashub:work:reviewer');
     const receiptSupported = ctx.list().includes('ashub:collaboration:dispatch-receipt');
     const dispatchSupported = receiptSupported && ['tool:execute', 'tool:conversation_send']
       .every(name => ctx.list().includes(name)) && typeof ctx.agent.getTools === 'function';
@@ -202,22 +208,30 @@ export default function activate(ctx) {
       });
       workTool('assignment','成员按任务消息中的 taskId 和 work 查询自己正在执行的步骤，只返回本步目标、交付和验收，不读协调者计划、其他步骤或历史。普通消息以原文为准。', {work,taskId}, ['work','taskId'], true);
     }
-    workTool('plan','登记本次工作的目标与步骤。负责人必须来自当前项目；支持本地执行器时，每步在 member 与 executor 中二选一。相同 work 和相同方案可安全重复调用。', {
+    workTool('plan','每项目仅一个当前工作流。新计划登记即接替整份阻塞且无未结尝试的旧计划；不得借此绕过授权或预算。同 work 同方案可安全重试。成员须属当前项目。' +
+      (localSupported ? '每步在 member 与 executor 中二选一。' : '') +
+      '按真实分工登记，单人反复审查可用单步。', {
       work, goal:{type:'string',description:'本次目标与共同约束'},
       ...(batchSupported ? {iteration:{type:'object',additionalProperties:false,required:['reviewStep','confirmations'],
         description:'只用于用户明确要求的有限迭代。复用同一组步骤，每轮独立核查；不授予工具或后台权限。',
-        properties:{reviewStep:{...step,description:'结构化结算成员步骤，须直接或间接依赖其余全部步骤。'},
+        properties:{reviewStep:{...step,description:`结构化结算步骤（成员${reviewerSupported ? '或本地 reviewer' : ''}），须依赖其余全部步骤（可间接）。criteria 写本步核验动作和证据要求；整轮停止条件写在 goal，用 roundResult 单独判断。`},
           maxRounds:{...round,default:defaultMaxRounds,description:`仅按用户明确指定的有限轮次填写正安全整数，省略默认 ${defaultMaxRounds} 轮；每步每轮最多尝试 ${maxAttemptsPerRound} 次。`},
           confirmations:{...round,description:'所需连续独立验收 met 次数，不能超过 maxRounds。失败、返工或阻塞清零；未核验不计。'}}}} : {}),
       steps:{type:'array',minItems:1,maxItems:12,items:{
         type:'object',additionalProperties:false,required:localSupported?['id','output','criteria']:['id','member','output','criteria'],properties:{
           id:step,member:{type:'string',description:'负责人对话 ID'},output:{type:'string',description:'具体交付物、材料引用及写入范围'},
-          ...(localSupported ? {executor:{description:'在协调对话中显式执行、需用户确认；不自动转发前置结果。',anyOf:[
-            {type:'object',additionalProperties:false,required:['kind','task'],properties:{kind:{type:'string',enum:['subagent']},context:{type:'string',enum:['step'],description:'仅附目标、本步交付与验收；证据引用和未决事项须在 task 中明示。审批全文最多 4000 字节。'},task:{type:'string',maxLength:4000}}},
-            ...(ctx.list().includes('ashub:work:python-local') ? [{type:'object',additionalProperties:false,required:['kind','script','roles'],properties:{kind:{type:'string',enum:['python']},script:{type:'string',maxLength:512},input:{type:'string',maxLength:2048},
-              ...(ctx.list().includes('ashub:work:python-packet') ? {packet:{type:'object',description:'仅限 roles:[]；显式固定项目 JSON 文件，不自动选择输入。',additionalProperties:false,required:['path','sha256'],properties:{path:{type:'string',maxLength:512},sha256:{type:'string',pattern:'^[0-9a-f]{64}$'}}}} : {}),roles:{type:'array',maxItems:8,items:{type:'object',additionalProperties:false,required:['role'],properties:{role:{type:'string',maxLength:256},alias:{type:'string',maxLength:48},model:{type:'string',maxLength:256}}}}}}] : []),
+          ...(localSupported ? {executor:{description:'在协调对话中显式执行，遵循现有审批策略；不自动转发前置结果。',anyOf:[
+            {type:'object',additionalProperties:false,required:['kind','task'],properties:{kind:{type:'string',enum:['subagent']},context:{type:'string',enum:['step'],description:'仅附目标、本步交付与验收；证据引用和未决事项须在 task 中明示。审批全文最多 4000 字节。'},task:{type:'string',maxLength:4000},
+              ...(reviewerSupported ? {
+                agent:{type:'string',enum:['reviewer'],description:'只读审查项目文件，可做结构化迭代结算。省略则仅处理给定文本。'},
+                model:{type:'string',pattern:'^[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,127}$',description:'当前提供商已列出的模型 ID，省略用当前模型。'},
+                thinking:{type:'string',pattern:'^[a-zA-Z0-9_-]{1,32}$',description:'所选模型支持的思考档位。'},
+                fast:{type:'boolean',description:'仅用户明确指定时启用 Codex Fast，需审批。'},
+                parallel:{type:'integer',minimum:1,maximum:4,description:'同一任务的独立复核数，共享预算，整批一次审批。'}
+              } : {})}},
+            ...(ctx.list().includes('ashub:work:python-local') ? [{type:'object',additionalProperties:false,required:['kind','script','roles'],properties:{kind:{type:'string',enum:['python']},script:{type:'string',maxLength:512,description:'项目相对的 ASCII .py 路径，不是脚本源码。'},input:{type:'string',maxLength:2048},
+              ...(ctx.list().includes('ashub:work:python-packet') ? {packet:{type:'object',description:'仅限 roles:[]；显式固定项目相对的 ASCII .json 路径及摘要，不自动选择输入。',additionalProperties:false,required:['path','sha256'],properties:{path:{type:'string',maxLength:512},sha256:{type:'string',pattern:'^[0-9a-f]{64}$'}}}} : {}),roles:{type:'array',maxItems:8,items:{type:'object',additionalProperties:false,required:['role'],properties:{role:{type:'string',maxLength:256},alias:{type:'string',maxLength:48},model:{type:'string',maxLength:256}}}}}}] : []),
           ]}} : {}),
-          title:{type:'string',minLength:1,maxLength:60,description:'图中显示的简短步骤名，如 Windows 兼容性审查。不要写入敏感信息。'},
           requiresWrite:{type:'boolean',enum:[true],description:'成员步骤需要改写项目文件时填 true。前置检查不批准写入；具体独占文件范围仍写入 output。'},
           criteria:{description:'复杂验证列出 1–8 个场景（初始状态、操作、预期结果），按顺序从 1 编号。简单条件仍可用文字列表或单段文字。',
             anyOf:[{type:'array',minItems:1,maxItems:8,items:{
@@ -227,10 +241,10 @@ export default function activate(ctx) {
           dependsOn:{type:'array',items:step}
         }}}
     }, ['work','goal','steps']);
-    workTool('status','查看协调对话的工作记录。阶段交接或恢复上下文时用 work 和 view:handoff 读取精简账本。view:evidence 与 work 一起使用，汇总当前轮待核对的回执、条件与证据引用；detail_needed 时指定 step 读取原件。report 是成员自报，不代替独立核验。省略 work 仅列当前计划，list:ended 查看已结束计划；下一页传回 before。指定 step 查看原交付与历史；hasMoreHistory 为真时传回 nextHistoryOffset，迭代历史同时带 round。',{
+    workTool('status','只查本协调对话的工作记录；空列表不代表项目内其他对话没有工作流。阶段交接或恢复上下文时用 work 和 view:handoff 读取精简账本。view:evidence 与 work 一起使用，汇总当前轮待核对的回执、条件与证据引用；detail_needed 时指定 step 读取原件。report 是成员自报，不代替独立核验。省略 work 仅列当前计划，list:ended 查看已结束计划；下一页传回 before。指定 step 查看原交付与历史；hasMoreHistory 为真时传回 nextHistoryOffset，迭代历史同时带 round。',{
       work,step,view:{type:'string',enum:['evidence','handoff']},list:{type:'string',enum:['active','ended']},before:{type:'integer',minimum:1},round:{...round,description:'与 step 一起查询指定迭代轮次；不填查询当前轮。'},historyOffset:{type:'integer',minimum:0,description:'仅在同时指定 work 和 step 时使用；首页省略。'}
     },[],true);
-    workTool('result','只读本项目中由本协调对话明确登记的已验收结果。空参数分页列主题与版本，key 只查明确指定的当前结论，key+version 精确查验收时的结论及证据出处。没有命中不退回另一版本；不重跑、不验证文件现在的内容。',{
+    workTool('result','只读本项目、本协调对话登记的已验收结论。空参数分页列主题与版本；key 查指定的当前结论，key+version 精确查结论及证据出处。不回退、不重跑、不验证现文件。版本不符、例外影响结论或需验证现状时回查原证据。',{
       key:resultKey,version:resultVersion,before:{type:'integer',minimum:1,description:'仅列表分页使用上一页返回的 before。'},
     },[],true);
     const numbered = {type:'integer',minimum:1,maximum:8};
@@ -240,14 +254,13 @@ export default function activate(ctx) {
       artifactSelection:{type:'array',maxItems:11,items:{type:'object',additionalProperties:false,required:['step','artifactIndexes'],
         properties:{step,artifactIndexes:{type:'array',maxItems:8,uniqueItems:true,items:numbered}}}},
     };
-    const compactGuide = dispatchSupported ? 'compact: true 只返回尝试编号，需另行调用 project_work_dispatch。' : '';
     const receiptGuide = receiptSupported
-      ? 'receipt_pending 时先用 project_work_link 查回执，勿换 key 或盲目重发。'
-      : 'receipt_pending 时先用 project_work_status 核对登记状态，并检查原始 conversation_send 回执；无法确认时暂停并请用户核查或升级宿主，勿盲目重发。';
+      ? 'receipt_pending 或回执不明先用 project_work_link 核对，勿换键或重发。'
+      : 'receipt_pending 或回执不明先查 project_work_status 和原始 conversation_send 回执；不明则暂停，请用户核查或升级宿主，勿重发。';
     const briefGuide = dispatchSupported
-      ? '只准备、不发送。就绪且已获授权时优先直接使用 project_work_dispatch；仅旧式简报才需把 send 参数原样传给 conversation_send。'
-      : '只准备、不发送。把返回的 send 参数原样传给 conversation_send。';
-    workTool('brief',`${briefGuide}${compactGuide}${receiptGuide}收到 handoff_selection_required 时重选前置产物；超限时按原验收记录拆分。`,{
+      ? 'compact:true 返回尝试编号，交 project_work_dispatch 派发；仅旧式简报将 send 原样传给 conversation_send。'
+      : '将返回的 send 原样传给 conversation_send。';
+    workTool('brief',`只准备、不发送。${briefGuide}${receiptGuide}遇 handoff_selection_required 重选前置产物；超限按原验收记录拆分。`,{
       work,step,round,...preparation,...(dispatchSupported ? {compact:{type:'boolean',description:'仅返回尝试编号，不返回派发正文，也不发送'}} : {}),
     },['work','step']);
     if (dispatchSupported)
@@ -262,11 +275,42 @@ export default function activate(ctx) {
       work,step,round,attempt,taskId
     },['work','step','attempt']);
     if (localSupported) {
-      workTool('run_local','执行已就绪的本地步骤，需用户明确请求及人工审批。固定输入的首次成功回执带 evidence，独立核对后再验收；历史用 status。核对 status 后，仅可用 previousAttempt 重试已确认未开始的原尝试；结果不明不可重跑。', {work,step,round,previousAttempt:attempt}, ['work','step']);
-      ctx.agent.registerInstruction('project-work-local', '有依赖的混合计划可在同一份计划中使用 member 或 executor，每步二选一。固定字段与复算先用已获授权的 Python Workflow 成批核对；需要判断的差异给只带本步材料的子代理，仅为真实依赖安排持久成员交接。本地步骤用 project_work_run_local，不生成 brief 或 taskId，不在自动接续轮次启动；只有用户明确请求开展工作才发起人工审批。固定输入步骤完成时直接返回 evidence；其他步骤或回查用 status。独立核对后按尝试编号 review（不填 taskId）；缺证据不能通过。仅在用户明确要求后，用 previousAttempt 重试已确认未开始且尚未验收的尝试；不重跑未确认或已执行的尝试，也不自动转发前置结果。');
+      const pinnedInput={type:'object',additionalProperties:false,required:['stage','path','sha256'],properties:{
+        stage:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'},
+        path:{type:'string',maxLength:240,description:'项目内单个无链接文件，相对路径用 /，最多 8 份、单份 ≤4 MiB。'},
+        sha256:{type:'string',pattern:'^[0-9a-f]{64}$'},
+      }};
+      const evidenceSupported=reviewerSupported && ctx.list().includes('ashub:work:evidence');
+      if (evidenceSupported) workTool('preflight','核对本轮独审材料，逐文件生成完整固定引用。明确列出所需路径和行段；支持原文件或 === 路径 起行 止行 + 逐行编号的摘录。审批后只读，不派模型、不登记、不消耗尝试。缺段不给输入清单。',{
+        work,step,round,
+        files:{type:'array',minItems:1,maxItems:8,items:{...pinnedInput,required:['stage','path']}},
+        ranges:{type:'array',minItems:1,maxItems:64,items:{type:'object',additionalProperties:false,required:['path','from','to'],properties:{
+          path:pinnedInput.properties.path,from:{type:'integer',minimum:1},to:{type:'integer',minimum:1}}}},
+      },['work','step','round','files','ranges'],true);
+      if (reviewerSupported) workTool('checkpoint','为本轮只读结算保存阶段产物引用，不运行、不验收。首次独审前按需登记，名称和路径不可覆盖；登记后本次审核只读这些文件，审批后按摘要核验。', {
+        work,step,round,...pinnedInput.properties,
+      },['work','step','round',...pinnedInput.required]);
+      workTool('run_local','仅执行已就绪的本地步骤，不生成 brief 或 taskId。' +
+        (ctx.list().includes('ashub:work:review-admission') ? '独审预检 charged:false 未占次数、无新 attempt；查 handoff 的 preflight，核实解除且获明确授权前勿重试。' : '') +
+        (ctx.list().includes('ashub:work:python-packet') ? '固定输入首次成功直接返回 evidence，其他步骤或回查用 status。' : '用 status 查结果。') +
+        '独立核对后按 attempt 验收，不填 taskId。仅应用户明确要求、经 status 确认未开始且未验收，才用 previousAttempt 重试并重新审批。', {
+          work,step,round,previousAttempt:attempt,
+          ...(reviewerSupported ? {resumeAttempt:{...attempt,description:'仅原授权仍有效且 handoff 明示 recovery_pending：核实原回执后，按原 resumeAttempt 接续尚未启动的一次补审，重新审批。普通提醒、停止、拒绝或结果不明不得调用。'},recoverOnce:{type:'boolean',enum:[true],description:'仅用户已授权无人值守单人结算，首次执行前已登记全部输入检查点。确认步数、输出耗尽或临时服务故障后按原模型和输入自动补审一次，另计一次尝试，遵循原审批。'}} : {}),
+          ...(reviewerSupported && ctx.list().includes('ashub:work:recheck') ? {recheck:{type:'object',additionalProperties:false,required:['attempt','resolution','inputs'],
+            description:'仅用户明确授权修正后，独立复验最新 blocked/revise 的完整报告。存在 unmet 时（包括另有缺证）换修正版全员复验，不与补证混用。保留原票和预算，重新审批，复验轮不可计 met。原检查点同名同路径更新摘要；原未固定输入须含 before 原件及 after 修正版两个 stage。',
+            properties:{attempt,resolution:scenarioText,inputs:{type:'array',minItems:1,maxItems:8,items:pinnedInput}}}} : {}),
+          ...(reviewerSupported ? {supplement:{type:'object',additionalProperties:false,required:['attempt','resolution'],
+            description:'仅用户明确授权、核实解除条件及输入版本后，指定最新 blocked/revise 只读尝试及新增证据。可补审无报告的单人技术失败、有 partial 的失败分区，或按原编号独立补证。保留原票，不重跑整批，计入尝试上限。',
+            properties:{attempt,resolution:{type:'string',minLength:1,maxLength:240},...(evidenceSupported ? {inputs:{type:'array',minItems:1,maxItems:7,items:pinnedInput,description:'固定输入缺证时仅追加新证据，不替换原件。修正版缺证必填，沿用复验版本，合计最多8份，原分区补核，禁止计达标轮。'}} : {})}}} : {}),
+        }, ['work','step']);
+      ctx.agent.registerInstruction('project-work-local',
+        (ctx.list().includes('ashub:work:python-local') ? '固定字段和复算先用已授权的 Python Workflow 批量核对。' : '') +
+        (evidenceSupported ? '固定材料先用 project_work_preflight 核对所需行段；复验后仅缺证且 handoff 有 evidenceNeeded 时，经授权用 supplement.inputs 只追加缺失材料，不覆盖原件。' : '') +
+        (reviewerSupported ? '项目只读复核用 subagent 的 agent:reviewer；按明确要求设置 model、thinking、fast 和 parallel。多份报告须逐份核对；有发现的轮次不得算 met。长任务各阶段产物可用 project_work_checkpoint 逐项固定，先查 handoff。仅获用户明确无人值守授权时用 recoverOnce；重启后只在原授权仍有效、回执明确且 handoff 给出 resumeAttempt 时用原编号接续未启动的补审；按最终 attempt 核验，不能覆盖旧票。' : '') +
+        '本地步骤须用户明确授权，用 project_work_run_local 按现有审批策略执行。普通后台唤醒不启动。宿主核验的桌面重启恢复属于原任务：用户已要求无人值守接续时，先查原账本，按原授权推进就绪步骤或符合条件的补证，无需用户再回复。不得扩大权限、自动转发前置结果或重跑已执行、回执不明的尝试。');
     }
     const reason = {type:'string',minLength:1,maxLength:420};
-    workTool('review','独立核对交付或原始结果。结构化场景须提供实际核对的 taskRevision，成员交付及协调者逐项核对均须完整通过。默认只返回决定和当前待执行步骤；需要完整计划时填 detail。材料不足记 unverified；未决事项的例外不能替代验收条件。',{
+    workTool('review','独立核对交付或原始结果。成员结构化场景须提供核对过的 taskRevision；本地步骤只用 attempt。交付及协调者逐项核对均须完整通过。默认只返回决定和当前待执行步骤；需要完整计划时填 detail。材料不足记 unverified；未决事项的例外不能替代验收条件。',{
       work,step,round,attempt,taskId,decision:{type:'string',enum:['accepted','revise','blocked'],description:'通过才 accepted；成员可在原职责和授权内补证、修复时 revise；缺外部条件、授权或必须决策才 blocked。'},reason,
       block:{type:'object',additionalProperties:false,required:['resumeWhen'],description:'仅 blocked 时必填：reason 记录外部依赖，resumeWhen 写解除条件。仅确认完成且不影响独立分支的成员步骤可选 step；默认 plan 暂停整份计划。',
         properties:{scope:{type:'string',enum:['plan','step']},resumeWhen:{type:'string',minLength:1,maxLength:240}}},
@@ -288,15 +332,15 @@ export default function activate(ctx) {
       ? `对已获授权的 ready 步骤，优先用 project_work_dispatch 准备、派发并登记；只需准备时用 compact brief。${batchSupported ? '同一计划的多个普通成员首次派发可用 steps 合并。' : ''}`
       : `对 ready 步骤生成 brief，在已授权范围内将返回的 send 参数原样传给 conversation_send${receiptSupported ? '（包含返回的 requestKey）' : ''}。`;
     const iterationGuide = batchSupported
-      ? `用户明确要求反复改进或连续达标时优先用 iteration，先明确达标、有效进展和停止条件。按当前 round 和原目标重新取证，结算成员的 summary 同时包含 checks 和 roundResult，返工不能删减字段；协调者独立复核后提交匹配的 roundResult。只有核验通过的 met 累加，失败、返工、阻塞或非 met 结算清零；返工后通过从 1 重计。用户未指定轮数时省略 maxRounds（默认 ${defaultMaxRounds} 轮），仅按用户明确指定的有限正安全整数设置上限；confirmations 不得超过该上限。每步每轮最多 ${maxAttemptsPerRound} 次尝试；次数不是轮数。`
+      ? `用户明确要求多轮执行、反复审查或连续达标，默认登记 iteration，不用待办或聊天计数代替。先明确达标、有效进展和停止条件；不适用时说明限制。按当前 round 和原目标重新取证，结算报告同时包含 checks 和 roundResult，返工不能删减字段；协调者独立复核后提交匹配的 roundResult。只有核验通过的 met 累加，失败、返工、阻塞或非 met 结算清零；普通返工后通过从 1 重计，修正版 recheck 复验轮不得计 met。用户未指定轮数时省略 maxRounds（默认 ${defaultMaxRounds} 轮），仅按用户明确指定的有限正安全整数设置上限；confirmations 不得超过该上限。每步每轮最多 ${maxAttemptsPerRound} 次尝试；次数不是轮数。`
       : '当前宿主不支持受保护的迭代计划，有需要请提示升级。';
-    ctx.agent.registerInstruction('project-work', `需正式记录成员依赖或验收时用 project_work_plan；先查 project_work_status 复用同目标计划。逐项对齐验收条件、证据产出方和能修复的负责人，避免只设最终审查却漏掉执行步骤。按真实分工填写简短 title，独立范围并行，修复、验证有实际交接才设依赖。单人反复审查可用单步，不虚构节点或为画图拆任务。单次独立普通成员交接可直接发送，不登记 Workflow 内部步骤。${dispatchGuide}${receiptGuide}按实际证据 review；结构化检查带核对过的 taskRevision，材料不足记 unverified。completed 不等于 accepted；未通过的条件不能用例外替代，只有 accepted 才放行后继。${iterationGuide}重复证据和结果不明不算进展，不用聊天循环、额外模型选路或新编号绕过上限或授权。`);
-    ctx.agent.registerInstruction('project-results', '协调对话回答已有结论时先查 project_work_result；版本不符、例外影响结论或需验证当前文件时回查原证据。仅在独立验收通过时为可复用结论登记 result，不从旧聊天猜测，也不把最新当最优。');
-    ctx.agent.registerInstruction('project-member-capabilities', '规划或直接派发前先查 project_management_catalog，核对既有职责与拟写文件；范围不明先澄清，不据计划扩大权限。projectAccess 为 read-only 的成员不承担写入工作；需要修改文件的计划步骤写 requiresWrite: true 并在 output 写明独占文件范围。创建明确只读的普通成员时，使用 projectAccess: read-only，另写职责说明；这是调度约束，不授予工具权限。');
-    ctx.agent.registerInstruction('project-management-delivery', `仅按用户授权分派，明确职责、写入范围（同目录也要分工）、验收与交付物，不复制整段历史。已有成员优先查 catalog 的 view:project。支持 conversation_send_batch 时合批独立短任务，忙碌成员不入队；正式依赖步骤用 ${dispatchSupported ? 'project_work_dispatch' : 'project_work_brief'}。
-conversation_wait 合等多个 taskId，默认宿主时限，不短轮询。仅支持 until 且全批完成前无后继可推进时用 until:all，否则默认。续等带完整 cursors；hasMore 时用同组 cursors 和 waitMs:0 读余项。timeout 非失败；settled 停等。
-成员按任务消息执行，不查协调者的 project_work_status。${assignmentSupported ? '确认本步用 project_work_assignment，不查其他步骤。' : ''}结束前用 conversation_deliver 提交简明结论、实际验证结果、产物引用和未决问题（无则空数组）。长报告放产物，summary 不贴日志。工作流成员复用步骤进度，除明确要求外不另建 todolist。全部工作结束且工具支持时单独调用并填 finish:true；不另发消息。
-协调者必查 state 和未决事项；有交付也不能把 failed/cancelled/interrupted 当成功。delivery 为 null 仅表示无明确交付，按需用 conversation_task 查原始过程。路径仅为引用，读取和验证受当前会话目录与权限限制，成员结论须独立核验。`);
+    ctx.agent.registerInstruction('project-work', `正式依赖或验收先查 project_work_status 复用同目标计划，再按需 project_work_plan。对齐执行、证据和能修复的负责人；独立范围并行，真实交接才设依赖。独立短任务可直派，不登记 Workflow 内部步骤。${dispatchGuide}${receiptGuide}据实 review，completed 不等于 accepted；例外不替代验收，只有 accepted 放行后继。${iterationGuide}重复证据或结果不明不算进展，不用聊天循环、模型选路或新编号绕过上限或授权。`);
+    ctx.agent.registerInstruction('project-results', '协调对话回答已有结论先查 project_work_result，必要时回查原证据。仅独立验收通过才登记可复用 result；不猜旧聊天，不把最新当最优。');
+    ctx.agent.registerInstruction('project-member-capabilities', '规划或直派先核对既有职责与拟写文件；范围不明先澄清，计划不扩权。只读成员设 projectAccess: read-only，另写职责，不派写入。写文件步骤标 requiresWrite: true，output 写明独占文件范围。');
+    ctx.agent.registerInstruction('project-management-delivery', `授权内分派，写清职责、独占范围、验收和交付物，不复制整段历史。已有成员先查 view:project。独立短任务可用 conversation_send_batch，忙者不入队。
+conversation_wait 合等，不短轮询；仅全批完成前无后继可推进且支持时用 until:all。续等带完整 cursors；hasMore 用原组游标和 waitMs:0，timeout 非失败，settled 停等。
+成员只按任务消息执行，不查协调者状态。${assignmentSupported ? '用 project_work_assignment 确认本步。' : ''}复用步骤进度。结束前用 conversation_deliver 交结论、验证、产物引用及未决项，长报告放产物。收尾且支持时在这次完整交付中加 finish:true，不并行调用其他工具，不另发消息。
+协调者查 state 和未决项；有交付也不能把 failed/cancelled/interrupted 当成功。delivery 为 null 按需查 conversation_task。路径仅为引用，在本会话目录与权限内独立核验。`);
   }
 
 }

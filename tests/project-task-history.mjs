@@ -23,7 +23,9 @@ function fixture(t) {
   };
   const members = change => projects.update({action: 'members', id: project.id, ...change}, () => true);
   const reload = () => runtime.collaboration = new CollaborationTasks(dir);
-  return {e, tasks: runtime.collaboration, read, members, reload};
+  const move = () => projects.update({action: 'create', name: 'New team', cwd: e.dir, add: ['lead', 'worker']}, () => true)
+    .find(p => p.id !== project.id).id;
+  return {e, tasks: runtime.collaboration, read, members, reload, projectId: project.id, move};
 }
 
 test('a known task beyond the 100-row overview pages and downloads without listing receipts', async t => {
@@ -65,8 +67,8 @@ test('a known task beyond the 100-row overview pages and downloads without listi
 });
 
 test('each page and download requires both participants to remain in the requested project', async t => {
-  const {tasks, read, members} = fixture(t);
-  const {id: taskId} = tasks.create('lead', 'worker', 'check', 'check');
+  const {tasks, read, members, projectId, move} = fixture(t);
+  const {id: taskId} = tasks.create('lead', 'worker', 'check', 'check', undefined, undefined, projectId);
   tasks.start(taskId);
   tasks.event('worker', 'agent:response-chunk', {blocks: [{type: 'text', text: 'partial output'}]});
   tasks.finish(taskId, 'cancelled');
@@ -81,4 +83,8 @@ test('each page and download requires both participants to remain in the request
     members({add: [id]});
     assert.equal((await read({taskId, download: 1})).body, 'partial output');
   }
+  const moved = {projectId: move()};
+  assert.deepEqual((await read(moved)).json(), []);
+  assert.equal((await read({...moved, taskId, offset: 1}, 400)).body, missing);
+  assert.equal((await read({...moved, taskId, download: 1}, 400)).body, missing);
 });

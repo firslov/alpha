@@ -9,7 +9,7 @@ const { performance } = require('node:perf_hooks');
 // gate substitutes their build-free bodies, after its own build succeeds.
 const npmStages = {
   'npm run typecheck:web': ['typecheck:web'],
-  'npm test': ['test:main', 'test:architecture:built'],
+  'npm test': ['test:main', 'test:architecture:built', 'test:routing'],
   'npm run test:http': ['test:http'],
   'npm run test:scheduled-tasks': ['test:scheduled-tasks:built'],
   'npm run test:project-continuation': ['test:project-continuation:built'],

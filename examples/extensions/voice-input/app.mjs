@@ -45,10 +45,11 @@ export async function transcribe(config, input, fetcher = globalThis.fetch) {
         body.set('file', new Blob([input.data], {type: input.mimeType}), 'recording.' + extension);
     }
     // Automatic language detection retains mixed Chinese/English without injecting history.
-    const response = await fetcher(config.endpoint, { method:'POST', headers, body, signal:input.signal, redirect:'error' });
+    const response = await fetcher(config.endpoint, { method:'POST', headers, body, signal:input.signal, redirect:'error' })
+        .catch(() => networkFailure(input.signal));
     input.signal.throwIfAborted();
     if (!response.ok) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         if (response.status === 401 || response.status === 403) {
             throw hunyuan
                 ? transcriptionError('hunyuanAuth', '腾讯混元认证失败，请检查 TokenHub API Key 及服务权限（不是 SecretId / SecretKey）')
@@ -59,10 +60,25 @@ export async function transcribe(config, input, fetcher = globalThis.fetch) {
     return readTranscript(response, input.signal, hunyuan);
 }
 
-async function readTranscript(response, signal, hunyuan) {
+function networkFailure(signal, managed = false) {
+    signal.throwIfAborted();
+    throw managed ? transcriptionError('freeNetwork', 'alpha 免费转写连接失败，请稍后重试')
+        : transcriptionError('providerFailure', '转写服务请求失败，请稍后重新录音');
+}
+
+async function readTranscript(response, signal, hunyuan, managed = false) {
     const reader = response.body?.getReader(); if (!reader) throw transcriptionError('providerEmpty', '转写服务返回空结果');
     let size = 0; const chunks = [];
-    try { while (true) { const {value,done} = await reader.read(); signal.throwIfAborted(); if(done) break; size += value.byteLength; if(size > 128000) throw transcriptionError('providerTooLarge', '转写结果过大'); chunks.push(value); } }
+    try {
+        while (true) {
+            const {value,done} = await reader.read().catch(() => networkFailure(signal, managed));
+            signal.throwIfAborted();
+            if (done) break;
+            size += value.byteLength;
+            if (size > 128000) throw transcriptionError('providerTooLarge', '转写结果过大');
+            chunks.push(value);
+        }
+    }
     finally { await reader.cancel().catch(()=>{}); }
     let result; try { result = JSON.parse(await new Blob(chunks).text()); } catch { throw transcriptionError('providerInvalid', '转写服务返回的格式无效'); }
     signal.throwIfAborted();
@@ -79,10 +95,7 @@ export async function transcribeWithDefault(input, fetcher = globalThis.fetch) {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({mimeType: input.mimeType, data: Buffer.from(input.data).toString('base64')}),
         signal: input.signal, redirect: 'error', credentials: 'omit',
-    }).catch(() => {
-        input.signal.throwIfAborted();
-        throw transcriptionError('freeNetwork', 'alpha 免费转写连接失败，请稍后重试');
-    });
+    }).catch(() => networkFailure(input.signal, true));
     input.signal.throwIfAborted();
     if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -90,7 +103,7 @@ export async function transcribeWithDefault(input, fetcher = globalThis.fetch) {
             ? transcriptionError('freeQuota', 'alpha 免费转写已达使用限额，请稍后重试或切换到自定义转写')
             : transcriptionError('freeUnavailable', 'alpha 免费转写暂不可用，请稍后重试或切换到自定义转写');
     }
-    return readTranscript(response, input.signal, false);
+    return readTranscript(response, input.signal, false, true);
 }
 
 export default function activate(ctx) {

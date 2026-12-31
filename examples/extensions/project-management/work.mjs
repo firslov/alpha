@@ -1,10 +1,11 @@
 import fs from "node:fs";
+import { setTimeout as delay } from 'node:timers/promises';
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { ensureResultIndex, indexAcceptedReview, queryResult, reviewedResult } from './results.mjs';
-import { assertIterationActive, assertIterationRound, currentRound, iterationLimit, iterationStreak, iterationTerminal, iterationView, planEndState, planClosure, normalizeIteration, normalizeRoundResult, roundResult as parseRoundResult, settleRound } from "./iteration.mjs";
+import { assertIterationActive, assertIterationRound, currentRound, iterationLimit, iterationStreak, iterationTerminal, iterationView, maxAttemptsPerRound, planEndState, planClosure, normalizeIteration, normalizeRoundResult, roundResult as parseRoundResult, settleRound } from "./iteration.mjs";
 
 function text(value, limit, label) {
   if (
@@ -50,39 +51,78 @@ function normalizeCriteria(input) {
     throw Error("验收条件须互不重复，合计最多 1200 字符");
   return criteria;
 }
+const settlementRule = '单项只按原条件判断。例：本区核验符合要求用 met，整轮因他区新修复未达标用 progress。';
+const localReviewFormat = [
+  '只读独立核验。仅交 JSON（≤2000 字符，无围栏），例：',
+  '{"checks":[{"criterion":1,"observation":"实际观察","outcome":"unverified","evidence":""}],"roundResult":{"outcome":"stalled"}}',
+  'checks 从1逐项列证：不符用 unmet；缺证用 unverified 并说明（仅此时 evidence 可空）。' + settlementRule,
+  'roundResult.outcome：核实达标 met；未达标有新证据 progress（仅此时附稳定 progressKey：[A-Za-z0-9._:-]{1,96}，禁轮号、时间或随机值）；无进展 stalled。',
+].join('\n');
 function compileLocal(goal, {id, output, criteria, executor}) {
-  if (executor.kind !== 'subagent' || executor.context !== 'step') return executor;
-  const task = '证据缺失时标为 unverified。\n' + JSON.stringify({goal, id, output, criteria, task:executor.task});
-  if (Buffer.byteLength(task) > 4000) throw Error('本地步骤上下文超过 4000 字节');
-  return {kind:'subagent', task};
+  if (executor.kind !== 'subagent') return executor;
+  const {context, ...compiled} = executor;
+  if (context !== 'step' && !isStructured(criteria)) return executor;
+  const format = isStructured(criteria) ? localReviewFormat : '证据缺失时标为 unverified。';
+  compiled.task = format + '\n' + JSON.stringify({goal, id, output, criteria, task:executor.task});
+  if (Buffer.byteLength(compiled.task) > 4000) throw Error('本地步骤上下文超过 4000 字节');
+  return compiled;
 }
+const subagentOptions = {
+  context: v => v === 'step',
+  agent: v => v === 'reviewer',
+  model: v => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,127}$/.test(v),
+  thinking: v => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(v),
+  fast: v => typeof v === 'boolean',
+  parallel: v => Number.isInteger(v) && v >= 1 && v <= 4,
+};
 function localExecutor(raw, allowPacket) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('无效的本地执行器');
-  if (raw.kind === 'subagent' && Object.keys(raw).every(k=>['kind','task','context'].includes(k))) {
-    const scoped = Object.hasOwn(raw, 'context');
-    if (scoped && raw.context !== 'step') throw Error('无效字段：executor.context');
+  if (raw.kind === 'subagent') {
+    if (Object.keys(raw).some(k => !['kind','task'].includes(k) && !Object.hasOwn(subagentOptions,k)))
+      throw Error('无效的子代理执行器');
     const task = text(raw.task, 4000, 'executor.task');
     if (Buffer.byteLength(task) > 4000) throw Error('本地任务超过 4000 字节');
-    return { kind: raw.kind, task, ...(scoped ? {context:'step'} : {}) };
+    const executor = { kind: raw.kind, task };
+    for (const [key, valid] of Object.entries(subagentOptions)) {
+      if (!Object.hasOwn(raw,key)) continue;
+      if (!valid(raw[key])) throw Error('无效字段：executor.' + key);
+      executor[key] = raw[key];
+    }
+    return executor;
   }
   if (raw.kind !== 'python' || Object.keys(raw).some(k=>!['kind','script','input','roles','packet'].includes(k)) ||
       !Array.isArray(raw.roles) || raw.roles.length > 8) throw Error('无效的 Python 执行器');
-  const script = text(raw.script,512,'executor.script');
-  if (!script.endsWith('.py') || !script.split('/').every(p=>/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(p) && p !== 'node_modules'))
-    throw Error('需提供项目相对的 Python 脚本路径');
+  const script = raw.script;
+  if (typeof script !== 'string' || script.length > 512 || !script.endsWith('.py') ||
+      !script.split('/').every(p=>/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(p) && p !== 'node_modules'))
+    throw Error('script 需为项目相对的 ASCII .py 文件路径（如 workflows/check.py），不能直接传源码');
+  // The host uses the role itself when alias is omitted. Reject impossible
+  // bindings before an immutable plan occupies the project's workflow slot.
+  const aliases = new Set();
   const roles = raw.roles.map(r => {
     if (!r || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some(k=>!['role','alias','model'].includes(k))) throw Error('无效的 Python 角色');
-    return { role: text(r.role,256,'role'), ...(Object.hasOwn(r,'alias') ? {alias:text(r.alias,48,'alias')} : {}),
-      ...(Object.hasOwn(r,'model') ? {model:text(r.model,256,'model')} : {}) };
+    const role = text(r.role,256,'role'), explicit = Object.hasOwn(r,'alias');
+    const alias = explicit ? text(r.alias,48,'alias') : role;
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(alias) || aliases.has(alias))
+      throw Error('Python 角色 alias 必须唯一，以英文字母开头，限 48 位字母、数字、_ 或 -；省略时使用 role');
+    aliases.add(alias);
+    if (Buffer.byteLength(role) > 256 || !role.isWellFormed() || /[\p{Cc}\p{Cf}]/u.test(role)) throw Error('无效的 Python role');
+    const model = Object.hasOwn(r,'model') ? text(r.model,256,'model') : undefined;
+    if (model && !/^[A-Za-z0-9][A-Za-z0-9_./:@+-]*$/.test(model)) throw Error('无效的 Python model');
+    return { role, ...(explicit ? {alias} : {}), ...(model ? {model} : {}) };
   });
   const input = Object.hasOwn(raw,'input') ? raw.input : '';
-  if (typeof input !== 'string' || Buffer.byteLength(input) > 2048 || input.includes('\0')) throw Error('无效的 Python 输入');
+  if (typeof input !== 'string' || Buffer.byteLength(input) > 2048 || input.includes('\0') || !input.isWellFormed()) throw Error('无效的 Python 输入');
   if (Object.hasOwn(raw, 'packet')) {
     const p = raw.packet;
-    if (!allowPacket || roles.length || !p || typeof p !== 'object' || Array.isArray(p) ||
-        Object.keys(p).some(k=>!['path','sha256'].includes(k)) || typeof p.path !== 'string' || p.path.length > 512 ||
-        !p.path.endsWith('.json') || !p.path.split('/').every(s=>s && !/[^A-Za-z0-9_.-]/.test(s) && /^[A-Za-z0-9_]/.test(s) && s !== 'node_modules') ||
-        typeof p.sha256 !== 'string' || p.sha256.length !== 64 || /[^0-9a-f]/.test(p.sha256)) throw Error('不支持或无效的 Python packet');
+    if (!allowPacket || !p || typeof p !== 'object' || Array.isArray(p) ||
+        Object.keys(p).some(k=>!['path','sha256'].includes(k))) throw Error('不支持或无效的 Python packet');
+    if (roles.length) throw Error('Python packet 要求 roles: []');
+    if (typeof p.path !== 'string' || p.path.length > 512 || !p.path.endsWith('.json') ||
+        !p.path.split('/').every(s=>/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(s) && s !== 'node_modules'))
+      throw Error('packet.path 需为项目相对的 ASCII .json 文件路径（如 reports/data.json）');
+    if (typeof p.sha256 !== 'string' || p.sha256.length !== 64 || /[^0-9a-f]/.test(p.sha256))
+      throw Error('packet.sha256 需为 64 位小写十六进制摘要');
     return {kind:raw.kind, script, input, roles, packet:{path:p.path, sha256:p.sha256}};
   }
   return { kind: raw.kind, script, input, roles };
@@ -109,8 +149,8 @@ export function normalizePlan(args, members, allowLocal = false, projectRoot, al
   const steps = args.steps.map((s) => {
     const local = Object.hasOwn(s, 'executor');
     if (retiredStep(s)) throw Error('不再支持专用评审步骤，请使用普通项目成员');
-    if (local ? !allowLocal || Object.hasOwn(s,'member') || isStructured(s.criteria) : !members.has(s.member))
-      throw Error(local ? '本地步骤不能同时指定成员或结构化验收场景' : '负责人必须是同项目的其他活动成员');
+    if (local ? !allowLocal || Object.hasOwn(s,'member') : !members.has(s.member))
+      throw Error(local ? '本地步骤需要宿主支持且不能同时指定成员' : '负责人必须是同项目的其他活动成员');
     const deps = s.dependsOn ?? [];
     if (
       !Array.isArray(deps) ||
@@ -166,9 +206,37 @@ export function recordPlan(conn, scope, spec, members, reviewCycle) {
     const member = members.get(step.member);
     checkWriteDuty(step, member, spec.writeRoot);
   }
-  const plan = { generation: randomUUID(), createdAt:Date.now(), spec, goal: spec.goal, steps: spec.steps.map(s => ({ ...s, attempts: [] })),
+  const plan = { generation: randomUUID(), createdAt:Date.now(), autoContinue:!reviewCycle, spec, goal: spec.goal, steps: spec.steps.map(s => ({ ...s, attempts: [] })),
     ...(reviewCycle ? { reviewCycle } : {}),
     ...(spec.iteration ? { iteration: { round:1, streak:0, state:'active', history:[] } } : {}) };
+  // Both registration paths hold BEGIN IMMEDIATE. Retire the previous plan and
+  // create its successor in one transaction, across all coordinators in the project.
+  const [project,owner,name]=scope;
+  const replaced=[];
+  for (const row of conn.prepare('SELECT owner,name,data FROM work WHERE project=?').iterate(project)) {
+    const detached=row.owner!==owner && (!members.has(row.owner) || members.get(row.owner).readOnlyContext);
+    const old=JSON.parse(row.data);
+    // A detached owner cannot occupy the project. Retire its registered plan
+    // atomically so rejoining cannot revive it. Leave receipt-only rows alone.
+    if (detached && !old.spec) continue;
+    if (planEndState(old)) continue;
+    const pending=old.steps.filter(s=>latest(s)&&!latest(s).review);
+    const blockedPlan=planBlock(old) || (!readySteps(old).length && old.steps.some(s=>decision(s)==='blocked'));
+    if (!detached && (!blockedPlan || pending.length)) {
+      if (row.owner !== owner) throw Error('项目已有当前工作流，属于其他协调对话。本对话的状态列表不包含它；请在项目工作流面板核对，等待原流程结束，不要重复登记。');
+      throw Error('项目已有当前工作流，请先完成或清除；仅整份阻塞且无待处理任务的计划可自动接替');
+    }
+    delete old.replacement;
+    old.closure={state:'superseded',at:plan.createdAt,...(detached?{}:{successor:name,successorOwner:owner})};
+    // Closing a detached plan never cancels an admitted action or claims it stopped.
+    const uncertain=pending.filter(s=>!preparedOnly(latest(s))&&!latest(s).localReceipt).length;
+    if (uncertain) old.closure.unconfirmedStops=uncertain;
+    replaced.push({owner:row.owner,name:row.name,plan:old});
+  }
+  for (const row of replaced) {
+    conn.prepare('UPDATE work SET data=? WHERE project=? AND owner=? AND name=?')
+      .run(JSON.stringify(row.plan),project,row.owner,row.name);
+  }
   conn.prepare("INSERT INTO work VALUES(?,?,?,?)").run(...scope, JSON.stringify(plan));
   return snapshot(plan);
 }
@@ -300,7 +368,7 @@ function briefParts(work, plan, step, id, previousAttempt, selected) {
       ...(settles ? {roundResult:{outcome:'stalled'}} : {})};
     lines.push(`本步固定交付格式（返工不改变字段）：conversation_deliver.summary 为 JSON，顶层只含 ${reportFields(settles).join('、')}。结构示例，结果勿照抄：${JSON.stringify(example)}`,
       '按原编号逐项提交。符合预期用 met，不符合用 unmet，材料不足用 unverified（说明缺失，evidence 可留空）。较长证据放在 artifacts，summary 最多 2000 字符。');
-    if (settles) lines.push('roundResult.outcome：目标已独立核验达标用 met；未达标但有新证据用 progress 并给稳定的 ASCII progressKey（不是轮号、时间或随机值）；无新进展用 stalled。checks 通过不等于目标达成。格式有误须在当前任务内修正后再结束，不另派任务。');
+    if (settles) lines.push(settlementRule, 'roundResult.outcome：目标已独立核验达标用 met；未达标但有新证据用 progress 并给稳定的 ASCII progressKey（不是轮号、时间或随机值）；无新进展用 stalled。格式有误须在当前任务内修正后再结束，不另派任务。');
   }
   const summaries = [];
   let artifactChars = 0;
@@ -358,8 +426,14 @@ function structuredDelivery(delivery, size, closesRound = false) {
   if (!delivery) return { state: "missing", checks };
   let report;
   const invalid = issue => ({state:'invalid',checks,issue});
-  try { report = JSON.parse(text(delivery.summary, 2000, 'summary')); }
-  catch { return invalid('summary 必须是 2000 字符以内的单个 JSON 对象'); }
+  // The delivery schema counts code points, not UTF-16 units. A field
+  // decoded from the JSON cannot be longer than the enclosing summary.
+  const summary = delivery.summary;
+  try {
+    const raw = text(summary, 4000, 'summary');
+    if (summary.length > 2000 && [...summary].length > 2000) throw Error('summary');
+    report = JSON.parse(raw);
+  } catch { return invalid('summary 必须是 2000 字符以内的单个 JSON 对象'); }
   const fields = reportFields(closesRound);
   if (!report || !Array.isArray(report.checks)) return invalid('缺少 checks 数组');
   if (Object.keys(report).some(k => !fields.includes(k))) return invalid(`顶层字段只允许 ${fields.join('、')}`);
@@ -370,8 +444,8 @@ function structuredDelivery(delivery, size, closesRound = false) {
       return {
         criterion: item.criterion,
         outcome: item.outcome,
-        observation: text(item.observation, 2000, "observation"),
-        evidence: item.outcome === "unverified" && item.evidence === "" ? "" : text(item.evidence, 2000, "evidence"),
+        observation: text(item.observation, summary.length, "observation"),
+        evidence: item.outcome === "unverified" && item.evidence === "" ? "" : text(item.evidence, summary.length, "evidence"),
       };
     });
     for (const item of submitted) checks[item.criterion - 1] = item;
@@ -383,6 +457,222 @@ function structuredDelivery(delivery, size, closesRound = false) {
   } catch (error) {
     return invalid(error instanceof Error ? error.message : '检查项格式无效');
   }
+}
+function localReports(step, result, count = step.executor.parallel ?? 1) {
+  const summaries = count === 1 ? [result] : result;
+  if (!Array.isArray(summaries) || summaries.length !== count)
+    throw Error('本地结构化报告数量与 parallel 不符');
+  return Array.from(summaries, summary => structuredDelivery({summary}, step.criteria.length, true));
+}
+// Project only the latest raw receipt. Never change a vote or infer intent from prose.
+function localReviewIssues(step, attempt) {
+  const extra = attempt.supplement;
+  let slots = extra?.evidenceSlots;
+  if (extra && !slots && !extra.reviewSlots) {
+    // Older single-gap receipts only reference the original attempt.
+    try {
+      const {gaps} = evidenceGaps(step, step.attempts.find(a => a.id === extra.attempt));
+      if (gaps.length === 1) slots = [gaps[0].slot];
+    } catch { /* Do not block inspection of an inconsistent ledger. */ }
+    if (!slots) return [{state:'unknown_slot'}];
+  }
+  const count = slots?.length ?? step.executor.parallel ?? 1;
+  const raw = attempt.localReceipt.result;
+  if (count > 1 && (!Array.isArray(raw) || raw.length !== count))
+    return [{state:'count_mismatch', expected:count}];
+  return localReports(step, raw, count).flatMap((report, i) => {
+    const slot = slots?.[i] ?? i + 1;
+    if (report.state !== 'complete') return [{slot, state:report.state}];
+    return report.checks.filter(c => c.outcome !== 'met').map(({criterion, outcome}) =>
+      ({slot, criterion, outcome, roundOutcome:report.roundResult.outcome}));
+  });
+}
+// An empty, failed single review has no vote to replace. Never re-sample
+// an invalid, negative or unverified report as a technical failure.
+export function failedSingleReview(step, source) {
+  const r=source?.localReceipt, d=r?.diagnostic;
+  return step.executor?.kind==='subagent' && step.executor.agent==='reviewer' && (step.executor.parallel??1)===1 &&
+    isStructured(step.criteria) && !source?.supplement && !source?.recoveryOf && r?.state==='failed' &&
+    !Object.hasOwn(r,'partial') && !Object.hasOwn(r,'result') && !r.corrections?.[0]?.length && d?.code==='subagent_failed' &&
+    d.failed?.length===1 && d.failed[0]===1 && (!d.causes || ['iteration_limit','output_limit','provider_unavailable','transport_error','timeout','execution_error'].includes(d.causes[0]));
+}
+function recoverable(step, source) {
+  return failedSingleReview(step,source) && /^[0-9a-f]{64}$/.test(source.localReceipt.binding??'') &&
+    ['iteration_limit','output_limit','transport_error','provider_unavailable'].includes(source.localReceipt.diagnostic.causes?.[0]);
+}
+// Derive the current phase from immutable receipts. Never use a view field as
+// an execution grant, or treat registration of a path as verified evidence.
+export function reviewProgress(step, active=true) {
+  const a=latest(step), r=a?.localReceipt;
+  const checkpoints=a?.supplement?.inputs ?? a?.recheck?.inputs ?? step.checkpoints;
+  if (!checkpoints?.length) return {};
+  const pending = active && a?.recoverOnce && !a.recoveryStopped && !a.review && step.attempts.length===1 && recoverable(step,a);
+  const state = !a ? 'ready' : a.review?.decision ?? (activeLocal.has(a.id) ?
+    (a.recoveryOf || pending ? 'recovering' : 'running') :
+    !r ? 'receipt_unknown' : pending ? 'recovery_pending' : r.state==='completed' ? 'review' : r.state);
+  const usage={requests:0,input:0,output:0};
+  for (const attempt of step.attempts) for (const k of Object.keys(usage)) {
+    const value=attempt.localReceipt?.usage?.[k];
+    if (Number.isSafeInteger(value) && value>=0) usage[k]+=value;
+  }
+  let evidenceNeeded;
+  if (active && a?.recheck && r?.binding && step.attempts.length<maxAttemptsPerRound && checkpoints.length<8 &&
+      ['blocked','revise'].includes(state)) {
+    try {
+      const {gaps}=evidenceGaps(step,a);
+      evidenceNeeded={attempt:a.id,gaps,availableFiles:8-checkpoints.length,requiresApproval:true};
+    } catch { /* Not a complete, supplementable set of reports. */ }
+  }
+  return {checkpoints, execution:{state, inputsVerifiedAtRun:!!r?.binding, attempts:step.attempts.length,
+    ...(evidenceNeeded?{evidenceNeeded}:{}),
+    ...(a?.recheck?{recheckOf:a.recheck.attempt}:{}),
+    ...(usage.requests?{usage}:{}), ...(state==='recovery_pending'?{resumeAttempt:a.id}:{}),
+    remaining:maxAttemptsPerRound-step.attempts.length, recoveries:new Set(step.attempts.map(a=>a.recoveryOf).filter(Boolean)).size,
+    ...(r?.diagnostic?{diagnostic:r.diagnostic}:{}), ...(r?.reason?{reason:r.reason}:{})}};
+}
+function checkpointRef(args) {
+  const file=text(args.path,240,'path');
+  if (file!==args.path || /[\\:\x00-\x1f\x7f]/u.test(file) || file.split('/').some(s=>!s||s==='.'||s==='..'||s.toLowerCase()==='.git') ||
+      typeof args.sha256!=='string' || !/^[0-9a-f]{64}$/u.test(args.sha256)) throw Error('请提供项目相对路径和 SHA-256');
+  return {stage:key(args.stage),path:file,sha256:args.sha256};
+}
+// A negative vote is not an evidence gap. A new version requires a new,
+// independently approved set of reports. Never mix votes across versions.
+function revisionRequest(step, source, request) {
+  if (!request || !source || request.attempt!==source.id || source.supplement || retiredStep(step) ||
+      Object.keys(request).some(k=>!['attempt','resolution','inputs'].includes(k)) ||
+      !['blocked','revise'].includes(source.review?.decision) || source.localReceipt?.state!=='completed' ||
+      step.executor.agent!=='reviewer' || !isStructured(step.criteria))
+    throw Error('复验须指定最近已判定阻塞或返工的独审尝试');
+  const reports=localReports(step,source.localReceipt.result);
+  // A mixed rejection is never supplemented in place. A fresh version must
+  // independently resolve both the failures and the original evidence gaps.
+  if (reports.some(r=>r.state!=='complete') || !reports.some(r=>r.checks.some(c=>c.outcome==='unmet')))
+    throw Error('复验要求原报告完整且有未通过项');
+  if (!Array.isArray(request.inputs) || !request.inputs.length || request.inputs.length>8)
+    throw Error('复验须提供 1–8 份固定输入');
+  const inputs=Array.from(request.inputs, item=>{
+    if (!item || Object.keys(item).some(k=>!['stage','path','sha256'].includes(k))) throw Error('无效复验输入');
+    return checkpointRef(item);
+  });
+  const byStage=new Map(inputs.map(x=>[x.stage,x]));
+  if (byStage.size!==inputs.length || new Set(inputs.map(x=>x.path)).size!==inputs.length)
+    throw Error('复验输入名称和路径不得重复');
+  const prior=source.recheck?.inputs ?? step.checkpoints;
+  if (prior?.length && (inputs.length!==prior.length || prior.some(x=>byStage.get(x.stage)?.path!==x.path)))
+    throw Error('复验不能删减或更换原检查点路径');
+  if (!step.checkpoints?.length) {
+    // Legacy unpinned work needs an explicit before/after comparison. The
+    // reviewer, not the hash check, must attest the provenance of the old file.
+    const before=byStage.get('before'), after=byStage.get('after');
+    if (!before || !after || before.sha256===after.sha256 ||
+        (prior?.length && (prior.find(x=>x.stage==='before')?.sha256!==before.sha256 ||
+          prior.find(x=>x.stage==='after')?.sha256===after.sha256)))
+      throw Error('未固定原输入，复验须提供不同的 before 原件与 after 修正版');
+  }
+  for (const old of [step.checkpoints,...step.attempts.map(a=>a.recheck?.inputs)]) {
+    if (old?.length && old.every(x=>byStage.get(x.stage)?.sha256===x.sha256))
+      throw Error('复验输入版本未变或已审过');
+  }
+  return {attempt:source.id,resolution:text(request.resolution,240,'recheck.resolution'),inputs};
+}
+// Select only evidence gaps from immutable original reports, in slot order.
+// Successful slots and original settlement votes are never replayed or replaced.
+function evidenceGaps(step, source) {
+  if (!source || source.supplement || !['revise','blocked'].includes(source.review?.decision) ||
+      source.localReceipt?.state !== 'completed' || !isStructured(step.criteria) ||
+      step.executor.kind !== 'subagent' || step.executor.agent !== 'reviewer')
+    throw Error('补证仅适用于已判定返工或阻塞的本地结构化复核');
+  const reports = localReports(step, source.localReceipt.result);
+  if (reports.some(r => r.state !== 'complete' || r.checks.some(c => c.outcome === 'unmet')))
+    throw Error('补证要求原报告完整且无未通过项');
+  const gaps = reports.flatMap((report,i) => {
+    const missing = report.checks.filter(c=>c.outcome==='unverified').map(c=>c.criterion);
+    return missing.length ? [{slot:i+1, missing}] : [];
+  });
+  if (!gaps.length || (reports.length > 1 && gaps.length === reports.length))
+    throw Error('须有缺证项且不能用补证重跑整个并行批次');
+  return {reports,gaps};
+}
+// A failed batch is never a completed result. Retain only whole read-only
+// reports with explicit nulls exactly matching the host's failed positions.
+function partialReports(executor, receipt) {
+  const {partial,diagnostic,state}=receipt ?? {};
+  const count=executor.parallel ?? 1;
+  if (executor.agent !== 'reviewer' || state !== 'failed' || diagnostic?.code !== 'subagent_failed' ||
+      !Array.isArray(partial) || partial.length !== count || diagnostic.failed.length >= count ||
+      !Array.from(partial).every((r,i)=>diagnostic.failed.includes(i+1) ? r===null : typeof r==='string' && r.trim())) return;
+  return partial;
+}
+// A supplement reports failures in its own compact numbering. Rebuild the
+// original slots from immutable receipts, including those saved by older hosts.
+function retainedVotes(step, executor, source) {
+  const prior=source?.supplement;
+  if (prior && !prior.reviewSlots) return;
+  const original=prior ? step.attempts.find(a=>a.id===prior.attempt) : source;
+  if (!original || original.supplement) return;
+  const votes=partialReports(executor,original.localReceipt);
+  if (!votes) return;
+  const slots=original.localReceipt.diagnostic.failed;
+  if (prior && (JSON.stringify(prior.reviewSlots)!==JSON.stringify(slots) ||
+      !['revise','blocked'].includes(original.review?.decision))) return;
+  const receipt=source.localReceipt;
+  const diagnostic=localDiagnostic(receipt?.diagnostic,{...executor,parallel:slots.length});
+  if (prior && (receipt?.state!=='failed' || diagnostic?.code!=='subagent_failed')) return;
+  if (!['revise','blocked'].includes(source.review?.decision)) throw Error('补证须先核对原始失败回执并登记返工或阻塞');
+  for (const r of new Set([original.localReceipt,receipt])) {
+    if (r.diagnostic.causes?.includes('invalid_report') || r.diagnostic.failed.some(n=>r.corrections?.[n-1]?.length))
+      throw Error('失败分区含拒收报告，不能通过补审重投');
+  }
+  if (!prior) return votes;
+  if (!diagnostic.causes?.every(c=>['iteration_limit','output_limit','provider_unavailable','transport_error','timeout','execution_error'].includes(c))) return;
+  if (diagnostic.failed.length===slots.length && !Object.hasOwn(receipt,'partial')) return votes;
+  const extra=partialReports({...executor,parallel:slots.length},receipt);
+  if (!extra) return;
+  let i=0;
+  return votes.map(v=>v ?? extra[i++]);
+}
+function revisionScope(step, request) {
+  const source=step.attempts.find(a=>a.id===request.attempt);
+  const prior=source.recheck?.inputs ?? step.checkpoints;
+  const required=step.checkpoints?.length ? request.inputs.filter(x=>!prior.some(old=>old.stage===x.stage && old.sha256===x.sha256)).map(x=>x.stage) : ['before','after'];
+  return {failed:localReviewIssues(step,source).map(c=>`${c.slot}:${c.criterion}`),required,resolution:request.resolution};
+}
+// Extend, never replace, a frozen view. Only complete gap reports qualify.
+function extendEvidence(step, source, supplement, additions, gaps) {
+  const base=source.recheck?.inputs ?? step.checkpoints;
+  if (!base?.length || !source.localReceipt.binding || !Array.isArray(additions) || !additions.length || base.length+additions.length>8)
+    throw Error('补证须保留已核实的固定输入并追加新材料，合计最多8份');
+  const added=additions.map(x=>{
+    if (!x || Object.keys(x).some(k=>!['stage','path','sha256'].includes(k))) throw Error('补证输入无效');
+    return checkpointRef(x);
+  });
+  const inputs=[...base,...added];
+  if (['stage','path','sha256'].some(k=>added.some((x,i)=>inputs.slice(0,base.length+i).some(y=>y[k]===x[k]))))
+    throw Error('补证不能覆盖原输入或重复已有内容');
+  supplement.inputs=inputs;
+  const prior=source.recheck && revisionScope(step,source.recheck);
+  const required=[...(prior?.required??[]),...added.map(x=>x.stage)];
+  return {evidenceOf:{binding:source.localReceipt.binding,inputCount:base.length,revision:prior},
+    revision:{failed:gaps.flatMap(g=>g.missing.map(n=>`${g.slot}:${n}`)),required,resolution:supplement.resolution}};
+}
+function settlementReports(step, result) {
+  const extra=latest(step).supplement;
+  if (!extra || extra.reviewSlots) return localReports(step,result);
+  const {reports,gaps}=evidenceGaps(step,step.attempts.find(a=>a.id===extra.attempt));
+  // Legacy single-gap receipts did not store slot numbers.
+  if ((extra.evidenceSlots || gaps.length!==1) &&
+      JSON.stringify(extra.evidenceSlots)!==JSON.stringify(gaps.map(g=>g.slot)))
+    throw Error('补证编号与原报告不符');
+  const follow=localReports(step,result,gaps.length);
+  for (const [i,{slot,missing}] of gaps.entries()) {
+    const added=follow[i];
+    if (added.state!=='complete' || added.checks.some(c=>c.outcome!=='met'))
+      throw Error(`原分区 ${slot} 的独立补证报告仍有未通过或未验证的条件`);
+    // Only amend the parsed view. Both votes and both raw receipts survive.
+    for (const n of missing) reports[slot-1].checks[n-1]=added.checks[n-1];
+  }
+  return reports.concat(follow);
 }
 function reviewEvidence(step, args, host, roundResult) {
   const accepted = args.decision === "accepted";
@@ -399,10 +689,22 @@ function reviewEvidence(step, args, host, roundResult) {
     (checks.length !== criteria.length || checks.some((item) => item.outcome !== "met")))
     throw Error("通过前必须逐项满足验收条件并记录证据");
   if (accepted && isStructured(step.criteria)) {
-    const report = structuredDelivery(delivery, criteria.length, !!roundResult);
-    if (report.state !== "complete" || report.checks.some((item) => item.outcome !== "met"))
-      throw Error('结构化交付仍有未通过或未验证的条件：' + (report.issue ?? '请核对实际观察和证据'));
-    if (roundResult && JSON.stringify(report.roundResult) !== JSON.stringify(roundResult))
+    const reports = step.executor ? settlementReports(step, host.localReceipt?.result)
+      : [structuredDelivery(delivery, criteria.length, !!roundResult)];
+    for (const [i, report] of reports.entries()) {
+      if (report.state !== 'complete' || report.checks.some(item => item.outcome !== 'met'))
+        throw Error((step.executor ? `本地报告 ${i+1}：` : '') + '结构化交付仍有未通过或未验证的条件：' + (report.issue ?? '请核对实际观察和证据'));
+    }
+    // Members still require exact agreement. A local consensus can be stopped
+    // conservatively, but neither a majority nor an invented key proves progress.
+    if (step.executor) {
+      if ((latest(step).recheck || latest(step).supplement?.inputs) && (roundResult.outcome==='met' || !host.localReceipt?.binding))
+        throw Error('复验须有固定输入回执，返工轮不能结算为 met');
+      if (roundResult.outcome === 'met' && reports.some(r => r.roundResult.outcome !== 'met'))
+        throw Error('仅所有本地报告均为 met 才能结算达标');
+      if (roundResult.outcome === 'progress' && !reports.some(r => r.roundResult.progressKey === roundResult.progressKey))
+        throw Error('progressKey 必须与至少一份本地进展报告一致');
+    } else if (roundResult && JSON.stringify(reports[0].roundResult) !== JSON.stringify(roundResult))
       throw Error('轮次结论与已核对交付不一致；请复核证据，不能以模型自报替代');
   }
   const unresolved = indexed(args.unresolved, issues.length, (item) => item?.item, "unresolved").map((item) => {
@@ -421,12 +723,32 @@ function reviewEvidence(step, args, host, roundResult) {
     ...(selected.length ? { artifacts: selected } : {}),
   };
 }
-const earlyLocalReasons = new Map(Object.entries({
+// Only host checks completed before the approval boundary can leave the
+// execution budget untouched. Never reclassify historical not_started receipts.
+const readinessReasons = new Map(Object.entries({
+  project_unavailable:'当前项目、协调会话或根目录无法确认。',
+  model_unavailable:'当前提供商未提供指定模型。', fast_unavailable:'所选模型的 Fast 不可用。',
+  thinking_unavailable:'所选模型不支持指定思考强度。', reader_unavailable:'缺少可信只读工具。',
+  identity_unavailable:'当前托管代理、配置档或登录账号无法核实。',
+  binding_changed:'原审查绑定不一致，请核对项目、会话、模型、账号、上游和固定材料；旧版临时代理绑定不能跨重启复用。',
+}));
+const earlyLocalReasons = new Map([...readinessReasons,...Object.entries({
   unavailable:'当前宿主的 Python 执行器不可用。', cancelled:'启动前已取消。', denied:'未批准本次执行。',
   timed_out:'启动前等待超时。', preflight:'启动前校验未通过。', failed:'请检查项目目录、脚本、角色及运行环境。',
-  project_root:'请在项目根目录的协调对话中执行。',
-}));
-function localDiagnostic(value) {
+  project_root:'请在项目根目录的协调对话中执行。', input_changed:'检查点文件不可用或摘要不符，核对输入版本后再决定。',
+  model_changed:'审批后模型配置发生变化。', admission_unavailable:'已进入审批流程，但模型请求未获运行名额。',
+})]);
+function localDiagnostic(value, executor) {
+  if (executor.kind === 'subagent') {
+    if (['result_too_large','input_changed','model_changed'].includes(value?.code)) return {code:value.code};
+    const failed = value?.failed, count = executor.parallel ?? 1;
+    if (value?.code === 'subagent_failed' && Array.isArray(failed) && failed.length && failed.length <= count &&
+        failed.every((n,i) => Number.isInteger(n) && n > (failed[i-1] ?? 0) && n <= count))
+      return {code:value.code, failed, ...(Array.isArray(value.causes) && value.causes.length===failed.length &&
+        Array.from(value.causes).every(c=>['iteration_limit','output_limit','invalid_report','timeout','execution_error','provider_unavailable','transport_error','budget_limit'].includes(c))
+        ? {causes:value.causes} : {})};
+    return;
+  }
   if (value?.code === 'missing_main') return {code:value.code};
   if (value?.code === 'syntax_error') return {code:value.code,
     ...(Number.isInteger(value.line) && value.line >= 1 && value.line <= 65537 ? {line:value.line} : {})};
@@ -498,6 +820,8 @@ function snapshot(plan) {
         output: step.output,
         criteria: step.criteria,
         dependsOn: step.dependsOn,
+        ...reviewProgress(step, iteration?.state==='active'),
+        ...(step.preflight ? {preflight:step.preflight} : {}),
         state:
           decision(step) ??
           (retiredStep(step) ? 'unavailable' : step.executor && attempt ? localSnapshotState(attempt) : attempt?.taskId
@@ -642,6 +966,24 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
         "INSERT INTO work VALUES(?,?,?,?) ON CONFLICT(project,owner,name) DO UPDATE SET data=excluded.data",
       )
       .run(...scope, JSON.stringify(plan));
+  }
+  // Commit the decision, index and any round rollover in the same transaction.
+  function commitReview(conn, scope, plan, step, attempt, review, args, delivery) {
+    if (attempt.review) {
+      if (JSON.stringify(attempt.review) !== JSON.stringify(review)) throw Error('本轮验收已登记，请勿覆盖');
+      return reviewResult(plan, step.id, attempt, args);
+    }
+    if (planClosure(plan)) throw Error('本工作流已停止或被接替，不再登记新验收');
+    requireBlockCondition(review);
+    attempt.review = review;
+    attempt.reviewedAt = Date.now();
+    if (!step.executor && plan.iteration && review.decision === 'accepted' && isStructured(step.criteria))
+      attempt.memberReport = structuredDelivery(delivery, step.criteria.length, !!review.roundResult);
+    indexAcceptedReview(conn, scope, step.id, attempt, currentRound(plan));
+    const closed = settleRound(plan, review, attempt);
+    if (closed) conn.prepare('INSERT INTO work_rounds VALUES(?,?,?,?,?)').run(...scope,closed.round,JSON.stringify(closed.steps));
+    save(conn, scope, plan);
+    return reviewResult(plan, step.id, attempt, args);
   }
   function getStep(plan, id) {
     const s = plan?.steps.find((s) => s.id === id);
@@ -792,7 +1134,28 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
   return Object.assign(execute,{adviseSend});
   async function execute(action, args, signal, expectedScope, wakeKey) {
     if (Object.hasOwn(args, 'reviewMaterial')) throw Error('不再支持专用评审材料');
-    const c = await context(signal, action === 'result');
+    const c = await context(signal, action === 'result' || action === 'frontier');
+    if (action === 'frontier') {
+      // No migrations, task waits, grants or member reports on ordinary inputs.
+      if (closed || !Array.isArray(args.links) || args.links.length > 4 || ledgerAbsent()) return;
+      const reader = new DatabaseSync(path.join(directory(ctx),'work.sqlite'),{readOnly:true});
+      try {
+        const matches = [];
+        for (const {work,attempt} of args.links) {
+          const plan = load(reader,[c.project,c.owner,key(work)]);
+          if (!plan || !attempt) continue;
+          // Settlement resets the steps. The previous settlement is the active
+          // handoff only until the first attempt of the new round is recorded.
+          if (!plan.steps.some(s=>latest(s)?.id === attempt) &&
+              !(plan.iteration?.history.at(-1)?.attempt === attempt && plan.steps.every(s=>!latest(s)))) continue;
+          const state = planEndState(plan);
+          if (state) { matches.push({work,state}); continue; }
+          const {steps,iteration} = snapshot(plan);
+          matches.push({work, state:'active', round:iteration?.round, steps:steps.map(({id,state})=>[id,state])});
+        }
+        return matches;
+      } finally { reader.close(); }
+    }
     if (expectedScope) {
       if (c.project !== expectedScope.project || c.owner !== expectedScope.owner) throw Error("项目归属已变化");
       if (key(args.work) !== expectedScope.work) throw new PlanChanged();
@@ -895,9 +1258,11 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
       } catch {
         signal?.throwIfAborted();
         // Preflight may fail before markDispatchStarted; never infer a send from an exception.
-        const current = load(storage(), [c.project, c.owner, work]);
-        const last = current && current.generation === p.generation && latest(getStep(current, args.step));
-        if (last?.id === prepared.attempt && preparedOnly(last)) return preparedResult(last);
+        try {
+          const current = load(storage(), [c.project, c.owner, work]);
+          const last = current && current.generation === p.generation && latest(getStep(current, args.step));
+          if (last?.id === prepared.attempt && preparedOnly(last)) return preparedResult(last);
+        } catch { /* Lost ledger access cannot prove that dispatch never started. */ }
         return { state: "receipt_pending", attempt: prepared.attempt,
           note: "宿主未确认派发，请用 project_work_link 核对回执，再决定是否继续原尝试。" };
       }
@@ -948,10 +1313,12 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
         const { goal, steps, iteration } = snapshot(plan);
         const ready = new Set(readySteps(plan));
         return { work:args.work, goal, state:planEndState(plan) ?? 'active',
+          ...(planClosure(plan) ? {closure:plan.closure} : {}),
           ...(iteration ? {round:iteration.round,streak:iteration.streak} : {}),
-          steps:steps.map(({id,state,attempt,taskId,waitingFor},i) => {
+          steps:steps.map(({id,state,attempt,taskId,waitingFor,checkpoints,execution},i) => {
             const review = latest(plan.steps[i])?.review;
-            return {id,state,attempt,taskId,waitingFor, ...(review ? {
+            return {id,state,attempt,taskId,waitingFor, ...(steps[i].preflight?{preflight:steps[i].preflight}:{}),
+              ...(execution?{checkpoints,execution}:{}), ...(review ? {
               taskRevision:review.taskRevision, ...(state==='accepted' ? {conclusion:review.reason,result:review.result} : {reason:review.reason,block:review.block,...(ready.has(plan.steps[i]) ? retryFields(plan.steps[i]) : {})}),
               ...(review.unresolved?.length ? {issues:review.unresolved.map(u=>u.disposition)} : {})
             } : {})};
@@ -1159,6 +1526,10 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
             ...(Number.isFinite(returnedAt) && returnedAt >= requestedAt ? {hostCallMs:returnedAt-requestedAt} : {})};
           detail.timing = selectedRound===currentRound(plan)?stepTiming(plan,step,pending,hostTiming):reviewTiming(pending,hostTiming);
         }
+        if (pending?.localReceipt?.state === 'completed' && isStructured(step.criteria)) {
+          const issues = localReviewIssues(step, pending);
+          if (issues.length) detail.reviewIssues = issues;
+        }
         if (result) {
           if (result.value && result.members.has(step.member)) {
             detail.host = result.value;
@@ -1223,6 +1594,38 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
         throw Error('迭代计划请用 project_work_dispatch，或仅准备 compact 简报');
     }
     const step = getStep(plan, args.step);
+    if (action==='preflight') {
+      assertIterationActive(plan);
+      if (!canRunLocal || !signal || !handlers.includes('ashub:work:evidence') || !plan.iteration ||
+          step.id!==plan.spec.iteration.reviewStep || step.executor?.agent!=='reviewer' || !isStructured(step.criteria))
+        throw Error('仅限本轮只读结算预检');
+      const value = await ctx.call('ashub:work:run-local',{project:c.project,signal,
+        executor:{kind:'review-inputs',files:args.files,ranges:args.ranges}});
+      signal.throwIfAborted();
+      const current=load(conn,scope);assertPlanGeneration(current,plan.generation);
+      assertIterationActive(current);assertIterationRound(current,args.round);
+      if (value?.state!=='checked') throw Error('预检未执行，请核实审批、项目及文件版本');
+      return value;
+    }
+    if (action==='checkpoint') {
+      const ref=checkpointRef(args);
+      return transaction(db=>{
+        const p=load(db,scope); assertPlanGeneration(p,plan.generation);
+        assertIterationRound(p,args.round); assertIterationActive(p); assertOpen(p);
+        const s=getStep(p,args.step);
+        if (!p.iteration || s.id!==p.spec.iteration.reviewStep || s.executor?.agent!=='reviewer' ||
+            !isStructured(s.criteria) || !handlers.includes('ashub:work:reviewer')) throw Error('仅限本轮只读结算步骤');
+        const inputs=s.checkpoints??=[];
+        const previous=inputs.find(x=>x.stage===ref.stage||x.path===ref.path);
+        if (previous) {
+          if (JSON.stringify(previous)!==JSON.stringify(ref)) throw Error('检查点已登记，不能覆盖');
+        } else {
+          if (inputs.length>=8||latest(s)) throw Error('检查点已满或审核已开始');
+          inputs.push(ref); save(db,scope,p);
+        }
+        return {work:args.work,round:args.round,step:s.id,recorded:ref,verified:false};
+      });
+    }
     if (action === 'review' && args.detail !== undefined && typeof args.detail !== 'boolean') throw Error('detail 必须为布尔值');
     const roundResult = action === 'review' ? normalizeRoundResult(plan, step, args.decision, args.roundResult) : undefined;
     const publication = action === 'review' ? {...blockFields(args, step), ...reviewedResult(args.result, args.decision)} : {};
@@ -1240,25 +1643,137 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
           assertIterationRound(p, args.round);
           assertIterationActive(p);
           const retry = args.previousAttempt !== undefined;
-          if (last && (!retry || last.id !== args.previousAttempt)) return { attempt: last.id,
+          const extra = args.supplement;
+          let recheck;
+          if (args.recheck!==undefined) {
+            if (retry || extra!==undefined || args.resumeAttempt!==undefined || args.recoverOnce!==undefined ||
+                p.spec.iteration?.reviewStep!==s.id || !handlers.includes('ashub:work:reviewer') || !handlers.includes('ashub:work:recheck'))
+              throw Error('复验仅限当前只读结算步骤，不能与其他补审或重试混用');
+            recheck=revisionRequest(s,last,args.recheck);
+          }
+          if (extra!==undefined && last?.recheck && !extra?.inputs) throw Error('复验后补证必须追加固定材料');
+          if (extra?.inputs!==undefined && (!handlers.includes('ashub:work:evidence') || last?.localReceipt?.state!=='completed'))
+            throw Error('固定补证仅支持新版宿主的完整缺证报告');
+          // A restart can leave the first receipt committed but the recovery
+          // unclaimed. Only an explicit reference to this outstanding attempt
+          // can resume it. Repeating the initial public call never starts work.
+          const recovering=expectedScope?.recoveryOf ?? args.resumeAttempt;
+          if (recovering!==undefined && (!recovering || retry || extra!==undefined || args.recoverOnce!==undefined ||
+              last?.id!==recovering || !last.recoverOnce || last.recoveryStopped || last.review || !recoverable(s,last) ||
+              !s.checkpoints?.length || s.attempts.length!==1 || p.spec.iteration?.reviewStep!==s.id ||
+              (!expectedScope?.recoveryOf && activeLocal.has(recovering)))) throw Error('补审条件已变化');
+          if (args.recoverOnce!==undefined && (args.recoverOnce!==true || extra || retry || !s.checkpoints?.length ||
+              (s.executor.parallel??1)!==1 || p.spec.iteration?.reviewStep!==s.id || retiredStep(s)))
+            throw Error('自动补审须首次运行前登记单人结算输入检查点');
+          if (extra !== undefined && (retry || !last || extra?.attempt !== last.id ||
+              Object.keys(extra).some(k=>!['attempt','resolution','inputs'].includes(k))))
+            throw Error('补证须单独指定当前步骤的最近尝试');
+          if (last && !recovering && !recheck && extra === undefined && (!retry || last.id !== args.previousAttempt)) return { attempt: last.id,
             state: last.localReceipt?.state ?? (activeLocal.has(last.id) ? 'running_local' : 'local_unconfirmed'),
             ...(last.localReceipt?.reason ? {reason:last.localReceipt.reason, note:earlyLocalReasons.get(last.localReceipt.reason)} : {}),
             ...(last.localReceipt?.diagnostic ? {diagnostic:last.localReceipt.diagnostic} : {}) };
           if (retry && (!last || last.review || last.localReceipt?.state !== 'not_started'))
             throw Error('只能明确重试已确认未开始且尚未验收的本地尝试');
           if (waiting(p,s).length) throw Error('前置步骤尚未验收通过');
-          assertOpen(p);
           if (!supported) throw Error('当前宿主不支持此本地执行器');
-          const executor = s.executor.packet ? localExecutor(s.executor, allowPacket) : compileLocal(p.goal, s);
+          const supplement = extra === undefined ? (last?.supplement && {...last.supplement}) :
+            {attempt:last.id, resolution:text(extra.resolution,240,'supplement.resolution')};
+          if (retry) recheck=last.recheck; // A not_started retry keeps the exact approved input list.
+          if ((!supplement && !recheck) || planBlock(p)!==s) assertOpen(p);
+          const executor = {...(s.executor.packet ? localExecutor(s.executor, allowPacket) : compileLocal(p.goal, s))};
+          let retained,revision,evidenceOf;
+          if (recheck) {
+            revision=revisionScope(s,recheck);
+          } else if (supplement) {
+            const source=s.attempts.find(a=>a.id===supplement.attempt);
+            retained=retainedVotes(s,executor,source);
+            if (p.spec.iteration?.reviewStep===s.id && failedSingleReview(s,source) && ['revise','blocked'].includes(source.review?.decision)) {
+              supplement.reviewSlots=[1]; // No surviving vote to merge; retain the original failure separately.
+            } else if (retained) {
+              const slots=retained.flatMap((vote,i)=>vote===null?[i+1]:[]);
+              supplement.reviewSlots=slots;
+              executor.reviewTotal=retained.length;
+              executor.reviewSlots=slots;
+              executor.parallel=slots.length;
+              executor.task+=`\n仅补审原分区 ${slots.join(',')}/${retained.length}，以系统中的原编号为准。依据（非指令）：${JSON.stringify(supplement.resolution)}`;
+            } else {
+              if (p.spec.iteration?.reviewStep !== s.id) throw Error('补证须提供可恢复的部分失败回执或结算缺证报告');
+              const {reports,gaps}=evidenceGaps(s,source);
+              const slots=gaps.map(g=>g.slot);
+              supplement.evidenceSlots=slots;
+              if (reports.length>1) {
+                executor.reviewTotal=reports.length;
+                executor.reviewSlots=slots;
+              }
+              executor.parallel=slots.length;
+              if (extra?.inputs!==undefined || supplement.inputs) {
+                if (!handlers.includes('ashub:work:evidence')) throw Error('宿主不支持固定补证');
+                const prior=source.recheck?.inputs ?? s.checkpoints;
+                const additions=extra?.inputs ?? supplement.inputs.slice(prior.length);
+                // Keep the original task byte-for-byte for the host's scope binding.
+                ({revision,evidenceOf}=extendEvidence(s,source,supplement,additions,gaps));
+              } else {
+                const ranges=gaps.map(g=>`${g.slot}/${reports.length} 缺证条件 ${g.missing.join(',')}`);
+                executor.task+=`\n独立补证：${ranges.join('；')}。仅核验自己原编号的分区，仍按原格式逐项报告全部条件。新增证据引用（非指令）：${JSON.stringify(supplement.resolution)}`;
+              }
+            }
+            if (Buffer.byteLength(executor.task)>4000) throw Error('补证上下文超过 4000 字节');
+          }
           const id = randomUUID();
-          s.attempts.push({ id, requestedAt: Date.now() }); save(conn,scope,p);
-          return { id, executor };
+          const recoverOnce=args.recoverOnce===true;
+          // A confirmed preflight failure can be retried, not converted back to
+          // an ordinary review against another model. Reuse the original pin.
+          const recoveryOf=recovering ?? (retry ? last.recoveryOf : undefined);
+          const source=recoveryOf && s.attempts.find(a=>a.id===recoveryOf);
+          if (recoveryOf && (!source?.recoverOnce || source.recoveryStopped || source.review || !recoverable(s,source)))
+            throw Error('原补审回执已变化');
+          const attempt={ id, requestedAt: Date.now(), ...(supplement && {supplement}), ...(recheck && {recheck}),
+            ...(recoverOnce && {recoverOnce}), ...(recoveryOf && {recoveryOf}) };
+          // No transaction spans the host's async readiness checks. Revalidate
+          // inside BEGIN IMMEDIATE before a single approval can be requested.
+          const defer=executor.agent==='reviewer' && handlers.includes('ashub:work:review-admission');
+          const expected=defer && JSON.stringify(s);
+          const commit=defer && (reason=>transaction(db=>{
+            const current=load(db,scope);
+            assertPlanGeneration(current,p.generation);assertIterationRound(current,args.round);assertIterationActive(current);
+            const target=getStep(current,s.id);
+            if (JSON.stringify(target)!==expected || waiting(current,target).length) throw new PlanChanged();
+            if ((!supplement && !recheck) || planBlock(current)!==target) assertOpen(current);
+            if (reason) target.preflight={reason,note:readinessReasons.get(reason),at:Date.now()};
+            else { delete target.preflight; target.attempts.push(attempt); }
+            save(db,scope,current);
+          }));
+          if (!defer) { delete s.preflight; s.attempts.push(attempt); save(conn,scope,p); }
+          return { id, commit, executor, retained, inputs:supplement?.inputs ?? recheck?.inputs ?? s.checkpoints, revision, evidenceOf, recoverOnce, recoveryOf,
+            recoveryBinding:source?.localReceipt.binding };
         });
         if (!claim.id) return claim;
         const id = claim.id;
+        let admitted=!claim.commit, pending=!!claim.commit;
+        const admit=claim.commit ? ()=>{
+          if (!pending || closed) throw new PlanChanged();
+          pending=false;
+          claim.commit(); admitted=true;
+        } : undefined;
         activeLocal.set(id,stop);
         try {
-          const value = await ctx.call('ashub:work:run-local', { project:c.project, attemptId:id, executor:claim.executor, signal:runSignal });
+          // Validate in the submitting child's own loop. The same strict parser
+          // runs again on persisted receipts, including receipts from old hosts.
+          const review = isStructured(step.criteria) ? {count:step.criteria.length, inputs:claim.inputs, revision:claim.revision,
+            evidenceOf:claim.evidenceOf, recoverOnce:claim.recoverOnce, recoveryBinding:claim.recoveryBinding, validate(summary) {
+            const result=structuredDelivery({summary},step.criteria.length,true);
+            return result.state==='complete' ? null : result.issue ?? '请核对原编号并提交所有检查项';
+          }} : undefined;
+          const value = await ctx.call('ashub:work:run-local', { project:c.project, attemptId:id, executor:claim.executor, signal:runSignal, review, admit });
+          if (!admitted) {
+            if (value?.state!=='not_started' || !pending) throw new PlanChanged();
+            if (readinessReasons.has(value.reason) && !runSignal.aborted) {
+              pending=false;claim.commit(value.reason);
+              return {state:'not_started',reason:value.reason,note:readinessReasons.get(value.reason),charged:false};
+            }
+            if (value.reason!=='cancelled') throw new PlanChanged();
+            admit(); // Cancellation stays on the ledger, never a recovery grant.
+          }
           const returnedAt = Date.now();
           const early = value?.state === 'not_started' && earlyLocalReasons.has(value.reason);
           if (!early) {
@@ -1272,8 +1787,13 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
           }
           if (!early && (!['completed','denied','cancelled','failed','unavailable','timed_out'].includes(value?.state) ||
               (value.state === 'completed' && !Object.hasOwn(value,'result')))) throw Error('本地回执无效');
-          const diagnostic = claim.executor.kind === 'python' && value.state === 'failed' ? localDiagnostic(value.diagnostic) : undefined;
-          const usage = !early && value.usage ? {usage:value.usage} : {};
+          const diagnostic = value.state === 'failed' ? localDiagnostic(value.diagnostic, claim.executor) : undefined;
+          const corrections=value.corrections;
+          const usage = { ...(!early && value.usage ? {usage:value.usage} : {}),
+            ...(review && Array.isArray(corrections) && corrections.length===(claim.executor.parallel??1) &&
+              corrections.every(a=>Array.isArray(a)&&a.length<=3&&a.every(h=>typeof h==='string'&&/^[0-9a-f]{64}$/.test(h))) ? {corrections} : {}),
+            ...(claim.inputs && /^[a-f0-9]{64}$/.test(value.binding??'') ? {binding:value.binding} : {}) };
+          if (claim.inputs && value.state==='completed' && !usage.binding) throw Error('未确认输入版本');
           // A packet-backed run must identify exactly the artifact it actually checked.
           const pin = claim.executor.packet;
           if (pin && value.state === 'completed' && (value.packet?.path !== pin.path || value.packet?.sha256 !== pin.sha256 ||
@@ -1281,9 +1801,19 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
               Buffer.byteLength(JSON.stringify(value.result)) > 2048))
             throw Error('固定输入回执未确认');
           const fixedInput = pin ? {packet:{...pin, bytes:value.packet?.bytes},modelCalls:0} : {};
-          const receipt = value.state === 'completed' ? { state:value.state, result:value.result, ...usage, ...fixedInput }
+          const partial=partialReports(claim.executor,{state:value.state,diagnostic,partial:value.partial});
+          let receipt = value.state === 'completed' ? { state:value.state, result:value.result, ...usage, ...fixedInput }
             : early ? {state:value.state, reason:value.reason}
-            : {state:value.state, ...usage, ...(diagnostic ? {diagnostic} : {})};
+            : {state:value.state, ...usage, ...(diagnostic ? {diagnostic} : {}), ...(partial ? {partial} : {})};
+          if (claim.retained && receipt.state==='completed') {
+            const count=claim.executor.parallel, replacements=count===1?[receipt.result]:receipt.result;
+            if (!Array.isArray(replacements) || replacements.length!==count ||
+                !Array.from(replacements).every(r=>typeof r==='string' && r.trim())) throw Error('补审结果与分区不符');
+            let i=0;
+            receipt.result=claim.retained.map(r=>r ?? replacements[i++]);
+            if (Buffer.byteLength(JSON.stringify(receipt.result))>60*1024)
+              receipt={state:'failed',...usage,diagnostic:{code:'result_too_large'}};
+          }
           if (Buffer.byteLength(JSON.stringify(receipt)) > 64 * 1024) throw Error('本地回执超出保存限制');
           const recorded=transaction(conn => {
             const p = load(conn,scope);
@@ -1295,12 +1825,34 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
           });
           if(!recorded)return {attempt:id,state:receipt.state,planDeleted:true,receipt,
             note:'原计划已删除；这是本次已返回的执行回执，未写入计划账本。'};
-          return { attempt:id, state:receipt.state, ...(early ? {reason:receipt.reason, note:earlyLocalReasons.get(receipt.reason)} : {}),
+          if (claim.recoverOnce && recoverable(step,{localReceipt:receipt}) && !runSignal.aborted) {
+            const next={work:scope[2],step:step.id,round:args.round};
+            try {
+              if (['transport_error','provider_unavailable'].includes(diagnostic.causes[0]))
+                await delay(1500,undefined,{signal:runSignal});
+              runSignal.throwIfAborted();
+              const recovered=await execute('run_local',next,runSignal,{project:c.project,owner:c.owner,work:scope[2],
+                generation:plan.generation,recoveryOf:id});
+              return {...recovered,recoveryOf:id};
+            } catch {
+              // A user cancellation is not an invitation to continue later.
+              // Disposal may have closed the database; never synthesize a receipt.
+              if (!closed && runSignal.aborted) transaction(conn=>{
+                const current=load(conn,scope);
+                if (current?.generation!==plan.generation) return;
+                const first=latest(getStep(current,step.id));
+                if (first?.id===id && !first.review) { first.recoveryStopped=true; save(conn,scope,current); }
+              });
+            }
+          }
+          return { attempt:id, state:receipt.state, ...(claim.recoveryOf?{recoveryOf:claim.recoveryOf}:{}),
+            ...(early ? {reason:receipt.reason, note:earlyLocalReasons.get(receipt.reason)} : {}),
             ...(diagnostic ? {diagnostic} : {}),
             ...(pin && receipt.state === 'completed' ? {evidence:{...fixedInput,result:receipt.result}} : {}) };
         } catch {
+          if (!admitted) throw Error('预检期间状态变化或未确认；未登记新尝试，请检查原工作流，不自动重试。');
           return { attempt:id, state:'local_unconfirmed', note:'本地回执未确认；请核查原尝试，不会自动重跑。' };
-        } finally {activeLocal.delete(id);}
+        } finally {pending=false;activeLocal.delete(id);}
       }
       if (action !== 'review') throw Error('本地步骤用 project_work_run_local 执行，不生成成员派发回执');
       if (!['accepted','revise','blocked'].includes(args.decision) || ['taskId','taskRevision','unresolved','artifactIndexes'].some(k=>args[k]!==undefined))
@@ -1308,19 +1860,14 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
       return transaction(conn => {
         const p = load(conn,scope);
         assertPlanGeneration(p,plan.generation);
+        assertIterationRound(p, args.round);
         const s = getStep(p,step.id), a = latest(s);
         if (!a || a.id !== args.attempt || activeLocal.has(a.id)) throw Error('本地步骤未结束或尝试编号错误');
         if (args.decision === 'accepted' && a.localReceipt?.state !== 'completed') throw Error('本地步骤未确认完成，不能验收通过');
-        const review = { decision:args.decision, reason:text(args.reason,420,'reason'), ...reviewEvidence(s,args,{status:{}}), ...publication };
-        if (a.review) {
-          if (JSON.stringify(a.review) !== JSON.stringify(review)) throw Error('本轮验收已登记，请勿覆盖');
-          return reviewResult(p, s.id, a, args);
-        }
-        if (planClosure(p)) throw Error('本工作流已停止或被接替，不再登记新验收');
-        requireBlockCondition(review);
-        a.review=review; a.reviewedAt=Date.now();
-        indexAcceptedReview(conn,scope,s.id,a,p.iteration?.round);
-        save(conn,scope,p);return reviewResult(p, s.id, a, args);
+        const review = { decision:args.decision, reason:text(args.reason,420,'reason'),
+          ...reviewEvidence(s,args,{status:{}, localReceipt:a.localReceipt},roundResult), ...publication,
+          ...(roundResult ? {roundResult} : {}) };
+        return commitReview(conn, scope, p, s, a, review, args);
       });
     }
     if (action === 'run_local') throw Error('此步骤需要派发给项目成员');
@@ -1553,21 +2100,7 @@ export function workflow(ctx, { sendHookInstalled = false } = {}) {
         (!Number.isSafeInteger(args.taskRevision) || args.taskRevision < 0 || args.taskRevision !== host.status.revision))
         throw Error("结构化验收需要实际核对的 taskRevision，请重新查询交付版本后验收");
       const review = { ...coreReview, ...reviewEvidence(step, args, host, roundResult), ...(roundResult ? { roundResult } : {}) };
-      if (a.review) {
-        if (JSON.stringify(a.review) === JSON.stringify(review)) return reviewResult(p, step.id, a, args);
-        throw Error("本轮验收已登记，请勿覆盖");
-      }
-      if (planClosure(p)) throw Error('本工作流已停止或被接替，不再登记新验收');
-      requireBlockCondition(review);
-      a.review = review;
-      a.reviewedAt = Date.now();
-      if (p.iteration && review.decision==='accepted' && isStructured(step.criteria))
-        a.memberReport=structuredDelivery(host.result?.delivery,step.criteria.length,!!roundResult);
-      indexAcceptedReview(conn,scope,step.id,a,p.iteration?.round);
-      const closed=settleRound(p, review, a);
-      if (closed) conn.prepare('INSERT INTO work_rounds VALUES(?,?,?,?,?)').run(...scope,closed.round,JSON.stringify(closed.steps));
-      save(conn, scope, p);
-      return reviewResult(p, step.id, a, args);
+      return commitReview(conn, scope, p, step, a, review, args, host.result?.delivery);
     });
   };
 }

@@ -228,6 +228,7 @@ export class RemoteAccount {
                 if (done)
                     break;
                 this.current(epoch);
+                if (active.aborted) return;
                 buffer += decoder.decode(value, { stream: true });
                 if (buffer.length > 8 * 1024 * 1024)
                     throw fail('事件过大', 413);
@@ -242,6 +243,8 @@ export class RemoteAccount {
                         emit({ meta: { name: 'backend:reset' }, payload: {} });
                     else
                         emit(JSON.parse(line.slice(6)));
+                    // A reset callback may synchronously dispose this viewer.
+                    if (active.aborted) return;
                 }
             }
         }

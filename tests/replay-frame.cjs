@@ -9,7 +9,19 @@ test('metadata extraction handles quoted braces, nested metadata and legacy fiel
  }
 });
 test('unrelated payload names and malformed frames cannot invent an event name',()=>{
+ assert.equal(replayEventName('data: {"meta":{"name":"hub:branch-switched"},"payload":{}\n\n'),'');
  for(const frame of ['',': connected\n\n','id: 1\ndata: invalid\n\n','data: {"payload":{"name":"agent:error"}}\n\n','data: {"meta":{"name":"agent:query"},"payload":\n\n'])assert.equal(replayEventName(frame),'');
+});
+
+test('a partial event cannot complete its metadata on the following line or claim a torn cancellation',()=>{
+ const split='data: {"meta":{"name":"agent:query","extra":{}\n},"payload":{}}\n\n';
+ const torn='data: {"meta":{"name":"agent:cancelled"},"payload":{}\n\n';
+ assert.deepEqual([split,torn].map(replayEventName),['','']);
+ for(const name of ['agent:processing-start','agent:processing-done','agent:cancelled','agent:error','hub:branch-switched']){
+  const data='data: '+JSON.stringify({meta:{name},payload:{text:'x'.repeat(5000)}});
+  assert.equal(replayEventName(data+'\r\n\r\n'),name);
+  assert.equal(replayEventName(data.slice(0,-1)+'\n\n'),'');
+ }
 });
 
 test('rewind resolves tag-only owners on the current branch without guessing among identical prompts',()=>{
@@ -24,6 +36,9 @@ test('rewind resolves tag-only owners on the current branch without guessing amo
    prompt('target'),text('target partial'),stop,tag('target','target-entry')];
  assert.deepEqual([...interruptedRepliesBefore(sequence,'target-entry')],[['earlier-entry',
    {text:'first partial',terminal:'agent:error',message:'fixture disconnected'}]]);
+ const separated='line\u2028paragraph\u2029end';
+ assert.equal(interruptedRepliesBefore([prompt('earlier'),tag('earlier','earlier-entry'),text(separated),stop,
+   prompt('target'),tag('target','target-entry')],'target-entry')?.get('earlier-entry')?.text,separated);
  assert.equal(interruptedRepliesBefore(sequence,'another-entry'),undefined);
  assert.equal(interruptedRepliesBefore([...sequence,tag('target','different-entry')],'target-entry'),undefined);
  assert.equal(interruptedRepliesBefore([...sequence,event('hub:branch-switched')],'target-entry'),undefined);
@@ -32,4 +47,9 @@ test('rewind resolves tag-only owners on the current branch without guessing amo
  assert.equal(interruptedRepliesBefore(earlierOnlyTaggedAtEnd,'target-entry'),undefined,'a tag must identify one query, even across the cutoff');
  assert.equal(interruptedRepliesBefore([...sequence,event('agent:query',{entryId:'earlier-entry'})],'target-entry'),undefined,
    'a repeated durable owner on either side of the cutoff is ambiguous');
+ for (const entryId of ['target-entry','earlier-entry']) {
+  const duplicate=event('agent:query',{entryId,queryId:'later'});
+  assert.equal(interruptedRepliesBefore([...sequence,duplicate,tag('later','different-entry')],'target-entry'),undefined,
+    'a conflicting tag cannot make a duplicated durable owner unique: '+entryId);
+ }
 });

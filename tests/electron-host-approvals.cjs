@@ -18,6 +18,7 @@ app.whenReady().then(async()=>{
   });server.listen(0,'127.0.0.1');await once(server,'listening');const base=`http://127.0.0.1:${server.address().port}`;
   win=new BrowserWindow({show:false,width:1180,height:850,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
   await win.loadURL(base+'/desktop');
+  await win.webContents.executeJavaScript(`import('/web/js/icons.js').then(({icon})=>{window.glyph=icon;})`);
   const payload={requestId:'test-explicit',explicit:true,kind:'operation',title:'确认操作 / Confirm operations',durationMs:300000,expiresAt:Date.now()+300000,items:[{title:'创建对话 / Create conversation',fields:[{label:'名称 / Name',value:'文献审校'},{label:'模型 / Model',value:'deepseek-v4-flash@deepseek'},{label:'路径 / Directory',value:'/workspace/research/非常长的项目路径/'.repeat(6)},{label:'说明 / Instructions',value:'<img src=x onerror=alert(1)>\n核查引用与证据来源'}]}]};
   payload.items.unshift({ title:'Browser', fields:[{label:'URL',value:'https://example.com/'+ 'long-segment/'.repeat(35)}, {label:'权限 / Access',value:'读取此站点的页面内容，按对话保留登录状态'}] });
   payload.items.push(
@@ -72,6 +73,25 @@ app.whenReady().then(async()=>{
   assert(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('[data-request-id="late-client-ack"]');
     return c.classList.contains('blocked') && !c.classList.contains('allowed') && c.querySelectorAll('.permission-status').length===1;})()`),
     'late HTTP acknowledgement cannot replace a newer resolved outcome');
+  assert(await win.webContents.executeJavaScript(`(()=>{
+    const before=decisions.length, now=Date.now;
+    try {
+      showRequest({requestId:'expires-before-tick',kind:'operation',title:'Deadline',expiresAt:now()+500});
+      const c=document.querySelector('[data-request-id="expires-before-tick"]');
+      Date.now=()=>now()+600; c.querySelector('.approve').click();
+      return decisions.length===before && c.classList.contains('timeout');
+    } finally {Date.now=now;}
+  })()`),'late clicks do not submit between countdown ticks');
+  assert(await win.webContents.executeJavaScript(`(()=>{
+    const before=decisions.length, now=Date.now;
+    try {
+      showRequest({requestId:'wide-before-tick',expiresAt:now()+500,requiresDesktop:true,acpExtendedOption:'Always for this tool'});
+      const c=document.querySelector('[data-request-id="wide-before-tick"]'),btn=c.querySelector('.approve-all');
+      Date.now=()=>now()+600;btn.click();
+      return decisions.length===before && c.classList.contains('timeout') && !btn.classList.contains('confirming') && btn.disabled;
+    } finally {Date.now=now;}
+  })()`),'an expired session-wide request must not enter confirmation between countdown ticks');
+  console.log('PASS desktop expired first confirmation click between countdown ticks: disabled without dispatch');
   const competing = {...daily,requestId:'competing-windows'};
   const clickConflict = () => win.webContents.executeJavaScript(`document.querySelector('[data-request-id="competing-windows"] .approve').click()`);
   await win.webContents.executeJavaScript(`window.errorFetch=status=>async()=>({ok:false,status,text:async()=>'permission expired or already handled'});
@@ -129,6 +149,42 @@ app.whenReady().then(async()=>{
   assert(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('[data-request-id="scoped-write"]');
     return !!c.querySelector('.approve') && !!c.querySelector('.deny') && !c.querySelector('.approve-all');})()`),
     'a scoped file write can be approved only once');
+  await win.webContents.executeJavaScript(`showRequest({requestId:'collab',explicit:true,scope:'once',manualOnly:true,collaboration:true,kind:'operation',title:'Fast',items:[],expiresAt:Date.now()+30000})`);
+  assert(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('[data-request-id="collab"]');
+    const all=c.querySelector('.approve-all');if(!/始终允许|Always allow/.test(all.textContent)||!c.querySelector('.collaboration-hint').textContent.includes('Fast'))return false;
+    all.click();return decisions.at(-1).requestId==='collab'&&decisions.at(-1).sessionWide===true;})()`));
+  assert(await win.webContents.executeJavaScript(`(()=>{resolveRequest({requestId:'collab',outcome:'approved',collaboration:true});
+    return document.querySelector('[data-request-id="collab"] .permission-status').dataset.i18n==='approval.collaboration';})()`));
+  const wideRetry=await win.webContents.executeJavaScript(`(async()=>{
+    const sent=[],counts=[],original=window.fetch;
+    try {
+      window.fetch=async(_,opts)=>{sent.push(JSON.parse(opts.body));return errorFetch(503)();};
+      showRequest(${JSON.stringify({...desktopGrant,requestId:'wide-retry'})});
+      const btn=document.querySelector('[data-request-id="wide-retry"] .approve-all'), label=btn.textContent;
+      for(let n=0;n<4;n++){
+        btn.click();await new Promise(r=>setTimeout(r,0));counts.push(sent.length);
+      }
+      return {counts,reset:!btn.disabled&&!btn.classList.contains('confirming')&&btn.textContent===label,
+        wide:sent.every(d=>d.requestId==='wide-retry'&&d.outcome==='approved'&&d.sessionWide===true)};
+    } finally {window.fetch=original;}
+  })()`);
+  assert.deepEqual(wideRetry,{counts:[0,1,1,2],reset:true,wide:true},'each wider retry after a fast 503 needs a fresh confirmation');
+  console.log('PASS fast 503 consumes only the confirmed attempt; wider retry needs two new clicks');
+  // A Fast batch can contain 16 tasks. A session resource may supply 32 fields
+  // before the host appends the terms the user is actually authorizing.
+  const longPreview = {...payload,requestId:'long-preview',items:Array.from({length:16},(_,i)=>({
+    title:`Task ${i+1}`,fields:[{label:'Task',value:`Review ${i+1}`}]
+  }))};
+  longPreview.items[0].fields=[...Array.from({length:32},(_,i)=>({label:'Option',value:String(i)})),
+    ...['Target','Message','Permissions','Stopping','Restarting','Interval','Limit','Expiry'].map(label=>({label,value:`Host ${label}`}))];
+  const checkPreview = async mobile => win.webContents.executeJavaScript(`(()=>{
+    const input=${JSON.stringify(longPreview)};
+    ${mobile ? "frame({meta:{name:'permission:request'},payload:input})" : 'showRequest(input)'};
+    return [...document.querySelectorAll('.approval-items section')].filter(s=>s.querySelector('strong').textContent.startsWith('Task '))
+      .map(s=>s.querySelector('dd:last-child').textContent);
+  })()`);
+  const expectedPreview=longPreview.items.map(item=>item.fields.at(-1).value);
+  const desktopPreview=await checkPreview(false);
   if (fs.existsSync(path.join(root,'remote/public/index.html'))) {
   await win.webContents.executeJavaScript(`showRequest({requestId:'debug',explicit:true,manualOnly:true,scope:'once',debugResume:true,kind:'operation',title:'开始项目调试 / Start project debug',description:'Debug',items:[{title:'Scope',fields:[{label:'Project',value:'uuid'},{label:'Paths',value:'src/demo.ts'}]}]})`);
   assert.ok(await win.webContents.executeJavaScript(`(()=>{const c=document.querySelector('.approval-debug').closest('.permission-card');return c.querySelector('.approve-all').textContent.includes('10') && c.querySelector('details').open===false && c.innerText.includes('src/demo.ts') && !c.innerText.includes('uuid');})()`));
@@ -140,7 +196,24 @@ app.whenReady().then(async()=>{
   }
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.approval-items section').length`),6);
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('.approval-items img').length`),0);
+  const mobileDeadline=await win.webContents.executeJavaScript(`(()=>{
+    const now=Date.now, original=window.fetch, sent=[];
+    try {
+      window.fetch=async (_,init)=>{sent.push(JSON.parse(init.body).args.requestId);return Response.json({outcome:'approved'});};
+      const deadline=now()+5000;
+      for(const requestId of ['late-mobile','live-mobile'])
+        frame({meta:{name:'permission:request'},payload:{requestId,expiresAt:deadline+(requestId==='live-mobile'?10000:0)}});
+      const late=permissions.get('late-mobile'), live=permissions.get('live-mobile');
+      Date.now=()=>deadline;
+      for(const card of [late,live]) { const approve=card.querySelector('button');approve.click();approve.click(); }
+      return {sent,expired:late.textContent.includes('已到期'),buttons:late.querySelectorAll('button').length};
+    } finally {Date.now=now;window.fetch=original;}
+  })()`);
+  assert.deepEqual(mobileDeadline,{sent:['live-mobile'],expired:true,buttons:0},'mobile clicks respect the deadline before the timer runs');
+  console.log('PASS mobile permission deadline and single live decision before timer tick');
+  assert.deepEqual(await checkPreview(true),expectedPreview,'mobile shows every task and host field');
   }
-  console.log('PASS available desktop/mobile approval cards: explicit-only decision, escaped preview, 320/390/1180px layout');
+  assert.deepEqual(desktopPreview,expectedPreview,'desktop shows every task and host field');
+  console.log('PASS available desktop/mobile approval cards: all 16 tasks and 40 fields, explicit-only decision, escaped preview, 320/390/1180px layout');
  }catch(e){console.error(e);process.exitCode=1;}finally{win?.destroy();if(server)await new Promise(r=>server.close(r));clearTimeout(watchdog);fs.rmSync(profile,{recursive:true,force:true});app.exit(process.exitCode||0);}
 });

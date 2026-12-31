@@ -31,7 +31,9 @@ export class ModelAdmission {
       const waiter: Waiter = {
         signal,
         grant: release => { remove(); resolve(release); },
-        cancel: () => { remove(); reject(signal?.reason); this.drain(key, current); },
+        // Removing a waiter never frees an active slot. Avoid recursive drains
+        // if several waiters share the signal that released a running stream.
+        cancel: () => { remove(); reject(signal?.reason); },
       };
       queue.set(conversation, entries);
       entries.add(waiter);
@@ -51,6 +53,7 @@ export class ModelAdmission {
       const queue = bucket[lane];
       const [owner, entries] = queue.entries().next().value!;
       const waiter = entries.values().next().value!;
+      if (waiter.signal?.aborted) { waiter.cancel(); continue; }
       queue.delete(owner);
       if (entries.size > 1) queue.set(owner, entries);
       bucket.used++;

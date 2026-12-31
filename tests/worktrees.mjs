@@ -49,6 +49,10 @@ test('explicit candidate is scoped to the nested project, versioned, and leaves 
    await fs.symlink(dir,path.join(project,'link'));
    await assert.rejects(create(['link/repo/sub/other']));
  }
+ const registered=()=>git('worktree','list','--porcelain')+'\n'+git('branch','--list');
+ const previous=registered();
+ await assert.rejects(createIsolatedWorkspace(path.join(project,'new'),outputs,['示例 file.txt']),/missing or redirected/);
+ assert.equal(registered(),previous,'unsupported candidate root should not create a branch or checkout');
  const paths=['tracked.txt','new/示例 file.txt','deleted'];
  const before=git('status','--porcelain');
  const candidate=await create(paths);
@@ -68,6 +72,21 @@ test('explicit candidate is scoped to the nested project, versioned, and leaves 
  await assert.rejects(create(['other']),/not a deletion|not checked out/i);
  git('add','-u','--','sub/deleted');
  assert.equal((await create(['deleted'])).candidate.files[0].sha256,null);
+});
+
+if (process.platform !== 'win32') test('workspace discovery and checkout tolerate an unlaunchable first Git', async t => {
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'alpha-git-path-'));
+ const original=process.env.PATH;
+ t.after(async()=>{process.env.PATH=original;await fs.rm(dir,{recursive:true,force:true});});
+ const repo=path.join(dir,'repo');await fs.mkdir(repo);
+ const git=(...args)=>execFileSync('git',['-C',repo,...args],{encoding:'utf8',env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'}}).trim();
+ git('init','-q');git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','base');
+ const branch=git('branch','--show-current');
+ await fs.writeFile(path.join(dir,'git'),'#!/missing/interpreter\n',{mode:0o755});
+ process.env.PATH=dir+path.delimiter+original;
+ assert.equal((await workspaceInfo(repo)).branch,branch);
+ const checkout=await createIsolatedWorkspace(repo,path.join(dir,'worktrees'));
+ assert.equal((await workspaceInfo(checkout.cwd)).branch,checkout.branch);
 });
 
 test('a committed symlink must not select a working directory outside the isolated checkout',async t=>{

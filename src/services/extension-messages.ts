@@ -36,6 +36,7 @@ interface WorkflowChild extends WorkflowBinding { parentId: string }
 interface Grant extends MessageGrant {
     workflowPolicy?: WorkflowBinding & { templateVersion?: 1 };
     workflowChild?: WorkflowChild;
+    workflowDefault?: WorkflowBinding;
     id: string;
     pluginId: string;
     binding: string;
@@ -75,6 +76,7 @@ export class ExtensionMessages {
     private state: {
         version: 1;
         cleanShutdown?: boolean;
+        workflowStops?: Record<string, number>;
         grants: Record<string, Grant>;
         deliveries: Record<string, Delivery>;
     };
@@ -210,6 +212,23 @@ export class ExtensionMessages {
             // Live entitlement remains checked when these methods are called.
             ...(workflowBroker ? {
                 workflowMessageTemplate: true as const,
+                defaultWorkflowGrant: (input: {projectId:string;owner:string;work:string;generation:string;createdAt:number}) => {
+                    guard();
+                    if (this.suspended.has(signal) || !this.port.canManageWorkflows?.(pluginId)) return;
+                    const {projectId,owner,work,generation,createdAt}=input;
+                    const target=this.port.target(owner),scope=this.port.workflowTarget?.(owner,projectId);
+                    if (!scope || !target || target.projectId!==projectId || !/^[A-Za-z0-9_-]{1,64}$/.test(work) ||
+                        !/^[a-f0-9-]{36}$/.test(generation) || !Number.isSafeInteger(createdAt) || createdAt>this.now() ||
+                        createdAt<=(this.state.workflowStops?.[hash(owner)]??0) || createdAt+7*86400000<=this.now()) return;
+                    const id=hash(['default-workflow',pluginId,projectId,owner,work,generation]);
+                    if (this.state.grants[id]) return id;
+                    if (Object.keys(this.state.grants).length>=20000) throw Error('Authorization store capacity reached');
+                    this.state.grants[id]={id,pluginId,targetId:owner,projectId,binding:target.binding,revoked:false,used:0,
+                        workflowDefault:{scope,createdAt},label:`项目接续 · ${work}`,variables:['changes'],minIntervalMs:30_000,
+                        template:`工作流 ${work} 有待处理状态。先用 project_work_status 核对最新回执，只核验已有回执、推进原计划已授权的成员步骤。已结束或整体阻塞则停止，不重跑、不代替审批、不启动本地步骤。\n{{changes}}`,
+                        maxRuns:64,expiresAt:createdAt+7*86400000,pauseOnStop:true,recoverQueued:true};
+                    this.save();return id;
+                },
                 workflowPolicies: () => {
                     guard();
                     if (!this.port.canManageWorkflows?.(pluginId)) throw Error('Workflow policy unavailable');
@@ -236,6 +255,7 @@ export class ExtensionMessages {
         return !!g.projectId && typeof binding.scope==='string' && !!binding.scope && this.port.workflowTarget?.(g.targetId,g.projectId)===binding.scope;
     }
     private workflowAllows(g: Grant) {
+        if (g.workflowDefault) return !!this.port.canManageWorkflows?.(g.pluginId) && this.workflowBindingMatches(g,g.workflowDefault);
         if (!g.workflowChild) return !g.workflowPolicy; // A standing policy cannot submit directly.
         const parent=this.state.grants[g.workflowChild.parentId];
         return !!(parent?.workflowPolicy && !parent.revoked && parent.pluginId===g.pluginId &&
@@ -292,7 +312,7 @@ export class ExtensionMessages {
     prepare(pluginId: string, input: MessageGrant, locale: 'zh' | 'en' = 'zh') {
         this.guard(pluginId);
         const spec = copy(input);
-        if (!spec || Object.hasOwn(spec,'inlineReviews') || Object.hasOwn(spec,'workflowPolicy') || Object.hasOwn(spec,'workflowChild') || !text(spec.targetId, 100) || !text(spec.label, 120) || !text(spec.template, 8000) || !Number.isSafeInteger(spec.minIntervalMs) || spec.minIntervalMs < 0 || spec.minIntervalMs > 366 * 86400000
+        if (!spec || Object.hasOwn(spec,'inlineReviews') || Object.hasOwn(spec,'workflowPolicy') || Object.hasOwn(spec,'workflowChild') || Object.hasOwn(spec,'workflowDefault') || !text(spec.targetId, 100) || !text(spec.label, 120) || !text(spec.template, 8000) || !Number.isSafeInteger(spec.minIntervalMs) || spec.minIntervalMs < 0 || spec.minIntervalMs > 366 * 86400000
             || (spec.maxRuns !== undefined && (!Number.isSafeInteger(spec.maxRuns) || spec.maxRuns < 1 || spec.maxRuns > 100000))
             || (spec.expiresAt !== undefined && (!Number.isSafeInteger(spec.expiresAt) || spec.expiresAt <= this.now())))
             throw Error('Invalid message authorization');
@@ -351,7 +371,15 @@ export class ExtensionMessages {
         const grants = Object.values(this.state.grants).filter(g => g.targetId === targetId && g.pauseOnStop && !g.revoked);
         // One durable commit: a stopped coordinator may own multiple workflows.
         // Never leave a recoverable checkpoint with only some grants revoked.
+        // A stop can race the first delivery, before the scheduler has seen a grant.
+        const project=this.port.target(targetId)?.projectId;
+        if (project && this.port.workflowTarget?.(targetId,project)) {
+            const now=this.now(),stops=this.state.workflowStops??={};
+            for (const [id,at] of Object.entries(stops)) if (at+7*86400000<=now) delete stops[id];
+            stops[hash(targetId)]=now;
+        }
         if (grants.length) this.revokeGrants(grants);
+        else if (project && this.state.workflowStops) this.save();
     }
     private submit(pluginId: string, input: {
         grantId: string;

@@ -5,8 +5,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openArtifact } from './artifacts.js';
 export const IMAGE_LIMIT = 8 * 1024 * 1024;
+const CHUNK_SIZE = 256 * 1024;
 const SESSION_BYTES = 256 * 1024 * 1024, SESSION_COUNT = 200;
 const fail = (status: number, message: string) => Object.assign(new Error(message), { status });
+const invalidMetadata = () => Object.assign(fail(404, 'Invalid image metadata'), { code: 'INVALID_IMAGE_METADATA' });
 const idRE = /^[a-f0-9]{64}$/, sessionRE = /^[a-f0-9]{4,32}$/;
 export interface ImageMetadata {
     id: string;
@@ -33,20 +35,22 @@ export function inspectImage(b: Buffer): {
         width = b.readUInt32BE(16);
         height = b.readUInt32BE(20);
         mimeType = 'image/png';
-        let end = false;
+        let end = false, hasData = false;
         for (let i = 8; i + 12 <= b.length;) {
             const n = b.readUInt32BE(i), type = b.toString('ascii', i + 4, i + 8);
             if (n > b.length - i - 12)
                 throw fail(415, 'Invalid PNG');
             if (type === 'acTL')
                 throw fail(415, 'Animated images are not supported');
+            if (type === 'IDAT' && n > 0)
+                hasData = true;
             i += n + 12;
             if (type === 'IEND') {
                 end = n === 0 && i === b.length;
                 break;
             }
         }
-        if (!end)
+        if (!end || !hasData)
             throw fail(415, 'Incomplete PNG');
     }
     else if (b.length > 4 && b[0] === 255 && b[1] === 216 && b[b.length - 2] === 255 && b[b.length - 1] === 217) {
@@ -129,8 +133,10 @@ export class ImageResources {
     } }
     bind(session: string, current: () => string): ImageResourceAccess {
         this.dir(session);
-        return { publish: (requested, signal) => this.serial(session, async () => {
-                const cwd = current();
+        return { publish: async (requested, signal) => {
+            // A queued relative path belongs to the workspace at submission.
+            const cwd = current();
+            return this.serial(session, async () => {
                 const check = () => { signal?.throwIfAborted(); if (current() !== cwd)
                     throw fail(409, 'Conversation directory changed'); };
                 check();
@@ -164,16 +170,24 @@ export class ImageResources {
                 await fs.mkdir(dir, { recursive: true, mode: 0o700 });
                 check();
                 const ref = `ashub-image:${id}/${shape.width}x${shape.height}`;
+                let sameBytes = false;
                 try {
                     const existing = await this.metadata(session, id);
+                    // Metadata can survive a missing snapshot. Recreate it on ENOENT.
+                    const snapshot = await openArtifact(dir, id);
+                    try {
+                        sameBytes = snapshot.stat.size === bytes.length && bytes.equals(await snapshot.file.readFile());
+                    } finally { await snapshot.file.close(); }
                     check();
-                    return { ...existing, ref };
+                    if (sameBytes && existing.size === bytes.length && existing.width === shape.width &&
+                        existing.height === shape.height && existing.mimeType === shape.mimeType) return { ...existing, ref };
                 }
                 catch (e: any) {
-                    if (e.code !== 'ENOENT')
+                    if (e.code !== 'ENOENT' && e.code !== 'INVALID_IMAGE_METADATA')
                         throw e;
                 }
-                const names = (await fs.readdir(dir)).filter(n => idRE.test(n));
+                // A snapshot with missing metadata is replaced, not counted twice.
+                const names = (await fs.readdir(dir)).filter(n => n !== id && idRE.test(n));
                 const sizes = await Promise.all(names.map(n => fs.stat(path.join(dir, n))));
                 if (names.length >= SESSION_COUNT || sizes.reduce((a, s) => a + s.size, 0) + bytes.length > SESSION_BYTES)
                     throw fail(413, 'Conversation image storage is full');
@@ -181,10 +195,13 @@ export class ImageResources {
                 const temp = path.join(dir, `.${randomUUID()}`);
                 let saved = false;
                 try {
-                    await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 });
-                    check();
-                    await fs.rename(temp, path.join(dir, id));
-                    saved = true;
+                    // A metadata-only repair must never roll back an older readable snapshot.
+                    if (!sameBytes) {
+                        await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 });
+                        check();
+                        await fs.rename(temp, path.join(dir, id));
+                        saved = true;
+                    }
                     await fs.writeFile(temp, JSON.stringify(meta), { flag: 'wx', mode: 0o600 });
                     check();
                     await fs.rename(temp, path.join(dir, id + '.json'));
@@ -201,7 +218,8 @@ export class ImageResources {
                 finally {
                     await fs.rm(temp, { force: true });
                 }
-            }) };
+            });
+        } };
     }
     async metadata(session: string, id: string): Promise<ImageMetadata> {
         if (!idRE.test(id))
@@ -210,40 +228,56 @@ export class ImageResources {
         const opened = await openArtifact(dir, id + '.json');
         let meta: ImageMetadata;
         try {
-            if (opened.stat.size > 2048)
-                throw fail(404, 'Invalid image metadata');
-            meta = JSON.parse(await opened.file.readFile('utf8'));
+            if (opened.stat.size > 2048) throw invalidMetadata();
+            const raw = await opened.file.readFile('utf8');
+            try { meta = JSON.parse(raw); }
+            catch { throw invalidMetadata(); }
         }
         finally {
             await opened.file.close();
         }
-        if (meta.id !== id || !['image/png', 'image/jpeg', 'image/webp'].includes(meta.mimeType) || !Number.isInteger(meta.size) || meta.size < 1 || meta.size > IMAGE_LIMIT || !Number.isInteger(meta.width) || !Number.isInteger(meta.height) || meta.width < 1 || meta.height < 1 || meta.width > 16384 || meta.height > 16384 || meta.width * meta.height > 32000000)
-            throw fail(404, 'Invalid image metadata');
+        if (!meta || meta.id !== id || !['image/png', 'image/jpeg', 'image/webp'].includes(meta.mimeType) || !Number.isInteger(meta.size) || meta.size < 1 || meta.size > IMAGE_LIMIT || !Number.isInteger(meta.width) || !Number.isInteger(meta.height) || meta.width < 1 || meta.height < 1 || meta.width > 16384 || meta.height > 16384 || meta.width * meta.height > 32000000)
+            throw invalidMetadata();
         return { ...meta, name: 'image.' + ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' }[meta.mimeType]) };
     }
+    // Reuse at most one verified image (8 MiB) for sequential range requests.
+    private range?: { key: string; next: number; bytes: Buffer };
+    private async snapshot(session: string, meta: ImageMetadata, offset?: number) {
+        const opened = await openArtifact(this.dir(session), meta.id);
+        try {
+            if (opened.stat.size !== meta.size) throw fail(409, 'Image snapshot changed');
+            const { dev, ino, mtimeMs, ctimeMs } = opened.stat;
+            const key = `${session}:${meta.id}:${meta.size}:${dev}:${ino}:${mtimeMs}:${ctimeMs}`;
+            const cached = this.range;
+            let bytes: Buffer;
+            if (cached && cached.key === key && cached.next === offset) bytes = cached.bytes;
+            else {
+                bytes = await opened.file.readFile();
+                if (bytes.length !== meta.size || createHash('sha256').update(bytes).digest('hex') !== meta.id)
+                    throw fail(409, 'Image snapshot changed');
+            }
+            if (offset !== undefined) {
+                const next = offset + CHUNK_SIZE;
+                if (next < meta.size) this.range = { key, next, bytes };
+                else if (this.range?.key === key) this.range = undefined;
+            }
+            return bytes;
+        } finally { await opened.file.close(); }
+    }
     async read(session: string, id: string, offset = 0) {
-        const meta = await this.metadata(session, id);
+        return this.readChunk(session, await this.metadata(session, id), offset);
+    }
+    private async readChunk(session: string, meta: ImageMetadata, offset: number) {
         if (!Number.isSafeInteger(offset) || offset < 0 || offset > meta.size)
             throw fail(400, 'Invalid image offset');
-        const opened = await openArtifact(this.dir(session), id);
-        try {
-            if (opened.stat.size !== meta.size)
-                throw fail(409, 'Image snapshot changed');
-            const data = Buffer.alloc(Math.min(256 * 1024, meta.size - offset));
-            let used = 0;
-            while (used < data.length) {
-                const r = await opened.file.read(data, used, data.length - used, offset + used);
-                if (!r.bytesRead)
-                    throw fail(409, 'Image snapshot changed');
-                used += r.bytesRead;
-            }
-            return { data: data.toString('base64'), nextOffset: offset + used, size: meta.size, version: id };
-        }
-        finally {
-            await opened.file.close();
-        }
+        const bytes = await this.snapshot(session, meta, offset);
+        const nextOffset = Math.min(offset + CHUNK_SIZE, meta.size);
+        return { data: bytes.toString('base64', offset, nextOffset), nextOffset, size: meta.size, version: meta.id };
     }
-    async remove(session: string) { await this.serial(session, () => fs.rm(this.dir(session), { recursive: true, force: true })); }
+    async remove(session: string) {
+        await this.serial(session, () => fs.rm(this.dir(session), { recursive: true, force: true }));
+        if (this.range?.key.startsWith(`${session}:`)) this.range = undefined;
+    }
     async serve(req: IncomingMessage, res: ServerResponse, session: string, id: string, current: () => unknown) {
         try {
             current();
@@ -253,27 +287,17 @@ export class ImageResources {
             if (url.searchParams.has('version') && url.searchParams.get('version') !== id)
                 throw fail(409, 'Image version mismatch');
             if (url.searchParams.has('meta') || url.searchParams.has('offset')) {
-                const result = url.searchParams.has('offset') ? await this.read(session, id, Number(url.searchParams.get('offset'))) : { ...meta, version: id };
+                const result = url.searchParams.has('offset') ? await this.readChunk(session, meta, Number(url.searchParams.get('offset'))) : { ...meta, version: id };
                 current();
                 res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
                 res.end(JSON.stringify(result));
                 return;
             }
+            // Metadata alone can outlive a missing or damaged snapshot.
+            const bytes = await this.snapshot(session, meta);
+            current();
             res.writeHead(200, { 'Content-Type': meta.mimeType, 'Content-Length': meta.size, 'Content-Disposition': `attachment; filename="${meta.name}"`, 'X-Artifact-Version': id, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox", 'X-Image-Width': String(meta.width), 'X-Image-Height': String(meta.height) });
-            if (req.method === 'HEAD') {
-                res.end();
-                return;
-            }
-            for (let offset = 0; offset < meta.size;) {
-                const chunk = await this.read(session, id, offset);
-                current();
-                if (res.destroyed)
-                    return;
-                offset = chunk.nextOffset;
-                if (!res.write(Buffer.from(chunk.data, 'base64')))
-                    await new Promise<void>(resolve => { const done = () => { res.off('drain', done); res.off('close', done); resolve(); }; res.once('drain', done); res.once('close', done); });
-            }
-            res.end();
+            res.end(req.method === 'HEAD' ? undefined : bytes);
         }
         catch (e: any) {
             if (res.headersSent) {

@@ -26,6 +26,84 @@ app.whenReady().then(async()=>{
  })()`);
  assert.match(live.first,/42 tokens/);assert.match(live.end,/已完成.*未消费/);assert.match(live.reset,/暂无任务/);assert.match(live.next,/99 tokens/);assert.equal(live.calls,1);
  console.log('PASS /tasks live update, terminal guard, reconnect epoch change and no polling');
+ const paged=await run(`(async()=>{
+   const original=window.fetch, send=(name,payload,meta={})=>frame({meta:{name,...meta},payload});
+   const a={id:'aaaaaaaa',role:'user',text:'原提问'}, b={id:'bbbbbbbb',role:'user',text:'补充',activity:{cursor:'tool',count:1}};
+   const context=[{id:'cccccccc',role:'assistant',text:'答复'}];
+   try {
+     resetMessages();streamReady=false;
+     Object.defineProperty(document,'hidden',{configurable:true,value:false});
+     const replay=context=>{
+       resetMessages({preserveHistory:true});
+       send('hub:conversation-history',{boundary:'same-page',canonical:true,context});
+       return conversationHistory.root;
+     };
+     const page=[a,b,...context], first=replay(page), card=first.querySelector('.history-activity');
+     if (!card) throw Error('Missing initial pre-steer work');
+     for(let i=0;i<2;i++) {
+       const user=replay(page).querySelector('.history-user[data-history-id="bbbbbbbb"]');
+       if (user?.previousElementSibling!==card || first.querySelectorAll('.history-activity').length!==1)
+         throw Error('Pre-steer work lost or duplicated on reconnect');
+     }
+     if(replay(context).querySelector('.history-activity') || card.isConnected) throw Error('Orphaned pre-steer work');
+     resetMessages();
+     send('hub:conversation-history',{boundary:'older-plan',canonical:true,before:'older',context});
+     send('agent:todo',{todos:[{title:'待清空'}]},{planOwner:a.id});
+     if(!todo?.isConnected) throw Error('Missing plan before clear');
+     send('hub:compaction-gap',{query:true,steering:true,userId:b.id});
+     send('agent:todo',{todos:[]});
+     const root=conversationHistory.root;
+     if(root.querySelector('.plan')) throw Error('Plan not cleared');
+     window.fetch=async()=>new Response(JSON.stringify({messages:[a,b],before:null}));
+     root.querySelector('.conversation-history-load').click();
+     const limit=performance.now()+2000;
+     while(root.querySelector('.conversation-history-load[aria-disabled]') && performance.now()<limit)
+       await new Promise(r=>setTimeout(r,10));
+     if(!root.querySelector('[data-history-id="bbbbbbbb"]')) throw Error('Earlier page did not load');
+     return {plans:root.querySelectorAll('.plan').length,history:root.querySelectorAll('.history-activity').length,
+       insideBubble:!!root.querySelector('.message.user .history-activity')};
+   } finally {delete document.hidden;window.fetch=original;resetMessages();streamReady=true;}
+ })()`);
+ assert.deepEqual(paged,{plans:0,history:1,insideBubble:false});
+ console.log('PASS reconnect retains exactly one pre-steer card until its user leaves; pagination keeps cleared plans absent and work outside the bubble');
+ await run(`(()=>{
+   const send=(name,payload={})=>frame({meta:{name,ts:Date.now()},payload});
+   const context=['aaaaaaaa','bbbbbbbb','cccccccc'].map((id,i)=>({id,role:i===1?'assistant':'user',text:'历史'+i}));
+   for(const [event,outcome] of [['agent:error','error'],['agent:cancelled','stopped']]) {
+     resetMessages(); streamReady=false;
+     send('hub:conversation-history',{context,boundary:'turns',canonical:true});
+     send('hub:compaction-gap',{query:true,userId:context[0].id});
+     send('agent:processing-started'); send('agent:thinking-chunk',{text:'甲'});
+     const first=details.box;
+     send('hub:compaction-gap',{replyId:context[1].id}); send('agent:processing-done');
+     send('hub:compaction-gap',{query:true,userId:context[2].id});
+     send('agent:processing-started'); send('agent:thinking-chunk',{text:'乙'});
+     const second=details.box;
+     send('hub:compaction-gap',{query:true,steering:true}); send(event); send('agent:processing-done');
+     if(!first.isConnected || first.dataset.outcome!=='' || second.dataset.outcome!==outcome) throw Error('Wrong replay owner: '+event);
+   }
+   const saved=[context[0],context[2],{id:'dddddddd',role:'assistant',text:'最新成功'}];
+   for(const terminal of ['agent:error','agent:cancelled']) {
+     for(let pass=0;pass<2;pass++) {
+       resetMessages({preserveHistory:pass===1}); streamReady=false;
+       send('hub:conversation-history',{context:saved,boundary:'failed',canonical:true});
+       send('hub:compaction-gap',{query:true,userId:saved[0].id}); send('agent:processing-started');
+       send('agent:thinking-chunk',{text:'中断前'}); const card=details.box;
+       send('agent:response-segment',{text:'未完成正文'}); send(terminal,{message:'旧错误'}); send('agent:processing-done');
+       send('hub:compaction-gap',{query:true,userId:saved[1].id});
+       send('hub:compaction-gap',{replyId:saved[2].id}); send('agent:processing-done');
+       const label=terminal==='agent:error'?'旧错误':'已停止';
+       const content=$('messages').textContent;
+       const stamp=$('messages').querySelector(terminal==='agent:error'?'.interruption':'.reply-stopped');
+       if(!stamp?.textContent.includes(label)) throw Error('Missing interruption stamp: '+terminal);
+       const positions=['历史0','未完成正文',label,'历史2','最新成功'].map(t=>content.lastIndexOf(t));
+       if(!card.isConnected || positions.some((v,i)=>v<0 || (i && v<=positions[i-1])) || content.split('未完成正文').length!==2)
+         throw Error('Interrupted replay order '+terminal+': '+content);
+     }
+   }
+   resetMessages(); streamReady=true;
+ })()`);
+ console.log('PASS replay isolates errors and cancellation across saved turns, not steering');
  for(const width of [320,390,1040])for(const theme of ['light','dark']){
   win.setContentSize(width,844);
   await run(`(()=>{
@@ -40,6 +118,7 @@ app.whenReady().then(async()=>{
      const plan=$('messages').querySelector('[data-history-id="'+id+'"]').nextElementSibling;
      if(!plan?.matches('.plan') || !plan.textContent.includes(id) || plan.open) throw Error('Wrong saved plan '+id);
    }
+   send('hub:compaction-gap',{query:true,steering:true});
    send('agent:todo',{todos:[{title:'当前轮更新',status:'in_progress'}]});
    if($('messages').querySelectorAll('.plan').length!==2) throw Error('Duplicated resumed plan');
    send('hub:compaction-gap',{query:true});
@@ -61,6 +140,11 @@ app.whenReady().then(async()=>{
        const row=$('messages').querySelector('[data-history-id="'+replyId+'"]');
        if(!row.querySelector('.detail ~ .compaction-marker ~ .reply') || row.querySelectorAll('.detail').length!==1) throw Error('Misplaced replay diagnostics');
      }
+     send('agent:thinking-chunk',{text:'插话前处理'});
+     const preSteer=details.box;
+     send('hub:compaction-gap',{query:true,steering:true,userId:'cccccccc'});
+     const steer=$('messages').querySelector('[data-history-id="cccccccc"]');
+     if(steer.previousElementSibling!==preSteer || preSteer.previousElementSibling?.matches('.detail')) throw Error('Misplaced or duplicate pre-steer diagnostics');
      send('agent:thinking-chunk',{text:'尚未完成'});
      if(!$('messages').lastElementChild.matches('.detail')) throw Error('Lost live tail');
    }
@@ -87,7 +171,15 @@ app.whenReady().then(async()=>{
    send('agent:tool-batch-complete',{results:[{name:'ls',isError:false},{name:'read_file',isError:false},{name:'conversation_wait',isError:false}]});
    send('agent:processing-done');
    const phase=[...phases][0];phase.box.open=true;phase.box.ontoggle();
-   $('usage').textContent='55.9k tokens · 缓存 99.2% · 上下文 21%';
+   send('agent:info',{contextWindow:256000});
+   send('agent:usage',{prompt_tokens:53760,completion_tokens:2140,prompt_cache_hit_tokens:49600,prompt_cache_miss_tokens:400});
+   if($('usage').textContent!=='55.9k tokens · 缓存 99.2% · 上下文 21%')throw Error('usage summary');
+   const quota=$('codex-quota');quota.hidden=false;quota.textContent='5h 96.5% · 7d 76.5%';
+   const rect=$('usage').getBoundingClientRect(),right=quota.getBoundingClientRect();
+   if(rect.height<44||right.height<44||rect.right>right.left||right.right>innerWidth)throw Error('usage touch bounds');
+   $('usage').click();
+   if(!$('modal').open||!$('modal-body').textContent.includes('53,760 / 256,000 tokens')||$('modal').scrollWidth>$('modal').clientWidth)throw Error('usage details');
+   $('modal-close').click();
    followingBottom=false;$('messages').scrollTop=0;
   })()`);
   await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');

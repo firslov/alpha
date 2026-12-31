@@ -7,9 +7,9 @@ Run AI agents on your computer. Follow tasks, review permission requests and sha
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.1.3 source](https://github.com/firslov/alpha/tree/v0.1.3)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.3.0 source](https://github.com/firslov/alpha/tree/v0.3.0)
 
-**New in 0.1.3:** Antigravity quota follows the selected model. Fixes cover queue cancellation, interrupted collaboration messages and duplicate remote requests after receipt corruption. [Release notes](CHANGELOG.md)
+**New in 0.3.0:** Follow a long task from one expandable work log. When saved steps and live events match, alpha groups them without losing the original tool details. Reopen a conversation to load earlier messages on demand, or check the workflow on your phone. [Release notes](CHANGELOG.md)
 
 **Usage limits:** Enable Provider balance on the desktop, then click the Codex or Google Antigravity quota beside the model to see the percentage remaining and reset time. Codex also shows credits when available.
 
@@ -44,13 +44,19 @@ Open `http://127.0.0.1:7879` in a local browser. If the port is busy, use `npm s
 
 For the desktop app, run `npm run electron:dev` instead of `npm start`. It builds the host first and also builds the desktop-control helper on macOS.
 
+### Self-debugging (development only)
+
+Quit the existing desktop instance, then run `npm run electron:dev -- --self-debug` from a trusted alpha checkout. In the main desktop window, open an agent conversation rooted at that checkout. Ask it to use `alpha_restart` after editing, specifying the reason and next checks. A successful build stages a runtime snapshot; after the reply finishes and history saves, the supervisor restarts the desktop and starts one new turn in that same conversation. The resumed turn uses the configured provider and may incur usage. Keep the terminal open.
+
+Other busy conversations, cancellation, new input or build failure block the handoff. A failed candidate startup gets one fallback to the previous runtime, not a source or dependency rollback. The supervisor keeps tickets in memory, allows five handoffs per launch and never resumes after a normal user quit. Review terminal diagnostics if a handoff stops. Do not change dependencies or the launcher during a run. Normal desktop, web and packaged launches do not enable the tool.
+
 ## Work with agents
 
 1. Configure an API provider, use Codex sign-in, or select [Antigravity](#antigravity). Choose a model and a working directory for your first conversation. Provider usage limits and charges apply.
 2. Ask the agent to inspect a file. Follow streaming replies, expand tool calls, preview files and review approval requests. Queue follow-ups or steer an active turn. Search or reopen previous conversations to resume work.
 3. For work that needs separate conversations, group them in a project. Give members distinct tasks and review their deliveries.
 
-Within a conversation, the main model decides whether to delegate, which roles and scopes to use, and when to run tasks in parallel or resume them. Native `spawn_agent` roles (`plan`, `explore`, `reviewer`, `research`, `worker`) inherit the conversation’s model and supported reasoning options. There is no separate subagent menu. The model can use a [custom role](docs/custom-subagents.md) temporarily; saving it or preauthorizing writes to specific files requires your explicit request and manual approval.
+Within a conversation, the main model decides whether to delegate, which roles and scopes to use, and when to run tasks in parallel or resume them. Native `spawn_agent` roles (`plan`, `explore`, `reviewer`, `research`, `worker`) inherit the conversation’s model and, by default, its reasoning effort. New tasks use standard speed unless you explicitly request Codex Fast. A single task or individual entries in `tasks` can specify a supported effort and priority, e.g. `thinking: "low", fast: true`. Priority may consume more quota and requires one confirmation per batch. Resumes retain effort but use standard speed. There is no separate subagent menu. The model can use a [custom role](docs/custom-subagents.md) temporarily; saving it or preauthorizing writes to specific files requires your explicit request and manual approval.
 
 Use `/background [toolCallId]` to move running tools to the background. Jobs do not wake the conversation: list them with `/jobs`, then use `/jobs output <id>` or `/jobs cancel <id>`. Preview bundled workflows with `/workflow dry-run review-loop` or `/workflow dry-run research --question "Which tests cover retries?"`.
 

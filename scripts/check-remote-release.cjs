@@ -19,6 +19,13 @@ function plan(root, argv) {
   for (const file of ['package.json', 'src/hub.ts', 'web/index.html', 'node_modules/typescript/package.json']) {
     if (!fs.existsSync(path.join(baseline, file))) throw new Error(`Released desktop baseline is incomplete: ${file}`);
   }
+  // A different checkout directory can still point at the same hub through a
+  // linked src directory, junction or hard link. Shared dependencies are OK.
+  const currentHub = fs.statSync(path.join(root, 'src/hub.ts'), { bigint: true, throwIfNoEntry: false });
+  const releasedHub = fs.statSync(path.join(baseline, 'src/hub.ts'), { bigint: true });
+  if (currentHub && currentHub.dev === releasedHub.dev && currentHub.ino === releasedHub.ino) {
+    throw new Error('The baseline must use a separate released desktop hub');
+  }
   const baseVersion = JSON.parse(fs.readFileSync(path.join(baseline, 'package.json'), 'utf8')).version;
   const steps = [
     { name: 'Shared presentation and replay contracts', args: ['--test', 'tests/mobile-replay.mjs', 'tests/regression-conversation-presentation.cjs'] },

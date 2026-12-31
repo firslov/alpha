@@ -1,30 +1,23 @@
 .live-wrap .agent-reply p {
-  line-height: 1.72;
   text-wrap: pretty;
 }
-.live-wrap .agent-reply p + p { margin-top: .8em; }
 .live-wrap .agent-reply :is(h1,h2,h3,h4) {
   line-height: 1.4;
   text-wrap: balance;
   overflow-wrap: anywhere;
-  font-weight: 650;
-  letter-spacing: normal;
+  font-family: var(--font-display);
 }
-.live-wrap .agent-reply h1 { font-size: 1.45em; }
-.live-wrap .agent-reply h2 { font-size: 1.25em; }
+.live-wrap .agent-reply h1 { font-size: var(--fs-h1); font-weight: 650; line-height: 1.3; letter-spacing: -.025em; }
+.live-wrap .agent-reply h2 { font-size: var(--fs-h2); font-weight: 640; line-height: 1.35; letter-spacing: -.02em; }
+.live-wrap .agent-reply h3 { font-size: var(--fs-h3); font-weight: 620; letter-spacing: -.015em; }
+.live-wrap .agent-reply h4 { font-size: 14.5px; color: var(--text-dim); }
+.live-wrap .agent-reply :is(h1,h2,h3):lang(zh) { letter-spacing: -.005em; }
 .live-wrap .agent-reply :is(p,li,td) { text-autospace: normal; line-break: strict; }
 .live-wrap .agent-reply li + li { margin-block-start: .32em; }
 .live-wrap .agent-reply li::marker { color: var(--accent-dim); font-weight: 600; }
 .live-wrap .agent-reply a { text-underline-offset: .2em; text-decoration-thickness: 1px; }
 .live-wrap .agent-reply strong { font-weight: 650; }
 
-.live-wrap .agent-reply :not(pre) > code {
-  background: var(--accent-soft);
-  border-radius: 5px;
-  padding: .1em .32em;
-  box-decoration-break: clone;
-}
-.live-wrap .agent-reply pre code { line-height: 1.6; font-variant-ligatures: none; }
 .live-wrap .agent-reply blockquote {
   font-style: normal;
   border-inline-start: 3px solid var(--accent-border);
@@ -38,20 +31,6 @@
   box-shadow: none;
 }
 .live-wrap .agent-box:not(.pending) .msg-time { color: var(--text-muted); }
-
-.live-input .send-btn:enabled:not(.busy):hover {
-  background: var(--accent-hover);
-  color: var(--on-accent);
-}
-.live-input .send-btn.busy:enabled:hover {
-  background: color-mix(in srgb, var(--error-bg) 86%, var(--red));
-}
-.live-input .send-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-}
-.live-input .send-btn.busy:focus-visible { outline-color: var(--red); }
-.live-input .send-btn:enabled:active { box-shadow: inset 0 0 0 2px currentColor; }
 
 .live-wrap .agent-box.pending {
   border-color: var(--accent-border);
@@ -90,7 +69,7 @@
   border-radius: 8px;
 }
 .live-wrap .execution-activity :is(.execution-activity-label, .thinking-label,
-  .tool-group-head, .reasoning-phase-head, .tool-name) {
+  .tool-group-head, .reasoning-phase-head) {
   font-family: var(--font-sans);
   font-size: var(--fs-sm);
   font-weight: 550;
@@ -106,10 +85,7 @@
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
-.live-wrap .execution-activity .execution-activity-head { padding-inline: 8px; }
-.live-wrap .execution-activity .execution-activity-body { margin-inline-start: 10px; border-color: var(--border); }
-.live-wrap .execution-activity[data-state="running"] .execution-activity-body { border-color: var(--accent-border); }
-.live-wrap .execution-activity[data-state="waiting"] .execution-activity-label { color: var(--warning); }
+
 .live-wrap .execution-activity :is(.execution-activity-head, .execution-activity-more,
   .tool-body-btn, .thinking-block-head, .tool-group-head, .reasoning-phase-head):hover {
   background-color: var(--border-light);

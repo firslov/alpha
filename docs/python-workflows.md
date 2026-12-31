@@ -6,7 +6,9 @@ Choose the smallest route that meets the goal: use a direct answer or determinis
 
 ## Fixed evidence without a model
 
-For repeatable checks, pin the original artifact rather than pasting an excerpt or asking a model to transcribe it. At the active project root on supported macOS, `workflow_python` can check up to eight exact fields in one run:
+For repeatable checks, pin the original artifact rather than pasting an excerpt or asking a model to transcribe it. Both `packet.path` (`.json`) and `script` (`.py`, not inline code) are project-relative ASCII paths. Separate names with `/`; each name must start with a letter, digit or `_`, and may also contain `.` or `-` thereafter. `node_modules` and links are not allowed. This restriction applies to file paths, not JSON keys or content.
+
+At the active project root on supported macOS, `workflow_python` can check up to eight exact fields in one run:
 
 ```json
 {

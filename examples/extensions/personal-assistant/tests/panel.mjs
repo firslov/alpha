@@ -126,6 +126,19 @@ test('desktop model controls preserve a legacy grant and require a current confi
  sid='b';assert.throws(()=>followPlan.validate(),/变化/);assert.equal(changed,1);
 });
 
+test('pausing stops memory locally and reports incomplete host revocation until retried',t=>{
+ const {a,p}=setup(t);a.dedicated=true;a.services.conversations={get:()=> 'a'};
+ a.store.setState('learning',{enabled:true,grantId:'synthetic',modelSessionId:'a'});
+ const api=a.services.background;api.status=()=>({includedIds:['a']});api.targets=()=>[{id:'a'}];
+ api.revoke=()=>{throw Error('internal-path-fixture');};
+ const pause=()=>p.prepare('pause',p.overview().actions.find(x=>x.id==='pause').values).execute();
+ const paused=pause();assert.equal(a.learning.access('a'),false);
+ assert.match(paused.note,/撤销未完成/);assert.doesNotMatch(paused.note,/internal-path-fixture/);
+ let revoked;api.revoke=id=>{revoked=id;};
+ assert.equal(pause().note,'长期记忆已关闭');assert.equal(revoked,'synthetic');
+ assert.deepEqual(p.overview().actions.map(action=>action.id),['authorize']);
+});
+
 test('model settings fail closed on stale forms and unavailable model selections',async t=>{
  const {a,p}=setup(t);let rev=0,profile=a.store.profile();
  a.dedicated=true;a.services.conversations={get:()=> 'a'};a.learning.access=()=>true;a.learning.config=()=>({enabled:true,grantId:'g'});

@@ -137,7 +137,11 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
   function renderLabels(option, hit) {
     const pathHit = hit.parentMatch || hit.dirMatch;
     option.replaceChildren(label(hit.title, 'sidebar-search-title', titleTerms));
-    if (hit.detail) option.append(label(hit.detail, 'sidebar-search-context', pathHit ? titleTerms.map(pathKey).filter(Boolean) : titleTerms, 0, !!pathHit));
+    if (hit.detail) {
+      const context = label(hit.detail, 'sidebar-search-context', pathHit ? titleTerms.map(pathKey).filter(Boolean) : titleTerms, 0, !!pathHit);
+      if (hit.context && hit.detail === hit.context) context.classList.add('origin-tag');
+      option.append(context);
+    }
     option.setAttribute('aria-label', [hit.title, hit.detail].filter(Boolean).join(' · '));
   }
   const message = el('p', 'sidebar-search-message');
@@ -181,8 +185,10 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
     const { top, bottom } = option.getBoundingClientRect();
     const visibleTop = results.getBoundingClientRect().top + results.clientTop;
     const visibleBottom = visibleTop + results.clientHeight;
-    if (top < visibleTop) return top - visibleTop;
-    return Math.max(0, bottom - visibleBottom);
+    // Round outward: a fractional line edge can otherwise stay clipped after
+    // Chromium snaps the scroll position to the nearest device pixel.
+    if (top < visibleTop) return Math.floor(top - visibleTop);
+    return Math.max(0, Math.ceil(bottom - visibleBottom));
   }
   function render() {
     if (!open || composing) return;
@@ -220,6 +226,7 @@ export function initUnifiedSidebarSearch({ input, results, onSelect, onDismiss }
       const group = el('div', 'sidebar-search-group');
       const heading = el('div', 'sidebar-search-group-label', t(name === 'projects' ? 'sidebar.find.projects' : 'sidebar.find.conversations'));
       heading.id = `${list.id}-${name}`;
+      heading.dataset.count = String(choices.length);
       group.setAttribute('role', 'group');
       group.setAttribute('aria-labelledby', heading.id);
       group.append(heading);

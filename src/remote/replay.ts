@@ -1,9 +1,9 @@
 import { unicodeSlice } from '../unicode.js';
 
 const diagnostic = (name: string) => name.startsWith('agent:tool-') || name.startsWith('subagent:')
-  || name === 'agent:thinking' || name === 'agent:thinking-chunk';
+  || name === 'agent:thinking';
 function dataOf(frame: string): any {
-  try { return JSON.parse(frame.match(/^data: (.+)$/m)?.[1] ?? 'null'); } catch { return null; }
+  try { return JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null'); } catch { return null; }
 }
 /** Select whole tasks; commands and steering continue the current lifecycle. */
 export function mobileReplayStart(frames: string[], turns = 12): number {
@@ -24,6 +24,8 @@ export function mobileReplayFrame(frame: string): string {
   data.payload = {
     name: p.name, title: p.title, toolName: p.toolName, toolCallId: p.toolCallId,
     subagentId: p.subagentId, resumeId: p.resumeId, swarmId: p.swarmId,
+    // Child cancellation must not settle the batch when rawInput is omitted.
+    batchLaunch: data.meta.name === 'agent:tool-started' && p.name === 'spawn_agent' && Array.isArray(p.rawInput?.tasks) ? true : undefined,
     // Preserve terminal states even when a long diagnostic is previewed.
     success: p.success, isError: p.isError, exitCode: p.exitCode,
     cancelled: p.cancelled === true ? true : undefined,
@@ -34,5 +36,5 @@ export function mobileReplayFrame(frame: string): string {
     detailsOmitted: true,
     text: unicodeSlice(JSON.stringify(p), 0, 1200) + '\n…（完整记录可在完整历史中查看）',
   };
-  return frame.replace(/^data: .+$/m, () => 'data: ' + JSON.stringify(data));
+  return frame.replace(/^data: [^\r\n]+$/m, () => 'data: ' + JSON.stringify(data));
 }

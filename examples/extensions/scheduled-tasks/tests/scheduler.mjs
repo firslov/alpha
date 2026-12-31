@@ -136,6 +136,9 @@ test('daily, weekdays, weekly and anchored interval calculate actual local time'
     assert.equal(timeText(nextTime(normalize(input, now), now), input.timezone), '2026-10-31 09:00');
     assert.equal(timeText(nextTime(normalize({ ...input, cadence: 'weekdays' }, now), now), input.timezone), '2026-11-02 09:00');
     assert.equal(timeText(nextTime(normalize({ ...input, cadence: 'weekly', weekday: 1 }, now), now), input.timezone), '2026-11-02 09:00');
+    for (const weekday of ['', ' ', null, false])
+        assert.throws(() => normalize({ ...input, cadence: 'weekly', weekday }, now), /请选择星期/);
+    assert.equal(normalize({ ...input, cadence:'weekly', weekday:'0' }, now).weekday, 0);
     const s = normalize({ ...input, cadence: 'interval', intervalMinutes: 5 }, now);
     assert.equal(nextTime(s, now + 12 * 60000), now + 15 * 60000);
 });
@@ -179,6 +182,21 @@ test('prepare is inert, approved schedule submits once, active run blocks overla
     f.s.tick();
     assert.equal(f.calls.length, 2);
 });
+test('editing a time zone preserves the original scheduled date in history across reloads', t => {
+    const f = fixture(t), j = f.create();
+    f.time(j.nextAt); f.s.tick();
+    const scheduled = f.calls[0].values.scheduled_time;
+    assert.equal(scheduled, '2026-11-01 09:00');
+    f.receipts.get(f.calls[0].key).state = 'completed';
+    f.s.prepare('save', { ...input, id: j.id, revision: j.revision, timezone: 'America/New_York' }).execute('edited');
+    const changed = f.s.state.jobs[0];
+    f.time(changed.nextAt); f.s.tick();
+    const loaded = new Scheduler(f.services, { file: f.file, now: f.now });
+    const rows = loaded.prepare('history', { id: j.id, revision: changed.revision }).execute().rows;
+    assert.deepEqual(rows.map(r => r.title), [f.calls[1].values.scheduled_time, scheduled]);
+    assert.match(rows[1].detail, /Asia\/Shanghai/);
+});
+
 test('restart catchup is opt-in, bounded, and at most one missed round', t => {
     const f = fixture(t), j = f.create({ missed: 'catchup' });
     f.time(at('2026-11-01T01:10:00Z'));
@@ -193,6 +211,17 @@ test('restart catchup is opt-in, bounded, and at most one missed round', t => {
     loaded.tick(true);
     assert.equal(f.calls.length, 1);
     assert.equal(loaded.state.jobs[0].runs[0].state, 'missed');
+});
+test('catchup stops at the earlier of the exclusive grant and delivery deadlines', t => {
+    for (const [minutes, delay] of [[5, -1], [5, 0], [5, 300000], [30, -1], [30, 0]]) {
+        const f = fixture(t), j = f.create({ missed: 'catchup', until: minutes === 5 ? '2026-11-01 09:05' : '2026-11-02 09:05' });
+        const deadline = j.nextAt + minutes * 60000;
+        f.time(deadline + delay); f.s.tick(true);
+        assert.equal(f.calls.length, delay < 0 ? 1 : 0, `deadline ${minutes} min, offset ${delay} ms`);
+        if (delay < 0) assert.equal(f.calls[0].expiresAt, deadline);
+        else assert.equal(j.runs[0].state, 'missed');
+        assert.equal(j.enabled, minutes === 30);
+    }
 });
 test('skip policy never auto-catches a restart and missing target pauses task', t => {
     const f = fixture(t), j = f.create();
@@ -215,6 +244,18 @@ test('pause cancels grants; stale confirmation cannot recreate or mutate a task'
     assert.deepEqual(f.revoked, ['approved']);
     assert.throws(() => stale.execute('new'), /变化/);
     assert.equal(f.s.state.jobs[0].config.title, 'Review');
+});
+test('automatic pause invalidates an outstanding edit even if its new time is in the future', t => {
+    for (const unavailable of [false, true]) {
+        const f = fixture(t), j = f.create();
+        const edit = f.s.sessionPlan('a', 'update', { id: j.id, revision: j.revision, time: '10:00' });
+        if (unavailable) f.available(false);
+        else f.services.messages.submit = () => { throw Error('denied'); };
+        f.time(j.nextAt); f.s.tick(); f.available(true);
+        assert.equal(j.enabled, false);
+        assert.throws(() => edit.execute('edited'), /变化/);
+        assert.equal(f.s.state.jobs[0].enabled, false);
+    }
 });
 test('expired confirmation cannot revoke a still-valid previous schedule', t => {
     const f = fixture(t), j = f.create();
@@ -247,6 +288,25 @@ test('manual run is separately approved, leaves schedule intact and rejects over
     assert.equal(f.calls.length, 1);
     assert.equal(j.nextAt, next);
     assert.throws(() => f.s.prepare('run', { id: j.id, revision: j.revision }), /等待或执行中/);
+});
+test('missing manual receipt interrupts only the manual run and does not cancel the next scheduled slot', t => {
+    const f = fixture(t), j = f.create(), next = j.nextAt;
+    f.s.prepare('run', { id: j.id, revision: j.revision }).execute('manual');
+    f.receipts.clear(); f.s.sync();
+    assert.equal(j.runs[0].state, 'interrupted');
+    assert.match(j.runs[0].error, /回执/);
+    assert.equal(j.enabled, true);
+    assert.equal(j.nextAt, next);
+    f.time(next); f.s.tick();
+    assert.deepEqual(f.calls.map(c => c.grantId), ['manual', 'approved']);
+});
+test('manual confirmation rechecks revision after discovering a missing scheduled receipt', t => {
+    const f = fixture(t), j = f.create();
+    const plan = f.s.prepare('run', { id: j.id, revision: j.revision });
+    f.time(j.nextAt); f.s.tick(); f.receipts.clear();
+    assert.throws(() => plan.execute('manual'), /变化/);
+    assert.equal(j.enabled, false);
+    assert.equal(f.calls.length, 1);
 });
 test('catchup close to the next slot skips the rate-limited slot without disabling the schedule', t => {
     const f = fixture(t), j = f.create({ missed: 'catchup', graceMinutes: 1440 });
@@ -319,6 +379,16 @@ test('skip after sleep delivers only the current interval within 15s, never on r
         else assert.equal(j.runs[0].state, 'missed');
         assert.equal(j.nextAt, current + 300000);
     }
+});
+test('panel title edits preserve interval slots; changing the interval starts a new cadence', t => {
+    const f = fixture(t), j = f.create({ cadence: 'interval', intervalMinutes: 10 });
+    const edit = (job, intervalMinutes) => f.s.prepare('save', { ...input, id: job.id, revision: job.revision,
+        title: 'Renamed', cadence: 'interval', intervalMinutes }).execute('edited');
+    f.time(j.nextAt - 60000);
+    edit(j, 10);
+    assert.equal(f.s.state.jobs[0].nextAt, j.nextAt);
+    edit(f.s.state.jobs[0], 5);
+    assert.equal(f.s.state.jobs[0].nextAt, f.now() + 300000);
 });
 test('interval recovery uses the latest anchored slot rather than the oldest overdue slot', t => {
     const f = fixture(t), j = f.create({ missed: 'catchup', cadence: 'interval', intervalMinutes: 5, graceMinutes: 2 });

@@ -290,6 +290,17 @@ test('UTC day rollover replenishes each plugin once and status reports the curre
  const host=new PluginBackground(path.join(f.dir,'grants.json'),f.runtime,f.shutdown.signal),api=host.bind('plugin',f.session.signal);
  assert.equal(api.status(id).calls,1);await assert.rejects(()=>api.infer(id,[{role:'user',content:'blocked'}]),/额度/);
  assert.equal(host.bind('other',f.session.signal).status(otherId).calls,0);
+ // Both UTC days have spent their allowance. A clock correction and renewal
+ // must neither reopen yesterday nor erase the reservation for tomorrow.
+ t.mock.timers.setTime(Date.parse('2030-03-04T23:59:59Z'));
+ const renewed=host.approve('plugin',host.prepare('plugin',{modelSessionId:'a',dailyCalls:1,includeHistory:true,excludedIds:['b']}));
+ const reopened=new PluginBackground(path.join(f.dir,'grants.json'),f.runtime,f.shutdown.signal).bind('plugin',f.session.signal);
+ const attempt=()=>reopened.infer(renewed,[{role:'user',content:'already charged'}]).catch(error=>error.message);
+ const yesterday=await attempt();
+ t.mock.timers.setTime(Date.parse('2030-03-05T00:00:01Z'));
+ const today=await attempt();
+ assert.equal(f.calls(),3,'neither clock correction may dispatch a fourth provider call');
+ assert.match(yesterday,/时钟/);assert.match(today,/额度/);assert.equal(reopened.status(renewed).calls,1);
 });
 
 test('failed and cancelled provider requests remain charged across renewed grants, preflight rejection does not',async t=>{
@@ -760,6 +771,8 @@ test('another host cannot commit between checking and replacing the ledger', t =
   mock.mock.restore();
   const current = new PluginBackground(file, f.runtime, f.shutdown.signal).bind('plugin', f.session.signal);
   current.revoke(id);
+  assert.throws(() => f.api.read(id, 'a'), /ledger no longer matches/, 'the original host must stop serving history without another write');
+  assert.throws(() => other.status(id), /ledger no longer matches/);
   const restarted = new PluginBackground(file, f.runtime, f.shutdown.signal).bind('plugin', f.session.signal);
   assert.throws(() => restarted.status(id), /撤销/);
   assert(!fs.existsSync(file + '.writer-lock'));

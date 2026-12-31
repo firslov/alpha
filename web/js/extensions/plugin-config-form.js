@@ -40,6 +40,7 @@ export class PluginConfigForm {
   update(id, value) { if (!this.ready || this.busy || !this.fields.some(field => field.id === id)) return; this.values[id] = value; this.dirty = true; this.error = ''; this.emit(id); }
   async load() {
     if (this.busy) return;
+    // Only accepting a fresh revision in assign() resolves a known conflict.
     this.busy = true; this.error = ''; this.emit();
     try {
       const result = await this.response(await this.request(`/api/plugins/config?id=${encodeURIComponent(this.pluginId)}&namespace=${encodeURIComponent(this.namespace)}`, { cache: 'no-store' }));
@@ -49,7 +50,9 @@ export class PluginConfigForm {
   }
   async save() {
     if (this.busy || !this.ready) return;
-    const values = validateFormValues(this.fields, this.values);
+    let values;
+    try { values = validateFormValues(this.fields, this.values); }
+    catch (error) { this.error = error.message; this.emit(); throw error; }
     const config = { ...this.base, ...values };
     this.busy = true; this.error = ''; this.emit();
     try {
@@ -58,7 +61,11 @@ export class PluginConfigForm {
         body: JSON.stringify({ id: this.pluginId, namespace: this.namespace, config, revision: this.revision }),
       }));
       this.assign(result);
-    } catch (error) { this.error = error.message; this.conflict = error.status === 409; throw error; }
+    } catch (error) {
+      if (error.status === 409) this.conflict = true;
+      else this.error = error.message;
+      throw error;
+    }
     finally { this.busy = false; this.emit(); }
   }
 }

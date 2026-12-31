@@ -6,12 +6,13 @@ import { pathToFileURL } from 'node:url';
 import { ensureTsSupport } from 'agent-sh/extension-loader';
 import { pluginCatalog, pluginHost, readPluginSettings } from '../plugins.js';
 import type { ApplicationExtensionContext, ApplicationExtensionDefinition, ApplicationExtensionInstance } from './application.js';
-import { adaptInstalledApplicationUI } from './installed-compatibility.js';
 import type { NormalizedPluginManifest } from './manifest.js';
 import type { ApplicationExtensionServices } from './services.js';
 
 export interface InstalledApplicationContext extends ApplicationExtensionContext {
   readonly pluginId: string;
+  /** An old installation was switched off before becoming a built-in. */
+  readonly legacyDisabled?: boolean;
   /** Only explicitly injected host services are available; no implicit conversation identity. */
   readonly services: ApplicationExtensionServices;
   getExtensionSettings<T extends Record<string, unknown>>(namespace: string, defaults: T): T;
@@ -30,15 +31,19 @@ export function installedApplicationDefinitions(settingsFile: string, options: {
   const features = new Map(selected.map(entry => [entry.manifest!.id, featureId(entry.id)]));
   return selected.map(entry => {
     const manifest = entry.manifest!;
-    const ui = adaptInstalledApplicationUI(manifest);
+    const ui = manifest.ui;
     const specifier = entry.applicationSpecifier;
     const enableBrowser = manifest.requires.capabilities.includes('browser-pages') ? options.enableBrowserPages : undefined;
-    const stats = specifier && fs.existsSync(specifier) ? fs.statSync(specifier) : undefined;
-    const revision = createHash('sha256').update(JSON.stringify({ manifest, version: entry.version, compatibilityError: entry.compatibilityError, modified: stats?.mtimeMs, size: stats?.size, enabled: entry.enabled })).digest('hex');
+    let stats: fs.Stats | undefined, compatibilityError = entry.compatibilityError;
+    if (specifier) {
+      try { stats = fs.statSync(specifier); }
+      catch (error) { compatibilityError ??= `Cannot inspect application entry: ${String(error)}`; }
+    }
+    const revision = createHash('sha256').update(JSON.stringify({ manifest, version: entry.version, compatibilityError, modified: stats?.mtimeMs, size: stats?.size, enabled: entry.enabled })).digest('hex');
     return {
       id: featureId(entry.id), name: entry.name, scope: specifier ? 'application' : 'frontend',
       pluginId: entry.id, configNamespaces: manifest.configNamespaces,
-      initiallyEnabled: entry.enabled, revision, compatibilityError: entry.compatibilityError,
+      appManaged: entry.appManaged, initiallyEnabled: entry.enabled, revision, compatibilityError,
       capabilities: manifest.requires.capabilities,
       dependencies: manifest.dependencies.flatMap(dependency => features.has(dependency.id) ? [features.get(dependency.id)!] : []),
       ...(ui ? { ui } : {}),
@@ -56,7 +61,7 @@ export function installedApplicationDefinitions(settingsFile: string, options: {
         if (typeof activate !== 'function') throw new Error('Missing application activate(ctx) export');
         const settings = readPluginSettings(settingsFile);
         const pluginContext: InstalledApplicationContext = Object.freeze({
-          ...context, pluginId: entry.id, services: Object.freeze({ dataDirectory: pluginDataDirectory(settingsFile, entry.id), ...options.services, ...options.bindServices?.(entry.id, context, manifest, entry) }),
+          ...context, pluginId: entry.id, legacyDisabled: entry.legacyDisabled, services: Object.freeze({ dataDirectory: pluginDataDirectory(settingsFile, entry.id), ...options.services, ...options.bindServices?.(entry.id, context, manifest, entry) }),
           getExtensionSettings<T extends Record<string, unknown>>(namespace: string, defaults: T): T {
             if (context.signal.aborted) throw new Error('Extension activation has ended');
             if (!manifest.configNamespaces.includes(namespace)) throw new Error('Plugin settings namespace was not declared');

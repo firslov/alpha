@@ -20,8 +20,8 @@ function configUi() {
  const u=ui();for(const id of ['config-auto-approve','config-auto-approve-label'])u.doc.getElementById(id).closest=()=>null;
  let generation=0;u.modules['./sse.js']={invalidateModelCache:()=>++generation,getModelCacheGeneration:()=>generation,setModelCache:()=>true};
  u.e.context.CustomEvent=class{constructor(type){this.type=type}};
- const m=u.e.load('web/js/config-panel.js','export const audit={doSave,buildConfig};');
- return{u,m,change:()=>u.doc.dispatchEvent({type:'ash:models-changed'}),loading:()=>u.doc.getElementById('config-model-refresh').classList.contains('loading')};
+ const m=u.e.load('web/js/config-panel.js','export const audit={doSave,buildConfig,loading:()=>!!providerCatalogPromise};');
+ return{u,m,change:()=>u.doc.dispatchEvent({type:'ash:models-changed'}),loading:m.audit.loading};
 }
 function pendingCatalog() {
  const x=configUi(),reads=[];x.u.e.context.fetch=()=>new Promise((resolve,reject)=>reads.push({resolve,reject}));return{...x,reads};

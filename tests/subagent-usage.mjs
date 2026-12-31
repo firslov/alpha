@@ -23,6 +23,86 @@ test('peer release wakes a heavy child without charging a blocked request or exc
   }
 });
 
+test('admission wakes on a smaller peer meter without waiting for the peer to exit',async()=>{
+  for (const kind of ['input','full','output']) {
+    const root=new SubagentBudget(8,800,3000,800);
+    const [a,b]=root.parallel(2); a.open(); b.open();
+    const input=kind!=='output';
+    if (kind==='full') { b.reserve(300); b.reconcileInput(0,true); }
+    if (input) a.reserve(500);
+    const settle=input ? () => a.reconcileInput(-300,true) : a.reserveOutput(500);
+    if (kind==='full') {
+      assert.equal(root.reason(),'cumulative input');
+      assert.equal(b.reason(),undefined,'kernel must reach admission before deciding to stop');
+      assert.equal(a.reason(),'cumulative input','own estimate is not available to borrow');
+    }
+    let admitted=false;
+    const wait=b.admit(()=>{ if(input) b.reserve(kind==='full'?100:400); else b.reserveOutput(400)(400); admitted=true; },AbortSignal.timeout(1000));
+    assert(!admitted);
+    settle(200);
+    await wait;
+    assert(admitted);
+    assert.throws(()=>input ? b.reserve(201) : b.checkOutput(201),SubagentBudgetError);
+    a.close(); b.close();
+  }
+});
+
+test('a settled unmetered request stays charged but no longer leaves its peer waiting', async () => {
+  const root=new SubagentBudget(10,100), [a,b]=root.parallel(2);
+  const usage=new SubagentUsage(a); b.open();
+  try {
+    usage.begin([{role:'user',content:'x'.repeat(160)}]);
+    const estimate=a.snapshot().input;
+    b.reserve(100-estimate); b.reconcileInput(0,true);
+    assert.equal(b.reason(),undefined);
+    const wait=b.admit(()=>b.reserve(1),AbortSignal.timeout(1500));
+    usage.report({prompt_tokens:0,completion_tokens:1});
+    await assert.rejects(wait,/cumulative input/);
+    assert.equal(root.snapshot().input,100);
+    assert.equal(root.snapshot().estimatedRequests,1);
+  } finally { usage.finish(); b.close(); }
+});
+
+test('concurrent admission waits for actual output before taking a transport slot', async () => {
+  const root = new SubagentBudget(4, 5000, 3000, 100);
+  const peers = root.parallel(2).map(b => new SubagentUsage(b));
+  const signal = AbortSignal.timeout(2000);
+  await Promise.all(peers.map(async usage => {
+    await usage.admitAttempt(60, signal, () => usage.begin(prompt));
+    await drain(runSubagentModelAttempt(usage, 60, signal, async () =>
+      (async function* () { yield {usage:{completion_tokens:1}}; })(), ignoreBudgetStop));
+  }));
+  const queued = new AbortController();
+  await peers[0].admitAttempt(60,queued.signal);
+  assert.equal(root.snapshot().outputReserved,60);
+  queued.abort(); // A cancelled retry doesn't occupy the slot until finish().
+  assert.equal(root.snapshot().outputReserved,0);
+  await peers[0].admitAttempt(60,signal);
+  peers.forEach(u => u.finish());
+  const totals = root.snapshot();
+  assert.deepEqual([totals.requests,totals.clientAttempts,totals.outputCharged,totals.outputReserved],[2,2,2,0]);
+});
+
+test('resumed siblings wait for outstanding reservations on the original budget',async()=>{
+  const root=new SubagentBudget(4,5000,3000,100), members=root.parallel(2);
+  const signal=AbortSignal.timeout(2000);
+  for(let run=1;run<=2;run++){
+    const peers=members.map(member=>new SubagentUsage(member));
+    try {
+      if(run===2) members[0].checkOutput(80); // Original 37-token peer share stays released.
+      await Promise.all(peers.map(async usage=>{
+        await usage.admitAttempt(60,signal,()=>usage.begin(prompt));
+        assert.equal(root.snapshot().outputReserved,60);
+        await drain(runSubagentModelAttempt(usage,60,signal,async()=>
+          (async function*(){yield {usage:{completion_tokens:1}};})(),ignoreBudgetStop));
+      }));
+    } finally { peers.forEach(usage=>usage.finish()); }
+    const totals=root.snapshot();
+    assert.deepEqual([totals.requests,totals.outputCharged,totals.outputReserved],[2*run,2*run,0]);
+  }
+  assert.equal(root.reason(),'model requests');
+});
+
 test('peer waits respect cancellation and elapsed limit',async()=>{
   for(const cancel of [true,false]){
     const [a,b]=new SubagentBudget(8,1000,cancel?1000:30).parallel(2);a.open();b.open();
@@ -190,6 +270,44 @@ test('ACP zero input settles only the matching paused request; absent counts sta
   const sibling=budget.reserveOutput(88);sibling(1);assert.equal(budget.snapshot().outputCharged,13);
 });
 
+test('peer admission waits for the cumulative ACP meter across paused requests', async () => {
+  const root=new SubagentBudget(10,800),[a,b]=root.parallel(2),usage=new SubagentUsage(a),usageGroup={};
+  b.open();
+  try {
+    const send=async chunk=>{
+      await drain(runSubagentModelAttempt(usage,50,undefined,()=>usage.observeResponse(async()=> (async function*(){yield {usageGroup,...chunk};})()),ignoreBudgetStop));
+      usage.report(chunk.usage??{prompt_tokens:0,completion_tokens:0});
+    };
+    usage.begin([{role:'user',content:'x'.repeat(1360)}]);
+    await send({choices:[{finish_reason:'tool_calls'}]});
+    usage.begin([{role:'user',content:'y'.repeat(360)}]);
+    const wait=b.admit(()=>b.reserve(500),AbortSignal.timeout(1500));
+    assert.equal(b.snapshot().requests,0,'must never borrow an estimate');
+    await send({usage:{prompt_tokens:200,completion_tokens:2}});
+    await wait;
+    assert.equal(root.snapshot().input,700);assert.equal(a.snapshot().estimatedRequests,0);
+  } finally { usage.finish(); b.close(); }
+});
+
+test('peer output admission waits for the cumulative ACP meter without borrowing a pause', async () => {
+  const root=new SubagentBudget(10,5000,3000,800),[a,b]=root.parallel(2),usage=new SubagentUsage(a),usageGroup={};
+  b.open();
+  const step=async (limit,chunk)=>{
+    usage.begin(prompt);
+    await drain(runSubagentModelAttempt(usage,limit,undefined,()=>usage.observeResponse(async()=> (async function*(){yield {usageGroup,...chunk};})()),ignoreBudgetStop));
+    usage.report(chunk.usage??{prompt_tokens:0,completion_tokens:0});
+  };
+  try {
+    await step(400,{choices:[{finish_reason:'tool_calls'}]});
+    const wait=b.admit(()=>b.reserveOutput(500)(500),AbortSignal.timeout(1500));
+    assert.equal(root.snapshot().outputCharged,400);
+    await step(100,{usage:{prompt_tokens:20,completion_tokens:12}});
+    await wait;
+    assert.equal(root.snapshot().outputCharged,512);
+    assert.throws(()=>b.checkOutput(289),SubagentBudgetError);
+  } finally {usage.finish();b.close();}
+});
+
 test('ACP repeated clean tool pauses share one allowance per group; failed streams stay charged', async () => {
   const budget = new SubagentBudget(), usage = new SubagentUsage(budget);
   const a = {}, b = {}, limit = 65_536;
@@ -277,6 +395,21 @@ test('cancellation during open or a terminal empty read cannot finish successful
   }
 });
 
+test('a rejected late stream sample cannot change cache accounting', async () => {
+  for (const initial of [undefined, 5]) for (const duringDelivery of [false,true]) {
+    const usage = new SubagentUsage(new SubagentBudget()), controller = new AbortController();
+    usage.begin(prompt);
+    const stream = runSubagentModelAttempt(usage, 50, controller.signal, () => usage.observeResponse(async () => (async function* () {
+      if (initial) yield { usage: { prompt_tokens: 100, prompt_cache_hit_tokens: initial } };
+      if (duringDelivery) queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => controller.abort())));
+      else controller.abort();
+      yield { usage: { prompt_tokens: 100, prompt_cache_hit_tokens: 20 } };
+    })(), undefined, {signal: controller.signal}), ignoreBudgetStop);
+    if (initial) await stream.next();
+    await assert.rejects(stream.next(), {name:'AbortError'});
+    usage.finish();assert.equal(usage.snapshot().cached,initial ?? 0);assert.equal(usage.cacheReported,!!initial);
+  }
+});
 test('abort releases the reservation while iterator.return is queued behind next', async () => {
   const group = new SubagentBudget();
   const usage = new SubagentUsage(group);
@@ -385,6 +518,29 @@ test('failed attempts reconcile shared input before retry and block over-cap dis
   usage.finish(); admitted.finish(); sibling.finish();
   assert.equal(group.snapshot().input, 500 + admittedInput);
   assert.equal(group.snapshot().estimatedRequests, 1);
+});
+
+test('transport retries recheck shared elapsed time before and after waiting for a slot', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const group = new SubagentBudget(1, 10000, 100, 200);
+  const [early, late] = group.parallel(2);
+  early.open(); now = 90; early.close();
+  const usage = new SubagentUsage(late);
+  const signal = new AbortController().signal;
+  const admitRetry = () => late.admit(() => late.checkOutput(50), signal);
+  usage.begin(prompt);
+  await assert.rejects(drain(runSubagentModelAttempt(usage, 50, signal, async () => {
+    throw Error('transport failed');
+  }, ignoreBudgetStop)), /transport failed/);
+  await admitRetry(); // The logical request already owns the last request slot.
+  now = 100;
+  await assert.rejects(drain(streamChunks(usage)), /elapsed time/);
+  await assert.rejects(admitRetry(), /elapsed time/);
+  usage.finish();
+  assert.equal(group.snapshot().clientAttempts, 1);
+  assert.equal(group.snapshot().outputCharged, 50);
+  assert.equal(group.snapshot().outputReserved, 0);
 });
 
 test('a request that reserves exactly the input cap can dispatch', async () => {

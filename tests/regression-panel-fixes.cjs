@@ -8,7 +8,9 @@ function config(){
  u.modules['./sse.js']={invalidateModelCache(){},getModelCacheGeneration(){},setModelCache(){}};
  const reads=[],writes=[];
  u.e.context.fetch=(url,opts)=>{
+  if(url==='/api/settings/network')return Promise.resolve(response({proxyEnabled:false,sessions:{}}));
   if(url==='/api/models')return Promise.resolve(response({providers:[{name:'preview',models:[]}]}));
+  assert(url==='/api/config','unexpected settings request: '+url);
   if(opts?.method==='PUT'){writes.push(opts.body);return Promise.resolve(response({}));}
   return new Promise(resolve=>reads.push(resolve));
  };
@@ -20,6 +22,9 @@ function keydown(file,context){
  let callback;for(const n of sf.statements){if(ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression)&&n.expression.expression.getText(sf)==='document.addEventListener'&&n.expression.arguments[0]?.text==='keydown')callback=n.expression.arguments[1];}
  assert(callback,'missing key handler');return vm.runInContext('('+callback.getText(sf)+')',context);
 }
+// A pending mock alone does not keep Node alive. Never report a silent success.
+const unfinished=()=>{throw Error('Panel regression stopped before the last check');};
+process.once('beforeExit',unfinished);
 (async()=>{
  for(const [label,res] of [['HTTP error',{ok:false,status:503,json:async()=>({error:'unavailable'})}],['malformed JSON',{ok:true,json:async()=>{throw Error('invalid JSON')}}],['null payload',response(null)],['array payload',response([])]]){
   await check('PANEL config '+label+' keeps both save paths locked',async()=>{
@@ -46,6 +51,20 @@ function keydown(file,context){
   u.el('config-editor').value='{"marker":"unsaved draft"}';u.reads[0](response({marker:'stale'}));await first;
   assert(JSON.parse(u.el('config-editor').value).marker==='unsaved draft','old response overwrote draft');
   assert(!u.el('config-save').disabled,'old response changed current readiness');
+ });
+ await check('PANEL config editor indents only on plain Tab',()=>{
+  const editor=config().el('config-editor');
+  const press=flags=>{
+   editor.value='{"a":1}';editor.selectionStart=1;editor.selectionEnd=6;
+   let prevented=false;editor.dispatchEvent({type:'keydown',key:'Tab',...flags,preventDefault(){prevented=true}});
+   return [prevented,editor.value,editor.selectionStart,editor.selectionEnd];
+  };
+  const [prevented,text,start,end]=press({});
+  assert(prevented&&text==='{  }'&&start===3&&end===3,'plain Tab did not indent selection');
+  for(const flag of ['shiftKey','ctrlKey','metaKey','altKey','isComposing','defaultPrevented']){
+   const [handled,value,left,right]=press({[flag]:true});
+   assert(!handled&&value==='{"a":1}'&&left===1&&right===6,flag+' Tab consumed or replaced selection');
+  }
  });
  await check('PANEL close invalidates pending load and keeps hidden form locked',async()=>{
   const u=config(),first=u.mod.setConfigOpen(true);await tick();await u.mod.setConfigOpen(false);
@@ -78,21 +97,39 @@ function keydown(file,context){
   assert(app.classList.contains('sidebar-collapsed')===mobile&&!panel.hidden,'panel/sidebar coordination failed');
   assert(!writes.some(x=>x[0]==='ash.sidebar-collapsed'),'mobile action changed saved desktop preference');
  });
- await check('PANEL cold context shortcut lazy-loads once and switches exclusively',async()=>{
+ await check('PANEL cold Files drawer lazy-loads once and switches exclusively',async()=>{
   const u=ui();delete u.modules['./panel-manager.js'];u.e.context.MutationObserver=class{observe(){}};
-  const m=u.e.load('web/js/panel-manager.js');const ctx=u.doc.getElementById('ctx-panel'),other=u.doc.getElementById('other-panel');ctx.hidden=true;other.hidden=false;
-  const register=()=>m.registerPanel('ctx',{toggleBtnId:'ctx-toggle',panelId:'ctx-panel',open(){ctx.hidden=false},close(){ctx.hidden=true}});
-  let loads=0,pending; m.registerPanel('other',{toggleBtnId:'other-toggle',panelId:'other-panel',open(){other.hidden=false},close(){other.hidden=true}});
-  m.registerPanel('ctx',{toggleBtnId:'ctx-toggle',panelId:'ctx-panel',load:async()=>{loads++;register()}});
-  u.doc.getElementById('ctx-toggle').click=()=>pending=u.doc.getElementById('ctx-toggle').events.click[0]();
-  const handler=keydown('web/js/client.js',u.e.context);let prevented=false;const ev={key:'\\',ctrlKey:true,preventDefault(){prevented=true}};
-  handler(ev);await pending;assert(loads===1&&prevented&&!ctx.hidden&&other.hidden,'cold shortcut failed exclusivity');
-  handler(ev);await pending;assert(ctx.hidden&&loads===1,'repeat shortcut failed to close');
-  other.hidden=false;handler({...ev,ctrlKey:false,metaKey:true});await pending;assert(!ctx.hidden&&other.hidden&&loads===1,'Mac shortcut failed');
+  const m=u.e.load('web/js/panel-manager.js'),files=u.doc.getElementById('files-panel'),other=u.doc.getElementById('other-panel');files.hidden=true;other.hidden=false;
+  const ids={toggleBtnId:'files-toggle',panelId:'files-panel'};
+  let loads=0;m.registerPanel('other',{toggleBtnId:'other-toggle',panelId:'other-panel',open(){other.hidden=false},close(){other.hidden=true}});
+  m.registerPanel('files',{...ids,load:async()=>{loads++;m.registerPanel('files',{...ids,open(){files.hidden=false},close(){files.hidden=true}})}});
+  const click=u.doc.getElementById(ids.toggleBtnId).events.click[0];
+  await click();assert(loads===1&&!files.hidden&&other.hidden,'cold drawer failed exclusivity');
+  await click();assert(files.hidden&&loads===1,'repeat click failed to close');
+  other.hidden=false;await click();assert(!files.hidden&&other.hidden&&loads===1,'reopen failed exclusivity');
+ });
+ await check('PANEL sidebar shortcut toggles on Control and Command',()=>{
+  const u=ui(),app=u.doc.querySelector('.app'),button=u.doc.getElementById('sidebar-toggle');
+  u.e.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};u.e.load('web/js/prefs.js');
+  button.click=()=>button.dispatchEvent({type:'click'});app.classList.remove('sidebar-collapsed');
+  const handler=keydown('web/js/client.js',u.e.context);
+  for(const modifier of ['ctrlKey','metaKey'])for(const collapsed of [true,false]){
+   let prevented=false;handler({key:'`',[modifier]:true,preventDefault(){prevented=true}});
+   assert(prevented&&app.classList.contains('sidebar-collapsed')===collapsed,modifier+' toggle failed');
+  }
  });
  await check('PANEL macOS tab help documents implemented Control keys',()=>{
   const html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
-  assert(html.includes('os-mac"><kbd>Ctrl+⇧Tab')&&html.includes('os-mac"><kbd>Ctrl+Tab'),'wrong Mac tab key help');
+  const u=ui(),visited=[];
+  Object.assign(u.e.context,{openTabs:signal(['a','b','c']),activeSessionId:signal('b'),switchTo:id=>visited.push(id)});
+  const handler=keydown('web/js/client.js',u.e.context);
+  for(const [name,shiftKey,id] of [['prev_tab',true,'a'],['next_tab',false,'c']]){
+   const keys='<kbd>Ctrl</kbd>'+(shiftKey?'<kbd>⇧</kbd>':'')+'<kbd>Tab</kbd>';
+   const rows=html.split('\n').filter(row=>row.includes(`data-i18n="shortcuts.${name}"`));
+   assert(rows.length===1&&rows[0].includes('class="sc-row"')&&rows[0].endsWith('</span>'+keys+'</div>'),'wrong shared tab help: '+name);
+   let prevented=false;handler({ctrlKey:true,shiftKey,key:'Tab',preventDefault(){prevented=true}});
+   assert(prevented&&visited.pop()===id,'documented shortcut failed: '+name);
+  }
  });
  for(const [mobile,target] of [[true,'.project-chat'],[false,'.project-chat'],[true,'.project-manage'],[true,'.conversation-entry-open'],[false,'.conversation-entry-open'],[true,'.conversation-entry-manage']])await check('PANEL '+(mobile?'narrow':'desktop')+' project navigation '+target+' preserves sidebar intent',()=>{
   const u=ui(),app=u.doc.querySelector('.app'),writes=[];u.e.context.window.matchMedia=()=>({matches:mobile});
@@ -142,5 +179,6 @@ function keydown(file,context){
   assert(handle.getAttribute('aria-valuenow')==='200','accessible width is stale');
   assert(writes.filter(([key])=>key==='ash.sidebar-width').at(-1)[1]==='200','saved width differs from target');
  });
+ process.off('beforeExit',unfinished);
  console.log(JSON.stringify({checks:results.length,passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length}));
 })();

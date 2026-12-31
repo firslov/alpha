@@ -47,13 +47,16 @@ const server=http.createServer(async(req,res)=>{
         return {instanceId,projectId:group.id};
       }),{get(target,key){if(typeof key==='string'&&/^\d+$/.test(key))reads++;return target[key];}});
       navigation.collapsed=groups.map(p=>p.id);
-      const counts=renderNavigation(new Map()).slice(1).map(node=>Number(node.querySelector('.nav-count').textContent));
+      const index=navigationIndex();
+      if(reads>1000)throw Error(`Navigation index scanned ${reads} rows for 1000 sessions`);
+      reads=0;
+      const counts=renderNavigation(new Map(),index).slice(1).map(node=>Number(node.querySelector('.nav-count').textContent));
       groups=[{id:'a',name:'A',sessionIds:['legacy','legacy','ind','missing'],pinnedSessionIds:['pin']},
         {id:'b',name:'B',sessionIds:['legacy','plain']},{id:'c',name:'C',sessionIds:['plugin']}];
       sessions=[{instanceId:'plain',projectId:'a'},{instanceId:'legacy'},{instanceId:'pin',projectId:'a'},
         {instanceId:'ind',projectId:null},{instanceId:'missing',projectId:'gone'},{instanceId:'plugin',projectId:'c'}];
       pluginEntries=[{sessionId:'plugin'}];navigation.expanded=['a','b','c','@independent'];
-      const nodes=renderNavigation(new Map());
+      const nodes=renderNavigation(new Map(),navigationIndex());
       return {reads,counts,rows:nodes.filter(n=>n.dataset.groupId).map(n=>Array.from(n.querySelectorAll('.session-button'),s=>s.dataset.sessionId)),
         dedicated:nodes.find(n=>n.dataset.groupId==='c').querySelector('.empty-list').textContent,
         unlisted:nodes.at(-1).dataset.sessionId};

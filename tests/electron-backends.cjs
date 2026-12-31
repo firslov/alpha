@@ -5,7 +5,7 @@ app.setPath('userData',profile);const deadline=setTimeout(()=>app.exit(1),90000)
 app.whenReady().then(async()=>{
  let server,windows=[];const controller=new AbortController(),streams=new Map(),streamEnds=new Map(),requests=[],opened=[],receipts=new Map();let sessionDelay=null,holdReceipt=false,releaseReceipt,heldReceiptId,submissionRevoked=false,deletedB=false,removed=false,online=true,queue=[{id:'queue-message-000001',query:'排队消息',revision:1}],queueDelay=null,modelDelay=null,submits=0;
  let releaseProjects, assistantShared=true, entriesUnavailable=false, entriesDelay=null;
- let assistantTitle='工作助理重新命名';
+ let assistantTitle='工作助理重新命名', networkSetting=null;
  let projectGate=new Promise(resolve=>releaseProjects=resolve);
  const assistantEntries=[
    {pluginId:'assistant-plugin',key:'assistant',resource:'assistant',sessionId:'cdef',label:'个人助手'},
@@ -36,6 +36,19 @@ app.whenReady().then(async()=>{
    frame('subagent:done',{toolCallId:mode+'-reused',subagentId:mode+'-older-child',cancelled:true}),
    frame('agent:tool-completed',{toolCallId:mode+'-reused',exitCode:0}),
    frame('subagent:done',{toolCallId:mode+'-reused',subagentId:mode+'-newer-child'}),
+   ...['A','B'].flatMap(id=>[
+    frame('agent:tool-started',{toolCallId:mode+id,title:mode+'-launch-'+id}),
+    frame('subagent:started',{toolCallId:mode+id,subagentId:'shared',title:mode+'-child-'+id})]),
+   frame('subagent:done',{toolCallId:'not-visible',subagentId:'shared',cancelled:true}),
+   frame('subagent:done',{toolCallId:mode+'A',subagentId:'shared',cancelled:true}),
+   frame('agent:tool-completed',{toolCallId:mode+'B',exitCode:0}),
+   frame('subagent:done',{toolCallId:mode+'B',subagentId:'shared'}),
+   frame('agent:tool-started',{name:'spawn_agent',toolCallId:mode,rawInput:{tasks:[{task:'A'},{task:'B'}]}}),
+   ...['a','b'].map(subagentId=>frame('subagent:started',{toolCallId:mode,subagentId,title:mode+'-batch-'+subagentId})),
+   ...(mode==='live' ? [false,true] : [true,false]).map(receipt=>receipt
+    ? frame('agent:tool-completed',{toolCallId:mode,exitCode:0})
+    : frame('subagent:done',{toolCallId:mode,subagentId:'a',cancelled:true})),
+   frame('subagent:done',{toolCallId:mode,subagentId:'b'}),
   ];
   history.splice(history.findIndex(event=>event.meta.name==='agent:response-chunk'),0,...childHistory('replay'));
   const bind=key=>registry.bind('plugin',controller.signal).register(key,{label:key==='one'?'办公室 Mac':'工作站',online:()=>online,request:async(op,args)=>{
@@ -51,7 +64,10 @@ app.whenReady().then(async()=>{
     return [{id:'project',name:'设计项目',sessionIds:key==='one'?['abcd','bcde','cdef']:['abcd','bcde'],pinnedSessionIds:['abcd']}];
    }
    if(op==='queue'){if(queueDelay){const delay=queueDelay;queueDelay=null;return delay;}return queue;}
-   if(op==='queue-withdraw'){queue=[];return {query:'排队消息'};}
+   if(op==='queue-withdraw'){
+    if(args.revision!==queue[0]?.revision)throw Object.assign(Error('stale queue revision'),{status:409});
+    queue=[];return {query:'排队消息'};
+   }
    if(op==='queue-update'){assert(['edit','promote'].includes(args.action));queue=queue.map(m=>({...m,query:args.query??m.query,delivery:args.action==='promote'?'steer':'queue',revision:m.revision+1}));return queue[0];}
    if(op==='models'){if(modelDelay){const d=modelDelay;modelDelay=null;return d;}return {providers:[{name:'deepseek',models:[{id:'deepseek-v4'}]}]};}
    if(op==='model')return {model:args.model,provider:args.provider};
@@ -64,7 +80,15 @@ app.whenReady().then(async()=>{
    }
    if(op==='session-delete'){assert.equal(args.session,'bcde');deletedB=true;return {state:'done'};}
    if(op==='request-status'){if(holdReceipt){holdReceipt=false;heldReceiptId=args.requestId;return new Promise(r=>releaseReceipt=r);}return receipts.get(args.requestId)||{state:'missing'};}
-   if(op==='session-network')return {enabled:null,effective:true};
+   if(op==='session-network'){
+    if(networkSetting==='offline')throw Object.assign(Error('offline'),{status:503});
+    return {enabled:networkSetting,effective:networkSetting??true};
+   }
+   if(op==='set-session-network'){
+    if(args.enabled===false)throw Object.assign(Error('VPN write failed'),{status:503});
+    networkSetting=args.enabled??'offline';
+    throw Object.assign(Error('VPN reply lost'),{status:504});
+   }
    if(op==='plugin-entries'){
     if(entriesDelay){const held=entriesDelay;entriesDelay=null;return held;}
     if(entriesUnavailable)throw Object.assign(Error('plugin entries unavailable'),{status:503});
@@ -87,11 +111,17 @@ app.whenReady().then(async()=>{
    const type={'.js':'application/javascript','.css':'text/css','.html':'text/html','.svg':'image/svg+xml','.woff2':'font/woff2','.ttf':'font/ttf'}[path.extname(file)]||'application/octet-stream';res.setHeader('Content-Type',type);
    if(path.basename(file)==='backend.html'){
     // Keep the real SSE connection, but expose its handler for one-task batches.
-    res.end(fs.readFileSync(file,'utf8').replace('<script type="module"','<script>window.EventSource=class extends EventSource{constructor(url){super(url);window.fixtureStream=this;}}</script><script type="module"'));return;
+    res.end(fs.readFileSync(file,'utf8').replace('<script type="module"',`<script>
+     window.EventSource=class extends EventSource{constructor(url){super(url);window.fixtureStream=this;}};
+     const interval=window.setInterval.bind(window);
+     window.setInterval=(fn,ms,...args)=>{if(ms===15000)window.catalogTick=fn;return interval(fn,ms,...args);};
+    </script><script type="module"`));return;
    }
    fs.createReadStream(file).pipe(res);
   });await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port;
-  const errors=[],external=[];async function make(id){const win=new BrowserWindow({show:true,width:1180,height:820,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});windows.push(win);win.webContents.on('console-message',(_e,level,msg)=>{if(level>=3)errors.push(msg);});win.webContents.session.webRequest.onBeforeRequest({urls:['https://tracking.invalid/*']},(d,cb)=>{external.push(d.url);cb({cancel:true})});await win.loadURL(url+'/backend.html?connection='+id);return win;}
+  // Both test devices must remain active when their windows overlap. The sync
+  // fixture separately exercises suspension and restoration on pagehide/show.
+  const errors=[],external=[];async function make(id){const win=new BrowserWindow({show:true,width:1180,height:820,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});windows.push(win);win.webContents.on('console-message',(_e,level,msg)=>{if(level>=3)errors.push(msg);});win.webContents.session.webRequest.onBeforeRequest({urls:['https://tracking.invalid/*']},(d,cb)=>{external.push(d.url);cb({cancel:true})});await win.loadURL(url+'/backend.html?connection='+id);return win;}
   const win=await make(a.id),js=code=>win.webContents.executeJavaScript(code);
   const wait=async(condition,exec=js)=>{for(let i=0;i<150;i++){if(await exec(condition))return;await new Promise(r=>setTimeout(r,30));}throw Error('Timed out: '+condition);};
   const click=text=>js(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent===${JSON.stringify(text)});if(!b)throw Error('Button missing: '+${JSON.stringify(text)});b.click()})()`);
@@ -188,12 +218,31 @@ app.whenReady().then(async()=>{
   emit(frame('agent:processing-start'));childHistory('live').forEach(emit);emit(frame('agent:processing-done'));
   for(const mode of ['replay','live']){
    const want=[mode+'-launch · 已取消',mode+'-cancel · 已取消',mode+'-partial · 部分完成',mode+'-success · 完成',mode+'-queued · 已取消',
-    mode+'-older-launch · 已取消',mode+'-older-child · 已取消',mode+'-newer-launch · 完成',mode+'-newer-child · 完成'];
-   const rows=`[...document.querySelectorAll('.bw-phase details summary')].map(n=>n.textContent).filter(s=>s.startsWith('${mode}-'))`;
+    mode+'-older-launch · 已取消',mode+'-older-child · 已取消',mode+'-newer-launch · 完成',mode+'-newer-child · 完成',
+    mode+'-launch-A · 已取消',mode+'-child-A · 已取消',mode+'-launch-B · 完成',mode+'-child-B · 完成',
+    mode+'-batch-a · 已取消',mode+'-batch-b · 完成'];
+   const all=`[...document.querySelectorAll('.bw-phase details summary')].map(n=>n.textContent)`;
+   const rows=`${all}.filter(s=>s.startsWith('${mode}-'))`;
    await wait(`${rows}.length===${want.length}`);
    assert.deepEqual(await js(rows),want);
+   const labels=await js(all);
+   assert.equal(labels[labels.indexOf(mode+'-batch-a · 已取消')-1],'启动子代理 · 完成');
   }
-  await wait("document.querySelector('#queue').textContent.includes('排队消息')");await click('编辑');await js("document.querySelector('#dialog textarea').value='修改后的排队消息'");await click('保存');await wait("document.querySelector('#queue').textContent.includes('修改后的排队消息')");await click('插队');await wait("document.querySelector('#queue').textContent.includes('等待接入')");let releaseQueue;queueDelay=new Promise(r=>releaseQueue=r);const beforeQueue=requests.filter(r=>r.op==='queue').length;streams.get('one:abcd')(frame('agent:queue-updated'));await wait('true');for(let n=0;n<100&&requests.filter(r=>r.op==='queue').length===beforeQueue;n++)await new Promise(r=>setTimeout(r,20));await click('撤回');await wait("!document.querySelector('#queue').textContent");releaseQueue([{id:'queue-message-000001',query:'stale queue',revision:1}]);await new Promise(r=>setTimeout(r,80));assert.equal(await js("document.querySelector('#queue').textContent"),'');assert(requests.some(r=>r.op==='queue-withdraw'));
+  await wait("document.querySelector('#queue').textContent.includes('排队消息')");
+  // A conflicting action invalidates the in-flight read. Recover the current
+  // revision without retrying the mutation or relying on another SSE event.
+  const queueStart=requests.length;
+  let finishOld;queueDelay=new Promise(resolve=>finishOld=resolve);
+  emit(frame('agent:queue-updated'));
+  for(let n=0;n<100&&queueDelay;n++)await new Promise(r=>setTimeout(r,20));
+  assert.equal(queueDelay,null);
+  queue=[{...queue[0],query:'最新排队消息',revision:2}];
+  await click('撤回');await wait("document.querySelector('#notice').textContent.includes('stale queue revision')");
+  finishOld([{...queue[0],query:'过期排队消息'}]);
+  for(let n=0;n<100&&!await js("document.querySelector('#queue').textContent.includes('最新排队消息')");n++)await new Promise(r=>setTimeout(r,20));
+  const queueProbe={updated:await js("document.querySelector('#queue').textContent.includes('最新排队消息')"),
+   actions:requests.slice(queueStart).filter(r=>r.op.startsWith('queue')).map(r=>[r.op,r.args.session])};
+  await click('编辑');await js("document.querySelector('#dialog textarea').value='修改后的排队消息'");await click('保存');await wait("document.querySelector('#queue').textContent.includes('修改后的排队消息')");await click('插队');await wait("document.querySelector('#queue').textContent.includes('等待接入')");let releaseQueue;queueDelay=new Promise(r=>releaseQueue=r);const beforeQueue=requests.filter(r=>r.op==='queue').length;streams.get('one:abcd')(frame('agent:queue-updated'));await wait('true');for(let n=0;n<100&&requests.filter(r=>r.op==='queue').length===beforeQueue;n++)await new Promise(r=>setTimeout(r,20));await click('撤回');await wait("!document.querySelector('#queue').textContent");releaseQueue([{id:'queue-message-000001',query:'stale queue',revision:1}]);await new Promise(r=>setTimeout(r,80));assert.equal(await js("document.querySelector('#queue').textContent"),'');assert(requests.some(r=>r.op==='queue-withdraw'));
   await js("document.querySelector('#query').value='电脑一草稿';document.querySelector('#query').dispatchEvent(new Event('input'))");
   const second=await make(b.id),js2=code=>second.webContents.executeJavaScript(code);await wait("document.querySelectorAll('#sessions button').length===3",js2);
   assert.equal(await js2("document.querySelector('.bw-dedicated-session')"),null);
@@ -210,6 +259,18 @@ app.whenReady().then(async()=>{
   await click('项目主控');await wait("!document.querySelector('#send').disabled");
   await wait("document.querySelector('#attachments').textContent.includes('会话 A 迟到.png')");
   await click('会话 A 迟到.png ×');
+  // A timer firing during a slow catalog read must not invalidate it forever.
+  let releaseSlow;sessionDelay=new Promise(resolve=>releaseSlow=resolve);
+  await js('window.catalogTick()');
+  for(let n=0;n<100&&sessionDelay;n++)await new Promise(r=>setTimeout(r,20));
+  assert.equal(sessionDelay,null);
+  await js('window.catalogTick()');
+  releaseSlow([{instanceId:'abcd',title:'跨轮次目录'},{instanceId:'bcde',title:'技术审查'}]);
+  await wait("document.querySelector('#title').textContent==='跨轮次目录'");
+  // Metadata may still be in flight when the title paints. Drive poll ticks
+  // until the next read completes instead of assuming it finished in one frame.
+  await wait("document.querySelector('#title').textContent==='项目主控' || (window.catalogTick(),false)");
+  console.log('PASS slow catalog survives a poll tick and subsequent polling resumes');
   // A failed catalog read started in A cannot disconnect a newer B stream.
   let rejectCatalog;sessionDelay=new Promise((_r,reject)=>rejectCatalog=reject);const countCatalog=requests.filter(r=>r.op==='sessions').length;await js("document.querySelector('#refresh').click()");
   for(let n=0;n<100&&requests.filter(r=>r.op==='sessions').length===countCatalog;n++)await new Promise(r=>setTimeout(r,20));
@@ -271,6 +332,23 @@ app.whenReady().then(async()=>{
     await js('localStorage.removeItem(receiptCacheProbe.key)');assert.equal(await tick(true),false);
     await js('localStorage.setItem(receiptCacheProbe.key,receiptCacheProbe.raw)');assert.equal(await tick(false),true);
     probe={steady,restored,afterRemoval:await js('receiptCacheProbe.parses')};
+    // Exactly one unavailable read on submit; subsequent storage operations work.
+    const storageProbe=await js(`(()=>{
+     const f=receiptCacheProbe,get=Storage.prototype.getItem,request=window.fetch;
+     let missed=false,sends=0;
+     // Arm after the media control's capture listener refreshes availability.
+     document.querySelector('#composer').addEventListener('submit',()=>{
+      Storage.prototype.getItem=function(k){if(k===f.key&&!missed){missed=true;throw Error('read failed');}return get.call(this,k);};
+     },{capture:true,once:true});
+     window.fetch=(url,options)=>{if(options?.body&&JSON.parse(options.body).op==='submit')sends++;return request(url,options);};
+     try{
+      document.querySelector('#query').value='do not send over pending';
+      document.querySelector('#composer').requestSubmit();
+      return {missed,preserved:localStorage.getItem(f.key)===f.raw,sends};
+     }finally{Storage.prototype.getItem=get;window.fetch=request;}
+    })()`);
+    console.log('queue and receipt safety',JSON.stringify({queueProbe,storageProbe}));
+    assert.deepEqual({queueProbe,storageProbe},{queueProbe:{updated:true,actions:[['queue','abcd'],['queue-withdraw','abcd'],['queue','abcd']]},storageProbe:{missed:true,preserved:true,sends:0}});
    } finally {
     await js(`localStorage.removeItem(receiptCacheProbe.key);JSON.parse=receiptCacheProbe.parse;Storage.prototype.getItem=receiptCacheProbe.get;delete window.receiptCacheProbe`);
     assert.equal(await tick(true),false);assert.equal(await tick(false),false);
@@ -394,6 +472,18 @@ app.whenReady().then(async()=>{
   await selectImage('已选图片.png');await wait("document.querySelector('#attachments').textContent.includes('已选图片.png')");
   await holdImage();await selectImage('删除后到达.png');await wait('!!window.finishImage');
   await js("document.querySelector('#settings').click()");await wait("document.querySelector('#dialog-body').textContent.includes('删除对话')");
+  const vpn=`document.querySelector('#dialog-body label select')`;
+  assert.equal(await js(`${vpn}.value`),'inherit');
+  await js(`${vpn}.value='false';${vpn}.dispatchEvent(new Event('change'))`);
+  await wait(`!${vpn}.disabled && document.querySelector('#notice').textContent.includes('VPN write failed')`);
+  assert.equal(await js(`${vpn}.value`),'inherit','failed VPN setting must not look committed');
+  await js(`${vpn}.value='true';${vpn}.dispatchEvent(new Event('change'))`);
+  await wait(`!${vpn}.disabled && document.querySelector('#notice').textContent.includes('VPN reply lost')`);
+  assert.equal(await js(`${vpn}.value`),'true','read back a committed change after a lost reply');
+  await js(`${vpn}.value='inherit';${vpn}.dispatchEvent(new Event('change'))`);
+  await wait(`document.querySelector('#notice').textContent.includes('无法确认 VPN 设置')`);
+  assert(await js(`${vpn}.disabled && ${vpn}.selectedIndex===-1`),'failed readback must not claim either setting');
+  assert.equal(requests.filter(r=>r.op==='set-session-network').length,3,'no automatic write retry');
   await click('删除对话');await click('确认删除');
   await wait("!document.querySelector('[data-session-id=bcde]')");
   assert.equal(await js("document.querySelector('#connection').textContent"),'选择一个对话');

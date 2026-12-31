@@ -97,7 +97,7 @@ export const registerPanel = (name, { toggleBtnId, panelId, load, open, close, e
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape") return;
   ++panelIntent; // Also cancel a first-open request still importing its module.
-  for (const [name, p] of Object.entries(panels)) {
+  for (const p of Object.values(panels)) {
     const el = document.getElementById(p.panelId);
     const isOpen = p.panelId.includes("overlay")
       ? !(el?.hasAttribute("hidden") || el?.hidden)

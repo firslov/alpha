@@ -16,25 +16,48 @@ app.whenReady().then(async () => {
     const form = html.match(/<form class="live-input" id="form">[\s\S]*?<\/form>/)?.[0];
     assert.ok(form && styles, 'Missing real composer fixture');
     const fixture = path.join(profile, 'fixture.html');
-    fs.writeFileSync(fixture, `<!doctype html><meta charset="utf-8">${styles}<style>*{transition:none!important;animation:none!important}</style><div class="live-wrap">${form}</div>`);
+    fs.writeFileSync(fixture, `<!doctype html><meta charset="utf-8">${styles}<style>*{transition:none!important;animation:none!important}</style><div class="live-wrap"><div class="composer-stage">${form}</div></div>`);
     win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false } });
     await win.loadFile(fixture);
     const run = code => win.webContents.executeJavaScript(code);
+    const source = fs.readFileSync(path.join(root, 'web/js/composer.js'), 'utf8');
+    const compress = source.slice(source.indexOf('const MAX_IMAGE_PX'), source.indexOf('const addImage ='));
+    assert(await run(`(async()=>{
+      ${compress}
+      const canvas=document.createElement('canvas');canvas.width=3000;canvas.height=1;
+      const file=new File([await new Promise(r=>canvas.toBlob(r))],'large.gif',{type:'image/gif'});
+      const image=await compressImage(file);
+      canvas.width=8;
+      const unknown=await compressImage(new File([await new Promise(r=>canvas.toBlob(r,'image/jpeg'))],'unnamed'));
+      const small=await compressImage(new File([await new Promise(r=>canvas.toBlob(r))],'small.gif',{type:'image/gif'}));
+      if (small.mimeType!=='image/png') throw Error('Small PNG labelled '+small.mimeType);
+      const jpg=await new Promise(r=>canvas.toBlob(r,'image/jpeg'));
+      const original=await compressImage(jpg);
+      return [image,unknown,small].every(i=>i.mimeType==='image/png' && i.data.startsWith('iVBOR'))
+        && original.mimeType==='image/jpeg' && original.data===btoa(String.fromCharCode(...new Uint8Array(await jpg.arrayBuffer())));
+    })()`),'GIF fallback and an untyped JPEG must both be encoded as the reported PNG type');
     const debug = win.webContents.debugger;
     debug.attach('1.3');
     await debug.sendCommand('DOM.enable');
     await debug.sendCommand('CSS.enable');
-    const modelChip = html.match(/<(?:span|button) class="usage-chip usage-model-balance"[^>]*><\/(?:span|button)>/)?.[0];
-    assert.ok(modelChip, 'session template contains the model picker trigger');
+    assert.doesNotMatch(html, /\busage-strip\b/, 'no status strip or collapse button, including in session templates');
+    assert(await run(`(() => {
+      const rail = document.querySelector('#form .composer-rail');
+      const chip = rail.querySelector('.composer-rail-left button.usage-model-balance[type=button]');
+      const right = rail.querySelector('.composer-rail-right');
+      return chip.ariaExpanded === 'false' && chip.getAttribute('aria-haspopup') === 'dialog' &&
+        chip.querySelector('.cm-fast[hidden] svg[aria-hidden=true] path') && !chip.querySelector('.cm-fast').textContent.trim() && chip.querySelector('.cm-effort[hidden]') &&
+        rail.querySelector('.composer-rail-left #composer-media-slot') && right.querySelector('#delivery-mode[hidden]') &&
+        right.querySelector('#composer-stop-btn[type=button][hidden]') && right.querySelector('#composer-telemetry-btn[type=button][hidden]') &&
+        right.lastElementChild.matches('button#send-btn[type=submit]') &&
+        getComputedStyle(document.querySelector('#composer-help .composer-keyboard')).display === 'none';
+    })()`), 'real composer has a single rail with the picker on the left and send last on the right');
     await run(`(() => {
-      const box = document.createElement('div');
-      box.innerHTML = '<button id="before-model">Before</button>' + ${JSON.stringify(modelChip)};
-      document.body.prepend(box);
-      const chip = box.querySelector('.usage-model-balance');
+      const chip = document.querySelector('#form .usage-model-balance');
       chip.hidden = false;
-      chip.textContent = 'Choose model';
+      chip.querySelector('.cm-name').textContent = 'Choose model';
       chip.addEventListener('click', () => chip.dataset.clicked = 'yes');
-      box.firstElementChild.focus();
+      document.querySelector('#query').focus();
     })()`);
     const key = async (key, code) => {
       await debug.sendCommand('Input.dispatchKeyEvent', {type:'keyDown', key, code:key, windowsVirtualKeyCode:code, text:key === 'Enter' ? '\r' : ''});
@@ -45,6 +68,37 @@ app.whenReady().then(async () => {
     await key('Enter', 13);
     assert.equal(await run("document.querySelector('.usage-model-balance').dataset.clicked"), 'yes', 'Enter activates model picker');
     const { root: dom } = await debug.sendCommand('DOM.getDocument');
+    for (const [theme, expectedFocusBg] of [['light', 'rgb(255, 255, 255)'], ['dark', 'rgb(46, 48, 43)'], ['blue', 'rgb(255, 255, 255)']]) {
+      const { nodeId: queryId } = await debug.sendCommand('DOM.querySelector', { nodeId: dom.nodeId, selector: '#query' });
+      await debug.sendCommand('CSS.forcePseudoState', { nodeId: queryId, forcedPseudoClasses: ['focus', 'focus-visible'] });
+      const focused = await run(`(() => {
+        document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+        const form = document.getElementById('form'), input = document.getElementById('query');
+        input.removeAttribute('data-ui-input-focus-ring');
+        input.focus();
+        const q = getComputedStyle(input), f = getComputedStyle(form);
+        const out = {
+          qShadow: q.boxShadow, qOutline: q.outlineStyle, qRadius: q.borderTopLeftRadius,
+          fBg: f.backgroundColor, fShadow: f.boxShadow, fBorder: f.borderTopColor,
+        };
+        input.setAttribute('data-ui-input-focus-ring', 'true');
+        out.qRingShadow = q.boxShadow;
+        out.qRingOutline = q.outlineStyle;
+        out.fRingShadow = f.boxShadow;
+        out.fRingBorder = f.borderTopColor;
+        input.removeAttribute('data-ui-input-focus-ring');
+        return out;
+      })()`);
+      await debug.sendCommand('CSS.forcePseudoState', { nodeId: queryId, forcedPseudoClasses: [] });
+      assert.equal(focused.qShadow, 'none', `${theme}: #query must not inherit global focus-visible box-shadow`);
+      assert.equal(focused.qOutline, 'none', `${theme}: #query must not draw an inner outline`);
+      assert.equal(focused.qRadius, '0px', `${theme}: #query must not draw an inner rounded box`);
+      assert.equal(focused.fBg, expectedFocusBg, `${theme}: .live-input focus background must match theme`);
+      assert.notEqual(focused.fShadow, 'none', `${theme}: .live-input keeps specular elevation shadow on focus`);
+      assert.equal(focused.qRingShadow, 'none', `${theme}: focus-ring pref must not draw inner shadow on #query`);
+      assert.equal(focused.qRingOutline, 'none', `${theme}: focus-ring pref must not draw inner outline on #query`);
+      assert.notEqual(focused.fRingShadow, focused.fShadow, `${theme}: focus-ring pref reinforces outer shell`);
+    }
     const { nodeId } = await debug.sendCommand('DOM.querySelector', { nodeId: dom.nodeId, selector: '#send-btn' });
     let checked = 0;
     for (const theme of ['light', 'dark']) for (const shell of [false, true]) {

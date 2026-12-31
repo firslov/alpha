@@ -141,6 +141,14 @@ test('invalid pins, names, links and packet role bindings cannot launch', async 
     assert.equal(r.state, 'failed', JSON.stringify(ref));
   }
   assert.equal((await invoke({ ...script, roles: [{ role: 'editor' }] })).state, 'failed');
+  const badScript = await invoke({ ...script, script: 'compute' });
+  const badPath = await invoke({ ...preset(), packet: { ...packet, path: '数据.json' } });
+  assert.deepEqual([badScript.state, badPath.state], ['failed', 'failed']);
+  assert.match(badScript.error, /script.*\.py.*ASCII/);
+  assert.doesNotMatch(badScript.error, /roles/);
+  assert.match((await invoke({ ...script, script: ' compute.py' })).error, /script.*\.py/);
+  assert.match(badPath.error, /packet\.path.*\.json.*ASCII/);
+  assert.doesNotMatch(badPath.error, /roles|sha256|\.py/i);
   assert.equal(s.runs.length, 0);
 });
 

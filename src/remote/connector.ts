@@ -2,7 +2,6 @@
 import {openArtifact} from '../artifacts.js';
 import {DevicePublisher} from '../../examples/extensions/multi-machine/publisher.mjs';
 import type {IncomingMessage,ServerResponse} from 'node:http';
-import {remoteTransport} from './transport.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 export interface RemoteSecretStore {read():string|null;write(value:string|null):void}
@@ -38,11 +37,16 @@ export class RemoteConnector extends DevicePublisher {
       if (!this.accepting || epoch !== this.generation) throw error('移动访问请求已取消，请重试', 409);
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       if (req.url === '/api/mobile/disconnect') {
-        this.stopConnection(); this.statusText = 'disabled'; this.lastError = '';
-        // Retain only the encrypted device identity for a later password-authenticated rebind.
-        // A disabled connector never connects, executes requests, or resumes on restart.
-        if (this.config) this.config = { ...this.config, enabled: false };
-        this.opts.store.write(this.config ? JSON.stringify(this.config) : null);
+        this.stopConnection();
+        // Stop immediately, but don't claim startup is disabled until the store agrees.
+        const config = this.config ? { ...this.config, enabled: false } : null;
+        try { this.opts.store.write(config ? JSON.stringify(config) : null); }
+        catch {
+          this.statusText = 'error';
+          this.lastError = '当前连接已断开，但未能保存停用设置，重启后可能重新连接。请重试断开。';
+          throw error(this.lastError, 503);
+        }
+        this.config = config; this.statusText = 'disabled'; this.lastError = '';
         reply(200, this.status()); return;
       }
       if (req.url !== '/api/mobile/connect') throw error('Not found', 404);
@@ -57,10 +61,7 @@ export class RemoteConnector extends DevicePublisher {
       const bindingGeneration = this.generation;
       try {
         const previous = this.config?.username === String(body.username || '').trim().toLowerCase() ? this.config : null;
-        const r = await remoteTransport.fetch(new URL('api/device/enroll', this.gateway), { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: body.username, password: body.password, create: body.create === true && !previous, deviceName: body.deviceName, ...(previous ? { deviceId: previous.deviceId, deviceToken: previous.deviceToken } : {}) }), signal: AbortSignal.timeout(25000), redirect: 'error' });
-        const result = await r.json() as any;
-        if (!r.ok) throw error(result.error || '绑定失败', r.status);
+        const result = await this.enroll(body, previous);
         if (!this.accepting || bindingGeneration !== this.generation) throw error('绑定已取消，请重新连接', 409);
         if (result.protocol !== 1 || typeof result.deviceToken !== 'string' || typeof result.deviceId !== 'string') throw error('网关协议不兼容');
         const config: Config = { deviceId: result.deviceId, deviceToken: result.deviceToken, username: result.username, roots, deviceName: String(body.deviceName || '我的电脑').slice(0, 80) };

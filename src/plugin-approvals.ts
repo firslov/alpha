@@ -19,12 +19,17 @@ export function pluginAutoApprovalIds(file: string): string[] {
 export function canAutoApprovePlugin(file: string, id?: string, host?: import('./extensions/manifest.js').PluginHostEnvironment): boolean {
   if (!id) return false;
   try {
-    return pluginAutoApprovalIds(file).includes(id)
-      && pluginCatalog(file, host).some(plugin => plugin.id === id && plugin.enabled && !plugin.compatibilityError);
+    const settings = readPluginSettings(file);
+    const all = settings['ashub.permissions.autoApprove'] === true && settings['ashub.permissions.autoApproveScope'] === 'all';
+    const grants = settings[PLUGIN_AUTO_APPROVE];
+    const granted = Array.isArray(grants) && grants.includes(id);
+    if (!all && !granted) return false;
+    const plugin = pluginCatalog(file, host).find(p => p.id === id);
+    return !!plugin?.enabled && !plugin.compatibilityError && (plugin.appManaged ? all : granted);
   } catch { return false; }
 }
 export function setPluginAutoApproval(file: string, id: string, enabled: boolean): void {
-  if (!pluginCatalog(file).some(plugin => plugin.id === id)) throw new Error('Unknown installed plugin');
+  if (!pluginCatalog(file).some(plugin => plugin.id === id && !plugin.appManaged)) throw new Error('Unknown installed plugin');
   updateSettingsFile(file, settings => {
     const value = settings[PLUGIN_AUTO_APPROVE];
     const ids = new Set<string>(Array.isArray(value) ? value.filter(id => typeof id === 'string') : []);

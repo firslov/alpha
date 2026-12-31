@@ -84,8 +84,12 @@ export function indexReceipts(entries: MessageEntry[]) {
     // Keep the latest three full receipts. Earlier unresolved issues get
     // their own source-backed entries, coalescing repeated identical text.
     const issues: MemoryItem[] = [];
+    let groupStart = 0;
     for (let i = delta.length - 1; i >= 0; i--) {
       const e = delta[i]!, call = delta[i-1], pair = call && pairs.get(call);
+      // Assignment projection drops claims containing any archived source.
+      // Never join identical issues across a possible ownership boundary.
+      if (e.message.role !== 'assistant' && e.message.role !== 'tool') groupStart = issues.length;
       if (!pair || pair.note.sourceIds[1] !== e.id) { residual.push(e); continue; }
       // A host final is an exact echo of the saved delivery. Fold it only if
       // it is also inside this cut; never swallow a correction or another call.
@@ -95,7 +99,7 @@ export function indexReceipts(entries: MessageEntry[]) {
       else if (pair.pending) {
         const text = 'Recheck earlier receipt: ' + pair.pending;
         const ids = note.sourceIds;
-        const prior = issues.find(x => x.text === text && x.sourceIds.length + ids.length <= SUMMARY_LIMITS.maxSources);
+        const prior = issues.find((x, j) => j >= groupStart && x.text === text && x.sourceIds.length + ids.length <= SUMMARY_LIMITS.maxSources);
         if (prior) prior.sourceIds.push(...ids);
         else if (issues.length < 8 && text.length <= SUMMARY_LIMITS.maxItemText) issues.push({text,sourceIds:[...ids]});
         else { residual.push(e,call); i--; continue; }
@@ -108,6 +112,15 @@ export function indexReceipts(entries: MessageEntry[]) {
 }
 
 const isReceipt = (item: MemoryItem) => item.text.startsWith(marker) || item.text.startsWith('Recheck earlier receipt: ');
+// Rank historical issues ahead of routine older receipts, never as active state.
+function hasIssue(item: MemoryItem) {
+  if (!item.text.startsWith(marker)) return true; // earlier recheck note
+  try {
+    const r = JSON.parse(item.text.slice(marker.length));
+    return r.decision === 'blocked' || r.decision === 'revise' ||
+      (!r.decision && Array.isArray(r.unresolved) && r.unresolved.length > 0);
+  } catch { return false; }
+}
 const isVisual = (item: MemoryItem) => /^tool \(\d+ images\): conversation_history /.test(item.text);
 
 /** Never displace goal, blockers or user requirements to fit a receipt. */
@@ -119,15 +132,23 @@ export function withReceipts(memory: WorkingMemory, notes: MemoryItem[], prior?:
   const state = Object.values(memory.state).flat(), history: MemoryItem[] = [];
   const fresh = memory.history.filter(item => isVisual(item) || item.text.startsWith('assistant (unverified):'));
   let room = SUMMARY_LIMITS.maxTotalText - state.reduce((sum,item)=>sum+item.text.length,0);
-  // A correction moved these out of active state. Reserve their historical
-  // slots before adding receipts, even when the previous batch filled the cap.
-  const pending = memory.history.filter(isEarlierUnresolved);
-  for (const item of pending.concat([...notes].reverse(), fresh, carry, memory.history)) {
-    if (history.some(existing => existing.text === item.text && existing.sourceIds.join() === item.sourceIds.join())) continue;
-    if (history.length >= Math.min(SUMMARY_LIMITS.maxItemsPerArray, SUMMARY_LIMITS.maxItems-state.length)) break;
-    if (item.text.length > room) continue;
+  // A correction moves blockers to history. Keep them ahead of routine old
+  // receipts, but don't let a full set erase the latest receipt or live evidence.
+  const recent = [...notes].reverse();
+  const latest = recent[0] ?? carry[0];
+  const limit = Math.min(SUMMARY_LIMITS.maxItemsPerArray, SUMMARY_LIMITS.maxItems-state.length);
+  const add = (item: MemoryItem) => {
+    if (history.length >= limit || item.text.length > room) return;
+    if (history.some(existing => existing.text === item.text && existing.sourceIds.join() === item.sourceIds.join())) return;
     history.push(item); room -= item.text.length;
-  }
+  };
+  if (latest) add(latest);
+  fresh.forEach(add);
+  // Select newest first, but keep chronological order across successive cuts.
+  const start = history.length;
+  memory.history.filter(isEarlierUnresolved).reverse().forEach(add);
+  history.push(...history.splice(start).reverse());
+  recent.concat(carry.slice(0, 1), carry.slice(1).filter(hasIssue), carry, memory.history).forEach(add);
   return { state: memory.state, history };
 }
 

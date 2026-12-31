@@ -41,8 +41,11 @@ function fixture(t) {
   function install(arch,dest=path.join(root,'node_modules',`@vscode/ripgrep-darwin-${arch}`)) {
     fs.mkdirSync(path.join(dest,'bin'),{recursive:true});
     fs.writeFileSync(path.join(dest,'package.json'),JSON.stringify({name:`@vscode/ripgrep-darwin-${arch}`,version:'1.18.0'}));
-    const header=Buffer.alloc(8);header.writeUInt32LE(0xfeedfacf);header.writeUInt32LE(arches[arch],4);
-    fs.writeFileSync(path.join(dest,'bin/rg'),header,{mode:0o755});return dest;
+    // A thin 64-bit executable header, one LC_SEGMENT_64 and its file range.
+    const image=Buffer.alloc(128);
+    [0xfeedfacf,arches[arch],0,2,1,72,0,0,0x19,72].forEach((word,i)=>image.writeUInt32LE(word,i*4));
+    image.writeBigUInt64LE(BigInt(image.length),32+48);
+    fs.writeFileSync(path.join(dest,'bin/rg'),image,{mode:0o755});return dest;
   }
   return {root,install,bytes};
 }
@@ -50,6 +53,13 @@ macTest('macOS package check rejects the reported missing Intel dependency',t=>{
   const f=fixture(t);f.install('arm64');
   assert(verify(f.root,'arm64'));assert.throws(()=>verify(f.root,'x64'),/Cannot find module/);
   f.install('x64');assert(verify(f.root,'x64'));
+});
+macTest('a matching CPU prefix is insufficient for a truncated macOS executable',t=>{
+  const f=fixture(t);
+  for(const arch of ['arm64','x64']) for(const length of [8,32,104,127]) {
+    fs.truncateSync(path.join(f.install(arch),'bin/rg'),length);
+    assert.throws(()=>verify(f.root,arch),/Truncated/,`${arch} accepted ${length} bytes`);
+  }
 });
 macTest('package check catches a wrong CPU binary and missing execute bits',t=>{
   const f=fixture(t),dest=f.install('x64');
@@ -128,15 +138,10 @@ macTest('only macOS packaging builds the desktop control plugin and native helpe
   const f = fixture(t);
   f.install('arm64');
   f.install('x64');
-  // beforePack now verifies all required hunks, not just the Codex login patch.
-  const kernel = path.resolve(__dirname, '../node_modules/agent-sh');
-  const patchDir = path.resolve(__dirname, '../scripts/patches');
-  for (const name of fs.readdirSync(patchDir).filter(name => name.endsWith('.json'))) {
-    for (const { path: relative } of require(path.join(patchDir, name)).files) {
-      const file = path.join(f.root, 'node_modules/agent-sh', relative);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.copyFileSync(path.join(kernel, relative), file);
-    }
+  // Pack validates inline and generated patches as well as JSON hunks.
+  for (const dir of ['src', 'dist']) {
+    const relative = path.join('node_modules/agent-sh', dir);
+    fs.cpSync(path.resolve(__dirname, '..', relative), path.join(f.root, relative), {recursive:true});
   }
   const plugin = path.join(f.root, 'examples/extensions/desktop-control');
   const build = require('../scripts/before-pack.cjs');

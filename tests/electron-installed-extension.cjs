@@ -46,24 +46,28 @@ app.whenReady().then(async () => {
     win = new BrowserWindow({ show: false, width: 1180, height: 900, webPreferences: { contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     await win.loadURL(base);
     const js = code => win.webContents.executeJavaScript(code);
+    // Built-ins mount their own menus and forms before this fixture.
+    const { panelKey } = await import('../web/js/extensions/declarative-schema.js');
+    const key = panelKey(feature.id, manifest.ui.panels[0].id);
+    const menu = `.extension-menu#${key}-toggle`, panelSelector = `.extension-panel#${key}-panel`;
     const wait = async code => { for (let n = 0; n < 150; n++) { if (await js(code)) return; await new Promise(r => setTimeout(r, 25)); } throw Error('Timed out: ' + code); };
-    await wait(`!!document.querySelector('.extension-menu')`);
-    await js(`document.querySelector('.extension-menu').click()`);
-    await wait(`(()=>{const input=document.querySelector('.extension-panel input'),save=document.querySelector('.extension-panel .p-btn-primary');return input?.value==='Review'&&!input.disabled&&save&&!save.disabled})()`);
-    await js(`(()=>{const input=document.querySelector('.extension-panel input');input.value='Verified';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.extension-panel .p-btn-primary').click()})()`);
-    await wait(`(()=>{const panel=document.querySelector('.extension-panel'),save=panel?.querySelector('.p-btn-primary'),message=panel?.querySelector('.plugins-message')?.textContent;return save&&!save.disabled&&['Configuration saved','配置已保存'].includes(message)&&panel.querySelector('input').value==='Verified'})()`);
+    await wait(`!!document.querySelector('${menu}')`);
+    await js(`document.querySelector('${menu}').click()`);
+    await wait(`(()=>{const input=document.querySelector('${panelSelector} input'),save=document.querySelector('${panelSelector} .p-btn-primary');return input?.value==='Review'&&!input.disabled&&save&&!save.disabled})()`);
+    await js(`(()=>{const input=document.querySelector('${panelSelector} input');input.value='Verified';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('${panelSelector} .p-btn-primary').click()})()`);
+    await wait(`(()=>{const panel=document.querySelector('${panelSelector}'),save=panel?.querySelector('.p-btn-primary'),message=panel?.querySelector('.plugins-message')?.textContent;return save&&!save.disabled&&['Configuration saved','配置已保存'].includes(message)&&panel.querySelector('input').value==='Verified'})()`);
     const settingsFile = path.join(e.dir, 'settings.json');
     const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8')); assert.deepEqual(saved.delivery, { label: 'Verified', retained: 'keep' });
-    await js(`document.querySelector('.extension-action').click()`);
+    await js(`document.querySelector('${panelSelector} .extension-action').click()`);
     assert.equal(await js(`document.getElementById('query').value`), 'Review this project');
     assert.deepEqual(await call('/sessions'), [], 'composer insertion must never create or submit a conversation');
     const toggle = enabled => call(`/api/extensions/${feature.id}/enabled`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ashub-Local': '1' }, body: JSON.stringify({ enabled }) });
     await toggle(false); await js(`document.dispatchEvent(new CustomEvent('ash:extensions-changed'))`);
-    await wait(`!document.querySelector('.extension-menu') && !document.querySelector('.extension-panel')`);
+    await wait(`!document.querySelector('${menu}') && !document.querySelector('${panelSelector}')`);
     await toggle(true); await js(`document.dispatchEvent(new CustomEvent('ash:extensions-changed'))`);
-    await wait(`!!document.querySelector('.extension-menu')`);
-    await js(`document.querySelector('.extension-menu').click()`);
-    await wait(`document.querySelector('.extension-panel input')?.value === 'Verified'`);
+    await wait(`!!document.querySelector('${menu}')`);
+    await js(`document.querySelector('${menu}').click()`);
+    await wait(`document.querySelector('${panelSelector} input')?.value === 'Verified'`);
     await js(`document.getElementById('plugins-toggle').click()`);
     const row = `.plugin-item:has(#plugin-toggle-${feature.pluginId})`;
     await wait(`!!document.querySelector('${row} .plugin-configure')`);
@@ -79,23 +83,23 @@ app.whenReady().then(async () => {
     assert.deepEqual(await js(`Array.from(document.querySelectorAll('${row} .plugin-config > :is(section,details)'), e => e.classList[1])`),
       ['plugin-entry-section', 'plugin-permission-section', 'plugin-config-disclosure', 'plugin-config-disclosure']);
     await js(`document.querySelector('${row} .plugin-entry-toggle').click()`);
-    await wait(`document.querySelector('.extension-menu.rail-unpinned') && !document.querySelector('.rail-more').hidden`);
+    await wait(`document.querySelector('${menu}.rail-unpinned') && !document.querySelector('.rail-more').hidden`);
     const openSettings = () => js(`{ const open=document.querySelector('${row} .plugin-panel-open'); open.focus(); open.click(); }`);
-    const settingsOpen = `document.getElementById('plugins-overlay').hidden && !document.querySelector('.extension-panel').hidden && document.querySelector('.extension-panel input')?.value === 'Verified'`;
+    const settingsOpen = `document.getElementById('plugins-overlay').hidden && !document.querySelector('${panelSelector}').hidden && document.querySelector('${panelSelector} input')?.value === 'Verified'`;
     for (const close of [
-      `document.querySelector('.extension-panel .p-icon-btn').click()`,
+      `document.querySelector('${panelSelector} .p-icon-btn').click()`,
       `document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`,
     ]) {
       await openSettings();
       await wait(settingsOpen);
       await js(close);
-      assert(await js(`document.querySelector('.extension-panel').hidden`), 'both close routes dismiss the installed panel');
+      assert(await js(`document.querySelector('${panelSelector}').hidden`), 'both close routes dismiss the installed panel');
       assert(await js(`document.activeElement.matches('.rail-more')`), 'closing settings opened from Plugins must return focus to the visible More tools entry when unpinned');
       await js(`document.getElementById('plugins-toggle').click()`);
       await wait(`document.querySelector('${row} .plugin-panel-open:not([hidden])') && !document.querySelector('${row} .plugin-config').hidden`);
     }
     await js(`document.querySelector('${row} .plugin-entry-toggle').click()`);
-    await wait(`document.querySelector('.extension-menu:not(.rail-unpinned)')`);
+    await wait(`document.querySelector('${menu}:not(.rail-unpinned)')`);
     await openSettings();
     await wait(settingsOpen);
     for (const width of [390, 320]) {
@@ -105,7 +109,7 @@ app.whenReady().then(async () => {
       await wait(`innerWidth === ${width}`);
       const layout = await js(`(async () => {
         await document.fonts.ready;
-        const p = document.querySelector('.extension-panel');
+        const p = document.querySelector('${panelSelector}');
         await Promise.all(p.getAnimations({subtree:true}).map(a => a.finished.catch(() => {})));
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const r = p.getBoundingClientRect();
@@ -117,7 +121,7 @@ app.whenReady().then(async () => {
       assert(layout.left >= -1 && layout.right <= width + 1 && layout.scrollWidth <= layout.clientWidth + 1,
         'panel overflow at ' + width + ': ' + JSON.stringify(layout));
     }
-    const glyph = await js(`document.querySelector('.extension-menu path').getAttribute('d')`);
+    const glyph = await js(`document.querySelector('${menu} path').getAttribute('d')`);
     const icons = await js(`(async () => {
       const { mountDeclarativeUI } = await import('/js/extensions/declarative-ui.js');
       return [[], ['browser-pages']].map(capabilities => {
@@ -135,7 +139,7 @@ app.whenReady().then(async () => {
     await js(`document.querySelector('${row} .plugin-uninstall-confirm button').click()`);
     assert((await call('/api/plugins')).plugins.some(p=>p.id===feature.pluginId));
     await js(`document.querySelector('${row} .plugin-uninstall-open').click();document.querySelector('${row} .plugin-uninstall-submit').click()`);
-    await wait(`!document.querySelector('.extension-menu') && !document.querySelector('${row} .plugin-uninstall-open')`);
+    await wait(`!document.querySelector('${menu}') && !document.querySelector('${row} .plugin-uninstall-open')`);
     assert(!(await call('/api/plugins')).plugins.some(p=>p.id===feature.pluginId));
     assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile,'utf8')).delivery,saved.delivery);
     console.log('PASS real installed UI: ZIP confirmation, host discovery, full app mount, durable form save, draft-only action, disable/reenable and 320/390px layout');

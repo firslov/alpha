@@ -8,7 +8,7 @@ import { PYTHON_BATCH_LIMIT, PYTHON_CALL_LIMIT, PYTHON_INPUT_LIMIT, PYTHON_PACKE
   darwinPythonWorkflowLauncher, isPythonWorkflowTimeout, PythonSetupError, workflowRecord, workflowText,
   type PythonChildReceipt, type PythonWorkflowLauncher } from './python-runner.js';
 import { METRIC_PRESET, metricWorkflowProperties, prepareMetricWorkflow, loadMetricWorkflow } from './metric-citations.js';
-import { EVIDENCE_PRESET, captureBytes, checksSchema, packetSchema, packetRef, prepareEvidenceWorkflow, loadEvidenceWorkflow, validateEvidenceResult } from './evidence-check.js';
+import { EVIDENCE_PRESET, captureBytes, checksSchema, packetSchema, packetRef, prepareEvidenceWorkflow, loadEvidenceWorkflow, validateEvidenceResult, workflowFileName, workflowPathRule } from './evidence-check.js';
 
 export const METRIC_CHILD_LIMITS = Object.freeze({ maxIterations: 1, budgetTokens: 1024 });
 const METRIC_INPUT_TOKENS = 16_384;
@@ -47,8 +47,6 @@ export interface PythonWorkflowHost extends PythonWorkflowResolver {
 
 const identity = (v: unknown): v is string => workflowText(v, 256) && !!v.trim() && !/[\p{Cc}\p{Cf}]/u.test(v);
 const modelName = (v: unknown): v is string => identity(v) && /^[A-Za-z0-9][A-Za-z0-9_./:@+-]*$/u.test(v);
-const scriptName = (v: unknown): v is string => typeof v === 'string' && v.length <= 512 && v.endsWith('.py') &&
-  v.split('/').every(p => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u.test(p) && !/\s/u.test(p) && p !== 'node_modules');
 
 class ProjectRootError extends Error {
   constructor() { super('Current session must be at its active project root.'); }
@@ -117,7 +115,7 @@ export function createPythonWorkflowTool(host: PythonWorkflowHost, launcher: Pyt
     input_schema: { type: 'object', additionalProperties: false, properties: {
       ...metricWorkflowProperties,
       preset: { type: 'string', enum: [EVIDENCE_PRESET, METRIC_PRESET] }, packet: packetSchema, checks: checksSchema,
-      script: { type: 'string', maxLength: 512 }, input: { type: 'string', maxLength: PYTHON_INPUT_LIMIT },
+      script: { type: 'string', maxLength: 512, description: `.py file, not inline code. ${workflowPathRule}` }, input: { type: 'string', maxLength: PYTHON_INPUT_LIMIT },
       roles: { type: 'array', maxItems: PYTHON_CALL_LIMIT, items: { type: 'object', additionalProperties: false,
         required: ['role'], properties: { role: { type: 'string', maxLength: 256 }, alias: { type: 'string', maxLength: 48 },
           model: { type: 'string', maxLength: 256 } } } },
@@ -164,8 +162,10 @@ export function createPythonWorkflowTool(host: PythonWorkflowHost, launcher: Pyt
           input = plan.input;
         } else {
           const { script, roles } = args;
-          if (Object.keys(args).some(k => !['script', 'roles', 'input', 'packet'].includes(k)) || !scriptName(script) ||
-              !Array.isArray(roles) || roles.length > PYTHON_CALL_LIMIT || (packet && roles.length !== 0)) throw Error('Invalid Python workflow arguments; a packet requires roles: [].');
+          if (Object.keys(args).some(k => !['script', 'roles', 'input', 'packet'].includes(k))) throw Error('Unexpected Python workflow field.');
+          if (!workflowFileName(script, '.py')) throw Error(`Invalid script: expected a .py file, not inline code. ${workflowPathRule}`);
+          if (packet && (!Array.isArray(roles) || roles.length)) throw Error('A packet requires roles: [].');
+          if (!Array.isArray(roles) || roles.length > PYTHON_CALL_LIMIT) throw Error(`Expected roles: an array of at most ${PYTHON_CALL_LIMIT} entries.`);
           projectScript = script;
           input = Object.hasOwn(args, 'input') ? args.input : '';
           for (const entry of roles) {

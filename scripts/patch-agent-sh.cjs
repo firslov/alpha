@@ -32,14 +32,67 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     })) })) }, 'provider request body refresh');
     hunks.apply(kernel, require('./patches/openrouter-catalog-lifecycle.json'), 'OpenRouter catalog lifecycle');
     hunks.apply(kernel, require('./patches/codex-summary-boundaries.json'), 'Codex summary boundaries');
-    hunks.apply(kernel, require('./patches/subagent-request-retry.json'), 'subagent request retry');
+    hunks.apply(kernel, require('./patches/codex-reference.json'), 'Codex reference prefix');
+    hunks.apply(kernel, require('./patches/codex-cache-prefix.json'), 'Codex cacheable instructions');
+    hunks.apply(kernel, require('./patches/codex-tail.cjs'), 'Codex HTTP tail reuse');
+    // Keep the exact previous target as the upgrade anchor. The interactive
+    // host streams output immediately; a child instead buffers its own reply.
+    const upgrade = (spec,change) => ({files:spec.files.map(file=>({...file,hunks:file.hunks.map(h=>{
+      const after=change(h.after);
+      return after===h.after ? h : {...h,previous:h.after,after};
+    })}))});
+    const retry = upgrade(require('./patches/subagent-request-retry.json'), source=>source
+      .replace('const requireCompleteToolCalls =', (line,offset) => {
+        const pad=source.slice(source.lastIndexOf('\n',offset)+1,offset);
+        return [
+          'const foreground = !signal.aborted && this.handlers.hasBase?.("conversation:request-history");',
+          'if (foreground && pendingToolCalls.length && (!finishReason || finishReason === "length" || finishReason === "content_filter"))',
+          '  throw new Error("Incomplete model tool-call response; nothing dispatched.");',line,
+        ].join('\n'+pad);
+      })
+      .replace('if (requireCompleteToolCalls) throw new Error("Subagent tool call contained invalid JSON arguments.");',
+        'if (foreground || requireCompleteToolCalls) throw new Error("Model tool call contained invalid JSON arguments.");'));
+    hunks.apply(kernel, retry, 'model tool-call integrity and subagent request retry');
     hunks.apply(kernel, require('./patches/model-stream-retry-owner.json'), 'model stream retry owner');
     hunks.apply(kernel, require('./patches/tool-cancel-settlement.json'), 'tool cancel settlement');
-    hunks.apply(kernel, contextBudget, 'alpha native context budget');
+    // A normal TCP EOF after tool_use is not a Messages stop signal. Let the
+    // proxy publish its usual partial, non-retryable error instead of a fake success.
+    const finish='const finish = (this.stopReason && FINISH[this.stopReason]) ?? (this.toolCount ? "tool_calls" : "stop");';
+    hunks.apply(kernel,{files:['src/agent/extensions/anthropic-provider/translate.ts','dist/agent/extensions/anthropic-provider/translate.js'].map(path=>({
+      path,hunks:[{before:finish,after:`if (this.toolCount && !this.stopReason) throw new Error("Incomplete Anthropic tool-call response.");\n${path.endsWith('.ts')?'    ':'        '}${finish}`}],
+    }))},'Anthropic tool-call completion');
+    // Nested catch blocks in the TS kernel cannot use `typeof this` here.
+    // Infer from the local prepare closure, retaining the previous installed hunk.
+    hunks.apply(kernel, upgrade(contextBudget,source=>source
+      .replace('let revised: ReturnType<typeof this.prepareModelRequest>', 'let revised: ReturnType<typeof prepare>')
+      .replace('let received = false;', 'let received = false, displayed = false;')
+      .replace('() => { received = true; }','(visible = false) => { received = true; displayed ||= visible; }')
+      .replace('markReceived: () => void','markReceived: (visible?: boolean) => void')), 'alpha native context budget');
+    // Private, non-wire callback for checked_run only. Intercepted and background
+    // commands must never look like successful foreground executions.
+    hunks.apply(kernel, { files: ['src/agent/tools/bash.ts','dist/agent/tools/bash.js'].map(path => {
+      const pad = path.endsWith('.ts') ? '      ' : '            ';
+      const spawn = 'const { session, done } = executeCommand({';
+      const finish = 'let content = session.truncated';
+      return { path, hunks: [
+        {before:'if (args.run_in_background === true && opts.background) {', after:
+          `if (args.alphaGuarded === true && (!Reflect.get(args, Symbol.for("alpha.checkedRun")) || args.run_in_background === true)) throw new Error("Command not run: missing foreground guard");\n${pad}if (args.run_in_background === true && opts.background) {`},
+        {before: spawn, after: `const checked = Reflect.get(args, Symbol.for("alpha.checkedRun"));\n${pad}checked?.start(command, opts.getCwd(), timeout);\n${pad}${spawn}`},
+        {before: 'const started = Date.now();', after: `checked?.observe(session.process);\n${pad}const started = Date.now();`},
+        {before: finish, previous:`checked?.finish(session.exitCode, session.truncated, session.spawnFailed);\n${pad}${finish}`,
+          after:`if (checked) await checked.finish(session.exitCode, session.truncated, session.spawnFailed);\n${pad}${finish}`},
+      ] };
+    }) }, 'foreground command receipts');
     // Host policy is specific to foreground requests; standalone runs retain their own options.
     hunks.apply(kernel, { files: ['src/agent/agent-loop.ts', 'dist/agent/agent-loop.js'].map(path => {
       const pad = path.endsWith('.ts') ? '    ' : '        ';
       return { path, hunks: [
+        // Inline protocols extract fenced calls only after the stream has closed.
+        { before: 'fullResponseText += text;', after:
+          `if (toolCalls.length && !streamedToolCalls.length && this.handlers.hasBase?.("conversation:request-history") && (!result.finishReason || result.finishReason === "length" || result.finishReason === "content_filter")) throw new Error("Incomplete model tool-call response; nothing dispatched.");\n${pad}  fullResponseText += text;` },
+        { before: 'if (displayText) {', after: `if (displayText) {\n${pad.repeat(3)}markReceived(true);` },
+        { before: '// Retryable transient error — backoff',
+          after: `if (displayed && this.handlers.hasBase?.("conversation:request-history")) throw e;\n${pad.repeat(2)}// Retryable transient error — backoff` },
         { before: 'let first = true;', after: 'let first = true, iteratorDone = false;' },
         { before: 'define("agent:dispose", () => this.dispose());',
           after: `define("agent:reasoning-cut", () => this.reasoningCut);\n${pad}define("agent:dispose", () => this.dispose());` },
@@ -92,6 +145,11 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
         { before: 'return fullResponseText;', after: `this.acceptingSteer = false;\n${unit.repeat(2)}return fullResponseText;` },
       ] };
     }) }, 'host-confirmed tool final');
+    hunks.apply(kernel, {files: [{path:'src/agent/events.ts', hunks:[{
+      before:'"agent:response-chunk": { blocks: ContentBlock[] };',
+      after:'"agent:response-chunk": { blocks: ContentBlock[]; delivery?: true };',
+    }]}]}, 'host-confirmed delivery event type');
+    hunks.apply(kernel, require('./patches/checked-batch.cjs'), 'verified edit and check batch');
     hunks.apply(kernel, require('./patches/shell-exit-cleanup.json'), 'Shell exit cleanup');
     // A hub can have hundreds of live bridges. Share one exit hook between
     // active job tables; idle conversations must not retain process listeners.
@@ -99,6 +157,7 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     hunks.apply(kernel, require('./patches/background-job-cancellation.json'), 'background job cancellation');
     hunks.apply(kernel, require('./patches/tool-call-codec.json'), 'provider tool-call codec');
     hunks.apply(kernel, require('./patches/file-tool-guidance.json'), 'file tool guidance');
+    hunks.apply(kernel, require('./patches/locate-read.cjs'), 'bounded directory and text discovery');
     return count;
   });
 }

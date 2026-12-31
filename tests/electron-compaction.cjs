@@ -89,6 +89,29 @@ app.whenReady().then(async()=>{try{
  send('agent:processing-start',{});send('agent:response-chunk',{blocks:[{type:'text',text:report}]});send('agent:processing-done',{});
  await wait(`Array.from(document.querySelectorAll('.agent-reply:not(.streaming)')).some(n=>!n.querySelector('.delivery-report') && n.textContent.includes('"checks"'))`);
  assert.equal(await js('document.querySelectorAll(".delivery-report").length'),1,'a query header alone is not a receipt');
+ // Exercise real visibility, not just textContent of a CSS-hidden status.
+ const entered=Promise.withResolvers(),live=Promise.withResolvers();
+ bridges[0].submit=query=>{bridges[0].messages.push({role:'user',content:query});entered.resolve();return live.promise};
+ const posted=fetch(base+'/'+instanceId+'/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:'核查处理中状态'})});
+ await entered.promise;
+ const visible=text=>`[...document.querySelectorAll('.execution-activity-label,.thinking-status-label')].some(n=>n.getClientRects().length&&n.innerText===${JSON.stringify(text)})`;
+ const status=phase=>send('agent:request-status',{phase});
+ send('agent:tool-started',{name:'workflow_python',toolCallId:'wf'});
+ send('agent:tool-completed',{name:'workflow_python',toolCallId:'wf',rawOutput:'OK'});
+ status('slowTotal');await wait(visible('累计等待已达 10 秒，正在等模型输出'));status('clear');
+ send('agent:tool-started',{name:'spawn_agent',toolCallId:'bg',rawInput:{background:true,task:'test'}});
+ send('subagent:started',{toolCallId:'bg',subagentId:'child',type:'explore'});
+ send('agent:tool-completed',{name:'spawn_agent',toolCallId:'bg'});
+ status('summarizing');await wait(visible('正在生成对话摘要'));status('clear');
+ send('subagent:done',{subagentId:'child'});
+ // This frame exceeds the bounded replay limit, clipping processing-start.
+ send('agent:tool-started',{name:'fixture',toolCallId:'big',rawInput:{x:'x'.repeat(60000)}});
+ send('agent:tool-completed',{name:'fixture',toolCallId:'big'});
+ status('checkingContext');await wait(visible('正在核验上下文和来源'));
+ await win.loadURL(base);await js(`import('/js/session-manager.js').then(m=>{m.openTab(${JSON.stringify(instanceId)})})`);
+ await wait(visible('正在核验上下文和来源'));
+ status('clear');live.resolve({stopReason:'end_turn'});assert((await posted).ok);
+ await wait('!'+visible('正在核验上下文和来源'));
  // Rebuild a branch after the old wire sentinel but before its remaining DOM batches.
  await js(`(async()=>{
    const s=(await import('/js/session-manager.js')).activeSession.value;

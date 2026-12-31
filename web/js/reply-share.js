@@ -39,7 +39,9 @@ export function preview(reply, zh) {
     footer.hidden = false;
     prev.parentElement.hidden = pages.length === 1;
     copy.hidden = !navigator.clipboard?.write || !window.ClipboardItem;
+    let copyVersion = 0;
     const show = i => {
+      ++copyVersion; // Returning to the same page must not revive an earlier copy.
       release();
       page = i;
       prev.disabled = i === 0;
@@ -54,13 +56,15 @@ export function preview(reply, zh) {
     prev.onclick = () => show(page - 1);
     next.onclick = () => show(page + 1);
     copy.onclick = async () => {
-      const at = page;
+      const version = ++copyVersion;
+      let message;
       try {
-        await navigator.clipboard.write([new ClipboardItem({'image/png':pages[at]})]);
-        if (at === page) feedback.textContent = zh ? '已复制' : 'Copied';
+        await navigator.clipboard.write([new ClipboardItem({'image/png':pages[page]})]);
+        message = zh ? '已复制' : 'Copied';
       } catch {
-        if (at === page) feedback.textContent = zh ? '请保存 PNG' : 'Save PNG instead';
+        message = zh ? '请保存 PNG' : 'Save PNG instead';
       }
+      if (dialog.open && version === copyVersion) feedback.textContent = message;
     };
     show(0);
   }).catch(error => {

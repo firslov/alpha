@@ -1,13 +1,42 @@
 import {
-  escape, fmtNum, langForPath, highlightDiffLine,
+  escape, langForPath, highlightDiffLine,
   diffToText, copyToClipboard,
 } from "../utils.js";
 import { append } from "./tool-group.js";
 import { t, lang } from "../i18n.js";
+import { icon } from '../icons.js';
 import "../conversation-presentation.js";
 
 const { usageMetrics } = globalThis.AsHubConversationPresentation;
 const { toolDisplayName } = globalThis.AsHubConversationPresentation;
+
+// Let the native disclosure own visibility, including late results and children
+// that never invoked a tool. Updating the stream must not reopen a closed row.
+export function createSubagentBlock(type, taskText, batch = false) {
+  const block = document.createElement('details');
+  block.className = 'subagent-block';
+  const roles = { reviewer: '审查', review: '审查', explore: '探索', research: '研究', worker: '执行', implement: '实现', plan: '规划' };
+  const label = lang.value === 'zh' && Object.hasOwn(roles, type) ? roles[type] : type;
+  const text = String(taskText ?? '');
+  // Bound by code points; keep numbered steps and initials such as “e.g.” intact.
+  const summary = text.trim().match(/^[^\r\n。]{0,160}/u)[0].split(/(?<=\p{L}{2})\.\s/u, 1)[0];
+  block.innerHTML =
+    `<summary class="subagent-head">` +
+      `<span class="subagent-icon">${icon('collab')}</span><span class="subagent-spinner"></span>` +
+      `<span class="subagent-type-badge">${escape(label)}</span>` +
+      `<span class="subagent-label">${escape(summary)}</span>` +
+      `<span class="subagent-notice"></span><span class="subagent-phase"></span>` +
+      `<span class="subagent-tools-count"></span><span class="subagent-elapsed"></span>` +
+    `</summary>` +
+    `<div class="subagent-detail">` +
+      `<div class="subagent-prompt"></div><div class="subagent-meta"></div>` +
+      `<div class="subagent-body"></div><div class="subagent-result" hidden></div>` +
+    `</div>`;
+  block.querySelector('.subagent-type-badge').title = type;
+  if (batch) block.classList.add('subagent-batch');
+  else block.querySelector('.subagent-prompt').textContent = text;
+  return block;
+}
 
 export function renderSubagentCancellation(block, head) {
   block.classList.remove("subagent-failed");
@@ -16,8 +45,11 @@ export function renderSubagentCancellation(block, head) {
   const icon = head.querySelector(".subagent-icon");
   if (icon) { icon.textContent = "■"; icon.style.color = ""; }
   head.querySelector(".subagent-degraded")?.remove();
-  head.querySelector(".subagent-tokens-used")?.remove();
-  head.querySelector(".subagent-id")?.remove();
+  if (!block.classList.contains('subagent-swarm')) {
+    const meta = block.querySelector('.subagent-meta');
+    meta?.querySelector('.subagent-tokens-used')?.remove();
+    meta?.querySelector('.subagent-id')?.remove();
+  }
   if (head.querySelector(".subagent-cancelled-badge")) return;
   const badge = document.createElement("span");
   badge.className = "subagent-cancelled-badge";
@@ -25,55 +57,15 @@ export function renderSubagentCancellation(block, head) {
   head.appendChild(badge);
 }
 
-export const hideUsage = (session) => {
-  const strip = session?.usageStripEl;
-  if (!strip) return;
-  if (strip.closest(".chat-wrap")?.dataset.uiUsageSticky === "true") return;
-  strip.hidden = true;
-};
-
+// Per-view data only: background replay must never write to the shared composer.
 export const renderUsage = (session) => {
-  const st = session?.state;
-  if (!st?.lastUsage) return;
-  const usageEl = session?.usageEl;
-  if (!usageEl) return;
+  const st = session.state;
+  if (!st?.lastUsage) return null;
   const metrics = usageMetrics(st.lastUsage, st.contextWindow);
-  const { contextTokens, contextEstimated, cacheHit, cacheMiss, cacheRatio } = metrics;
-  const pct = metrics.contextPercent ?? 0;
-  const ctxText = contextTokens === null ? "" : `${contextEstimated ? "≈" : ""}${(contextTokens / 1000).toFixed(1)}k`
-    + (metrics.contextPercent !== null ? ` / ${(st.contextWindow / 1000).toFixed(0)}k` : "");
-  const cacheRatioPct = cacheRatio * 100;
-  const cacheRatioClass = cacheRatioPct >= 80 ? "high" : cacheRatioPct >= 40 ? "mid" : "low";
-  // Floor to 1 decimal so a near-miss (e.g. 99.85%) never reads as a perfect 100%.
-  const cachePctLabel = metrics.cachePercent.toFixed(1);
-  const cacheTooltip = `${t("usage.cache")}: ${fmtNum(cacheHit)} / ${fmtNum(cacheMiss)} (${cachePctLabel}%)`;
-  // SVG ring: r=9, circumference ≈ 56.5487
-  const ringCircum = 56.5487;
-  const ringOffset = ringCircum * (1 - cacheRatio);
-  const cacheHtml = !metrics.cacheReported
-    ? `<span class="usage-chip usage-cache" title="${t("usage.cache.unreported")}">${t("usage.cache.unknown")}</span>`
-    : metrics.hasCache
-    ? `<span class="usage-chip usage-cache" title="${cacheTooltip}">` +
-        `<svg class="cache-ring" viewBox="0 0 24 24" width="16" height="16">` +
-          `<circle class="cache-ring-track" cx="12" cy="12" r="9"/>` +
-          `<circle class="cache-ring-fill ${cacheRatioClass}" cx="12" cy="12" r="9"` +
-            ` stroke-dasharray="${ringCircum}" stroke-dashoffset="${ringOffset.toFixed(2)}"/>` +
-        `</svg>` +
-        `<span class="cache-pct ${cacheRatioClass}">${cachePctLabel}%</span>` +
-      `</span>`
-    : "";
-
-  const contextHtml = !ctxText ? "" :
-    `<span class="usage-chip usage-ctx" title="${t("usage.context")}">` +
-      (metrics.contextPercent !== null
-        ? `<span class="usage-bar"><span style="width:${pct}%"></span></span>`
-        : "") +
-      `${ctxText}</span>`;
-  usageEl.innerHTML =
-    `<span class="usage-chip usage-total" title="${t("usage.total")}">${fmtNum(metrics.total)}</span>` +
-    cacheHtml + contextHtml;
-  usageEl.classList.toggle("warm", pct >= 30 && pct < 70);
-  usageEl.classList.toggle("hot", pct >= 70);
+  const { contextTokens, contextEstimated, contextPercent } = metrics;
+  const ctxText = contextTokens === null ? '' : `${contextEstimated ? '≈' : ''}${(contextTokens / 1000).toFixed(1)}k`
+    + (contextPercent === null ? '' : ` / ${(st.contextWindow / 1000).toFixed(0)}k`);
+  return { ...metrics, ctxText, level: contextPercent >= 90 ? 'hot' : contextPercent >= 75 ? 'warn' : 'normal' };
 };
 
 export const renderTurnSep = (session, ts, beforeNode = null) => {
@@ -184,20 +176,9 @@ export const renderDiffBlock = (diff, filePath) => {
   return wrap;
 };
 
-const CMD_COLLAPSE = 100;
+const { toolCategory, formatStepDuration } = globalThis.AsHubConversationPresentation;
 
-const TOOL_ICON_PATHS = {
-  read: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h8"/>',
-  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
-  execute: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
-  write: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/>',
-};
-
-const renderToolIcon = (kind) => {
-  const paths = kind && TOOL_ICON_PATHS[kind];
-  if (!paths) return "";
-  return `<svg class="tool-icon tool-icon--${escape(kind)}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
-};
+export const renderToolIcon = kind => icon(kind, {className: 'tool-icon'});
 
 export const buildToolRow = (p) => {
   observeToolLanguage();
@@ -210,9 +191,8 @@ export const buildToolRow = (p) => {
   row.dataset.toolTitle = p?.title ?? "";
   row.title = row.dataset.toolName;
 
-  const iconSvg = renderToolIcon(p?.kind);
-  const fallbackIcon = typeof p?.icon === "string" && p.icon.length > 0 ? p.icon : "";
-  const iconHtml = iconSvg || escape(fallbackIcon || "·");
+  const category = toolCategory(p);
+  const iconHtml = renderToolIcon(category);
   const raw = (p?.rawInput && typeof p.rawInput === "object") ? p.rawInput : {};
   // agent-loop appends ": <description>" to bash titles; strip it.
   let title = p?.title || p?.name || t("tool");
@@ -233,31 +213,29 @@ export const buildToolRow = (p) => {
     else detail = raw.pattern ?? raw.query ?? raw.path ?? (p?.name?.startsWith("conversation_") ? raw.id ?? (Array.isArray(raw.targets) ? raw.targets.map(target => target?.id).filter(id => typeof id === "string").join(", ") : "") : "");
   }
 
-  const cmdFull = (raw.command && typeof raw.command === "string" && raw.command.length > CMD_COLLAPSE)
-    ? raw.command : "";
-  if (cmdFull) raw.command = cmdFull.slice(0, CMD_COLLAPSE).trimEnd() + "…";
-
-  const detailHtml = renderToolDetail(detail, raw, sourceLanguage);
-  if (cmdFull) raw.command = cmdFull;
-
-  row.innerHTML =
-    `<span class="tool-name">${iconHtml}${title ? ` <span class="tool-label">${escape(title)}</span>` : ""}</span>` +
-    (detailHtml ? ` ${detailHtml}` : "");
-
-  if (cmdFull) {
-    const detailEl = row.querySelector(".tool-detail");
-    if (detailEl) {
-      detailEl.classList.add("tool-cmd-collapsed");
-      detailEl.title = t("click.expand.cmd");
-      detailEl.style.cursor = "pointer";
-      detailEl.addEventListener("click", () => {
-        const expanded = detailEl.classList.toggle("tool-cmd-expanded");
-        detailEl.textContent = expanded
-          ? "$ " + cmdFull
-          : "$ " + cmdFull.slice(0, CMD_COLLAPSE).trimEnd() + "…";
-        detailEl.title = expanded ? t("click.collapse.cmd") : t("click.expand.cmd");
-      });
-    }
+  const command = hasSource ? raw.source : typeof raw.command === 'string' ? raw.command : '';
+  if (command) detail = command;
+  else if (p.name === 'read_files' && Array.isArray(raw.files)) detail = raw.files.map(f=>f?.path).filter(Boolean).join(', ') || detail;
+  else if ((p.name === 'grep' || p.name === 'locate_read') && raw.pattern) detail = [raw.pattern, raw.path].filter(Boolean).join(' · ');
+  else if (p.name === 'display_images' && Array.isArray(raw.images)) detail = raw.images.map(image=>image?.path).filter(Boolean).join(', ') || detail;
+  if (category === 'desktop' && typeof raw.appName === 'string') row.dataset.app = raw.appName;
+  const prose = category === 'desktop' || category === 'browser';
+  if (prose && !detail) detail = raw.goal || raw.expect || raw.url;
+  const target = String(detail || row.dataset.app || '');
+  row.innerHTML = `<span class="tool-ico" aria-hidden="true">${iconHtml}</span>` +
+    `<span class="tool-main"><span class="tool-label">${escape(title)}</span>` +
+    `<span class="tool-detail${prose ? ' is-prose' : ''}">${escape(target.slice(0, 400))}</span></span>` +
+    '<span class="tool-mark"></span>';
+  if (target) row.title = `${row.dataset.toolName} · ${target}`;
+  if (command) {
+    const bar = document.createElement('div');
+    bar.className = 'step-inspect-bar';
+    bar.innerHTML = renderToolDetail(command, raw, sourceLanguage);
+    const copy = document.createElement('button');
+    copy.type = 'button'; copy.className = 'tool-body-btn copy-btn'; copy.textContent = t('copy');
+    copy.addEventListener('click', () => copyToClipboard(command, copy));
+    bar.appendChild(copy);
+    row._commandBar = bar;
   }
 
   return row;
@@ -271,7 +249,7 @@ export const renderToolDetail = (detail, raw, sourceLanguage = "") => {
     if (sourceLanguage && window.hljs && window.hljs.getLanguage(sourceLanguage)) {
       try {
         html = window.hljs.highlight(src, { language: sourceLanguage }).value;
-        langClass = ` language-${sourceLanguage}`;
+        langClass = ` language-${escape(sourceLanguage)}`;
       } catch {}
     }
     return `<code class="tool-detail tool-cmd hljs${langClass}">${html}</code>`;
@@ -338,15 +316,64 @@ export const renderToolBody = (lines) => {
   return wrap;
 };
 
+// Only a host debug receipt can relate two observations. Never infer a
+// recovery from the next command, its exit code, or text in a tool log.
+function debugDiagnostic(raw, outcome) {
+  if (typeof raw !== 'string' || raw.length > 220000) return;
+  let run;
+  try { run = JSON.parse(raw); } catch { return; }
+  if (run?.state === 'incomparable' && run.comparable === false) return 'unverified';
+  if (run?.state === 'compared' && run.comparable === true && run.delta?.recurringFailure > 0) return 'reproduced';
+  if (!run?.runId) return;
+  if (run.state === 'stale' || run.state === 'interrupted') return 'unverified';
+  if (run.state === 'unresolved') return 'unresolved';
+  if (outcome !== 'ended' || run.state !== 'clean' || run.lastTest?.passed !== true) return;
+  const checks = run.testEvidence?.observations;
+  if (Array.isArray(checks) && checks.some(check => check?.delta?.nowPassing > 0)) return 'recovered';
+}
+
+export function finishToolRow(row, p, outcome, end) {
+  const mark = row.querySelector('.tool-mark') || row.appendChild(document.createElement('span'));
+  mark.className = 'tool-mark';
+  const diff = p.resultDisplay?.body?.diff;
+  const elapsed = end == null ? '' : formatStepDuration(end - Number(row.dataset.startedAt));
+  const summary = String(p.resultDisplay?.summary ?? '');
+  mark.title = [summary, elapsed].filter(Boolean).join(' · ');
+  if (row.dataset.toolName === 'workflow_debug' && (outcome === 'ended' || outcome === 'failed')) {
+    const diagnostic = debugDiagnostic(p.rawOutput, outcome);
+    if (diagnostic) {
+      row.dataset.diagnostic = diagnostic;
+      mark.dataset.detail = mark.title;
+    }
+  }
+  if (outcome === 'failed' && Number.isFinite(p.exitCode) && p.exitCode !== 0) row.dataset.exit = String(p.exitCode);
+  if (outcome === 'partial') row.dataset.reason = p.degraded === 'budget' ? 'subagent.partial.budget' : 'subagent.partial.iterations';
+  if (outcome === 'ended') mark.textContent = diff ? `+${diff.added ?? 0} −${diff.removed ?? 0}` : elapsed || summary;
+  localizeToolRow(row);
+}
+
+function localizeToolRow(row) {
+  const { diagnostic, exit } = row.dataset;
+  const failed = row.classList.contains('err') && !diagnostic;
+  const label = row.querySelector('.tool-label');
+  if (label) label.textContent = toolDisplayName({name:row.dataset.toolName, kind:row.dataset.kind, title:row.dataset.toolTitle, failed}, lang?.value);
+  const mark = row.querySelector('.tool-mark');
+  if (!mark) return;
+  const code = exit ? `${lang?.value === 'zh' ? '退出码' : 'Exit'} ${exit}` : '';
+  if (diagnostic) {
+    mark.textContent = t(`activity.${diagnostic}`);
+    mark.title = [mark.textContent, code, mark.dataset.detail].filter(Boolean).join(' · ');
+  } else if (failed) mark.textContent = code || t('error');
+  else if (row.classList.contains('cancelled')) mark.textContent = t('subagent.cancelled');
+  else if (row.dataset.reason) mark.textContent = t(row.dataset.reason);
+}
+
 // Existing rows follow the interface language without replacing output nodes.
 let observingToolLanguage = false;
 function observeToolLanguage() {
   if (observingToolLanguage) return;
   observingToolLanguage = true;
   document.addEventListener("langchange", () => {
-    document.querySelectorAll(".tool-row").forEach(row => {
-      const label = row.querySelector(".tool-label");
-      if (label) label.textContent = toolDisplayName({ name: row.dataset.toolName, title: row.dataset.toolTitle }, lang?.value);
-    });
+    document.querySelectorAll('.tool-row').forEach(localizeToolRow);
   });
 }

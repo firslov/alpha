@@ -6,7 +6,7 @@ export const names = [todo, debug, python, plan, dispatch, review, send, batch];
 const direct = {kind:'direct', progress:false};
 const complex = {kind:'complex', progress:true};
 const iteration = {kind:'iteration', progress:true};
-const project = {workflow:plan, dispatch:true, review:true};
+const project = {workflow:plan, dispatch:true, review:true, runLocal:false};
 const iterativeTeam = '请安排项目组成员并行排查并修复，最多三轮，连续两轮没有问题就停止。';
 const handoff = '请让两名成员分别检查图例和索引，任务独立。';
 const calculate = '请用 Python 重复复算表中数据并核对字段，最多三轮。';
@@ -30,7 +30,7 @@ export const cases = [
   task('review-only', '交给项目成员做一次限定文字评审。', {...complex, ...project}),
   task('team-loop', iterativeTeam, {...iteration, ...project}),
   task('team-en', 'Have the project team run two rounds of tests and fixes.', {...iteration, ...project}),
-  task('plan-only', iterativeTeam, {...iteration, workflow:plan, dispatch:false, review:false}, [todo,plan,send]),
+  task('plan-only', iterativeTeam, {...iteration, workflow:plan, dispatch:false, review:false, runLocal:false}, [todo,plan,send]),
   task('local-fallback', iterativeTeam, {...iteration, workflow:debug}, [todo,debug,send,batch]),
   task('no-direct-bypass', iterativeTeam, iteration, [todo,send,batch,python]),
   task('local-debug', '请在本地项目排查并修复三轮，不用团队。', {...iteration, workflow:debug}),

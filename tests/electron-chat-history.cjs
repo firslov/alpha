@@ -19,7 +19,7 @@ app.whenReady().then(async()=>{try{
  const preview='正文 51\n\n'+('这是一段长度超过预览下限的完整正文。'.repeat(65))+'\n\n';
  const detailPath='实验报告/2022/净值 Q4 (终稿).csv';
  data[51].content=preview+'正文从下一段接续。'.repeat(125)+
-  '**展开后可见的加粗**\n\n历史公式 $x_1^2$，行内代码 `$x_1^2$`。\n\n~~~tex\n$x_1^2$\n~~~\n\n'+
+  '**展开后可见的加粗**\n\n历史公式 $x_1^2$，实体 &#57344;0:0&#57345;，行内代码 `$x_1^2$`。\n\n~~~tex\n$x_1^2$\n~~~\n\n'+
   `<b>HTML 作为文字</b>\n\n[**最终** \`净值 Q4 (终稿).csv\`](<${detailPath}> "CSV 明细") · ![**高清** \`曲线.png\`](${encodeURI('实验报告/曲线.png')} "日终图")`;
  // A genuine tree/replay with known stable IDs, no real model or user data.
  const call={id:'saved-old-tool',type:'function',function:{name:'read_file',arguments:'{"path":"fixture.txt"}'}};
@@ -86,6 +86,29 @@ app.whenReady().then(async()=>{try{
  await js(`document.querySelector('.reply-preview header button').click()`);
  await wait(`!document.querySelector('.reply-preview')`);
  assert.equal(await js(usersVisible),originalUsers,'sharing must preserve user messages');
+ // Exercise stale clipboard completions without touching the system clipboard.
+ const copyStates=await js(`(async()=>{
+   const render=window.renderReplyPages, pending=[];
+   window.renderReplyPages=async()=>[1,2].map(n=>new Blob([n],{type:'image/png'}));
+   navigator.clipboard.write=()=>new Promise((resolve,reject)=>pending.push({resolve,reject}));
+   try {
+     const {preview}=await import('/js/reply-share.js');
+     preview(document.querySelector('${actions}'),true);
+     await Promise.resolve();
+     const dlg=document.querySelector('.reply-preview'), [close,prev,next,copy]=dlg.querySelectorAll('button');
+     const status=dlg.querySelector('footer [role=status]'), states=[];
+     const first=copy.onclick(); next.click(); prev.click();
+     pending[0].resolve(); await first; states.push(status.textContent);
+     const old=copy.onclick(), latest=copy.onclick();
+     pending[2].resolve(); await latest; states.push(status.textContent);
+     pending[1].reject(Error('late')); await old; states.push(status.textContent);
+     const failed=copy.onclick(); pending[3].reject(Error('denied')); await failed; states.push(status.textContent);
+     const last=copy.onclick(); close.click(); pending[4].resolve(); await last; states.push(status.textContent);
+     return states;
+   } finally {window.renderReplyPages=render;delete navigator.clipboard.write;}
+ })()`);
+ assert.deepEqual(copyStates,['','已复制','已复制','请保存 PNG','请保存 PNG'],'copy feedback must belong to the latest request on an open page');
+ await wait(`!document.querySelector('.reply-preview')`);
  // Hidden BrowserWindows otherwise suppress native focusout on blur().
  win.webContents.debugger.attach();
  await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
@@ -145,6 +168,19 @@ app.whenReady().then(async()=>{try{
  await wait(`document.querySelector(${JSON.stringify(reply+' .conversation-history-detail [role="status"]')}).textContent==='未能展开这条消息，请重试。'`);
  assert.equal(await withinReply("button.getAttribute('aria-disabled')"),null);
  assert.equal(await withinReply("row.querySelectorAll('.reply-copy-btn').length"),0,'a failed expansion cannot present a copy control');
+ // A failed archive can transiently reject detail with 409, then restore
+ // the exact same branch. Reconnect must not retain a dead disclosure.
+ const historyView=`document.querySelector('session-view[session-id="${id}"]')`;
+ const beforeConflict=await js(`${historyView}._replayInsertToken`);
+ s._closing=true;
+ try {
+   await clickExpand();
+   await wait(`document.querySelector(${JSON.stringify(reply+' .conversation-history-detail [role="status"]')}).textContent.includes('历史位置已变化')`);
+ } finally {s._closing=false;}
+ await js(`import('/js/session-manager.js').then(m=>m.forceReconnect())`);
+ await wait(`${historyView}._replayInsertToken>${beforeConflict} && ${historyView}._replayWireDone && !${historyView}.state.replaying`);
+ assert(await withinReply('button.offsetHeight>0'),'same-branch resync must restore the failed detail control');
+ assert.equal(await withinReply("row.querySelector('.conversation-history-detail [role=status]').textContent"),'');
  await withinReply('(button.focus({preventScroll:true}), button.click())');
  await wait(`document.querySelector(${JSON.stringify(reply+' strong')})?.textContent==='展开后可见的加粗'`);
  const markup = await withinReply(`({math:row.querySelectorAll('.katex').length,
@@ -213,7 +249,11 @@ app.whenReady().then(async()=>{try{
  assert(!(await js('document.querySelector(".session-stream").textContent')).includes('STORE ONLY'));
  await js(`document.querySelector(${JSON.stringify(saved+' summary')}).click()`);
  await wait(`document.querySelector(${JSON.stringify(saved+' .history-activity-list')})?.textContent.includes('STORE ONLY')`);
+ const savedCard=`document.querySelector(${JSON.stringify(saved)})`;
+ assert.deepEqual(await js(`(()=>{const c=${savedCard},r=c.querySelector('.tool-row');return [r?.querySelector('.tool-detail')?.textContent,r?.offsetHeight,[...c.querySelectorAll('pre,.history-activity-field')].some(e=>e.offsetHeight>0)]})()`),['fixture.txt',27,false],'journal-only records start as a compact step, never raw arguments and output');
+ await js(`${savedCard}.querySelector('.tool-row').click()`);
  const more=saved+' .history-activity-field .history-activity-more';
+ assert(await js(`document.querySelector(${JSON.stringify(more)}).offsetHeight>0`),'long result is reachable in the drawer');
  for(let i=0;i<8;i++) {
    if(await js(`document.querySelector(${JSON.stringify(more)}).hidden`))break;
    await js(`document.querySelector(${JSON.stringify(more)}).click()`);
@@ -234,7 +274,9 @@ app.whenReady().then(async()=>{try{
  const [entryId]=await s.store.appendMessages([{role:'user',content:body}]);
  const frame=(name,p)=>h.sseFrame({source:id,name,ts:Date.now()},p);
  s.queuedItems=new Map([[live,{id:live,query:body,delivery:'queue',revision:0}]]);
- s.replay.push(frame('agent:queued',{query:body,queueId:consumed,delivery:'steer'}),
+ const submitted=Date.now()-6252158;
+ s.replay.push(h.sseFrame({source:id,name:'agent:queued',ts:submitted},{query:body,queueId:consumed,delivery:'steer'}),
+   ...Array.from({length:2600},()=>frame('agent:usage',{})),
    frame('agent:query',{query:body,entryId,queueId:consumed,steering:true}),frame('agent:processing-done',{}),
    frame('agent:queued',{query:body,queueId:live,delivery:'queue'}));
  await js(`document.getElementById('query').value='保持此草稿';`);
@@ -242,6 +284,7 @@ app.whenReady().then(async()=>{try{
  await wait(`!!document.querySelector('[data-history-id="${entryId}"]') && document.querySelector('session-view:not([hidden])')._replayWireDone && !document.querySelector('session-view:not([hidden])').state.replaying`);
  const queued=await js(`[...document.querySelectorAll('.agent-box.pending')].map(box=>box.dataset.queueId)`);
  assert.deepEqual(queued,[live],'bounded replay keeps the live queue entry, not the already-consumed one');
+ assert.equal(await js(`document.querySelector('[data-history-id="${entryId}"] .msg-time').dateTime`),new Date(submitted).toISOString(),'show original enqueue time after reconnect');
  assert.equal(await js(`document.getElementById('query').value`),'保持此草稿');
  const partial='尚未写入历史的 **中止片段**';
  const emit=(name,payload={})=>h.routeEvent(s,{name,payload}); let stops=0;
@@ -265,6 +308,28 @@ app.whenReady().then(async()=>{try{
    require('node:fs').writeFileSync(path.join(process.env.CHAT_UI_SCREENSHOTS,'stopped-history-links.png'),(await win.webContents.capturePage(rect)).toPNG());
  }
  assert.deepEqual(implicitResources,[],'loading, expanding and reconnecting historical markup never requests its images or result files');
+
+ // Queue cards are rebuilt from the hub snapshot, not retained like durable rows.
+ for(let i=0;i<15;i++){
+   const id=`anchor-${i}`;
+   s.queuedItems.set(id,{id,query:'重复的长任务说明'.repeat(20)+i,delivery:'queue',revision:0,queuedAt:Date.now()});
+ }
+ await reconnect();
+ const settled=`!document.querySelector('session-view:not([hidden])').state.replaying`;
+ await wait(`document.querySelector('[data-queue-id="anchor-14"]') && ${settled}`);
+ await js('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+ await js(`{
+   window.anchorCard=()=>document.querySelector('[data-queue-id="anchor-1"]');
+   window.oldCard=anchorCard();const stream=oldCard.closest('.session-stream');
+   window.cardOffset=()=>anchorCard().getBoundingClientRect().top-stream.getBoundingClientRect().top;
+   stream.scrollTop+=cardOffset()+10;
+ }`);
+ await wait('Math.abs(cardOffset()+10)<2');
+ assert(await js(`!oldCard.dataset.entryId && oldCard.textContent.slice(0,120)===document.querySelector('[data-queue-id="anchor-0"]').textContent.slice(0,120)`));
+ await reconnect();
+ await wait(`!oldCard.isConnected && anchorCard() && ${settled}`);
+ const offset=await js('cardOffset()');
+ assert(Math.abs(offset+10)<2,`reconnect keeps the second queued card at -10px, got ${offset}px`);
 
  // Exercise the real stop and rewind controls in an independent temporary tab.
  const post=async (url,body)=>{
@@ -310,6 +375,19 @@ app.whenReady().then(async()=>{try{
  if (process.env.CHAT_UI_SCREENSHOTS) {
    await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
    require('node:fs').writeFileSync(path.join(process.env.CHAT_UI_SCREENSHOTS,'rewind-history.png'),(await win.webContents.capturePage()).toPNG());
+ }
+ if(process.platform==='darwin') {
+   const edits=await js(`(()=>{
+     const q=document.querySelector('#query'), results=[];q.focus();
+     const kill=pos=>{q.value='\\nabc';q.setSelectionRange(pos,pos);
+       const key=new KeyboardEvent('keydown',{key:'u',ctrlKey:true,bubbles:true,cancelable:true});
+       q.dispatchEvent(key);results.push([key.defaultPrevented,q.value,q.selectionStart]);};
+     kill(0);kill(3);
+     document.execCommand=()=>false;
+     try {kill(0);kill(3);} finally {delete document.execCommand;}
+     return results;
+   })()`);
+   assert.deepEqual(edits,[[true,'\nabc',0],[true,'\nc',1],[true,'\nabc',0],[true,'\nc',1]],'Ctrl+U at offset zero must leave the initial newline intact');
  }
  // Recall updates the button without pretending to be a user input event.
  await js(`(async()=>{
@@ -358,8 +436,17 @@ app.whenReady().then(async()=>{try{
  const answers=[];
  for(const n of [117,3]) {
    const calls=Array.from({length:n},(_,i)=>({id:'local-'+i,type:'function',function:{name:i===n-1?'review':i===n-2?'edit_file':'read_file',arguments:'{}'}}));
-   const stored=await orderSession.store.appendMessages([{role:'user',content:'相同提问'}, {role:'assistant',tool_calls:calls},
-     ...calls.map(call=>({role:'tool',tool_call_id:call.id,content:'原始结果 '+n+' '+call.id})),{role:'assistant',content:'相同回复'}]);
+   const journal=[...calls];
+   if(n===117) journal.splice(n-12,0,{id:'page-edge',type:'function',function:{name:'glob',arguments:'{}'}});
+   if(n===3){
+     const extra=[['display_images',{images:[{path:'timeline.png'}]}],['read_files',{files:[{path:'tests/electron-activity.cjs'},{path:'web/js/stream/live-output.js'}]}],
+       ['grep',{pattern:'renderToolDetail',path:'web/js/stream/renderers.js'}],['bash',{command:'npm run typecheck:web'}],['read_file',{path:'web/css/activity.css'}],
+       ['glob',{pattern:'tests/electron-*.cjs'}],['read_file',{path:'web/js/stream/activity.js'}],['grep',{pattern:'refreshActivity',path:'web/js'}]]
+       .map(([name,args],i)=>({id:'saved-'+i,type:'function',function:{name,arguments:JSON.stringify(args)}}));
+     journal.splice(1,0,...extra.slice(0,-1));journal.push(extra.at(-1));
+   }
+   const stored=await orderSession.store.appendMessages([{role:'user',content:'相同提问'}, {role:'assistant',tool_calls:journal},
+     ...journal.map(call=>({role:'tool',tool_call_id:call.id,content:'原始结果 '+n+' '+call.id+(call.id==='saved-1'?'\n'+'x'.repeat(1024):'')})),{role:'assistant',content:'相同回复'}]);
    answers.push(stored.at(-1));
    fire('agent:query',{query:'相同提问',entryId:stored[0]});fire('agent:processing-start');
    for(const status of ['pending','in_progress']) fire('agent:todo',{todos:[{title:`任务${n}`,status}]});
@@ -367,8 +454,8 @@ app.whenReady().then(async()=>{try{
    assert.deepEqual(await js(`[...${orderView}.streamEl.querySelectorAll('.agent-box,.todo-block')].map(el=>el.matches('.agent-box')?'user':el.querySelector('.todo-text').textContent+':'+getComputedStyle(el).position)`),n===117?['user','任务117:sticky']:['user','任务117:relative','user','任务3:sticky']);
    for (const [i,call] of calls.entries()) {
      const name=call.function.name;
-     fire('agent:tool-started',{name,kind:'execute',toolCallId:call.id,rawInput:{}});
-     const body=name==='edit_file'?{kind:'diff',filePath:`change-${n}.txt`,diff:'-old\n+new'}:{kind:'lines',lines:[`detail-${n}-${i}`]};
+     fire('agent:tool-started',{name,kind:'execute',toolCallId:call.id,rawInput:name==='review'?{task:'核对历史处理记录的顺序'}:{path:name==='edit_file'?`change-${n}.txt`:'web/js/activity.js'}});
+     const body=name==='edit_file'?{kind:'diff',filePath:`change-${n}.txt`,diff:{added:1,removed:1,hunks:[{lines:[{type:'removed',text:'old'},{type:'added',text:'new'}]}]}}:{kind:'lines',lines:[`detail-${n}-${i}`]};
      fire('agent:tool-completed',{name,kind:'execute',toolCallId:call.id,exitCode:i===0?1:0,rawOutput:`原始结果 ${n} ${call.id}\n`,resultDisplay:{body}});
    }
    fire('agent:response-chunk',{blocks:[{type:'text',text:'相同回复'}]});
@@ -389,23 +476,60 @@ app.whenReady().then(async()=>{try{
  await replayOrder();
  for (const [j,n] of [117,3].entries()) {
    const row=`${orderView}.streamEl.querySelector('[data-history-id="${answers[j]}"]')`;
-   assert(await js(`(()=>{const r=${row},h=r.querySelector('.history-activity-title');return h.textContent.includes('${n}') && h.getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top})()`));
+   assert(await js(`(()=>{const r=${row},h=r.querySelector('.history-activity-title');return h.textContent.includes('${n===3?11:118}') && h.getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top})()`));
    await js(`${row}.querySelector('.history-activity-title').click()`);
    await wait(`${row}.textContent.includes('原始结果 ${n} local-${n-1}')`);
    assert(await js(`${row}.querySelector('.diff-path')?.textContent.includes('change-${n}.txt') && ${row}.querySelector('.subagent-result')?.textContent.includes('detail-${n}-${n-1}')`),'rich records stay in their own turn');
    assert.equal(await js(`${row}.querySelectorAll('.tool-row.err').length`),1);
-   assert.equal(await js(`${row}.querySelectorAll('.history-activity-list > .history-activity-item').length`),0,'no duplicate calls underneath the rich details');
+   assert.deepEqual(await js(`[...${row}.querySelectorAll('.history-step .history-activity-item')].map(e=>e.dataset.callId).sort()`),
+     n===3?Array.from({length:8},(_,i)=>'saved-'+i):[],'only journal-only steps remain separate from rich details');
+   assert.equal(await js(`${row}.querySelectorAll('.history-original').length`),Math.min(n,12),'each matched call has exactly one original');
+   if(n===3){
+     const card=`${row}.querySelector('.history-activity')`;
+     assert.deepEqual(await js(`[...${card}.querySelectorAll('.tool-row,.subagent-block')].map(r=>r.dataset.toolName||'review')`),
+       ['read_file','display_images','read_files','grep','bash','read_file','glob','read_file','edit_file','review','grep'],'mixed steps keep their journal order');
+     const read=`${card}.querySelector('[data-tool-name="read_files"].tool-row')`;
+     assert(await js(`${read}.offsetHeight===27 && ${read}.textContent.includes('live-output.js') && ${read}.nextElementSibling.hidden`));
+     assert.equal(await js(`${card}.querySelector('.history-activity-title').textContent.trim()`),'处理记录 · 11 步');
+     const child=`${card}.querySelector('.subagent-block')`;
+     assert(await js(`!${child}.querySelector('.subagent-result').offsetHeight`),'child report starts folded');
+     await js(`${child}.querySelector('.subagent-head').click()`);
+     assert(await js(`${child}.querySelector('.subagent-result').offsetHeight>0`),'child report is still reachable');
+     await js(`${child}.querySelector('.subagent-head').click()`);
+     await js(`${read}.focus()`);press('Enter');await wait(`!${read}.nextElementSibling.hidden`);
+     assert(await js(`${read}.nextElementSibling.querySelector('.history-activity-more').offsetHeight>0`));
+     press('Space');await wait(`${read}.nextElementSibling.hidden`);
+     if(process.env.CHAT_UI_SCREENSHOTS){
+       win.setContentSize(1160,800);await wait('innerWidth===1160');
+       await js(`document.documentElement.dataset.theme='dark';${read}.blur();${card}.scrollIntoView({block:'center'})`);
+       await new Promise(r=>setTimeout(r,260));
+       const rect=await js(`(()=>{const {x,y,width,height}=${card}.getBoundingClientRect();return {x:Math.floor(x),y:Math.floor(y),width:Math.ceil(width),height:Math.ceil(height)}})()`);
+       require('node:fs').writeFileSync(path.join(process.env.CHAT_UI_SCREENSHOTS,'mixed-history.png'),(await win.webContents.capturePage(rect)).toPNG());
+     }
+   }
    const diff=`${row}.querySelector('.diff-path').closest('.activity-call')`;
+   if(await js(`${diff}.hidden`)) await js(`${row}.querySelector('.execution-activity-more').click()`);
+   assert(await js(`!${diff}.hidden && ${diff}.querySelector('.step-inspect').hidden`),'matching step is reachable with its diff initially folded');
+   assert(await js(`(()=>{const r=${row};return [...r.querySelectorAll('.history-original-title,.history-activity-field')].every(e=>!e.offsetHeight)})()`),'raw details do not add a second row to the timeline');
+   await js(`${diff}.querySelector('.tool-row').click()`);
+   assert(await js(`${diff}.querySelector('.diff-path').getBoundingClientRect().height>0`),'matching diff opens in place');
    await js(`${diff}.querySelector('.history-original-title').click()`);
    assert(await js(`[...${diff}.querySelectorAll('pre')].some(p=>p.getBoundingClientRect().height>0 && p.textContent==='原始结果 ${n} local-${n-2}')`),'the matching original remains readable');
  }
  for (const width of [440,1100]) {
    win.setContentSize(width,780);await wait(`innerWidth===${width}`);
-   assert(await js(`[...${orderView}.streamEl.querySelectorAll('.history-assistant')].every(r=>r.clientWidth>0 && r.scrollWidth<=r.clientWidth+1 && r.querySelector('.history-activity').getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top+1)`),`expanded records fit above replies at ${width}px`);
+   const overflow=await js(`[...${orderView}.streamEl.querySelectorAll('.history-assistant')].filter(r=>!(r.clientWidth>0 && r.scrollWidth<=r.clientWidth+1 && r.querySelector('.history-activity').getBoundingClientRect().bottom<=r.querySelector('.agent-reply').getBoundingClientRect().top+1)).map(r=>[r.clientWidth,r.scrollWidth,...[...r.querySelectorAll('*')].filter(e=>e.getBoundingClientRect().right>r.getBoundingClientRect().right+1).slice(-8).map(e=>[e.className,e.clientWidth])])`);
+   assert.deepEqual(overflow,[],`expanded records fit above replies at ${width}px`);
  }
  await replayOrder();
  assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.diff-path').length`),2,'reconnect does not duplicate loaded details');
  assert.equal(await js(`${orderView}.streamEl.querySelectorAll('.history-original').length`),15,'reused history preserves both loaded pages');
+ const longCard=`${orderView}.streamEl.querySelector('[data-history-id="${answers[0]}"] .history-activity')`;
+ await js(`${longCard}.querySelector(':scope > .history-activity-more').click()`);
+ await wait(`${longCard}.textContent.includes('原始结果 117 page-edge')`);
+ const checkPageOrder=async()=>assert.deepEqual(await js(`[...${longCard}.querySelectorAll('.tool-row,.subagent-block')].slice(104,107).map(r=>r.dataset.callId||r.dataset.toolName)`),['local-104','glob','local-105'],'journal-only step precedes the next replayed call across pages');
+ await checkPageOrder();await replayOrder();await checkPageOrder();
+ assert.equal(await js(`${orderView}.streamEl.querySelectorAll('[data-history-id="${answers[1]}"] .history-step').length`),8,'reconnect keeps all journal-only steps exactly once');
  assert.deepEqual(await js(`(()=>{const v=${orderView};const emit=(name,payload)=>v.receiveFrame({meta:{name},payload});emit('hub:compaction-gap',{query:true});emit('agent:todo',{todos:[{title:'下一轮',status:'in_progress'}]});return [...v.streamEl.querySelectorAll('.todo-text')].map(n=>n.textContent)})()`),['任务117','任务3','下一轮']);
  // Advance the journal but keep the older diagnostic frames. They must not
  // attach to later answers, or merge while waiting for the earlier page.
@@ -462,5 +586,108 @@ app.whenReady().then(async()=>{try{
  }
  assert.deepEqual(await js(`[...document.querySelectorAll('session-view .history-assistant')].filter(n=>['${savedIds[1]}','${a2}'].includes(n.dataset.historyId)).map(n=>getComputedStyle(n.querySelector('.reply-actions')).display!=='none')`),[false,true]);
  assert.deepEqual(snapshots,[expected,full,full],'legacy LF and 1000-tool replay: each message once, in order, including the unsaved tail');
+ // A capture may have saved just the first 49 of 77 calls when the next
+ // progress report arrives. Keep the live header, not two overlapping logs.
+ legacy.replay.length=0;
+ const tailCalls=batch.slice(0,77);
+ const [owner,anchor]=await legacy.store.appendMessages([{role:'user',content:'继续'},
+   {role:'assistant',content:'阶段一'},...records(tailCalls.slice(0,49))]);
+ retain('agent:query',{entryId:owner});retain('agent:processing-start');
+ retain('agent:response-segment',{entryId:anchor,text:'阶段一'});
+ retain('hub:compaction-marker',{checkpointId:'tail',evictedCount:4000});
+ tailCalls.forEach(retainTool);
+ legacy.replay.push(h.sseFrame({source:legacyId,name:'agent:response-segment',ts:Date.now()+8000},{text:'阶段二'}));
+ const tailStream=`${legacyView}.streamEl`, combined=`${tailStream}.querySelector('.execution-activity:has(.execution-activity-head)')`;
+ for(let pass=0;pass<2;pass++){
+   const token=await js(`${legacyView}._replayInsertToken`);await reconnect();
+   await wait(`${legacyView}._replayInsertToken>${token} && ${legacyView}._replayWireDone && !${legacyView}.state.replaying && ${tailStream}.textContent.includes('阶段二')`);
+   assert.deepEqual(await js(`[...${tailStream}.querySelectorAll('.history-activity-title,.execution-activity-head,.agent-reply')].filter(el=>el.offsetHeight).slice(-3).map(el=>el.matches('.agent-reply')?el.textContent.trim():'work')`),['阶段一','work','阶段二']);
+   assert(await js(`!!${combined}.querySelector('.execution-activity-head .execution-compaction') && !!${combined}.querySelector('.execution-activity-duration:not([hidden])')`));
+   if(!pass) await js(`${combined}.querySelector('.execution-activity-head').click()`);
+   await wait(`${combined}.querySelectorAll('.history-original').length===12`);
+   assert.equal(await js(`${combined}.querySelectorAll('.tool-row').length`),77,'no doubled durable prefix');
+   assert(await js(`${combined}.querySelector('.history-original').textContent.includes('fixture.txt')`));
+ }
+ for(const count of [24,36,48,49]) {
+   await js(`(()=>{const b=${combined}.querySelector('.history-activity > .history-activity-more');b.focus();b.click()})()`);
+   await wait(`${combined}.querySelectorAll('.history-original').length===${count}`);
+ }
+ assert.equal(await js(`${combined}.querySelectorAll('.tool-row').length`),77);
+ assert(await js(`document.activeElement===${combined}.querySelector('.execution-activity-head')`),'last page returns focus to visible header');
+ await js(`${combined}.querySelector('.execution-activity-head').click()`);
+ assert(await js(`${combined}.querySelector('.execution-activity-body').hidden`));
+ const copy=legacy.replay.findIndex(f=>f.includes('"toolCallId":"batch-48"'));
+ assert(copy>0);legacy.replay.splice(copy,0,...legacy.replay.slice(copy,copy+2));
+ const repeatedToken=await js(`${legacyView}._replayInsertToken`);await reconnect();await snapshot(repeatedToken,anchor);
+ assert(await js(`${tailStream}.querySelector('.conversation-history-tail .history-activity-title').offsetHeight>0`),'ambiguous repeated call IDs must not merge');
+ legacy.replay.length=0;
+ const other={...call,function:{...call.function,arguments:'{"path":"another.txt"}'}};
+ const verifiedLast={...call,id:'verified-last'};
+ const [dupUser]=await legacy.store.appendMessages([{role:'user',content:'复用编号'},...records([other]),...records([call,verifiedLast])]);
+ retain('agent:query',{entryId:dupUser});retain('agent:processing-start');retainTool(call);retainTool(verifiedLast);
+ const dupToken=await js(`${legacyView}._replayInsertToken`);await reconnect();await snapshot(dupToken,dupUser);
+ await js(`${combined}.querySelector('.execution-activity-head').click()`);
+ await wait(`${combined}.querySelector('.history-original')`);
+ assert.deepEqual(await js(`[...${combined}.querySelectorAll('.history-original .history-activity-item')].map(n=>n.dataset.callId)`),['verified-last'],'a repeated journal ID cannot donate its original fields to a replay row');
+ assert.equal(await js(`${combined}.querySelectorAll('.history-step').length`),2,'both ambiguous originals remain available');
+ console.log('PASS one live disclosure for a partial 49/77 journal, with original fields, duration, checkpoint, paging, reconnect and ambiguous IDs');
+ // A steer splits the durable transcript before there is a reply to the
+ // first query. Its preceding diagnostics must not trail the final answer.
+ const pre={...call,id:'pre-steer'};
+ legacy.replay.length=0;
+ const [original,,,steer,steerReply]=await legacy.store.appendMessages([{role:'user',content:'开始'},...records([pre]),
+   {role:'user',content:'先暂停'}, {role:'assistant',content:'已经暂停'}]);
+ retain('agent:query',{query:'开始',entryId:original});retain('agent:processing-start');
+ retain('agent:todo',{todos:[{title:'核查',status:'in_progress'}]});
+ retainTool(pre);retain('agent:query',{query:'先暂停',entryId:steer,steering:true});
+ retain('agent:todo',{todos:[{title:'核查并暂停',status:'done'}]});
+ retain('agent:response-segment',{text:'已经暂停'});retain('agent:processing-done');
+ for(let i=0;i<2;i++) {
+   const beforeSteer=await js(`${legacyView}._replayInsertToken`);await reconnect();await snapshot(beforeSteer,steerReply);
+   assert.deepEqual(await js(`[...${legacyView}.streamEl.querySelectorAll('.execution-activity-head,.history-activity-title,.agent-reply,.q-text')].slice(-4).map(n=>n.matches('.q-text,.agent-reply')?n.textContent.trim():'work')`),['开始','work','先暂停','已经暂停']);
+   assert.deepEqual(await js(`(()=>{
+     const stream=${legacyView}.streamEl, user=stream.querySelector('.agent-box[data-history-id="${steer}"]');
+     const card=user.previousElementSibling;
+     return [!!user.querySelector('.history-activity,.execution-activity'),card?.matches('.history-activity'),
+       card?.querySelectorAll('[data-call-id="pre-steer"]').length,stream.querySelectorAll('[data-call-id="pre-steer"]').length,
+       card?.getBoundingClientRect().bottom <= user.getBoundingClientRect().top];
+   })()`),[false,true,1,1,true],'one pre-steer work log must sit above, not inside, the user bubble');
+   assert.deepEqual(await js(`[...${legacyView}.streamEl.querySelectorAll('.todo-block')].map(b=>[b._planOwner,b.querySelector('.todo-text').textContent])`),[[original,'核查并暂停']]);
+ }
+ console.log('PASS pre-steer work stays above the interruption without a duplicate after the final reply');
+ // Switch away during a live answer and force a recent replay while the
+ // original prompt and a same-text steer are already in the journal.
+ const {instanceId:liveId}=await post('/sessions',{cwd:e.dir,kind:'agent'});
+ const active=h.owners.get(liveId), stream=`document.querySelector('session-view[session-id="${liveId}"]:not([hidden])')`;
+ const open=key=>js(`import('/js/session-manager.js').then(m=>{m.setSessionKind('${key}','agent');m.openTab('${key}')})`);
+ await open(liveId);await wait(`${stream}?._replayWireDone && !${stream}.state.replaying`);
+ const liveEvent=(name,payload={})=>h.routeEvent(active,{name,payload});
+ const repeat='用户重复发送的相同问题';active.isProcessing=true;active.bridge.isProcessing=()=>active.isProcessing;
+ liveEvent('agent:query',{query:repeat});liveEvent('agent:processing-start');
+ active.bridge.messages=[{role:'user',content:repeat}];await active.capture.flush();
+ await open(legacyId);await wait(`${legacyView} && !${legacyView}.hidden`);
+ liveEvent('agent:steer-submit',{query:repeat,queueId:'repeated-steer'});
+ active.bridge.messages.push({role:'user',content:repeat},{role:'assistant',content:'已保存正文'});
+ liveEvent('agent:response-chunk',{blocks:[{type:'text',text:'已保存正文'}]});h.flushSegment(active);
+ await active.capture.flush();
+ active.replay.push(...Array.from({length:1200},()=>h.sseFrame({source:liveId,name:'agent:usage',ts:Date.now()},{})));
+ liveEvent('agent:response-chunk',{blocks:[{type:'text',text:'还在生成的 **尾段**'}]});
+ await open(liveId);await wait(`!!${stream}`);
+ for(let i=0;i<2;i++) {
+   const token=await js(`${stream}._replayInsertToken`);await reconnect();
+   await wait(`${stream}?._replayInsertToken>${token} && ${stream}._replayWireDone && !${stream}.state.replaying && ${stream}.streamEl.querySelector('.agent-reply strong')?.textContent==='尾段'`);
+   const rows=await js(`[...${stream}.streamEl.querySelectorAll('.q-text,.agent-reply')].map(n=>[n.closest('[data-history-id]')?.dataset.historyId??null,n.textContent.trim()])`);
+   assert.deepEqual(rows,[[active.capture.getEntryIdAt(0),repeat],[active.capture.getEntryIdAt(1),repeat],[active.capture.getEntryIdAt(2),'已保存正文'],[null,'还在生成的 尾段']]);
+ }
+ active.isProcessing=false;liveEvent('agent:processing-done');
+ console.log('PASS live tab switch and two reconnects: two identical prompts, saved prefix and live Markdown tail exactly once');
+ active.isProcessing=true;
+ liveEvent('agent:query',{query:'超长提问'.repeat(9000)});liveEvent('agent:processing-start');
+ const previewToken=await js(`${stream}._replayInsertToken`);await reconnect();
+ const previewBox=`[...${stream}.streamEl.querySelectorAll('.agent-box')].at(-1)`;
+ await wait(`${stream}?._replayInsertToken>${previewToken} && ${stream}._replayWireDone && !${stream}.state.replaying && ${previewBox}?._queryText.startsWith('超长提问')`);
+ active.isProcessing=false;liveEvent('agent:error',{message:'preview interrupted'});
+ await wait(`${stream}.streamEl.querySelector('.err-card')`);
+ assert.deepEqual(await js(`[!!${previewBox}.querySelector('[data-action="rewind"]'),!!${stream}.state.retryQuery,${previewBox}.querySelector('.q-text').textContent.endsWith('…')]`),[false,false,true],'never rewind to or resend a truncated preview');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

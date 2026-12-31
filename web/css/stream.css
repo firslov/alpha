@@ -74,20 +74,6 @@
   color: var(--text-faint);
 }
 
-.live-wrap .compaction-marker .cm-line {
-  background: var(--border);
-  opacity: 1;
-}
-
-.live-wrap .compaction-marker .cm-pill {
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-  color: var(--text-dim);
-  letter-spacing: 0;
-  padding: 0.14rem 0.6rem;
-}
-
 /* ── Agent box (用户消息) ────────────────────────────────────────── */
 .live-wrap .agent-box {
   border: 1px solid var(--border);
@@ -162,7 +148,9 @@
     transparent 100%) 1;
   border-radius: 0;
   padding: 0.4rem 0 0.4rem 1.15rem;
-  line-height: 1.78;
+  font-size: var(--fs-body);
+  font-weight: 410;
+  line-height: 1.7;
   transition: background var(--dur-quick) var(--ease-out-expo);
 }
 
@@ -191,13 +179,13 @@
 }
 
 /* ── Markdown 排版节奏 ───────────────────────────────────────────── */
-.live-wrap .agent-reply p { line-height: 1.78; }
-.live-wrap .agent-reply p + p { margin-top: 0.9rem; }
+.live-wrap .agent-reply p { line-height: 1.7; }
+.live-wrap .agent-reply p + p { margin-top: .85em; }
 
 .live-wrap .agent-reply ul,
 .live-wrap .agent-reply ol { margin: 0.6rem 0 0.6rem 1.5rem; }
 
-.live-wrap .agent-reply li { margin: 0.22rem 0; line-height: 1.72; }
+.live-wrap .agent-reply li { margin: .22rem 0; line-height: 1.66; }
 
 .live-wrap .agent-reply li::marker { color: var(--accent-dim); }
 
@@ -244,21 +232,20 @@
 }
 
 /* ── Inline code ─────────────────────────────────────────────────── */
-.live-wrap .agent-reply :not(pre) > code,
-.live-wrap .agent-reply .md-inline {
+.live-wrap .agent-reply :not(pre) > code {
   font-family: var(--font-mono);
-  font-size: 0.86em;
+  font-size: .865em;
   font-weight: 500;
   color: var(--accent-dim);
-  background: color-mix(in srgb, var(--bg3) 65%, transparent);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-xs);
-  padding: 0.08em 0.4em;
+  background: rgba(var(--accent-rgb), .08);
+  border: var(--hairline-w) solid rgba(var(--accent-rgb), .14);
+  border-radius: 5px;
+  padding: 1px 5.5px;
+  box-decoration-break: clone;
 }
 
 /* 开关：inline code 边框关闭（优先级需盖过上面的 :not(pre) 选择器） */
-.live-wrap[data-ui-reply-code-border="false"] .agent-reply :not(pre) > code,
-.live-wrap[data-ui-reply-code-border="false"] .agent-reply .md-inline {
+.live-wrap[data-ui-reply-code-border="false"] .agent-reply :not(pre) > code {
   border-color: transparent;
 }
 
@@ -284,37 +271,22 @@
 
 .live-wrap .agent-reply pre code,
 .live-wrap .agent-reply pre code.hljs {
-  font-size: var(--fs-sm);
-  line-height: 1.65;
+  font: 430 var(--fs-code)/1.62 var(--font-mono);
+  font-feature-settings: inherit;
+  font-variant-ligatures: inherit;
+  display: block; max-width: 100%; overflow-x: auto;
 }
 
-/* 语言徽章：左上角精致角标，hover 浮现 */
-.live-wrap .agent-reply pre code[class*="language-"]::before {
-  top: 0;
-  left: 0;
-  padding: 0.16rem 0.5rem 0.2rem;
-  background: var(--bg2);
-  border: 1px solid var(--border-light);
-  border-top: none;
-  border-left: none;
-  border-radius: 0 0 var(--radius-xs) 0;
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  letter-spacing: var(--tracking-label-sm);
-  color: var(--text-faint);
-  opacity: 0;
-  transform: translateY(-3px);
-  transition: opacity var(--dur-quick) var(--ease-out-expo),
-              transform var(--dur-quick) var(--ease-out-expo);
+/* Keep the header fixed while the code itself scrolls horizontally. */
+.live-wrap .agent-reply pre code[class*="language-"]::before { content: none; }
+.live-wrap .agent-reply pre[data-language] { padding: 42px 14px 10px; }
+.live-wrap .agent-reply pre[data-language]::before {
+  content: attr(data-language); position: absolute; inset: 0 0 auto; height: 32px; opacity: 1;
+  padding: 0 44px 0 14px; background: var(--chrome-well-bg); color: var(--text-mid);
+  font: 500 var(--fs-caption)/32px var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-
-[data-theme="dark"] .live-wrap .agent-reply pre code[class*="language-"]::before {
-  background: var(--bg-elevated);
-}
-
-.live-wrap .agent-reply pre:hover code[class*="language-"]::before {
-  opacity: 1;
-  transform: translateY(0);
+.live-wrap .agent-reply pre .code-copy-btn {
+  top: 5px; right: 7px; width: 26px; height: 22px; opacity: 1; border-radius: 7px; transform: none;
 }
 
 /* ── 复制按钮（code / reply / tool-body 共享）────────────────────── */
@@ -543,15 +515,6 @@
 .live-wrap .reasoning-phase-head { color: var(--text-mid); }
 .live-wrap .reasoning-phase-head:hover { color: var(--text); }
 
-.live-wrap .reasoning-phase .rp-stat {
-  background: transparent;
-  border: 0;
-  color: var(--text-mid);
-  font-size: var(--fs-xs);
-  padding: 0;
-  border-radius: 0;
-}
-
 .live-wrap .reasoning-phase-body {
   border-top-color: var(--border-light);
   padding: 0.35rem 0.35rem;
@@ -573,17 +536,7 @@
   color: var(--text-mid);
 }
 
-.live-wrap .tool-row.ok { color: var(--green-dim); }
-.live-wrap .tool-row.err { color: var(--red-dim); }
-.live-wrap .tool-row.ok:hover { color: var(--green); }
-.live-wrap .tool-row.err:hover { color: var(--red); }
-
-.live-wrap .tool-icon {
-  width: 0.95rem;
-  height: 0.95rem;
-  background: transparent;
-  box-shadow: 0 0 0 1px var(--border);
-}
+.live-wrap .tool-icon { width: 14px; height: 14px; }
 
 .live-wrap .tool-detail {
   color: var(--text-dim);
@@ -606,11 +559,6 @@
   border-radius: var(--radius-xs);
   font-size: var(--fs-sm);
   padding: 0.08rem 0.55rem;
-}
-
-.live-wrap .tool-cmd-collapsed:hover {
-  color: var(--accent-dim);
-  background: var(--bg3);
 }
 
 /* ── Tool body ───────────────────────────────────────────────────── */
@@ -808,54 +756,6 @@
   color: var(--text-mid);
 }
 
-/* ── Usage strip / chips / cache ring ────────────────────────────── */
-.live-wrap .usage-strip {
-  background: var(--bg2);
-  border-top: 1px solid var(--border-light);
-  padding: 0.4rem 1.25rem;
-}
-
-.live-wrap .usage-chip {
-  background: transparent;
-  border: 1px solid var(--border-light);
-  color: var(--text-dim);
-  padding: 0.12rem 0.6rem;
-  transition: border-color var(--dur-quick) var(--ease-out-expo),
-              color var(--dur-quick) var(--ease-out-expo);
-}
-
-.live-wrap .usage-chip:hover {
-  border-color: var(--border-mid);
-  color: var(--text);
-}
-
-.live-wrap .usage-strip .usage-chip {
-  background: transparent;
-}
-
-.live-wrap .usage-bar {
-  height: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--bg4);
-}
-
-.live-wrap .usage-bar > span { border-radius: var(--radius-pill); }
-
-.live-wrap .usage-cache .cache-ring-track { stroke: var(--bg4); }
-
-.live-wrap .usage-cache .cache-ring-fill { stroke-width: 2.5; }
-
-.live-wrap .usage-cache .cache-pct { letter-spacing: 0.02em; }
-
-/* usage warm/hot 状态保持语义色，仅让边框更柔 */
-.live-wrap .chat-usage.warm .usage-ctx {
-  border-color: var(--warning-border);
-}
-
-.live-wrap .chat-usage.hot .usage-ctx {
-  border-color: var(--error-border);
-}
-
 /* ── 触屏设备：无 hover，复制按钮保持可点 ────────────────────────── */
 @media (hover: none) {
   .live-wrap .code-copy-btn,
@@ -887,9 +787,6 @@
     padding: 0.7rem 0.85rem;
   }
 
-  .live-wrap .usage-strip {
-    padding: 0.4rem 0.75rem;
-  }
 }
 
 /* A continuous reading canvas. Metadata and tools stay compact; prose breathes. */
@@ -906,7 +803,6 @@
 .live-wrap .agent-box { padding: 14px 18px; border: 1px solid var(--border-light); border-radius: 12px; }
 .live-wrap .agent-box:hover { transform: none; box-shadow: none; }
 .live-wrap .agent-box:focus-within .msg-actions { opacity: 1; }
-.live-wrap .agent-query { font-size: var(--fs-lg); line-height: 1.75; }
 .live-wrap .agent-reply pre { border-radius: 10px; }
 @media (max-width: 700px) {
   .live-wrap .chat-body { --stream-inset: 20px; padding: var(--stream-inset) 16px 12px; }
@@ -1010,10 +906,7 @@
 }
 [data-theme] .live-wrap .tool-row:hover { background: var(--activity-surface); color: var(--text); }
 [data-theme] .live-wrap .tool-row.err { background: transparent; }
-.live-wrap .tool-row .tool-name,
-.live-wrap .tool-row .tool-icon { color: var(--text-dim); }
-.live-wrap .tool-name { margin-right: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.live-wrap .tool-icon { width: 15px; height: 15px; padding: 0; border-radius: 0; box-shadow: none; }
+.live-wrap .tool-icon { padding: 0; background: none; border-radius: 0; box-shadow: none; }
 .live-wrap .tool-detail {
   flex: 1 1 160px;
   min-width: 0;
@@ -1038,10 +931,7 @@
   opacity: 1;
   animation: none;
 }
-.live-wrap .tool-row.ok .tool-mark { color: var(--green-dim); }
 .live-wrap .tool-row.err .tool-mark { color: var(--red); }
-[data-theme="dark"] .live-wrap .tool-row.ok .tool-mark { color: var(--green-light); }
-[data-theme="dark"] .live-wrap .tool-row.err .tool-mark { color: var(--red-light); }
 
 /* Output surfaces: stable footer controls never cover log text. */
 .live-wrap .tool-body,

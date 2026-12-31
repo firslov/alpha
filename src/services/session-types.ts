@@ -4,7 +4,7 @@ import type { SessionStore } from "../history/session-store.js";
 import type { Capture } from "../history/capture.js";
 import type { CollaborationTasks } from "../collaboration.js";
 
-export interface QueuedMessage { revision?: number; delivery?: "queue" | "steer"; id: string; query: string; queuedAt?: number; images?: Array<{ id?: string; data?: string; mimeType: string }> }
+export interface QueuedMessage { submissionId?: string; revision?: number; delivery?: "queue" | "steer"; id: string; query: string; queuedAt?: number; images?: Array<{ id?: string; data?: string; mimeType: string }> }
 
 export interface Session {
   /** Host-owned invalidation hook; never passed to extensions. */
@@ -55,8 +55,7 @@ export interface Session {
   backendState?: Record<string, unknown>;
   backendId?: string;
   collaboration?: CollaborationTasks;
-  queuedQueries?: string[];
-  withdrawnItems?: Map<string, { requestId: string; item: QueuedMessage }>;
+  withdrawnItems?: Map<string, QueuedMessage>; // keyed by withdrawal request ID
   queuedItems?: Map<string, QueuedMessage>;
   queueMutations?: Map<string, { fingerprint: string; item: QueuedMessage }>;
   lastTurnError?: boolean;
@@ -103,9 +102,9 @@ export interface Session {
    *  watermark so each frame's JSON.parse happens once per session instead of
    *  once per turn-end flush.  Reset on replay rebuilds. */
   _tagScanIdx?: number;
-  /** Untagged non-command query frames awaiting an entryId tag, newest first.
-   *  Entries are dropped after MAX_TAG_ATTEMPTS failed flushes. */
-  _tagPending?: Array<{ idx: number; query: string; attempts: number }>;
+  /** Queries awaiting their final receipt, newest first. A mid-turn capture
+   *  can already supply the saved ID before response bindings are complete. */
+  _tagPending?: Array<{ idx: number; query: string; attempts: number; entryId?: string }>;
   /** Size-bounded FIFO for transient UI notices, replayed but never persisted. */
   _transientFrames?: string[];
   _transientSize?: number;

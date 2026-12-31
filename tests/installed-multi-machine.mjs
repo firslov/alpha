@@ -17,7 +17,10 @@ test('real optional ZIP validates, installs and activates application service wi
  for(let i=0;i<600&&installer.status(job.id).state==='running';i++)await new Promise(r=>setTimeout(r,50));assert.equal(installer.status(job.id).state,'succeeded',installer.status(job.id).error);
  const entry=pluginCatalog(settings).find(e=>e.packageName==='ashub-multi-machine');assert(entry);assert(entry.applicationSpecifier);assert(!entry.manifest.entries.session);assert(entry.includedApp);
  const signal=new AbortController(),backends=new BackendConnections({signal:signal.signal}),resources=new Map();
- const definitions=()=>installedApplicationDefinitions(settings,{bindServices:(_id,ctx)=>({backends:backends.bind(_id,ctx.signal),sharedConversations:{registerStatus(){},open(){throw Error('No grant');}},interactions:{register:(id,resource)=>resources.set(id,resource)}})});
+ const definitions=()=>installedApplicationDefinitions(settings,{bindServices:(_id,ctx)=>({backends:backends.bind(_id,ctx.signal),sharedConversations:{registerStatus(){},open(){throw Error('No grant');}},interactions:{register(id,resource){
+   resources.set(id,resource);
+   return ()=>{if(resources.get(id)===resource)resources.delete(id);};
+ }}})});
  const registry=new ApplicationExtensionRegistry({settingsFile:settings,definitions:[],discover:definitions});t.after(async()=>{signal.abort();await registry.close();});await registry.start();
  const feature=registry.snapshot().features.find(f=>f.pluginId===entry.id);await registry.setPluginEnabled(entry.id,true);const resource=resources.get('connections');assert(resource);const initial=resource.view();assert(!initial.form);assert(initial.rows.some(row=>row.qr?.modules.length>0));const view=await(await resource.prepare('connect-account',{})).execute();assert(view.form.fields.some(f=>f.type==='password'));assert.equal(backends.list().length,0);
  const plan=await resource.prepare('login',{username:'test',password:'private-test'});assert(!JSON.stringify(plan.preview).includes('private-test'));await assert.rejects(plan.execute(),/加密存储/);

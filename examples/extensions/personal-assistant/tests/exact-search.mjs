@@ -68,6 +68,16 @@ function fixture(t) {
 }
 const statuses = result => result.lookup.map(({key,status})=>[key,status]);
 
+test('ordinary and similar history searches exclude only the captured current question',async t=>{
+  const f=fixture(t),text='旧码头的值班安排在哪里？';
+  const previous=await f.add(text),current=await f.add(text);
+  f.setLive({role:'user',content:text,meta:{treeEntryId:current}});
+  for(const mode of ['auto','similar']) {
+    const rows=await f.tool('history_search',{query:'旧码头',mode});
+    assert.deepEqual(rows.map(row=>row.id),[previous]);
+  }
+});
+
 test('dedicated portrait groups live personal evidence without copying raw history or leaking into unrelated tasks', async t=>{
   const f=fixture(t), query='你对我了解多少？';
   const profile=()=>JSON.parse(recall(f.a,f.id,query));

@@ -12,8 +12,9 @@ export const getActiveAtToken = (el) => {
     const from = start + (quoted ? 2 : 1);
     let end = from;
     while (end < value.length) {
-      if (quoted && value[end] === "\\" && end + 1 < value.length) { end += 2; continue; }
-      if (quoted ? value[end] === '"' : /\s/.test(value[end])) break;
+      // Quoted paths are JSON strings: only escaped newlines can belong to one.
+      if (quoted && value[end] === "\\" && end + 1 < value.length && !/[\r\n]/.test(value[end + 1])) { end += 2; continue; }
+      if (quoted ? /["\r\n]/.test(value[end]) : /\s/.test(value[end])) break;
       end++;
     }
     if (cursor >= from && cursor <= end) {

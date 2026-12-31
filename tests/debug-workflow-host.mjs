@@ -74,6 +74,29 @@ test('explicit debug extension covers only one resume, never a new start', async
   assert.equal(asks,4);
 });
 
+test('post-approval project validation cannot extend the ten-minute resume grant', async t => {
+  const {host}=fixture(t);
+  let now=Date.now(), asks=0, starts=0, validating=false;
+  const approvedAt=now, catalog=host.catalog;
+  t.mock.method(Date,'now',()=>now);
+  host.approveDebug=async (_,signal,grant)=>{
+    if (++asks!==1) return false;
+    grant(); validating=true; return true;
+  };
+  host.catalog=async()=>{
+    if (validating) { now+=1000; validating=false; }
+    return catalog();
+  };
+  const {tool}=createDebugWorkflowTool(host,async()=>{
+    starts++; return {status:'unresolved',rounds:1,reason:'fixture'};
+  });
+  const {runId}=await execute(tool);
+  assert.equal(starts,1);
+  now=approvedAt+600_000;
+  const resumed=await execute(tool,{action:'resume',runId});
+  assert.deepEqual({asks,starts,state:resumed.state},{asks:2,starts:1,state:'denied'});
+});
+
 test('denial and project changes during approval do not start the runner', async t => {
   const { host, verdicts } = fixture(t);
   let ran = 0;

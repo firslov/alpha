@@ -116,8 +116,25 @@ export class DevicePublisher {
         for (const req of this.requestBodies)
             req.destroy(error('移动访问请求已取消，请重试', 409));
     }
+    async enroll(body, previous) {
+        const controller = this.enrollment = new AbortController();
+        try {
+            const r = await remoteTransport.fetch(new URL('api/device/enroll', this.gateway), {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
+                body: JSON.stringify({ username: body.username, password: body.password, create: body.create === true && !previous, deviceName: body.deviceName, ...(previous ? { deviceId: previous.deviceId, deviceToken: previous.deviceToken } : {}) }),
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
+            });
+            const result = await r.json();
+            if (!r.ok) throw error(result.error || '绑定失败', r.status);
+            return result;
+        } catch (e) {
+            if (controller.signal.aborted) throw error('绑定已取消', 409);
+            throw e;
+        } finally { this.enrollment = undefined; }
+    }
     stopConnection() {
         this.stopped = true;
+        this.enrollment?.abort();
         this.waitingForDevice = false;
         this.generation++;
         this.resourceViews.clear();
@@ -175,10 +192,7 @@ export class DevicePublisher {
         this.connecting = true;
         try {
             const previous = this.config?.username === String(body.username || '').trim().toLowerCase() ? this.config : null;
-            const r = await remoteTransport.fetch(new URL('api/device/enroll', this.gateway), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: body.username, password: body.password, create: body.create === true && !previous, deviceName: body.deviceName, ...(previous ? { deviceId: previous.deviceId, deviceToken: previous.deviceToken } : {}) }), signal: AbortSignal.timeout(25000), redirect: 'error' });
-            const result = await r.json();
-            if (!r.ok)
-                throw error(result.error || '绑定失败', r.status);
+            const result = await this.enroll(body, previous);
             if (!this.accepting || epoch !== this.generation)
                 throw error('绑定已取消', 409);
             if (result.protocol !== 1 || typeof result.deviceId !== 'string' || typeof result.deviceToken !== 'string' || typeof result.username !== 'string')
@@ -419,48 +433,6 @@ export class DevicePublisher {
         })
             .filter((p) => p.sessionIds.length);
     }
-    async projectTasks(args, epoch) {
-        if (this.opts.access) {
-            if (typeof args?.projectId !== 'string' || !args.projectId) throw error('项目无效');
-            const query = new URLSearchParams({ projectId: args.projectId });
-            if (args.taskId !== undefined) {
-                if (typeof args.taskId !== 'string' || !args.taskId) throw error('协作任务无效');
-                const offset = args.offset ?? 0;
-                if (!Number.isSafeInteger(offset) || offset < 0) throw error('读取位置无效');
-                query.set('taskId', args.taskId);
-                query.set('offset', String(offset));
-            }
-            const result = await this.local('/api/projects/tasks?' + query);
-            this.current(epoch);
-            return result;
-        }
-        const group = (await this.groups(epoch)).find((p) => p.id === args.projectId);
-        if (!group)
-            throw error('项目未共享或已不存在', 403);
-        const query = new URLSearchParams({ projectId: group.id });
-        const tasks = (await this.local('/api/projects/tasks?' + query)).filter((t) => group.sessionIds.includes(t.sourceId) && group.sessionIds.includes(t.recipientId));
-        let result = tasks;
-        if (args.taskId !== undefined) {
-            if (!tasks.some((t) => t.id === args.taskId))
-                throw error('协作任务未共享或已不存在', 403);
-            const offset = args.offset ?? 0;
-            if (!Number.isSafeInteger(offset) || offset < 0)
-                throw error('读取位置无效');
-            query.set('taskId', args.taskId);
-            query.set('offset', String(offset));
-            result = await this.local('/api/projects/tasks?' + query);
-        }
-        // Authorization may change while an output page is being retrieved.
-        const latest = (await this.groups(epoch)).find((p) => p.id === group.id);
-        this.current(epoch);
-        const allowed = (t) => latest?.sessionIds.includes(t.sourceId) && latest.sessionIds.includes(t.recipientId);
-        if (args.taskId !== undefined) {
-            if (!allowed(tasks.find((t) => t.id === args.taskId)))
-                throw error('协作任务授权已变更', 403);
-            return result;
-        }
-        return result.filter(allowed);
-    }
     async artifact(args, session, epoch) {
         if (typeof args.path !== 'string' || args.path.length > 8192)
             throw error('文件路径无效');
@@ -514,7 +486,7 @@ export class DevicePublisher {
         const archivedHistory = !!(this.opts.access && typeof access?.archivedSessions === 'function' && typeof access?.archivedHistory === 'function');
         const conversationHistory = !!(this.opts.access && typeof access?.conversationHistory === 'function');
         if (op === 'capabilities')
-            return { composerInputs: true, projects: true, tasks: true, artifacts: true, imageResources: true, thinking: true, codexQuota: true, antigravityQuota: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory, conversationHistory };
+            return { composerInputs: true, projects: true, artifacts: true, imageResources: true, thinking: true, codexFast: true, codexQuota: true, antigravityQuota: true, queue: true, steering: true, queueActions: true, sessionNetwork: true, sessionDelete: true, pluginResources: true, archivedHistory, conversationHistory };
         if (op === 'conversation-history') {
             if (!conversationHistory) throw error('该设备不支持聊天历史分页', 404);
             if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !['session','mode','cursor'].includes(k)))
@@ -545,8 +517,6 @@ export class DevicePublisher {
         }
         if (op === 'project-groups')
             return this.groups(epoch, args?.progress === true);
-        if (op === 'project-tasks')
-            return this.projectTasks(args, epoch);
         if (op === 'sessions') {
             const result = await this.sessions();
             this.current(epoch);
@@ -731,7 +701,7 @@ export class DevicePublisher {
         if (op === 'queue-withdraw') {
             if (typeof args.id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(args.id))
                 throw error('排队消息 ID 无效');
-            return this.local(`/${session.instanceId}/queue/withdraw`, { id: args.id, requestId: args.requestId });
+            return this.local(`/${session.instanceId}/queue/withdraw`, { id: args.id, requestId: args.requestId, revision: args.revision });
         }
         if (op === 'codex-quota' || op === 'antigravity-quota') {
             const id = session.instanceId, provider = op === 'codex-quota' ? 'codex' : 'antigravity';
@@ -770,11 +740,16 @@ export class DevicePublisher {
         if (op === 'set-thinking') {
             if (session.isProcessing)
                 throw error('请等待本轮回复结束', 409);
-            if (typeof args.model !== 'string' || !args.model || typeof args.provider !== 'string' || !args.provider
-                || typeof args.level !== 'string' || !args.level || args.level.length > 32)
-                throw error('思考深度参数无效');
-            // The Hub validates native levels and rejects a model changed since the phone read it.
-            return this.local(`/${session.instanceId}/thinking`, { model: args.model, provider: args.provider, level: args.level });
+            const {model, provider, codexFast, level} = args;
+            if (typeof model !== 'string' || !model || typeof provider !== 'string' || !provider)
+                throw error('模型参数无效');
+            // The Hub checks the current identity and model-specific capabilities again.
+            if (codexFast !== undefined) {
+                if (provider !== 'codex' || typeof codexFast !== 'boolean' || 'level' in args) throw error('Fast 模式参数无效');
+                return this.local(`/${session.instanceId}/thinking`, {model, provider, codexFast});
+            }
+            if (typeof level !== 'string' || !level || level.length > 32) throw error('思考深度参数无效');
+            return this.local(`/${session.instanceId}/thinking`, {model, provider, level});
         }
         if (op === 'cancel')
             return this.local(`/${session.instanceId}/cancel`, {});
@@ -845,10 +820,22 @@ export class DevicePublisher {
         if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id))
             throw error('请求 ID 无效');
         const key = this.config.deviceId + ':' + id;
-        const digest = createHash('sha256').update(JSON.stringify({ op, payload })).digest('hex');
+        // Match the browser's field order for both supported image shapes.
+        // Keep array order and extra fields significant, and accept an exact
+        // pre-upgrade wire match without ever repeating the original effect.
+        const identity = payload => createHash('sha256').update(JSON.stringify({ op, payload })).digest('hex');
+        let ordered = payload;
+        if (op === 'submit' && payload.images?.length) {
+            const images = payload.images.map(x => {
+                if (Object.keys(x).length !== 2) return x;
+                return x.id !== undefined ? { id: x.id, mimeType: x.mimeType } : { data: x.data, mimeType: x.mimeType };
+            });
+            ordered = { ...payload, images };
+        }
+        const digest = identity(ordered);
         const old = this.entries[key];
         if (old) {
-            if (old.digest !== digest)
+            if (old.digest !== digest && (ordered === payload || old.digest !== identity(payload)))
                 throw error('请求 ID 已用于其他内容', 409);
             return old;
         }

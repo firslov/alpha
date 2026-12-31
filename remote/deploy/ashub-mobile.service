@@ -9,7 +9,7 @@ Group=ashub-mobile
 WorkingDirectory=/opt/ashub-mobile/current
 Environment=NODE_ENV=production
 Environment=PORT=3002
-Environment=ASHUB_REMOTE_URL=https://ashub.aihao.world/mobile/
+Environment=ASHUB_REMOTE_URL=https://alpha.aihao.world/mobile/
 Environment=ASHUB_REMOTE_DB=/var/lib/ashub-mobile/remote.sqlite
 ExecStart=/usr/bin/node /opt/ashub-mobile/current/server.mjs
 Restart=on-failure

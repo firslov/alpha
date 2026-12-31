@@ -72,6 +72,12 @@ test('busy desktop sends steer by default, permits queue selection and keeps sto
  const u=ui(),composer=u.composer(),input=u.doc.getElementById('query'),button=u.doc.getElementById('send-btn'),mode=u.doc.getElementById('delivery-mode');
  u.active.value.state.isProcessing=true;input.value='Follow up';input.dispatchEvent({type:'input'});
  assert.equal(button.classList.contains('busy'),false);assert.equal(mode.hidden,false);assert.equal(mode.textContent,'delivery.steer');
+ const stop=u.doc.getElementById('composer-stop-btn');
+ assert.equal(stop.hidden,false);assert.equal(button.disabled,false);
+ stop.dispatchEvent({type:'click'});assert.equal(input.value,'Follow up');
+ assert.equal(u.calls.filter(c=>c.url==='/aaaaaa/cancel').length,1);
+ input.value='';input.dispatchEvent({type:'input'});assert.equal(stop.hidden,true);
+ input.value='Follow up';input.dispatchEvent({type:'input'});
  await composer.doSubmit('Follow up');let sent=u.calls.filter(c=>c.url==='/aaaaaa/submit');assert.equal(JSON.parse(sent.at(-1).opts.body).delivery,'steer');
  mode.dispatchEvent({type:'click'});await composer.doSubmit('Later');sent=u.calls.filter(c=>c.url==='/aaaaaa/submit');assert.equal(JSON.parse(sent.at(-1).opts.body).delivery,'queue');
  input.value='';input.dispatchEvent({type:'input'});assert.equal(button.classList.contains('busy'),true);

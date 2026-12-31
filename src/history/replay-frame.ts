@@ -11,10 +11,12 @@ export function replayEventName(frame: string): string {
   };
   const end = frame.indexOf('\n', start);
   const lineEnd = end < 0 ? frame.length : end;
-  if (frame[lineEnd - 1] === '}' && frame.startsWith('{"meta":{', start)) {
+  // Only skip parsing the payload for large frames. A torn small event can
+  // end in a nested '}' even when the envelope itself was never completed.
+  if (lineEnd - start > 4096 && frame[lineEnd - 1] === '}' && frame.startsWith('{"meta":{', start)) {
     let depth = 0, quoted = false, escaped = false;
     const metaStart = start + 8;
-    for (let i = metaStart; i < Math.min(frame.length, metaStart + 4096); i++) {
+    for (let i = metaStart; i < Math.min(lineEnd, metaStart + 4096); i++) {
       const c = frame[i];
       if (quoted) {
         if (escaped) escaped = false;
@@ -23,8 +25,13 @@ export function replayEventName(frame: string): string {
       } else if (c === '"') quoted = true;
       else if (c === '{') depth++;
       else if (c === '}' && --depth === 0) {
-        try { return name(JSON.parse(frame.slice(metaStart, i + 1))); }
-        catch { break; }
+        try {
+          const event = name(JSON.parse(frame.slice(metaStart, i + 1)));
+          // Restore uses these names alone to start, end or discard replies.
+          if (event === 'hub:branch-switched' || event === 'agent:processing-done' ||
+              event === 'agent:processing-start' || event === 'agent:error' || event === 'agent:cancelled') break;
+          return event;
+        } catch { break; }
       }
     }
   }
@@ -36,12 +43,12 @@ export type InterruptedReply = { text: string; terminal: 'agent:cancelled' | 'ag
 
 /** Only collect stopped replies with stable owners that finished before the
  * exact rewind target. Treat branch resets and new prompts as boundaries. */
-export function interruptedRepliesBefore(frames: readonly string[], entryId: string): Map<string, InterruptedReply> | undefined {
+export function interruptedRepliesBefore(frames: Iterable<string>, entryId?: string): Map<string, InterruptedReply> | undefined {
   type Turn = { entryId?: string; queryId?: string; reply?: InterruptedReply };
   const turns: Turn[] = [], tags = new Map<string, string | null>(), queryUses = new Map<string, number>();
   let open: Turn | undefined, segments: string[] = [];
   const end = () => { open = undefined; segments = []; };
-  const payloadOf = (frame: string) => JSON.parse(frame.match(/^data: (.+)$/m)?.[1] ?? 'null')?.payload;
+  const payloadOf = (frame: string) => JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null')?.payload;
   for (const frame of frames) {
     const name = replayEventName(frame);
     if (name === 'hub:branch-switched') { turns.length = 0; tags.clear(); queryUses.clear(); end(); continue; }
@@ -77,13 +84,15 @@ export function interruptedRepliesBefore(frames: readonly string[], entryId: str
     // A late tag may belong to a query after the cutoff. Neither its query
     // ID nor its stable journal target can resolve an ambiguous occurrence.
     const tagged = turn.queryId && queryUses.get(turn.queryId) === 1 ? tags.get(turn.queryId) : undefined;
-    if (tagged === null || (tagged && turn.entryId && tagged !== turn.entryId)) return undefined;
+    // A conflicting tag invalidates this turn, not its evidence of a duplicate ID.
     const id = turn.entryId ?? tagged;
     if (id) ownerUses.set(id, (ownerUses.get(id) ?? 0) + 1);
+    if (tagged === null || (tagged && turn.entryId && tagged !== turn.entryId)) return undefined;
     return id;
   });
-  if (ownerUses.get(entryId) !== 1) return;
-  const at = owners.indexOf(entryId);
+  // An archive has no rewind cutoff; include the final interrupted turn.
+  if (entryId !== undefined && ownerUses.get(entryId) !== 1) return;
+  const at = entryId === undefined ? turns.length : owners.indexOf(entryId);
   const replies = new Map<string, InterruptedReply>();
   for (let i = 0; i < at; i++) {
     const id = owners[i], reply = turns[i]?.reply;
@@ -108,7 +117,9 @@ const launchesChild = (name: string, action?: unknown) => name === 'spawn_agent'
  * Keep completed outcomes while removing expired handles, then settle the
  * children/launchers that were still active when their old bridge ended. */
 export function recoverSubagentReplay(frames: string[]): { children: InterruptedSubagent[]; swarms: InterruptedSwarm[] } {
-  const children = new Map<string, InterruptedSubagent>();
+  // Historical bridges can reuse a child ID. Match distinct launches by
+  // call ID while retaining the legacy single-owner fallback for untagged frames.
+  const children = new Map<string, InterruptedSubagent[]>();
   const swarms = new Map<string, InterruptedSwarm>();
   const queued = new Map<string, { task?: string; batch: boolean }>();
   const launchOwners = new Map<string, Set<string>>();
@@ -117,7 +128,7 @@ export function recoverSubagentReplay(frames: string[]): { children: Interrupted
     if (name !== 'subagent:started' && name !== 'subagent:done' && !name.startsWith('subagent:swarm-') && name !== 'agent:tool-started' &&
         !(name === 'agent:tool-completed' && queued.size)) continue;
     try {
-      const event = JSON.parse(frame.match(/^data: (.+)$/m)?.[1] ?? 'null');
+      const event = JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null');
       const p = event?.payload;
       if (!p || typeof p !== 'object') continue;
       if (typeof p.swarmId === 'string' && name.startsWith('subagent:swarm-')) {
@@ -144,18 +155,25 @@ export function recoverSubagentReplay(frames: string[]): { children: Interrupted
           if (!owners) launchOwners.set(toolCallId, owners = new Set());
           owners.add(subagentId);
         }
-        children.set(subagentId, { subagentId, toolCallId, task });
+        const active = children.get(subagentId);
+        const child = { subagentId, toolCallId, task };
+        if (!active) children.set(subagentId, [child]);
+        else if (toolCallId && active.every(item => item.toolCallId && item.toolCallId !== toolCallId)) active.push(child);
       } else if (name === 'subagent:done') {
         if (subagentId) {
-          const child = children.get(subagentId);
-          if (child?.toolCallId && toolCallId && child.toolCallId !== toolCallId) continue;
-          children.delete(subagentId);
+          // Even a late receipt from a previous launch has lost its handle.
+          if (p.cancelled !== true && !p.error && p.resumable !== false) {
+            p.resumable = false;
+            frames[index] = frame.replace(/^data: [^\r\n]+$/m, () => 'data: ' + JSON.stringify(event));
+          }
+          const active = children.get(subagentId);
+          if (!active) continue;
+          const slot = toolCallId ? active.findIndex(item => !item.toolCallId || item.toolCallId === toolCallId) : active.length - 1;
+          if (slot < 0) continue;
+          active.splice(slot, 1);
+          if (!active.length) children.delete(subagentId);
           if (toolCallId) launchOwners.get(toolCallId)?.delete(subagentId);
         } else if (toolCallId) queued.delete(toolCallId);
-        if (subagentId && p.cancelled !== true && !p.error && p.resumable !== false) {
-          p.resumable = false;
-          frames[index] = frame.replace(/^data: .+$/m, () => 'data: ' + JSON.stringify(event));
-        }
       } else if (toolCallId && name === 'agent:tool-started') {
         launchOwners.delete(toolCallId);
         queued.delete(toolCallId);
@@ -166,10 +184,18 @@ export function recoverSubagentReplay(frames: string[]): { children: Interrupted
       } else if (toolCallId && name === 'agent:tool-completed') queued.delete(toolCallId);
     } catch { /* An unreadable event cannot identify an interrupted child. */ }
   }
-  const interrupted = [...children.values()].map(item => {
-    if (item.toolCallId && item.subagentId && !launchOwners.get(item.toolCallId)?.has(item.subagentId)) return { subagentId: item.subagentId, task: item.task };
-    return item;
-  });
+  const interrupted: InterruptedSubagent[] = [];
+  for (const group of children.values()) {
+    // A reused launch ID must not cancel its new owner. Settle keyed children
+    // first, then unwind untagged completions in the same order as the client.
+    const untagged: InterruptedSubagent[] = [];
+    for (const item of group) {
+      if (item.toolCallId && item.subagentId && !launchOwners.get(item.toolCallId)?.has(item.subagentId))
+        untagged.push({ subagentId: item.subagentId, task: item.task });
+      else interrupted.push(item);
+    }
+    interrupted.push(...untagged.reverse());
+  }
   for (const [toolCallId, { task }] of queued) interrupted.push({ toolCallId, task });
   return { children: interrupted, swarms: [...swarms.values()] };
 }
@@ -181,25 +207,37 @@ const toolKey = (entryId: string, callId: string) => JSON.stringify([entryId, ca
 export function subagentReplayState(frames: string[]) {
   type Child = { subagentId: string; toolCallId: string; task: string; type?: string; label?: string };
   const toolStarts = new Map<string, { entryId?: string; name?: string; task?: string; batch?: boolean; linked?: boolean; ambiguousQueue: boolean }>();
-  const launches = new Map<string, { callId: string; entryId: string; batch?: boolean; terminal?: boolean }>();
+  const launches = new Map<string, Map<string, { entryId: string; batch?: boolean }>>();
   const running = new Map<string, { name: string; requestedTask?: string; payload: Child }>();
-  const batches = new Map<string, Map<string, Child>>();
+  const batches = new Map<string, { counts: Map<string, number>; children: Map<string, Child> }>();
+  const taskCounts = (tasks: { task?: unknown }[]) => {
+    const counts = new Map<string, number>();
+    for (const item of tasks) if (typeof item?.task === 'string') counts.set(item.task, (counts.get(item.task) ?? 0) + 1);
+    return counts;
+  };
   const seen = new Set<string>(), ambiguous = new Set<string>();
   const saved = new Map<string, SubagentReplayOutcome>();
+  const steeringEntries = new Set<string>();
   let entryId: string | undefined;
   for (const frame of frames) {
     const name = replayEventName(frame);
     if (name !== 'agent:query' && name !== 'agent:tool-started' && name !== 'subagent:started' && name !== 'subagent:done' &&
         !(name === 'agent:tool-completed' && frame.includes('"subagentOutcome":true'))) continue;
     try {
-      const p = JSON.parse(frame.match(/^data: (.+)$/m)?.[1] ?? 'null')?.payload;
+      const p = JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null')?.payload;
       if (!p || typeof p !== 'object') continue;
       if (name === 'agent:query') {
-        if (p.command !== true) entryId = typeof p.entryId === 'string' ? p.entryId : undefined;
+        if (p.command !== true) {
+          entryId = typeof p.entryId === 'string' ? p.entryId : undefined;
+          if (entryId && p.steering === true) steeringEntries.add(entryId);
+        }
         continue;
       }
-      if (typeof p.toolCallId !== 'string') continue;
-      const callId = p.toolCallId;
+      const childId = typeof p.subagentId === 'string' && p.subagentId ? p.subagentId : undefined;
+      const owners = childId ? launches.get(childId) : undefined;
+      const callId = typeof p.toolCallId === 'string' && p.toolCallId ? p.toolCallId
+        : name === 'subagent:done' && owners ? [...owners.keys()].at(-1) : undefined;
+      if (!callId) continue;
       if (name === 'agent:tool-started') {
         const previous = toolStarts.get(callId);
         toolStarts.set(callId, {
@@ -213,15 +251,17 @@ export function subagentReplayState(frames: string[]) {
           const key = toolKey(entryId, callId);
           if (seen.has(key)) { ambiguous.add(key); saved.delete(key); }
           seen.add(key);
+          if (toolStarts.get(callId)?.batch) batches.set(key, { counts: taskCounts(p.rawInput.tasks), children: new Map() });
         }
         continue;
       }
       const start = toolStarts.get(callId);
       if (name === 'subagent:started') {
         const owner = start ? start.entryId : entryId;
-        const previous = launches.get(p.subagentId);
-        if (owner && typeof p.subagentId === 'string' && (!previous || previous.terminal) && (!start?.linked || start.batch)) {
-          launches.set(p.subagentId, { callId, entryId: owner, batch: start?.batch });
+        if (owner && childId && !owners?.has(callId) && (!start?.linked || start.batch)) {
+          const group = owners ?? new Map();
+          group.set(callId, { entryId: owner, batch: start?.batch });
+          if (!owners) launches.set(childId, group);
           if (start) start.linked = true;
           const key = toolKey(owner, callId);
           const payload: Child = {
@@ -231,9 +271,7 @@ export function subagentReplayState(frames: string[]) {
           };
           const requestedTask = start?.name === 'subagent_custom' ? start.task?.trim() : start?.task;
           if (start?.batch) {
-            let children = batches.get(key);
-            if (!children) batches.set(key, children = new Map());
-            children.set(p.subagentId, payload);
+            batches.get(key)?.children.set(childId, payload);
           } else if (start?.name && (requestedTask !== undefined && requestedTask === p.task ||
               start.name === 'spawn_agent' && requestedTask === undefined)) {
             running.set(key, { name: start.name, requestedTask, payload });
@@ -243,13 +281,14 @@ export function subagentReplayState(frames: string[]) {
       }
       let owner: string | undefined;
       if (name === 'subagent:done') {
-        const launch = launches.get(p.subagentId);
-        if (launch && launch.callId === callId && !launch.terminal) {
-          launch.terminal = true;
+        const launch = owners?.get(callId);
+        if (childId && owners && launch) {
+          owners.delete(callId);
+          if (!owners.size) launches.delete(childId);
           owner = launch.entryId;
           if (launch.batch) {
             // A child outcome must never replace the aggregate tool result.
-            batches.get(toolKey(owner, callId))?.delete(p.subagentId);
+            batches.get(toolKey(owner, callId))?.children.delete(childId);
             continue;
           }
           running.delete(toolKey(owner, callId));
@@ -276,12 +315,15 @@ export function subagentReplayState(frames: string[]) {
     } catch { /* An unreadable frame cannot establish a terminal status. */ }
   }
   return {
+    steeringEntries,
     outcome: (userEntry: string, callId: string) => saved.get(toolKey(userEntry, callId)),
     activeBatch(userEntry: string, callId: string, tasks: unknown): Child[] {
       const key = toolKey(userEntry, callId);
-      const children = batches.get(key);
-      if (!children || ambiguous.has(key) || !Array.isArray(tasks)) return [];
-      return [...children.values()].filter(child => tasks.some(item => item?.task === child.task));
+      const batch = batches.get(key);
+      if (!batch || ambiguous.has(key) || !Array.isArray(tasks)) return [];
+      // A trimmed set of identical prompts cannot identify which child survived.
+      const retained = taskCounts(tasks);
+      return [...batch.children.values()].filter(child => retained.has(child.task) && retained.get(child.task) === batch.counts.get(child.task));
     },
     active(userEntry: string, callId: string, name: string | undefined, task: unknown) {
       const key = toolKey(userEntry, callId);

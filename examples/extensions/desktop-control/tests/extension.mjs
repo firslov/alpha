@@ -111,8 +111,8 @@ async function stagedDesktop(t, approve, driver, planner) {
  }
  const runtime=new PluginRuntime(file,undefined,undefined,undefined,undefined,undefined,approve,planner);t.after(()=>runtime.close());
  const loaded=await runtime.load(ctx);
- assert.deepEqual(loaded,['桌面控制'],JSON.stringify(runtime.status));
- const status=runtime.status[0];assert.equal(status.state,'loaded');assert.deepEqual(status.configNamespaces,[]);
+ assert.deepEqual(loaded,['桌面控制','项目管理','定时任务'],JSON.stringify(runtime.status));
+ const status=runtime.status.find(p=>p.id===plugin.id);assert.equal(status?.state,'loaded');assert.deepEqual(status.configNamespaces,[]);
  return {file,policy,plugin,registry,runtime,ctx};
 }
 
@@ -141,9 +141,12 @@ test('alpha discovers and loads the v2 desktop extension through PluginRuntime',
  await registry.setPluginEnabled(plugin.id,false);
  const result=await tools.find(t=>t.name==='desktop_apps').execute({});
  assert.equal(result.isError,true);assert.match(result.content,/Enable the plugin/);
- const disabled=new PluginRuntime(file);assert.deepEqual(await disabled.load(ctx),[]);disabled.close();
  runtime.close();assert(!ctx.agent.getTools().some(t=>t.name.startsWith('desktop_')));
  const saved=info.length;await ctx.call('command:/desktop','status');assert.equal(info.length,saved);
+ // Release the previous kernel's registrations before loading the new settings.
+ const disabled=new PluginRuntime(file);t.after(()=>disabled.close());
+ assert.deepEqual(await disabled.load(ctx),['项目管理','定时任务'],JSON.stringify(disabled.status));
+ assert(!ctx.agent.getTools().some(t=>t.name.startsWith('desktop_')));
 });
 
 test('live per-plugin consent covers desktop start and inputs without saving a permanent grant',{skip:!host},async t=>{

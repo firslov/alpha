@@ -15,6 +15,8 @@ async function check(name,fn){
 (async()=>{
 await check('01 remote auth, login and Origin boundary',async()=>{
  const e=env(),{createAccessGuard}=e.load('src/http-auth.ts');const guard=createAccessGuard('0.0.0.0','test-token');
+ assert(createAccessGuard('127.provider.invalid','').token,'a named bind must require authentication');
+ assert(!createAccessGuard('127.0.0.2','').token,'IPv4 loopback should remain local');
  const r=new Res();assert(!await guard.allow(req({},'/api/config/apikey','GET'),r)&&r.statusCode===401,'unauthenticated access');
  const q=req({},'/sessions','GET');q.headers={authorization:'Bearer test-token'};assert(await guard.allow(q,new Res()),'bearer rejected');
  q.headers.origin='https://foreign.invalid';q.headers.host='localhost';const denied=new Res();assert(!await guard.allow(q,denied)&&denied.statusCode===403,'foreign origin accepted');
@@ -46,7 +48,7 @@ await check('06 Windows cwd listener updates effective directory',async()=>{
  const listeners={},handlers={},c=vm.createContext({process:{platform:'win32'},startCwd:'C:\\old',core:{bus:{on:(n,f)=>listeners[n]=f},handlers:{advise:(n,f)=>handlers[n]=f}},obj:{}});vm.runInContext(ts.transpileModule('(function(){'+Array.from(ss).slice(a,b+1).map(n=>n.getText(sf)).join('\n')+'}).call(obj)',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,c);listeners['shell:cwd-change']({cwd:'C:\\new'});assert(handlers.cwd()==='C:\\new','old cwd retained');
 });
 await check('07 custom home approval setting is authoritative',async()=>{
- const e=env(),h=e.hub();await h.setAutoApprove(req({autoApprove:false}),new Res(),new Map());const sf=ast('src/bridges/ash.ts'),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text==='init');Object.assign(e.context,{fs,path,CONFIG_DIR:e.dir,obj:{autoApprove:true}});await vm.runInContext('(async function(){'+n.body.statements[0].getText(sf)+'}).call(obj)',e.context);assert(e.context.obj.autoApprove===false,'wrong config read');
+ const e=env(),h=e.hub();await h.setAutoApprove(req({autoApprove:false}),new Res(),new Map());const sf=ast('src/bridges/ash.ts'),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text==='init');Object.assign(e.context,{fs,path,CONFIG_DIR:e.dir,obj:{autoApprove:true,explicitApprovals:{autoApprove:true}}});await vm.runInContext('(async function(){'+n.body.statements[0].getText(sf)+'}).call(obj)',e.context);assert(e.context.obj.autoApprove===false&&e.context.obj.explicitApprovals.autoApprove===false,'wrong config read');
 });
 await check('08 mutation rechecks processing after body arrives',async()=>{
  const {h,s}=await create();s.bridge.messages=[{role:'user',content:'keep'}];await s.capture.flush();const q=new EventEmitter(),r=new Res();const p=h.rewindToTurn(q,r,s);s.isProcessing=true;q.emit('data',Buffer.from('{"turn":0}'));q.emit('end');await p;assert(r.statusCode===409&&s.bridge.messages[0].content==='keep','busy context replaced');
@@ -60,16 +62,21 @@ await check('ACP cancellation and mismatched sessions cannot open late approvals
  const {AcpBridge,calls}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();
  const request=(sessionId,options=[{optionId:'ok',name:'Allow',kind:'allow_once'}])=>b.handleRequest({id:92,method:'session/request_permission',params:{sessionId,options}});
  let prompts=0;b.on('event',e=>{if(e.name==='permission:request'){prompts++;b.decidePermission(e.payload.requestId,'approved');}});
+ b.setAutoApprove(true,'all');
+ request('remote-id',[{optionId:'always',kind:'allow_always',name:'Always'},{optionId:'ok',kind:'allow_once',name:'OK'}]);
+ assert(!prompts&&calls.at(-1).result.outcome.optionId==='ok','global setting must only select allow_once');
  request('different');assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','mismatched ACP session prompted');
  request('remote-id',['allow_once','allow_always'].map(kind=>({optionId:'same',name:'Allow',kind})));assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','ambiguous options prompted');
  b.cancel();request('remote-id');assert(!prompts&&calls.at(-1).result.outcome.outcome==='cancelled','late grant after cancellation');
  b.close();
 });
 await check('ACP remote approvals require a provable one-time option; denying never creates a persistent rule',async()=>{
- const {AcpBridge,calls}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();
+ const {AcpBridge,calls,e}=acpEnv(),b=new AcpBridge({extra:{command:'fake'}});await b.ready();
  const make=(options)=>{let request;b.once('event',e=>request=e.payload);b.handleRequest({id:91,method:'session/request_permission',params:{options}});return request;};
  const persistent=[{optionId:'y',name:'Always allow',kind:'allow_always'},{optionId:'n',name:'Always reject',kind:'reject_always'}];
+ b.setAutoApprove(true,'all');
  const p=make(persistent);
+ b.setAutoApprove(false);
  assert(p.requiresDesktop===true,'mobile must not offer a one-time approval for always-only ACP options');
  b.decidePermission(p.requestId,'denied');assert(calls.at(-1).result.outcome.outcome==='cancelled','declining cannot persist a deny rule');
  const mixed=make([{optionId:'allow_session',name:'Legacy ambiguous allow'},...persistent,{optionId:'opaque',name:'Once',kind:'allow_once'}]);
@@ -77,6 +84,8 @@ await check('ACP remote approvals require a provable one-time option; denying ne
  b.decidePermission(mixed.requestId,'approved');assert(calls.at(-1).result.outcome.optionId==='opaque','once chooses exactly the one-time option');
  const wide=make(persistent);b.decidePermission(wide.requestId,'approved',true);
  assert(calls.at(-1).result.outcome.optionId==='y','desktop approval with persistent scope still works');
+ const late=make(persistent);e.clock(late.expiresAt+1);await b.decidePermission(late.requestId,'approved',true);
+ assert(calls.at(-1).result.outcome.outcome==='cancelled','expired approval sent persistent ACP permission');
  b.close();
 });
 await check('CLI ACP command preserves quoted empty and spaced arguments before spawning',async()=>{
@@ -117,7 +126,7 @@ await check('11 ACP restoration loads saved remote ID; unsupported history fails
  const other=acpEnv();const bad=new other.AcpBridge({extra:{command:'fake'},isRestored:true});let failed=false;try{await bad.ready();}catch{failed=true;}assert(failed,'legacy session silently lost');
 });
 await check('12 quit waits for persistence even when update downloaded',async()=>{
- const sf=ast('electron/main.cjs'),n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='app.on'&&n.arguments[0]?.text==='before-quit');let prevented=false,quit=false,resolve;const c=vm.createContext({mainWindow:null,_shuttingDown:false,shutdownHubRef(){},prepareShutdown:()=>new Promise(r=>resolve=r),app:{quit:()=>quit=true},console});vm.runInContext('('+n.arguments[1].getText(sf)+')',c)({preventDefault:()=>prevented=true});assert(prevented&&!quit,'quit before save');resolve();await tick();assert(quit,'quit never resumed');
+ const sf=ast('electron/main.cjs'),n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='app.on'&&n.arguments[0]?.text==='before-quit');let prevented=false,quit=false,resolve;const c=vm.createContext({mainWindow:null,selfDebug:null,_shuttingDown:false,shutdownHubRef(){},prepareShutdown:()=>new Promise(r=>resolve=r),app:{quit:()=>quit=true},console});vm.runInContext('('+n.arguments[1].getText(sf)+')',c)({preventDefault:()=>prevented=true});assert(prevented&&!quit,'quit before save');resolve();await tick();assert(quit,'quit never resumed');
 });
 await check('13 lazy restoration retries a failed bridge',async()=>{
  const e=env(),h=e.hub();let calls=0;const s=await h.createSession(new Map(),{makeBridge:o=>{calls++;const b=new Bridge(o);b.ready=async()=>{if(calls===1){b.emit('closed');throw Error('temporary');}};return b;}},e.dir,{id:'aaaaaa',title:'saved',startedAt:1,replay:[]});try{await s._ensureBridge();}catch{}await s._ensureBridge();assert(calls===2&&!s._closed,'restore not retried');
@@ -132,7 +141,7 @@ await check('16,17 reconnect requests complete replay and resets partial rendere
 });
 await check('18 disconnected SSE restore does not leak a client',async()=>{const e=env(),h=e.hub();let release,started;const gate=new Promise(r=>release=r),ready=new Promise(r=>started=r);const s={id:'aaaaaa',sseClients:new Set(),replay:[],_ensureBridge:()=>{started();return gate}};const q=new EventEmitter();q.headers={};const r=new Res(),p=h.openSseMulti(q,r,new Map([[s.id,s]]),s.id+':all','');await ready;q.emit('close');release();await p;assert(s.sseClients.size===0,'closed client subscribed');});
 await check('20 hiding page preserves notifications stream',async()=>{const u=ui();let pauses=0;u.modules['./session-manager.js']={pauseSSE:()=>pauses++,resumeSSE(){}};u.e.load('web/js/lifecycle.js');u.doc.hidden=true;u.doc.dispatchEvent({type:'visibilitychange'});assert(pauses===0,'hidden page disconnected');});
-function permissions(){const u=ui(),cards=[];Object.assign(u.e.context,{...u.e.load('web/js/approval-labels.js'),closeReply(){},escape:String,t:s=>s,insertStreamNode:(_,c)=>cards.push(c),sessionLabel:()=>'',sendSystemNotification(){},toast:(...x)=>u.toasts.push(x)});return {...u,cards,handler:method('web/js/sse.js','permission:request',u.e.context)};}
+function permissions(){const u=ui(),cards=[];Object.assign(u.e.context,{glyph:u.e.load('web/js/icons.js').icon,...u.e.load('web/js/approval-labels.js'),closeReply(){},escape:String,t:s=>s,insertStreamNode:(_,c)=>cards.push(c),sessionLabel:()=>'',sendSystemNotification(){},toast:(...x)=>u.toasts.push(x)});return {...u,cards,handler:method('web/js/sse.js','permission:request',u.e.context)};}
 await check('21 pending permission remains actionable after replay; completed stays inert',async()=>{
  const u=permissions();for(const pending of [true,false])u.handler.call({id:'a',state:{replaying:true},streamEl:new El()},{requestId:'pending',pending,expiresAt:130000});assert(u.cards[0].querySelector('.approve').events.click?.length&&!u.cards[0].classList.contains('decided'),'pending disabled');assert(u.cards[1].classList.contains('decided'),'historical permission actionable');
  const {h,s}=await create();h.routeEvent(s,{name:'permission:request',payload:{requestId:'x',expiresAt:130000}});const f=s.replay.find(f=>frame(f).meta.name==='permission:request');assert(frame(h.permissionReplayFrame(s,f)).payload.pending,'server omits pending state');h.routeEvent(s,{name:'permission:resolved',payload:{requestId:'x',outcome:'denied'}});assert(!frame(h.permissionReplayFrame(s,f)).payload.pending,'resolved request pending');
@@ -153,7 +162,7 @@ await check('28 IME Enter does not send composing text',async()=>{const u=ui();u
 await check('29 shell and slash HTTP errors preserve text and report failure',async()=>{const u=ui(),c=u.composer();u.e.context.fetch=async()=>({ok:false,status:501,text:async()=> 'unsupported'});await c.doSubmit('/unknown');assert(u.toasts.length&&u.doc.getElementById('query').value==='/unknown','slash error swallowed');await c.doSubmit('!echo test');assert(u.toasts.length===2&&u.doc.getElementById('query').value.includes('echo test'),'shell error swallowed');});
 await check('30 balance cache expires under frequent reads',async()=>{let calls=0;const e=env({globals:{fetch:async()=>{calls++;return {ok:true,json:async()=>({is_available:true,balance_infos:[]})}}}});for(let i=0;i<8;i++){e.clock(100000+i*20000);await e.hub().featuresFor().balance.getBalance(req({},'/api/balance?provider=deepseek','GET'),new Res());}assert(calls===3,'cache expiry renewed by reads');});
 await check('31 sparse skill can be installed and updated twice',async()=>{
- let version=0;const e=env({modules:{'node:child_process':{execFile:(cmd,args,opts,cb)=>{if(args.includes('clone')){const d=path.join(args.at(-1),'skills','demo');fs.mkdirSync(d,{recursive:true});fs.writeFileSync(path.join(d,'SKILL.md'),'v'+(++version));}assert(!args.includes('pull'),'sparse update attempts git pull');cb(null,'');}}}}),h=e.hub();for(let i=0;i<2;i++){const r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:owner/repo/demo'}),r);assert(r.statusCode===200,r.body);}assert(fs.readFileSync(path.join(e.dir,'skills','demo','SKILL.md'),'utf8')==='v2','update not installed');
+ let version=0;const e=env({modules:{'node:child_process':{execFile:(cmd,args,opts,cb)=>{if(args.includes('clone')){const d=path.join(args.at(-1),'skills','demo');fs.mkdirSync(d,{recursive:true});fs.writeFileSync(path.join(d,'SKILL.md'),'v'+(++version));}assert(!args.includes('pull'),'sparse update attempts git pull');cb(null,args[0]==='--version'?'git version 2.50.1':'');}}}}),h=e.hub();for(let i=0;i<2;i++){const r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:owner/repo/demo'}),r);assert(r.statusCode===200,r.body);}assert(fs.readFileSync(path.join(e.dir,'skills','demo','SKILL.md'),'utf8')==='v2','update not installed');
 });
 await check('32 project skill removal uses selected path, refuses unrelated targets',async()=>{
  const e=env(),h=e.hub(),cwd=path.join(e.dir,'project'),d=path.join(cwd,'.agents','skills','demo');fs.mkdirSync(d,{recursive:true});fs.writeFileSync(path.join(d,'SKILL.md'),'test');let r=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'demo',path:d,cwd}),r);assert(r.statusCode===200&&!fs.existsSync(d),'project skill not removed');r=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'demo',path:e.dir,cwd}),r);assert(r.statusCode===403&&fs.existsSync(e.dir),'unrelated directory removed');
@@ -162,7 +171,7 @@ await check('34 directory picker uses requesting window',async()=>{const sf=ast(
 await check('36 ACP standard nested tool text is rendered',async()=>{const e=env(),t=new(e.load('src/bridges/translator.ts').Translator)();const events=t.translateUpdate({sessionUpdate:'tool_call_update',toolCallId:'t',status:'completed',content:[{type:'content',content:{type:'text',text:'result'}}]});assert(events[0].payload.resultDisplay.body.lines[0]==='result','tool result lost');});
 await check('update install failure recovers stopped backend',async()=>{
  const sf=ast('electron/main.cjs'),n=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='ipcMain.handle'&&n.arguments[0]?.text==='quit-and-install');let stopped=false,restarted=false;
- const c=vm.createContext({hasDownloadedUpdate:()=>true,isAdhocSigned:false,prepareShutdown:async()=>stopped=true,restartHubRef:()=>restarted=true,app:{once(){},removeListener(){}},autoUpdater:{quitAndInstall(){}},setTimeout:f=>{f();},console:{log(){},error(){}},shutdownPromise:true});
+ const c=vm.createContext({require:()=>({autoUpdater:new EventEmitter()}),installing:false,hasDownloadedUpdate:()=>true,isAdhocSigned:false,prepareShutdown:async()=>stopped=true,restartHubRef:()=>restarted=true,app:{once(){},removeListener(){}},autoUpdater:{quitAndInstall(){}},setTimeout:f=>{f();},console:{log(){},error(){}},shutdownPromise:true});
  const result=await vm.runInContext('('+n.arguments[1].getText(sf)+')',c)();assert(stopped&&restarted&&result.ok===false,'failed installer leaves dead backend');
 });
 console.log(JSON.stringify({checks:results.length,passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length}));

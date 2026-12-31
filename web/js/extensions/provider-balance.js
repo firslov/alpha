@@ -7,61 +7,24 @@ import { features, featureEnabled, featuresReady } from './feature-state.js';
 export const BALANCE_PROVIDERS = new Set(["deepseek", "openrouter"]);
 
 export function createProviderBalanceUI({ sessions, refreshModelChip, invalidateQuota = () => {} }) {
-  const _balanceCache = new Map();  // provider -> { data, ts }
+  const _balanceCache = new Map();  // provider -> balance data
   const pendingBalances = new Map();
   let _balanceGeneration = 0;
 
-  async function fetchProviderBalance(provider) {
-    if (!featureEnabled('provider-balance')) return null;
-    const generation = _balanceGeneration;
-    try {
-      const r = await fetch(`/api/balance?provider=${provider}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const data = await r.json();
-      if (generation !== _balanceGeneration) return null;
-      _balanceCache.set(provider, { data, ts: Date.now() });
-      return data;
-    } catch {
-      return null;
-    }
+  function getCachedProviderBalance(provider) {
+    if (!featureEnabled('provider-balance') || !BALANCE_PROVIDERS.has(provider)) return '';
+    const data = _balanceCache.get(provider);
+    if (data?.is_available !== true || !Array.isArray(data.balance_infos)) return '';
+    const { currency, total_balance } = data.balance_infos[0] ?? {};
+    if (currency != null && typeof currency !== 'string') return '';
+    const decimal = typeof total_balance === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(total_balance.trim());
+    if (!Number.isFinite(decimal ? Number(total_balance) : total_balance)) return '';
+    const symbol = currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : currency ?? '';
+    return symbol + total_balance;
   }
 
-  function renderBalance(el, data) {
-    if (!el) return;
-    if (!data?.is_available || !Array.isArray(data?.balance_infos) || !data.balance_infos.length) {
-      el._balanceLabel = "";
-      return;
-    }
-    const curSym = (cur) => cur === "CNY" ? "¥" : cur === "USD" ? "$" : (cur ?? "");
-    const info = data.balance_infos[0];
-    const total = info.total_balance ?? "—";
-    el._balanceLabel = `💰 ${curSym(info.currency)}${total}`;
-  }
-
-  // Sync every session's balance chip: show cached data for supported
-  // providers, hide for unsupported ones.
   function syncAllBalanceChips() {
-    for (const [_, s] of sessions) {
-      const el = s.balanceEl;
-      if (!el) continue;
-      const provider = s.agentInfo?.provider ?? "";
-      if (!featureEnabled('provider-balance') || !BALANCE_PROVIDERS.has(provider)) {
-        // Not a balance-tracked provider: `.usage-model-balance` doubles as
-        // the model-name chip, so it must stay visible.  Just drop any stale
-        // balance label and re-render the model-only chip.
-        el._balanceLabel = "";
-        refreshModelChip(s);
-        continue;
-      }
-      const cached = _balanceCache.get(provider);
-      if (cached?.data) {
-        renderBalance(el, cached.data);
-        refreshModelChip(s);
-      } else {
-        el._balanceLabel = "";
-        refreshModelChip(s);
-      }
-    }
+    for (const s of sessions.values()) refreshModelChip(s);
   }
 
   // Refresh a provider's balance and sync all chips for that provider.
@@ -77,14 +40,16 @@ export function createProviderBalanceUI({ sessions, refreshModelChip, invalidate
 
   async function updateProviderBalance(provider) {
     const generation = _balanceGeneration;
-    const data = await fetchProviderBalance(provider);
-    if (!data || generation !== _balanceGeneration) return;
-    for (const [_, s] of sessions) {
-      if ((s.agentInfo?.provider ?? "") === provider && s.balanceEl) {
-        renderBalance(s.balanceEl, data);
-        refreshModelChip(s);
-      }
-    }
+    if (!featureEnabled('provider-balance')) return;
+    let data;
+    try {
+      const r = await fetch(`/api/balance?provider=${provider}`);
+      if (r.ok) data = await r.json();
+    } catch { /* A failed refresh invalidates this provider's old display. */ }
+    if (generation !== _balanceGeneration) return;
+    if (data) _balanceCache.set(provider, data);
+    else if (!_balanceCache.delete(provider)) return;
+    syncAllBalanceChips();
   }
 
   // Config saves already notify model-catalog consumers. Balances use the
@@ -110,5 +75,5 @@ export function createProviderBalanceUI({ sessions, refreshModelChip, invalidate
     if (wasEnabled !== enabled) { wasEnabled = enabled; invalidate(); }
   });
   void featuresReady().then(() => { for (const provider of BALANCE_PROVIDERS) void refreshProviderBalance(provider); });
-  return { syncAllBalanceChips, refreshProviderBalance };
+  return { syncAllBalanceChips, refreshProviderBalance, getCachedProviderBalance };
 }

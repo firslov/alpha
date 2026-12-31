@@ -1,4 +1,5 @@
 import { refreshActivity, setRequestActivity } from "./activity.js";
+import { renderToolIcon } from './renderers.js';
 import { hideEmptyState, maybeScroll } from "./scroll.js";
 import { append, insertStreamNode } from "./tool-group.js";
 import { t } from "../i18n.js";
@@ -137,7 +138,9 @@ export const hideThinking = (session) => {
 
 // Use the existing progress line/disclosure; never add a second activity card.
 export const updateRequestStatus = (session, payload) => {
-  const keys = { sending: "request.sending", waiting: "request.waiting", retrying: "request.retrying", clear: null };
+  const keys = { sending: "request.sending", slowHeaders: "request.slowHeaders", waiting: "request.waiting",
+    slowTotal: "request.slowTotal", slowReply: "request.slowReply", generating: "request.generating", retrying: "request.retrying",
+    compacting: "request.compacting", summarizing: "request.summarizing", checkingContext: "request.checkingContext", clear: null };
   if (!Object.hasOwn(keys, payload?.phase) || !session?.state?.isProcessing) return;
   const key = keys[payload.phase];
   if (setRequestActivity(session, key)) { hideThinking(session); return; }
@@ -199,6 +202,12 @@ const flushThinkingBuf = (session, settling = false) => {
     session._thinkingRaf = null;
   }
   if (!session.thinking.block) {
+    // Don't open an activity for whitespace. Preserve leading indentation if
+    // another chunk follows, otherwise discard it at the boundary.
+    if (!text.trim()) {
+      if (!settling) _thinkingBuf.set(session, text);
+      return;
+    }
     const block = document.createElement("div");
     block.className = "thinking-block";
     session.thinking.block = block;
@@ -206,7 +215,7 @@ const flushThinkingBuf = (session, settling = false) => {
     head.type = "button";
     head.className = "thinking-block-head";
     head.setAttribute("aria-expanded", "true");
-    head.innerHTML = `<span class="thinking-label">${t("thinking")}</span>`;
+    head.innerHTML = `${renderToolIcon('thought')}<span class="thinking-label">${t("thinking")}</span>`;
     const body = document.createElement("div");
     body.className = "thinking-block-body";
     body.id = `thinking-body-${++thinkingId}`;
@@ -248,9 +257,9 @@ export const appendThinkingChunk = (session, text) => {
   if (!text || !session) return;
   const prev = _thinkingBuf.get(session) || "";
   _thinkingBuf.set(session, prev + text);
-  if (session.state?.replaying) {
-    // During replay, all events fire synchronously — RAF never executes.
-    // Flush immediately so the thinking block is created before tool-started.
+  if (session.state?.replaying || (session.reply?.current && !session.thinking.block)) {
+    // Bind the first late fragment while the reply is still open. A tool can
+    // close it before the next frame; replay has no animation frames at all.
     flushThinkingBuf(session);
   } else if (!session._thinkingRaf) {
     session._thinkingRaf = requestAnimationFrame(() => {
@@ -270,20 +279,16 @@ export const finalizeThinking = (session) => {
   const keepOpen = !session.state?.replaying && isThinkingVisible(block);
   stopLiveThinking(block);
   block.dataset.activityDone = "1";
-  if (!view.source.trim()) {
-    block.remove();
-  } else {
-    finishThinkingPaint(session, block, view);
-    const head = block.querySelector(".thinking-block-head");
-    if (head) {
-      // Keep a one-line preview in the collapsed head so folded thinking
-      // blocks stay informative instead of reading as empty "thought".
-      const preview = thinkingPreview(view.source);
-      head.innerHTML = `<span class="thinking-label">${t("thought")}</span>` +
-        (preview ? `<span class="thinking-preview">${escape(preview)}</span>` : "");
-    }
-    if (!keepOpen) setThinkingCollapsed(block, true);
+  finishThinkingPaint(session, block, view);
+  const head = block.querySelector(".thinking-block-head");
+  if (head) {
+    // Keep a one-line preview in the collapsed head so folded thinking
+    // blocks stay informative instead of reading as empty "thought".
+    const preview = thinkingPreview(view.source);
+    head.innerHTML = `${renderToolIcon('thought')}<span class="thinking-label">${t("thought")}</span>` +
+      (preview ? `<span class="thinking-preview">${escape(preview)}</span>` : "");
   }
+  if (!keepOpen) setThinkingCollapsed(block, true);
   refreshActivity(block);
   session.thinking.block = null;
 };
@@ -297,6 +302,6 @@ document.addEventListener("langchange", () => {
     const settled = block?.dataset.activityDone === "1";
     const preview = settled ? thinkingPreview(thinkingSources.get(block)?.source ?? "") : "";
     const previewHtml = preview ? `<span class="thinking-preview">${escape(preview)}</span>` : "";
-    head.innerHTML = `<span class="thinking-label">${t(settled ? "thought" : "thinking")}</span>${previewHtml}`;
+    head.innerHTML = `${renderToolIcon('thought')}<span class="thinking-label">${t(settled ? "thought" : "thinking")}</span>${previewHtml}`;
   });
 });

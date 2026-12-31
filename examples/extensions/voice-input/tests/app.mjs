@@ -107,7 +107,13 @@ test('transcription failures expose stable codes without provider response detai
  const wav = {...audio(), mimeType:'audio/wav'};
  const noUpload = async () => assert.fail('unexpected audio upload');
  const errorResponse = status => async () => new Response('private provider detail', {status});
+ const disconnect = async () => { throw Error('private provider detail'); };
+ const interrupted = async (status=200) => new Response(new ReadableStream({start(c){c.error(Error('private provider detail'));}}),{status});
  const cases = [
+  ['freeNetwork', transcribeWithDefault(wav, () => interrupted())],
+  ['providerFailure', transcribe(config, audio(), () => interrupted())],
+  ['providerFailure', transcribe(config, audio(), disconnect)],
+  ['providerAuth', transcribe(config, audio(), () => interrupted(401))],
   ['formatUnsupported', transcribe(config, {...audio(), mimeType:'text/plain'}, noUpload)],
   ['providerAuth', transcribe(config, audio(), errorResponse(401))],
   ['hunyuanAuth', transcribe(hunyuan, audio(), errorResponse(403))],

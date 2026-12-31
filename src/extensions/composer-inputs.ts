@@ -29,18 +29,27 @@ export class ComposerInputs {
     bind(plugin: string, owner: AbortSignal) {
         return Object.freeze({ supportsPcmWav: true, register: (key: string, input: ComposerInput) => {
             this.signal.throwIfAborted(); owner.throwIfAborted();
-            if (!/^[a-z][a-z0-9-]{0,79}$/.test(key) || input.kind !== 'audio' || typeof input.transform !== 'function'
-                || !boundedText(input.label, 80) || !boundedText(input.description, 300)
-                || (input.labelEn !== undefined && !boundedText(input.labelEn, 80))
-                || (input.descriptionEn !== undefined && !boundedText(input.descriptionEn, 300))
-                || !Number.isInteger(input.maxBytes) || input.maxBytes < 1 || input.maxBytes > MAX_BYTES
-                || !Number.isInteger(input.maxDuration) || input.maxDuration < 1 || input.maxDuration > 60
-                || (input.audioFormat !== undefined && input.audioFormat !== 'pcm-wav')) throw fail('Invalid composer input');
+            const { kind, transform, label, description, labelEn, descriptionEn, maxBytes, maxDuration, audioFormat } = input;
+            if (!/^[a-z][a-z0-9-]{0,79}$/.test(key) || kind !== 'audio' || typeof transform !== 'function'
+                || !boundedText(label, 80) || !boundedText(description, 300)
+                || (labelEn !== undefined && !boundedText(labelEn, 80))
+                || (descriptionEn !== undefined && !boundedText(descriptionEn, 300))
+                || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES
+                || !Number.isInteger(maxDuration) || maxDuration < 1 || maxDuration > 60
+                || (audioFormat !== undefined && audioFormat !== 'pcm-wav')) throw fail('Invalid composer input');
             const id = createHash('sha256').update(plugin + '\0' + key).digest('hex').slice(0, 32);
+            // Snapshot the validated metadata, but keep the plugin instance as the method receiver.
+            const entry: Entry = { id, revision: randomUUID(), controller: new AbortController(), input: {
+                kind, label, description, labelEn, descriptionEn, maxBytes, maxDuration, audioFormat,
+                transform: args => Reflect.apply(transform, input, [args]),
+            } };
+            // Plugin getters may synchronously unload or register another input.
+            this.signal.throwIfAborted(); owner.throwIfAborted();
             if (this.entries.has(id)) throw fail('Composer input already registered', 409);
-            const entry: Entry = { id, revision: randomUUID(), input: { ...input }, controller: new AbortController() };
             this.entries.set(id, entry);
-            const dispose = () => { entry.controller.abort(); if (this.entries.get(id) === entry) this.entries.delete(id);
+            const dispose = () => {
+                if (this.entries.get(id) !== entry || entry.controller.signal.aborted) return;
+                entry.controller.abort(); this.entries.delete(id);
                 for (const j of this.jobs.values()) if (j.input === id) { j.controller.abort(); j.state = 'cancelled'; delete j.text; delete j.error; delete j.errorCode; }
                 owner.removeEventListener('abort', dispose); };
             owner.addEventListener('abort', dispose, { once: true });
@@ -93,9 +102,18 @@ export class ComposerInputs {
                         current.text = text; current.state = 'done';
                     }).catch(e => {
                         if (current.state === 'cancelled') return;
+                        // Plugin accessors may throw or unregister the input while being read.
+                        let error = '转写失败', errorCode: string | undefined;
+                        try {
+                            const message = e?.message;
+                            if (message) error = String(message).slice(0, 300) || error;
+                            const code = e?.code;
+                            if (typeof code === 'string' && /^[a-z][a-zA-Z0-9]{0,39}$/.test(code)) errorCode = code;
+                        } catch { /* Keep the last readable error detail. */ }
+                        if (current.state !== 'pending') return;
                         current.state = 'error';
-                        current.error = String(e?.message || '转写失败').slice(0, 300);
-                        if (typeof e?.code === 'string' && /^[a-z][a-zA-Z0-9]{0,39}$/.test(e.code)) current.errorCode = e.code;
+                        current.error = error;
+                        if (errorCode) current.errorCode = errorCode;
                     }).finally(() => current.controller.abort());
                 }
             } else if (req.method !== 'GET') throw fail('Method not allowed', 405);

@@ -149,6 +149,11 @@ test('exact lane continues after unrelated lexical results fill requested count'
  assert.equal(retrieve(a,{},'档案采购 Q-8-X 实际经办是谁',8,false,true)[0].id,wanted.id);
 });
 
+test('English concept expansion matches major but not majority',t=>{
+ const store=create(t),a=assistant(store),row=add(store,'个人资料','我的专业是物理学');
+ assert.deepEqual(ids(retrieve(a,{},'What is my major?',8,true,true)),[row.id]);
+ assert.deepEqual(ids(retrieve(a,{},'What is majority rule?',8,true,true)),[]);
+});
 test('multiple identifiers rank complete match above many partial matches',t=>{
  const store=create(t),a=assistant(store),terms=['Q-8-X','Q-9-Z'],query=terms.join(' ');
  const wanted=add(store,'原始合同',query+' '+Array.from({length:120},(_,i)=>'appendix'+i).join(' '));

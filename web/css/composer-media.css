@@ -11,7 +11,15 @@
 .composer-media-status:empty{display:none}
 @media(pointer:coarse){.composer-media .composer-media-button,.composer-media .composer-media-cancel{min-height:44px;min-width:44px}}
 @media(prefers-reduced-motion:reduce){.composer-media *{transition:none}}
-.live-input > .composer-media-status{grid-column:1 / -1;grid-row:4;padding:0 2px;font-size:var(--fs-xs,12px)}
+.composer-media-slot {display:flex;flex:none;color:var(--text-mid)}
+.composer-media-slot .composer-media {color:inherit;gap:0;font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.composer-media-slot .composer-media[data-state=recording] {color:var(--accent);border-radius:16px;background:var(--accent-soft)}
+.composer-media-slot .composer-media[data-state=recording] .composer-media-button {background:none;border:0;padding-inline:9px 2px}
+.composer-media-slot .composer-media[data-state=recording] .composer-media-button::after {content:none}
+.composer-media-slot .composer-media[data-state=recording] .composer-media-button::before {content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.composer-media-slot .composer-media-cancel {font-size:16px}
+@media(pointer:fine){.composer-media-slot .composer-media button{min-width:28px;min-height:28px;padding:4px}}
+.live-input > .composer-media-status{padding:0 2px;font-size:var(--fs-xs,12px)}
 /* Quiet visual feedback; capture and draft behavior stay on the verified tap flow. */
 .composer-media .composer-media-button{gap:6px;border-radius:11px;transition:background-color .15s ease,border-color .15s ease}
 .composer-media[data-state=recording] .composer-media-button{padding-inline:12px;background:color-mix(in srgb,var(--accent,#92764a) 12%,transparent);border-color:color-mix(in srgb,var(--accent,#92764a) 25%,transparent)}

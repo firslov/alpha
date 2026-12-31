@@ -194,6 +194,9 @@ async function test(engine, base) {
     await firstCard.getByText('本轮已整理 2 次').waitFor();
     assert.equal(await firstCard.locator('.cm-details dl:visible').count(),2);
     assert.equal(await scroller.locator('.compaction-marker').count(),1);
+    frame(a().res,'agent:query',{query:'截断的提问',previewOnly:true});
+    await scroller.getByText('截断的提问…',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>turnQuestion),'','the share card must not claim a preview is the actual question');
     frame(a().res,'agent:query',{query:'分页后仍有新消息'});
     frame(a().res,'agent:response-chunk',{blocks:[{type:'text',text:'新实时回复'}]});
     frame(a().res,'agent:response-done'); frame(a().res,'agent:processing-done');
@@ -306,10 +309,28 @@ async function test(engine, base) {
     if (process.env.CHAT_UI_SCREENSHOTS) await page.screenshot({path:path.join(process.env.CHAT_UI_SCREENSHOTS,`activity-${engine}-${widths[engine]}.png`)});
     await activity.getByRole('button',{name:'继续展开'}).tap(); await untilRequest(11);
     assert.equal(pending[10].args.cursor,'tool-output');
+    await activity.getByText('读取失败，请重试。',{exact:true}).waitFor({timeout:16000});
+    const retryTool=activity.getByRole('button',{name:'继续展开'});
+    assert.equal(await retryTool.getAttribute('aria-disabled'),null);
+    await retryTool.tap(); await untilRequest(12);
+    assert.deepEqual(pending[11].args,pending[10].args,'timeout retry uses the same tool detail cursor');
     reset(a(),{...modern,context:[c4],boundary:'switched-for-tool',before:null});
     await wait(() => streamReady && !document.querySelector('[data-history-id="saved-answer"]'));
-    reply(10,{text:'不应显示的旧工具响应',more:null});
+    reply(11,{text:'不应显示的旧工具响应',more:null});
     assert.doesNotMatch(await scroller.innerText(),/不应显示的旧工具响应|旧日志原文/);
+    // A transient conflict (e.g. a failed archive) can leave the same branch active.
+    reset(a(),pageMeta);
+    await detail.waitFor(); await detail.tap(); await untilRequest(13);
+    reply(12,{error:'busy'},409); await refresh.waitFor();
+    assert.equal(await detail.isVisible(),false);
+    const previousAttempt=a(); await refresh.tap();
+    for(let i=0;i<150&&a()===previousAttempt;i++)await page.waitForTimeout(20);
+    assert.notEqual(a(),previousAttempt);
+    await wait(()=>streamReady && !!document.querySelector('[data-history-id="c2"]'));
+    assert.equal(await refresh.isVisible(),false,'detail resync must clear the stale action');
+    await detail.tap(); await untilRequest(14);assert.equal(pending[13].args.cursor,'detail-A');
+    reply(13,{text:'\n\n**重新同步后的详情**',more:null});
+    await root.getByText('重新同步后的详情',{exact:true}).waitFor();
     assert.deepEqual(errors,[]);
     console.log(`PASS ${engine} ${widths[engine]}px: bounded SSE, original text, focus, in-flight reading anchor, deduplication, compaction and same-boundary replay, live output, detail, 404/409/503, stale conversation response, legacy fallback`);
   } finally { await browser.close(); }
@@ -320,7 +341,8 @@ server.listen(0,'127.0.0.1',async()=>{
     for (const engine of process.argv.slice(2).length ? process.argv.slice(2) : ['chromium','webkit']) await test(engine,base);
     const sw=fs.readFileSync(path.join(root,'sw.js'),'utf8'), html=fs.readFileSync(path.join(root,'index.html'),'utf8');
     assert.match(sw,/['"]\.\/conversation-history\.js['"]/);
-    assert.match(html,/conversation-history\.js" defer><\/script><script src="\.\/app\.js" defer/);
+    const scripts = [...html.matchAll(/<script src="\.\/([^"]+)" defer><\/script>/g)].map(m => m[1]);
+    assert.deepEqual(scripts.slice(-4), ['conversation-history.js', 'reply-share-render.js', 'reply-share.js', 'app.js']);
   } catch(error) { console.error(error); process.exitCode=1; }
   finally { server.closeAllConnections(); server.close(); }
 });

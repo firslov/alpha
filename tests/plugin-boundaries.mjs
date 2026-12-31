@@ -54,7 +54,7 @@ function fixture(t) {
     }, life.signal);
     const registry = new ApplicationExtensionRegistry({ settingsFile: file, definitions: [], discover: () => installedApplicationDefinitions(file, {
       bindServices: (pluginId, context) => {
-        bound++;
+        if (pluginId === catalog()?.id) bound++;
         return {
           conversations: entries.bind(pluginId, context.signal), background: background.bind(pluginId, context.signal), host: { snapshot },
           interactions: { register(key, resource) {
@@ -96,7 +96,9 @@ test('a fresh profile sees the bundled assistant without activation or allocatio
     assert.equal(registry.snapshot().features.find(feature => feature.name === '个人助手')?.state, 'inactive');
     assert.equal(f.sessions.size, 0);
     assert(!fs.existsSync(path.join(f.dir, 'extensions', packageId)));
-    assert(!fs.existsSync(path.join(f.dir, 'hub-sessions/plugin-data')));
+    const project=pluginCatalog(f.file).find(p=>p.packageName==='ashub-project-management');
+    assert.deepEqual(fs.readdirSync(path.join(f.dir,'hub-sessions/plugin-data')), [project.id]);
+    assert(!fs.existsSync(pluginDataDirectory(f.file,f.catalog().id)));
     assert.deepEqual(f.counts(), { bound: 0, calls: 0, historyReads: 0 });
     await f.shutdown();
   }
@@ -127,7 +129,7 @@ test('explicit ZIP installation owns entry lifecycle; disable, upgrade, uninstal
   const runtime = new PluginRuntime(f.file, 10_000, undefined, undefined, undefined,
     (pluginId, keys) => hub.entries.matchesSession(pluginId, keys, 'ordinary-session'));
   try {
-    assert.deepEqual(await runtime.load(context), []);
+    assert.deepEqual(await runtime.load(context), ['项目管理','定时任务']);
     assert(!runtime.status.some(entry => entry.id === id));
     assert(!context.agent.getTools().some(tool => tool.name.startsWith('assistant_memory_')));
   } finally { runtime.close(); core.kill(); }

@@ -199,6 +199,9 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
       }
       if (route.startsWith('/api/')) {
         const l = login(req);
+        // Another tab can replace the login cookie while this client is suspended.
+        const expectedAccount = req.headers['x-alpha-account'];
+        if (expectedAccount !== undefined && expectedAccount !== l.name) throw fail(401, '登录账号已变更，请重新打开远控端');
         if (route === '/api/me' && method === 'GET') return json(res, 200, { username: l.name });
         if (route === '/api/logout' && method === 'POST') {
           db.prepare('DELETE FROM logins WHERE token=?').run(l.token);
@@ -221,7 +224,7 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
           const b = await read(req);
           // Reading the body can outlive logout, expiry, or device revocation.
           login(req); owns(l.user, id);
-          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'project-tasks', 'native-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'codex-quota', 'antigravity-quota', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
+          const allowed = ['composer-input', 'plugin-entries', 'plugin-resource', 'capabilities', 'project-groups', 'native-tasks', 'sessions', 'conversation-history', 'archived-sessions', 'archived-history', 'projects', 'create', 'models', 'model', 'codex-quota', 'antigravity-quota', 'thinking', 'set-thinking', 'session-network', 'set-session-network', 'session-delete', 'queue', 'queue-withdraw', 'queue-update', 'submit', 'request-status', 'cancel', 'permission', 'image'];
           if (!allowed.includes(b.op)) throw fail(403, '该操作不支持远程调用');
           rate(`device:${id}:${b.op}`, b.op === 'submit' || b.op === 'create' ? 30 : 300, 60000);
           if (b.op === 'antigravity-quota' || b.op === 'codex-quota') {
@@ -393,7 +396,7 @@ export function createGateway({ database, publicUrl, aliasOrigin = process.env.A
   return { server, db, close: async () => { clearInterval(heartbeat); for (const ws of wss.clients) ws.terminate(); for (const id of streams.keys()) closeStream(id); await new Promise(r => server.close(r)); wss.close(); db.close(); } };
 }
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const app = createGateway({ database: process.env.ASHUB_REMOTE_DB || './data/remote.sqlite', publicUrl: process.env.ASHUB_REMOTE_URL || 'https://ashub.aihao.world/mobile/', voiceConfig: loadManagedVoice(process.env.CREDENTIALS_DIRECTORY) });
+  const app = createGateway({ database: process.env.ASHUB_REMOTE_DB || './data/remote.sqlite', publicUrl: process.env.ASHUB_REMOTE_URL || 'https://alpha.aihao.world/mobile/', voiceConfig: loadManagedVoice(process.env.CREDENTIALS_DIRECTORY) });
   app.server.listen(Number(process.env.PORT || 3002), '127.0.0.1', () => console.log('alpha remote gateway ready'));
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { void app.close().then(() => process.exit(0)); });
 }

@@ -75,27 +75,24 @@ test('real host plugin approval, durable delivery, deduplication, pause and menu
         const paused = await f.api(f.resource, { confirm: p.confirmation.id });
         assert.equal(paused.status, 200);
         assert(paused.value.view.rows[0].actions.some(a => a.id === 'resume'));
-        const pending = await f.api(f.resource, draft);
-        await f.api('/api/extensions/' + f.feature.id + '/enabled', { enabled: false });
-        assert.equal((await f.api(f.resource, { confirm: pending.value.confirmation.id })).status, 409, 'disabled plugin must invalidate outstanding approvals');
-        await f.api('/api/extensions/' + f.feature.id + '/enabled', { enabled: true });
-        assert.equal((await f.api(f.resource)).value.view.rows.length, 1, 'persistent tasks survive plugin restart');
+        assert.equal((await f.api('/api/extensions/' + f.feature.id + '/enabled', { enabled: false })).status,409);
+        assert.equal((await f.api(f.resource, { confirm: 'expired' })).status,409,'invalid confirmations cannot authorize delivery');
+        assert.equal((await f.api(f.resource)).value.view.rows.length, 1, 'a stale toggle cannot remove a task');
     }
     finally {
         f.finish();
         await f.hub.shutdown();
     }
 });
-test('scheduled task auto-approval follows the installed plugin preference across target conversations', { timeout: 15000 }, async t => {
+test('scheduled task auto-approval follows all-conversation settings across target conversations', { timeout: 15000 }, async t => {
     const f = await fixture();
     t.after(async () => { f.finish(); await f.hub.shutdown(); });
     const id = f.feature.pluginId;
     const api = (action, values) => f.api(f.resource, { action, values });
-    const catalog = async () => (await f.api('/api/plugins')).value.plugins.find(plugin => plugin.id === id);
     const setAutomatic = async value => {
-        const result = await f.api('/api/plugins', { id, autoApprove: value }, 'PUT');
+        const result = await f.api('/api/settings/auto-approve', { autoApprove: value, scope:'all' }, 'PUT');
         assert.equal(result.status, 200);
-        assert.equal((await catalog()).autoApprove, value);
+        assert.equal(result.value.autoApprove, value);
     };
     const createTarget = async () => (await f.api('/sessions', { cwd: f.e.dir, kind: 'agent' })).value.instanceId;
     const first = await createTarget(), second = await createTarget();
@@ -103,7 +100,7 @@ test('scheduled task auto-approval follows the installed plugin preference acros
     const draft = (targetId, title) => ({ title, targetId, message: 'Fixture: ' + title, timezone: 'Asia/Shanghai',
         cadence: 'interval', intervalMinutes: 5, graceMinutes: 30, missed: 'skip' });
     const a = draft(first, 'First task'), b = draft(second, 'Second task');
-    assert.equal((await catalog()).autoApprove, false);
+    assert(!(await f.api('/api/plugins')).value.plugins.some(plugin => plugin.id === id));
     // Neither the general file-operation setting nor user-supplied plan flags
     // count as consent for this plugin.
     assert.equal((await f.api('/api/settings/auto-approve', { autoApprove: true }, 'PUT')).status, 200);

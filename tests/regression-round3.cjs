@@ -6,7 +6,7 @@ function ast(file){return ts.createSourceFile(file,fs.readFileSync(path.join(roo
 function find(sf,p){let out;function walk(n){if(!out&&p(n))out=n;if(!out)ts.forEachChild(n,walk)}walk(sf);assert(out,'AST missing');return out;}
 function variable(file,name,ctx){let sf=ast(file),n=find(sf,n=>ts.isVariableDeclaration(n)&&n.name?.text===name);return vm.runInContext('('+n.initializer.getText(sf)+')',ctx)}
 function method(file,name,ctx){const sf=ast(file),n=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text===name);return vm.runInContext(ts.transpileModule('({'+n.getText(sf)+'})['+JSON.stringify(name)+']',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,ctx)}
-function hub(e){return e.load('src/hub.ts','export const audit={createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,rewindToTurn,rewindToEntry,loadPersistedSessions,loadArchivedSessions,contextTransaction,exportConversation,contextRevision};').audit}
+function hub(e){return e.load('src/hub.ts','export const audit={createSession,closeSession,saveSessionMeta,archiveSession,unarchiveSession,shutdownHub,_flushBuf,persistReplayFile,routeEvent,submit,openSseMulti,setCwdEndpoint,updateConfig,setAutoApprove,uploadImage,serveUpload,readBody,updateTitle,rewindToTurn,rewindToEntry,loadPersistedSessions,loadArchivedSessions,contextTransaction,contextRevision};').audit}
 async function create(extra={}){const e=env(extra),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir);return{e,h,ss,s}}
 const frame=f=>JSON.parse(f.split('data: ')[1]);
 async function check(id,fn){try{const detail=await fn();findings.push({id,passed:true,detail});console.log('PASS',id,JSON.stringify(detail))}catch(e){findings.push({id,passed:false,error:e.stack});console.log('FAIL',id,e.stack)}}
@@ -27,6 +27,17 @@ await check('T03 failed replay save recovers complete history from the tree',asy
  const s2=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir,{id:s.id,title:'restored',replay:[],startedAt:1});await s2._ensureBridge();fail=true;await h.submit(req({query:'lost replay'}),new Res(),s2);await tick();await s2.contextLock;await h.shutdownHub(undefined,ss);fail=false;
  const s3=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir,{id:s.id,title:'restored',replay:[],startedAt:1});await s3._ensureBridge();const queries=s3.replay.map(frame).filter(f=>f.meta.name==='agent:query').map(f=>f.payload.query);assert(s3.store.buildMessages().length===2&&queries.includes('lost replay'),'history not repaired');return{treeMessages:s3.store.buildMessages().map(m=>m.content),visibleQueries:queries};
 });
+await check('T03 shutdown offers to retry dirty replay after storage recovers',async()=>{
+ const real=require('fs');let full=true,asked=0;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,writeFile:async(file,...args)=>{
+   if(full&&String(file).endsWith('.replay.jsonl.tmp'))throw Error('ENOSPC');return real.promises.writeFile(file,...args);
+ }}}}});
+ await h.submit(req({query:'[Project skills available: example] keep this turn'}),new Res(),s);await tick();await s.contextLock;
+ const failures=await h.shutdownHub(undefined,ss,undefined,async()=>{asked++;full=false;return asked===1});
+ assert(asked===1&&!failures.length,'missing storage retry');
+ assert(fs.readFileSync(path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl'),'utf8').includes('keep this turn'),'replay not saved');
+ assert(s.store.buildMessages().some(m=>m.content.includes('keep this turn')),'user text mistaken for system note');
+});
 await check('T04 failed deletion is visible, excluded from restore and retryable',async()=>{
  let fail=false;const real=require('fs');const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,unlink:async(file)=>{if(fail&&String(file).endsWith('.meta.json'))throw Error('EACCES');return real.promises.unlink(file)}}}}});fail=true;const r=new Res();await h.closeSession(r,ss,s.id);assert(r.statusCode===500&&fs.existsSync(path.join(e.dir,'hub-sessions',s.id+'.meta.json')),'deletion falsely succeeded');assert((await h.loadPersistedSessions()).length===0,'deleted session resurrected');fail=false;const retry=new Res();await h.closeSession(retry,ss,s.id);assert(retry.statusCode===200&&!fs.existsSync(path.join(e.dir,'hub-sessions',s.id+'.meta.json')),'delete retry failed');return{status:r.statusCode,retry:retry.statusCode};
 });
@@ -43,10 +54,13 @@ await check('T06 concurrent settings updates preserve approval, models and budge
  assert(stored['ashub.permissions.autoApprove']===false&&stored.marker==='editor'&&stored.subagentModels.coder==='new'&&stored.subagentBudgets.coder.budgetTokens===5000,'settings update lost another writer');return{autoApprove:stored['ashub.permissions.autoApprove'],marker:stored.marker};
 });
 await check('T07 branch reset retains cwd and context capacity',async()=>{
- const u=ui(),s={state:{cwd:'/project',contextWindow:128000,replaying:false},streamEl:new El()};Object.assign(u.e.context,{STATE_DEFAULTS:{cwd:'',contextWindow:0,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},createLiveOutputState:u.e.load('web/js/stream/live-output.js').createLiveOutputState});s.clearConversationHistory=method('web/js/session-view.js','clearConversationHistory',u.e.context);method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(s);assert(s.state.cwd==='/project'&&s.state.contextWindow===128000,'static state lost');return{cwd:s.state.cwd,contextWindow:s.state.contextWindow};
+ const u=ui(),s={state:{cwd:'/project',contextWindow:128000,replaying:false},streamEl:new El()};Object.assign(u.e.context,{STATE_DEFAULTS:{cwd:'',contextWindow:0,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},createLiveOutputState:u.e.load('web/js/stream/live-output.js').createLiveOutputState});s.releaseStreamCards=method('web/js/session-view.js','releaseStreamCards',u.e.context);s.clearConversationHistory=method('web/js/session-view.js','clearConversationHistory',u.e.context);method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(s);assert(s.state.cwd==='/project'&&s.state.contextWindow===128000,'static state lost');return{cwd:s.state.cwd,contextWindow:s.state.contextWindow};
 });
-await check('T08 ACP export uses readable saved history',async()=>{
- const {e,A}=acp(),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new A({...o,extra:{command:'fake'}})},e.dir);s.replay.push('data: '+JSON.stringify({meta:{name:'agent:query'},payload:{query:'persisted ACP query'}})+'\n\n');const r=new Res();await h.exportConversation(r,s);assert(r.statusCode===200&&Object.keys(r.json()).join()==='messages'&&r.json().messages[0].content==='persisted ACP query','read-only snapshot missing');return{status:r.statusCode,error:r.body};
+await check('T08 ACP replay uses readable saved history',async()=>{
+ const {e,A}=acp(),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new A({...o,extra:{command:'fake'}})},e.dir);
+ s.replay.push('data: '+JSON.stringify({meta:{source:s.id,name:'agent:query'},payload:{query:'persisted ACP query'}})+'\n\n');
+ const r=new Res();await h.openSseMulti(req(),r,ss,s.id+':all','');r.emit('close');
+ assert(r.statusCode===200&&r.body.includes('hub:replay-done')&&r.body.includes('"query":"persisted ACP query"'),'read-only history missing');
 });
 await check('T09 uploads for deleted sessions are rejected',async()=>{
  const {e,h,s,ss}=await create();await h.closeSession(new Res(),ss,s.id);const r=new Res();await h.uploadImage(req({sessionId:s.id,data:Buffer.from('private image').toString('base64'),mimeType:'image/png'}),r,ss);assert(r.statusCode===404,'orphan accepted');return{status:r.statusCode};
@@ -112,7 +126,7 @@ await check('T06 failed settings rename preserves valid original',async()=>{
  const real=require('fs'),e=env({modules:{'node:fs':{...real,renameSync:()=>{throw Error('EACCES')}}}}),file=path.join(e.dir,'settings.json');fs.writeFileSync(file,'{"keep":true}');let failed=false;try{e.load('src/settings-store.ts').updateSettingsFile(file,()=>({keep:false}))}catch{failed=true}assert(failed&&JSON.parse(fs.readFileSync(file)).keep&&fs.readdirSync(e.dir).filter(f=>f.endsWith('.tmp')).length===0,'failed config write damaged original');
 });
 await check('T09 concurrent delete drains image upload before success',async()=>{
- let started,release,block=false;const ready=new Promise(r=>started=r),gate=new Promise(r=>release=r),real=require('fs');const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,writeFile:async(file,...args)=>{if(block&&String(file).includes('/uploads/')){started();await gate}return real.promises.writeFile(file,...args)}}}}});block=true;const uploaded=new Res(),writing=h.uploadImage(req({sessionId:s.id,data:'YQ==',mimeType:'image/png'}),uploaded,ss);await ready;const deleted=new Res(),second=new Res(),closing=h.closeSession(deleted,ss,s.id),again=h.closeSession(second,ss,s.id);await tick();assert(!deleted.writableEnded&&!second.writableEnded,'delete returned while upload pending');release();await Promise.all([writing,closing,again]);assert(deleted.statusCode===200&&second.statusCode===200&&fs.readdirSync(path.join(e.dir,'hub-sessions','uploads')).length===0,'upload resurrected private data');
+ let started,release,block=false;const ready=new Promise(r=>started=r),gate=new Promise(r=>release=r),real=require('fs');const {e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,open:async(file,...args)=>{if(block&&path.basename(path.dirname(file))==='uploads'){started();await gate}return real.promises.open(file,...args)}}}}});block=true;const uploaded=new Res(),writing=h.uploadImage(req({sessionId:s.id,data:'YQ==',mimeType:'image/png'}),uploaded,ss);await ready;const deleted=new Res(),second=new Res(),closing=h.closeSession(deleted,ss,s.id),again=h.closeSession(second,ss,s.id);await tick();assert(!deleted.writableEnded&&!second.writableEnded,'delete returned while upload pending');release();await Promise.all([writing,closing,again]);assert(deleted.statusCode===200&&second.statusCode===200&&fs.readdirSync(path.join(e.dir,'hub-sessions','uploads')).length===0,'upload resurrected private data');
 });
 await check('T09 supported uploads succeed and invalid mime types never write',async()=>{
  const {e,h,s,ss}=await create();const ok=new Res();await h.uploadImage(req({sessionId:s.id,data:'YQ==',mimeType:'image/png'}),ok,ss);assert(ok.statusCode===200&&ok.json().id.startsWith(s.id+'_'),'valid upload failed');const bad=new Res();await h.uploadImage(req({sessionId:s.id,data:'YQ==',mimeType:'../../evil'}),bad,ss);assert(bad.statusCode===400&&fs.readdirSync(path.join(e.dir,'hub-sessions','uploads')).length===1,'invalid upload wrote file');
@@ -126,8 +140,8 @@ await check('T05 background composer draft is restored only when its session act
 
 function gitFixture(){
  const calls=[];let executable='/fixture/git',resolutions=0,throwOnExec=false;
- const e=env({modules:{'./services/runtime-environment.js':{RuntimeEnvironment:class{resolveCommand(name){assert(name==='git');resolutions++;return executable;}}},
-  'node:child_process':{execFile(file,args,opts,done){assert(file===executable&&opts.timeout===1000);calls.push({cwd:args[1],done});if(throwOnExec)throw Error('fixture launch failure');}}}});
+ const e=env({modules:{'./services/runtime-environment.js':{RuntimeEnvironment:class{gitCandidates(){resolutions++;return {candidates:executable?[executable]:[]};}}},
+  'node:child_process':{execFile(file,args,opts,done){assert(file===executable&&opts.timeout===1000&&args[0]==='-C'&&args.slice(2).join(' ')==='rev-parse --abbrev-ref HEAD');calls.push({cwd:args[1],done});if(throwOnExec)throw Error('fixture launch failure');}}}});
  const {gitBranchEndpoint}=e.load('src/hub.ts','export const gitAudit={gitBranchEndpoint};').gitAudit;
  const probe=session=>{const res=new Res();let count=0;const result=new Promise(resolve=>res.on('finish',()=>{count++;resolve(res.json().branch);}));
   const request=gitBranchEndpoint(res,session);return {result,get count(){return count;},request};};

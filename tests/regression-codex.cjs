@@ -27,7 +27,8 @@ function setup(modules = {}) {
   fs.mkdirSync(path.dirname(file));
   const write = value => fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
   const module = e.load('src/providers/codex.ts');
-  return { e, file, write, module, settings: value => { settings = value; } };
+  const getExtensionSettings = (name, defaults) => ({...defaults, ...settings[name]});
+  return { e, file, write, module, getExtensionSettings, settings: value => { settings = value; } };
 }
 
 test('OAuth readiness follows credentials, not legacy plugin switches', async () => {
@@ -85,7 +86,7 @@ test('Codex resource lifetime closes late proxies and ignores late registrations
     ctx.onDispose(ctx.agent.providers.register({id:'codex'}));
   }}]}});
   const host=new x.module.CodexProviderHost({
-    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},
+    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},getExtensionSettings:x.getExtensionSettings,
     agent:{providers:{register(){registrations++;return()=>{registrations--;};}}},
   });
   const first=host.sync(),second=host.sync();
@@ -123,7 +124,7 @@ test('late cleanup from an old Codex activation cannot unregister its replacemen
     ctx.onDispose(ctx.agent.providers.register({id:'codex',generation:contexts.length}));
   }}]}});
   const host=new x.module.CodexProviderHost({
-    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},
+    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},getExtensionSettings:x.getExtensionSettings,
     agent:{providers:{register(reg){providers.set(reg.id,reg);return()=>providers.delete(reg.id);}}},
   });
   try {
@@ -146,7 +147,7 @@ test('failed Codex reactivation can recover after reverting its settings', async
     ctx.onDispose(ctx.agent.providers.register({id:'codex'}));
   }}]}});
   const host=new x.module.CodexProviderHost({
-    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},
+    call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){}},getExtensionSettings:x.getExtensionSettings,
     agent:{providers:{register(reg){providers.set(reg.id,reg);return()=>providers.delete(reg.id);}}},
   });
   try {
@@ -380,7 +381,7 @@ function changingCodexCatalog() {
   const writeModels=slugs=>fs.writeFileSync(cache,JSON.stringify({models:slugs.map(slug=>({slug,visibility:'list',context_window:500000,input_modalities:['text','image']}))}));
   writeModels(['old-model']);x.write(credentials);
   const host=new x.module.CodexProviderHost({call:()=>null,list:()=>[],registerCommand(){},bus:{emit(){events++;}},
-    getExtensionSettings:(_name,defaults)=>({...defaults,...(x.e.settings.getSettings()['codex-provider']??{})}),
+    getExtensionSettings:x.getExtensionSettings,
     agent:{providers:{register(reg){providers.set(reg.id,reg);return()=>providers.delete(reg.id);}}}});
   return {x,cache,host,providers,writeModels,counts:()=>({activations,closes,events})};
 }

@@ -30,8 +30,8 @@ await check('U04 ACP stream errors are handled',async()=>{
  const {A,child}=acp(),b=new A({extra:{command:'fake'}});b.onError(()=>{});await b.ready();let error;try{child.stdin.emit('error',Object.assign(Error('write EPIPE'),{code:'EPIPE'}))}catch(e){error=e.message}assert(!error&&child.stdin.listenerCount('error')===1,'stdin error escaped');return{uncaught:error,stdinErrorListeners:child.stdin.listenerCount('error')};
 });
 await check('U05 initializing session observes disabled auto approval',async()=>{
- const e=env(),h=hub(e),ss=new Map(),file=path.join(e.dir,'settings.json');fs.writeFileSync(file,JSON.stringify({'ashub.permissions.autoApprove':true}));let release,started,b;const gate=new Promise(r=>release=r),ready=new Promise(r=>started=r);
- Object.assign(e.context,{fs,path,CONFIG_DIR:e.dir});const sf=ast('src/bridges/ash.ts'),init=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text==='init');const initializeApproval=vm.runInContext('(async function(){'+init.body.statements[0].getText(sf)+'})',e.context);const creating=h.createSession(ss,{makeBridge:o=>{b=new Bridge(o);b.autoApprove=false;b.setAutoApprove=v=>b.autoApprove=v;b.ready=async()=>{await initializeApproval.call(b);started();await gate};return b}},e.dir);await ready;const r=new Res();await h.setAutoApprove(req({autoApprove:false}),r,ss);release();await creating;assert(r.statusCode===200&&b.autoApprove===false&&JSON.parse(fs.readFileSync(file))['ashub.permissions.autoApprove']===false,'startup approval state synchronized');return{acknowledged:false,newSessionApproval:b.autoApprove};
+ const e=env(),h=hub(e),ss=new Map(),file=path.join(e.dir,'settings.json');fs.writeFileSync(file,JSON.stringify({'ashub.permissions.autoApprove':true,'ashub.permissions.autoApproveScope':'all'}));let release,started,b;const gate=new Promise(r=>release=r),ready=new Promise(r=>started=r);
+ Object.assign(e.context,{fs,path,CONFIG_DIR:e.dir});const sf=ast('src/bridges/ash.ts'),init=find(sf,n=>ts.isMethodDeclaration(n)&&n.name?.text==='init');const initializeApproval=vm.runInContext('(async function(){'+init.body.statements[0].getText(sf)+'})',e.context);const creating=h.createSession(ss,{makeBridge:o=>{b=new Bridge(o);b.autoApprove=false;b.explicitApprovals={autoApprove:false};b.setAutoApprove=(v,scope)=>{b.autoApprove=v;b.explicitApprovals.autoApprove=v&&scope==='all'};b.ready=async()=>{await initializeApproval.call(b);started();await gate};return b}},e.dir);await ready;assert(b.autoApprove&&b.explicitApprovals.autoApprove,'global approval not restored');const r=new Res();await h.setAutoApprove(req({autoApprove:false}),r,ss);release();await creating;assert(r.statusCode===200&&b.autoApprove===false&&!b.explicitApprovals.autoApprove&&JSON.parse(fs.readFileSync(file))['ashub.permissions.autoApprove']===false,'startup approval state synchronized');return{acknowledged:false,newSessionApproval:b.autoApprove};
 });
 await check('U06 shutdown prevents late startup listening',async()=>{
  let release,started,blocked=false,listens=0;
@@ -95,8 +95,69 @@ await check('U02 failed compaction append rolls back and remains retryable',asyn
 await check('U02 failed truncation refuses queued and subsequent writes',async()=>{
  let fail=false;const real=require('fs/promises'),e=env({modules:{'node:fs/promises':{...real,appendFile:async(file,data,...args)=>{if(fail){await real.appendFile(file,data.slice(0,20),...args);throw Error('partial')}return real.appendFile(file,data,...args)},truncate:async()=>{throw Error('cannot rollback')}}}}),Store=e.load('src/history/session-store.ts').SessionStore,file=path.join(e.dir,'tree.jsonl'),s=new Store(file,{create:{cwd:e.dir,sessionId:'aaaaaa'}});await s.appendMessages([{role:'user',content:'one'}]);fail=true;const outcomes=await Promise.allSettled([s.appendMessages([{role:'assistant',content:'two'}]),s.appendMessages([{role:'user',content:'three'}])]);assert(outcomes.every(r=>r.status==='rejected'),'queued append accepted after failed rollback');let rejected=false;try{await s.appendMessages([{role:'user',content:'four'}])}catch{rejected=true}assert(rejected,'poisoned store accepted append');
 });
+await check('U04 unresponsive ACP prompt cannot outlive a cancellation deadline',async()=>{
+ const {A,child,e}=acp(),b=new A({extra:{command:'fake'}});await b.ready();child.stdin.write=()=>{};
+ const pending=b.submit('waiting').then(()=>false,()=>true);await tick();b.cancel();b.cancel();
+ const timers=[...e.timers.values()];assert(timers.length===1,'missing or duplicate cancel deadline');
+ timers[0].fn();await tick();assert(!b.isProcessing()&&await pending,'cancelled prompt stayed busy');
+});
+await check('U04 ACP parent exit bounds inherited pipe drain and settles once',async()=>{
+ const {A,child,e}=acp(),b=new A({extra:{command:'fake'}});await b.ready();let closes=0;b.onClose(()=>closes++);
+ child.stdout.destroy=child.stdin.destroy=()=>{};child.stdin.write=()=>{};
+ const pending=b.submit('waiting').then(()=>false,()=>true);await tick();child.emit('exit',3);
+ const deadline=[...e.timers.values()][0];assert(deadline&&deadline.ms<1000,'missing drain deadline');deadline.fn();
+ await tick();child.emit('close');assert(closes===1&&!b.isProcessing()&&await pending,'exit left a pending turn or double close');
+ const pipe=acp(),live=new pipe.A({extra:{command:'fake'}});await live.ready();pipe.child.stdin.write=()=>{};
+ const waiting=live.submit('waiting').then(()=>false,()=>true);await tick();pipe.child.stdout.emit('end');await tick();
+ assert(!live.isProcessing()&&await waiting,'stdout EOF without process exit did not release the turn');
+});
+await check('U04 ACP updates belong to the active session and stop at the prompt reply',async()=>{
+ const {A,child}=acp(),b=new A({extra:{command:'fake'}});await b.ready();const seen=[];
+ b.onEvent(e=>{if(e.name==='agent:response-chunk')seen.push(e.payload.blocks[0].text)});
+ const update=(sessionId,text)=>({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{text}}}});
+ child.stdin.write=raw=>child.stdout.emit('data',[update('different','foreign'),update('remote','active'),{jsonrpc:'2.0',id:JSON.parse(raw).id,result:{stopReason:'end_turn'}},update('remote','late')].map(m=>JSON.stringify(m)+'\n').join(''));
+ await b.submit('test');assert(seen.join(',')==='active','incorrect output: '+seen);
+});
+await check('U04 excessive unterminated ACP output closes only its transport',async()=>{
+ const {A,child}=acp(),b=new A({extra:{command:'fake'}});await b.ready();
+ const chunk='x'.repeat(1024*1024);for(let i=0;i<18;i++)child.stdout.emit('data',chunk);
+ assert(b.transportError&&b.buf.length===0,'oversized ACP line retained');
+});
+await check('U04 truncated ACP responses must not resolve as successful prompts',async()=>{
+ const {A,child}=acp(),b=new A({extra:{command:'fake'}});await b.ready();
+ for(const stopReason of ['max_tokens','max_turn_requests','refusal',undefined,'unexpected']){
+  child.stdin.write=raw=>child.stdout.emit('data',JSON.stringify({jsonrpc:'2.0',id:JSON.parse(raw).id,result:{stopReason}})+'\n');
+  assert(await b.submit('incomplete').then(()=>false,e=>stopReason==='max_tokens'?/max_tokens/.test(e.message):/ACP/.test(e.message)),'invalid ACP success: '+stopReason);
+ }
+});
 await check('U04 transport failure rejects pending and future ACP requests',async()=>{
- const {A,child}=acp(),b=new A({extra:{command:'fake'}});await b.ready();child.stdin.write=()=>{};const pending=b.submit('waiting').then(()=>false,()=>true);await tick();child.stdin.emit('error',Error('EPIPE'));assert(await pending,'pending request hung');assert(await b.submit('later').then(()=>false,()=>true),'future request accepted');
+ for(const reason of ['EPIPE','close']){
+  const {A,child,e}=acp(),b=new A({extra:{command:'fake'}});await b.ready();
+  const kills=[];child.exitCode=child.signalCode=null;
+  child.kill=signal=>{kills.push(signal||'SIGTERM');child.killed=true;return true;};
+  let prompt;child.stdin.write=raw=>{prompt=JSON.parse(raw);};
+  const pending=b.submit('waiting').then(()=>false,()=>true);await tick();
+  assert(prompt?.method==='session/prompt','missing open prompt');
+  if(reason==='close')b.close();else child.stdin.emit('error',Error('EPIPE'));
+  assert(await Promise.race([pending,tick().then(()=>false)]),reason+': pending request hung');
+  child.stdout.emit('data',JSON.stringify({jsonrpc:'2.0',id:prompt.id,result:{stopReason:'end_turn'}})+'\n');
+  assert(!b.isProcessing()&&!b.pending.size,'late reply revived the prompt');
+  assert(await Promise.race([b.submit('later').then(()=>false,()=>true),tick().then(()=>false)]),reason+': future request accepted');
+  b.close();assert(kills.join()==='SIGTERM'&&e.timers.size===1,'duplicate or missing shutdown deadline');
+  if(reason==='close'){
+   [...e.timers.values()][0].fn();assert(kills.join()==='SIGTERM,SIGKILL','unresponsive child left alive');
+  }else{
+   child.emit('exit',0);child.emit('close');assert(!e.timers.size,'normal exit leaked shutdown timer');
+  }
+ }
+});
+await check('ACP cancels before dispatch without cancelling the next prompt',async()=>{
+ const {A,calls}=acp(),b=new A({extra:{command:'fake'}});
+ for(const phase of ['initializing','ready']){
+  const pending=b.submit(phase);b.cancel();
+  assert((await pending).stopReason==='cancelled'&&!calls.some(c=>c.method==='session/prompt'),`prompt sent after cancellation: ${phase}`);
+ }
+ assert((await b.submit('next')).stopReason==='end_turn','next prompt was cancelled');
 });
 await check('U09 direct ACP image submission rejects without sending prompt',async()=>{
  const {A,calls}=acp(),b=new A({extra:{command:'fake'}});await b.ready();const rejected=await b.submit(JSON.stringify({query:'image',images:[{data:'YQ==',mimeType:'image/png'}]})).then(()=>false,()=>true);assert(rejected&&!calls.some(c=>c.method==='session/prompt'),'direct submit lost images');await b.submit('ordinary text');assert(calls.at(-1).params.prompt[0].text==='ordinary text','text submit broken');

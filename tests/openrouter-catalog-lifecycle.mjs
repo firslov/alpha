@@ -98,12 +98,30 @@ test('refreshing one of two sessions with the same key does not invalidate the o
   const first = await f.start(), second = await f.start();
   await first.reloadProviders();
   assert.deepEqual(f.requests.map(request => request.key), Array(3).fill('Bearer fixture-A'));
-  await f.finish(2, { id: 'first-refreshed' });
+  await f.finish(2, { id: 'deepseek/first-refreshed' });
   await f.finish(1, { id: 'deepseek/second-startup' });
   await f.finish(0, { id: 'first-stale-startup' });
-  assert.deepEqual(ids(first), ['first-refreshed'], 'same-key refresh must win by generation');
+  assert.deepEqual(ids(first), ['deepseek/first-refreshed'], 'same-key refresh must win by generation');
+  assert.equal(catalog(first)[0].echoReasoning, true, 'refresh keeps the same reasoning metadata as startup');
   assert.deepEqual(ids(second), ['deepseek/second-startup'], 'second bridge has an independent generation and catalog');
   assert.equal(catalog(second)[0].echoReasoning, true, 'startup keeps the built-in OpenRouter metadata');
+});
+
+test('reloading while using another provider keeps the pending OpenRouter catalog usable', { timeout: 5000 }, async t => {
+  const f = fixture(t), bridge = await f.start();
+  await bridge.execCommand('/model', 'fallback-model@fixture');
+  assert.equal(bridge.core.handlers.call('agent:get-model').provider, 'fixture');
+  await bridge.reloadProviders();
+  assert.equal(f.requests.length, 1, 'no duplicate catalog read for an inactive provider with the same key');
+  await f.finish(0, { id: 'fixture/full-catalog' });
+  assert.deepEqual(ids(bridge), ['fixture/full-catalog']);
+  saveKey('fixture-B');
+  await bridge.reloadProviders();
+  assert.equal(f.requests[1]?.key, 'Bearer fixture-B', 'a changed key needs a replacement catalog');
+  await f.finish(1, { id: 'fixture/replacement' });
+  assert.deepEqual(ids(bridge), ['fixture/replacement']);
+  await bridge.execCommand('/model', 'fixture/replacement@openrouter');
+  assert.equal(bridge.core.handlers.call('agent:get-model').provider, 'openrouter');
 });
 
 test('closing the bridge suppresses its startup catalog registration', { timeout: 5000 }, async t => {

@@ -24,6 +24,7 @@ for (const key of Object.keys(process.env)) {
 }
 const originalFetch = globalThis.fetch;
 const connections = new Set();
+const healthySessions = new Set();
 const sockets = new Set();
 let bridge, upstream, isolated, requests = 0, mode = '', modeAttempts = 0;
 let closeSignal, retrySignal, capturedNetworkError, subagentCancel;
@@ -42,6 +43,7 @@ app.whenReady().then(async () => {
   upstream.on('stream', (stream, headers) => {
     stream.on('error', () => {}); // The deliberately reset stream emits ERR_HTTP2_STREAM_ERROR.
     const thisMode = mode;
+    if (thisMode === 'healthy') healthySessions.add(stream.session);
     const chunks = [];
     if (thisMode === 'child-after-tool' || thisMode === 'child-resume-tool') stream.on('data', chunk => chunks.push(chunk));
     stream.resume();
@@ -83,6 +85,10 @@ app.whenReady().then(async () => {
         setTimeout(() => reset(stream), 30); return;
       }
       if (thisMode === 'cancel-active') { retrySignal?.(); return; }
+      if (thisMode === 'delayed-end') {
+        stream.write(sse({type:'response.output_text.delta',delta:'FIRST'}));
+        setTimeout(()=>complete(stream),250); return;
+      }
       complete(stream);
     });
   });
@@ -167,11 +173,28 @@ app.whenReady().then(async () => {
   assert.equal(text, '');
   console.log('PASS persistent HTTP/2 errors stop after the configured retry budget');
 
+  begin('delayed-end');
+  await bridge.submit('Reply briefly');
+  assert.equal(text.trimEnd(),'FIRSTHTTP2_OK');
+  assert.deepEqual(requestStates,['sending','waiting','generating','clear']);
+  console.log('PASS real stream shows generation only on model output, before terminal');
+
   begin('healthy');
   await bridge.submit('Reply briefly');
   assert.equal(modeAttempts, 1);
   assert.equal(text.trimEnd(), 'HTTP2_OK');
   console.log('PASS the same conversation remains usable after cancellation and exhausted retries');
+  await bridge.submit('Reply briefly');
+  assert.equal(modeAttempts, 2);
+  assert.equal(healthySessions.size, 1, 'the server independently observes HTTP/2 connection reuse');
+  const healthy = fs.readFileSync(path.join(dir,'logs','requests.jsonl'),'utf8').trim().split('\n').map(JSON.parse)
+    .filter(e => e.phase === 'complete').slice(-2);
+  assert.equal(healthy.length, 2);
+  assert.deepEqual(healthy.map(e => e.transport), ['chromium','chromium']);
+  assert(healthy.every(e => e.dispatchMs >= 0 && e.dispatchMs <= e.firstEventMs && !('socketSeen' in e) && !('sendHeadersMs' in e)));
+  assert(healthy.every(e => e.pendingHeaders===0 && e.headersMs>=e.dispatchMs && e.headersMs<=e.firstEventMs));
+  assert(healthy.every(e => !('bodySentMs' in e) && !('alpn' in e)), 'Chromium does not expose socket or upload timing');
+  console.log('PASS two Chromium requests, one server HTTP/2 session, no fabricated socket samples');
 
   begin('headers-once');
   const result = await bridge.core.handlers.call('subagent:run', { task: 'Reply briefly', tools: [], maxIterations: 1 });
@@ -225,7 +248,13 @@ app.whenReady().then(async () => {
   console.log('PASS resumed Codex child keeps the original call and output without invoking the tool again');
 
   begin('child-budget');
+  const retries = [];
+  const offRetries = bridge.onEvent(({name,payload})=>{
+    if (name==='subagent:phase' && payload.phase==='retrying') retries.push(payload.reason);
+  });
   await assert.rejects(bridge.core.handlers.call('subagent:run', { task: 'Reply briefly', tools: [], maxIterations: 2 }), /503|Retry budget fixture/);
+  offRetries();
+  assert.deepEqual(retries,Array(4).fill('503'));
   assert.equal(modeAttempts, 5, 'the child must have the same four-retry budget as the main Codex request');
   assert.equal(retryAnnouncements, 4);
   assert.equal(tools, 0);
@@ -261,12 +290,20 @@ app.whenReady().then(async () => {
   assert.equal(modeAttempts, 1);
   assert.equal(retryAnnouncements, 1);
   console.log('PASS cancelling a subagent retry prevents another upload');
+  const childLog = fs.readFileSync(path.join(dir, 'logs', 'child-timing.jsonl'), 'utf8');
+  assert.doesNotMatch(childLog,/fake-access|fake-account|Reply briefly|HTTP2_OK|SUBAGENT_WRITE_RECEIPT/);
+  const timings=childLog.trim().split('\n').map(JSON.parse);
+  assert(timings.some(e=>e.status===200 && Number.isFinite(e.firstByteMs) && Number.isFinite(e.firstChunkMs)), 'missing upstream or SDK milestone');
+  assert.equal(timings.filter(e=>e.status===503 && e.retry==='503').length,4);
+  assert(timings.some(e=>e.status===503 && !e.retry && e.outcome==='error'));
   const diagnostics = fs.readFileSync(path.join(dir, 'logs', 'requests.jsonl'), 'utf8');
   assert(!diagnostics.includes('fake-access') && !diagnostics.includes('fake-account') && !diagnostics.includes('Reply briefly'));
   const entries = diagnostics.trim().split('\n').map(JSON.parse);
   assert(entries.some(e => e.phase === 'error' && e.code === 'ERR_HTTP2_PROTOCOL_ERROR'));
   assert(entries.some(e => e.phase === 'request' && e.attempt === 5));
   assert(entries.some(e => e.phase === 'cancelled'));
+  assert(entries.filter(e => e.phase === 'headers' || e.code === 'ERR_HTTP2_PROTOCOL_ERROR')
+    .every(e => e.transport === 'chromium' && e.dispatchMs >= 0 && e.dispatchMs <= e.elapsedMs));
   console.log('PASS real transport diagnostics distinguish retries, failures and cancellation without content or credentials');
 }).then(() => finish(0), error => { console.error(error); finish(1); });
 

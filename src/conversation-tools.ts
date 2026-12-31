@@ -117,7 +117,7 @@ export function deliveryAnswer(access: ConversationAccess, result: { toolName: s
   } catch { return; } // Keep the ordinary model round on ambiguity or a stale task.
 }
 
-export function conversationTools(access: ConversationAccess): ToolDefinition[] {
+export function conversationTools(access: ConversationAccess, waitLimit?: () => number | undefined): ToolDefinition[] {
   const tools: ToolDefinition[] = ["list", "read", "send"].map(action => ({
     name: `conversation_${action}`,
     description: action === "list" ? "List available conversations in this conversation's project. Contexts remain independent."
@@ -149,7 +149,7 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
     input_schema: { type: "object", properties: {
       id: { type: "string", description: "Task ID from a collaboration receipt" },
       offset: { type: "integer", minimum: 0, description: "Result character offset; use returned nextOffset" },
-      waitMs: { type: "integer", minimum: 0, maximum: 30000, description: "Wait for completion; default 0" },
+      waitMs: { type: "integer", minimum: 0, maximum: 30000, description: "Wait for completion or this task's blocker; default 0. A nonterminal wait returns reason attention or timeout." },
       ...(access.dispatchReceipt ? {requestKey:{type:"string",pattern:"^[A-Za-z0-9_-]{8,100}$",description:"Original send key; do not combine with id, offset or waitMs"}} : {}),
     }, ...(access.dispatchReceipt ? {oneOf:[{required:["id"]},{required:["requestKey"]}]} : {required:["id"]}), additionalProperties:false },
     async execute(args, _onChunk, ctx) {
@@ -170,7 +170,7 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
   });
   tools.push({
     name: "conversation_wait", readOnly: true, showOutput: true, maxResultBytes: 128000,
-    description: "Wait for any of 1–16 tasks, a blocking notification, steering input, or a deadline (default 10 min, max 20 min). Do not poll on a short timer. Use until:all only when no successful individual delivery can unlock work before the whole group finishes; failures, missing deliveries, unresolved issues and urgent events still return early. No intermediate model calls while waiting. Pass all returned cursors to avoid repeats; use waitMs:0 only for a snapshot or to drain hasMore pages. attention/input is not completion; handle the event before waiting again. deadlineReached may accompany partial deliveries in all mode. delivery:null means no explicit delivery; use conversation_task for the original transcript. Completion is not verification.",
+    description: "Wait for any of 1–16 tasks, a blocking notification, steering input, or a deadline (default 10 min, max 20 min). Do not poll on a short timer. Use until:all only when no successful individual delivery can unlock work before the whole group finishes; failures, missing deliveries, unresolved issues and urgent events still return early. A waitSlice is a transport checkpoint, not completion: process deliveries, then continue with the remaining wait budget. Pass all returned cursors to avoid repeats; use waitMs:0 only for a snapshot or to drain hasMore pages. attention/input is not completion; handle the event before waiting again. deadlineReached may accompany partial deliveries in all mode. delivery:null means no explicit delivery; use conversation_task for the original transcript. Completion is not verification.",
     input_schema: { type: "object", properties: {
       targets: { type: "array", minItems: 1, maxItems: 16, items: { type: "object", properties: {
         id: { type: "string", description: "Task ID from conversation_send" },
@@ -184,12 +184,26 @@ export function conversationTools(access: ConversationAccess): ToolDefinition[] 
       try {
         ctx?.signal?.throwIfAborted();
         const a = args as { targets: import("./collaboration.js").TaskWatch[]; waitMs?: number; until?: TaskWaitUntil };
-        return { content: JSON.stringify(await access.waitTasks(a.targets, a.waitMs ?? MODEL_WAIT_MS, ctx?.signal, undefined, a.until)), exitCode: 0, isError: false };
+        const requested = a.waitMs === undefined ? MODEL_WAIT_MS : a.waitMs;
+        if (!Number.isInteger(requested) || requested < 0 || requested > MAX_TASK_WAIT_MS)
+          throw Error(`waitMs must be 0–${MAX_TASK_WAIT_MS}`);
+        const ms = Math.min(requested, waitLimit?.() ?? requested);
+        const result = await access.waitTasks(a.targets, ms, ctx?.signal, undefined, a.until);
+        // A transport slice is not the caller's deadline. Keep partial deliveries
+        // and the original cursors (including deferred pages) exactly as received.
+        if (ms < requested && result && typeof result === 'object' && 'reason' in result &&
+            (result.reason === 'timeout' || (result.reason === 'changed' && 'deadlineReached' in result && result.deadlineReached))) {
+          return { content: JSON.stringify({ ...result, deadlineReached: undefined, waitSlice: {
+            remainingMs: requested - ms, until: a.until ?? 'any',
+            next: 'Wait slice only. Check results; drain hasMore first. If still waiting, use all cursors as targets with remainingMs as waitMs and the same until. Never redispatch.'
+          } }), exitCode: 0, isError: false };
+        }
+        return { content: JSON.stringify(result), exitCode: 0, isError: false };
       } catch (e) { return { content: String(e), exitCode: 1, isError: true }; }
     },
   }, {
     name: "conversation_deliver", readOnly: false, showOutput: true,
-    description: "Submit a concise delivery for THIS recipient's running task. Include conclusions, unverified artifact references and unresolved issues. Does not message the sender or accept work. May replace only during this running task." + (access.confirmedDelivery ? " When done, call alone with finish:true to use the saved summary as your final answer. Omit to keep working." : ''),
+    description: "Submit a concise delivery for THIS recipient's running task. Include conclusions, unverified artifact references and unresolved issues. Does not message the sender or accept work. May replace only during this running task." + (access.confirmedDelivery ? " To finish, include finish:true in the same complete delivery (id, summary, artifacts, unresolved), with no other tool calls. Omit finish to keep working." : ''),
     input_schema: { type: "object", properties: {
       ...(access.confirmedDelivery ? { finish: { type: 'boolean', description: 'End this turn only after a confirmed solo delivery and no pending input.' } } : {}),
       id: { type: "string", description: "Task ID of the incoming collaboration message" },

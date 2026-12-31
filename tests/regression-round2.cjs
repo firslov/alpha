@@ -36,9 +36,17 @@ await check('R04 failed text stays in its originating session',async()=>{
 await check('R05 shell failure preserves newly typed text',async()=>{
  const u=ui(),c=u.composer();let reject;u.e.context.fetch=()=>new Promise((_,r)=>reject=r);const p=c.doSubmit('!echo original');await tick();u.doc.getElementById('query').value='new unsent draft';reject(Error('offline'));await p;const value=u.doc.getElementById('query').value;assert(value.includes('new unsent draft')&&value.includes('echo original'),'shell failure lost text');return {input:value};
 });
+await check('Image-only failure leaves newer draft and caret unchanged',async()=>{
+ const u=ui(),c=u.composer(),input=u.doc.getElementById('query');let reject;
+ c.setImages([{id:'img',mimeType:'image/png'}]);u.e.context.fetch=()=>new Promise((_,r)=>reject=r);
+ const pending=c.doSubmit('');await tick();input.value='next draft';input.selectionStart=2;
+ input.setSelectionRange=start=>{input.selectionStart=start;};
+ reject(Error('offline'));await pending;
+ assert(input.value==='next draft'&&input.selectionStart===2&&c.getImages().length===1,'image failure disturbed draft');
+});
 await check('R06 replay cannot clear an in-flight upload guard',async()=>{
  const u=ui(),c=u.composer(),sv=u.active.peek(),uploads=[];u.e.context.fetch=(url,opts)=>url==='/api/upload'?new Promise(r=>uploads.push(r)):Promise.resolve({ok:true});c.setImages([{data:'img',mimeType:'image/png'}]);const p=c.doSubmit('one');await tick();assert(sv.state.isSubmitting,'not uploading');
- Object.assign(u.e.context,{STATE_DEFAULTS:{isSubmitting:false,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},createLiveOutputState:u.e.load('web/js/stream/live-output.js').createLiveOutputState});sv.streamEl=new El();sv.clearConversationHistory=method('web/js/session-view.js','clearConversationHistory',u.e.context);method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(sv);
+ Object.assign(u.e.context,{STATE_DEFAULTS:{isSubmitting:false,replaying:false},hideUsage(){},discardPendingThinking(){},resetActivity(){},createLiveOutputState:u.e.load('web/js/stream/live-output.js').createLiveOutputState});sv.streamEl=new El();sv.releaseStreamCards=method('web/js/session-view.js','releaseStreamCards',u.e.context);sv.clearConversationHistory=method('web/js/session-view.js','clearConversationHistory',u.e.context);method('web/js/session-view.js','resetForBranchSwitch',u.e.context).call(sv);
  const p2=c.doSubmit('two');await tick();assert(uploads.length===1,'duplicate upload accepted');for(const resolve of uploads)resolve({ok:true,json:async()=>({id:'img'})});await Promise.all([p,p2]);return {uploadsOfSameDraft:uploads.length};
 });
 await check('R07 replay and live Markdown share one reply',async()=>{
@@ -54,8 +62,8 @@ await check('R07 replay and live Markdown share one reply',async()=>{
 await check('R08 cancelled approval cannot mutate a file',async()=>{
  const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);b.queryQueue=[];const controller=new AbortController();let approve;
  const core={bus:{emit:()=>controller.abort(),emitPipeAsync:()=>new Promise(r=>approve=r)}};Object.assign(b,{core,autoApprove:false,backendRegistered:true,pendingPermissions:new Map(),childLifetime:new AbortController(),resourceCalls:new AbortController()});
- // The extracted handler normally closes over these stores. This is a top-level tool call, so both are empty.
- const {AsyncLocalStorage}=require('node:async_hooks');Object.assign(e.context,{core,workflowStage:new AsyncLocalStorage(),childToolCapability:new AsyncLocalStorage()});
+ // Supply the foreground context normally captured by the extracted handler.
+ const {AsyncLocalStorage}=require('node:async_hooks');Object.assign(e.context,{core,turn:{requiresReviewLedger:false},assignment:undefined,workflowStage:new AsyncLocalStorage(),childToolCapability:new AsyncLocalStorage()});
  const sf=ast('src/bridges/ash.ts'),node=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='core.handlers.advise'&&n.arguments[0]?.text==='tool:execute');const gate=vm.runInContext(ts.transpileModule('('+node.arguments[1].getText(sf)+')',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context).bind(b);
  const {createWriteFileTool}=await import(root+'/node_modules/agent-sh/dist/agent/tools/write-file.js');const tool=createWriteFileTool(()=>e.dir),file='cancelled-write.txt';const ctx={name:'write_file',args:{path:file,content:'WROTE AFTER CANCEL'},tool,signal:controller.signal};const pending=gate(c=>tool.execute(c.args),ctx);b.cancel();assert(controller.signal.aborted,'cancel not invoked');approve({decision:{outcome:'approved'}});await pending;assert(!fs.existsSync(path.join(e.dir,file)),'cancelled tool still wrote file');return {aborted:true,fileWritten:false};
 });
@@ -73,17 +81,28 @@ await check('R12 old close callback preserves replacement session',async()=>{
 });
 await check('R13 image replay preserves submission order',async()=>{
  let release,started;const ready=new Promise(r=>started=r),gate=new Promise(r=>release=r),real=require('fs');const fake={...real,promises:{...real.promises,readFile:async(file,...args)=>{if(String(file).endsWith('first.png')){started();await gate;}return real.promises.readFile(file,...args);}}};
- const {h,s,e}=await create({modules:{'node:fs':fake}}),dir=path.join(e.dir,'hub-sessions','uploads');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'first.png'),'FIRST');fs.writeFileSync(path.join(dir,'second.png'),'SECOND');let submitted;s.bridge.submit=async text=>{submitted=JSON.parse(text);return {stopReason:'done'};};const pending=h.submit(req({query:'compare image 1 and 2',images:[{id:'first',mimeType:'image/png'},{id:'second',mimeType:'image/png'}]}),new Res(),s);await ready;await tick();await tick();release();await pending;await tick();const replay=s.replay.map(frame).find(f=>f.meta.name==='agent:query').payload.images.map(x=>x.id);assert(replay.join(',')==='first,second','image order changed');return {backendImages:submitted.images.map(x=>Buffer.from(x.data,'base64').toString()),replayImages:replay};
+ const {h,s,e}=await create({modules:{'node:fs':fake}}),dir=path.join(e.dir,'hub-sessions','uploads');fs.mkdirSync(dir,{recursive:true});
+ const ids=['first','second'].map(key=>`${s.id}_img_a_${key}`);
+ fs.writeFileSync(path.join(dir,ids[0]+'.png'),'FIRST');fs.writeFileSync(path.join(dir,ids[1]+'.png'),'SECOND');
+ let submitted;s.bridge.submit=async text=>{submitted=JSON.parse(text);return {stopReason:'done'};};
+ const pending=h.submit(req({query:'compare image 1 and 2',images:ids.map(id=>({id,mimeType:'image/png'}))}),new Res(),s);
+ await ready;await tick();await tick();release();await pending;await tick();const replay=s.replay.map(frame).find(f=>f.meta.name==='agent:query').payload.images.map(x=>x.id);
+ assert(replay.join(',')===ids.join(','),'image order changed');return {backendImages:submitted.images.map(x=>Buffer.from(x.data,'base64').toString()),replayImages:replay};
 });
 await check('R13 queued mixed images retain order and a later submit sees a fresh directory',async()=>{
- const real=require('node:fs');let dir,fail=false,scans=0,validates=0;
- const {h,s,e}=await create({modules:{'node:fs':{...real,promises:{...real.promises,async readdir(file,...args){
+ const real=require('node:fs');let dir,fail=false,full=false,scans=0,validates=0;
+ const {h,s,e}=await create({modules:{'node:fs':{...real,promises:{...real.promises,
+ async open(file,...args){
+  const handle=await real.promises.open(file,...args);
+  if(full&&path.dirname(file)===dir)handle.writeFile=async data=>{await handle.write(data.subarray(0,1));throw Error('ENOSPC');};
+  return handle;
+ },async readdir(file,...args){
   if(String(file)===dir){scans++;if(fail)throw Error('fixture directory unavailable');}
   return real.promises.readdir(file,...args);
  }}}}});
  dir=path.join(e.dir,'hub-sessions','uploads');real.mkdirSync(dir,{recursive:true});
- const mimeType='image/png',ref=id=>({id,mimeType}),encoded=text=>Buffer.from(text).toString('base64');
- real.writeFileSync(path.join(dir,'first.png'),'first image');
+ const mimeType='image/png',ref=key=>({id:`${s.id}_img_a_${key}`,mimeType}),encoded=text=>Buffer.from(text).toString('base64');
+ real.writeFileSync(path.join(dir,ref('first').id+'.png'),'first image');
  const calls=[];s.bridge.isProcessing=()=>true;s.bridge.supportsQueue=true;
  s.bridge.submit=async(payload,id,delivery)=>{calls.push({payload:JSON.parse(payload),id,delivery});return {stopReason:'queued'};};
  const submit=async images=>{
@@ -93,15 +112,26 @@ await check('R13 queued mixed images retain order and a later submit sees a fres
  fail=true;
  assert(await submit([ref('first'),ref('later')])===400&&calls.length===0&&validates===0,'failed directory read reached the queue');
  fail=false;
- assert(await submit([ref('first'),ref('later')])===400&&calls.length===0&&validates===0,'missing reference reached the queue');
- real.writeFileSync(path.join(dir,'later.png'),'later image');
+ const original=real.readdirSync(dir);
+ full=true;
+ assert(await submit([{data:encoded('raw image'),mimeType}])===400&&calls.length===0,'partially written upload accepted');
+ assert(JSON.stringify(real.readdirSync(dir))===JSON.stringify(original),'partial image left on disk');
+ full=false;
+ assert(await submit([ref('first'),{data:encoded('raw image'),mimeType},ref('later')])===400&&calls.length===0&&validates===0,'missing reference reached the queue');
+ await Promise.allSettled(s._uploads??[]);
+ assert(JSON.stringify(real.readdirSync(dir))===JSON.stringify(original),'failed mixed submit changed stored images');
+ s._hostOperation=true;
+ assert(await submit([{data:encoded('raw image'),mimeType}])===409&&calls.length===0,'busy session accepted image');
+ s._hostOperation=false;
+ assert(JSON.stringify(real.readdirSync(dir))===JSON.stringify(original),'refused submit changed stored images');
+ real.writeFileSync(path.join(dir,ref('later').id+'.png'),'later image');
  const before=scans;
  assert(await submit([ref('later'),{...ref('ignored'),data:encoded('raw image')},ref('first'),ref('later')])===200,'fresh upload did not reach queue');
  assert(calls.length===1&&validates===1&&calls[0].id&&calls[0].delivery==='queue','queue admission changed');
  assert(calls[0].payload.images.map(img=>img.data).join(',')===['later image','raw image','first image','later image'].map(encoded).join(','),'queued bridge images are out of order');
  const queued=s.replay.map(frame).findLast(f=>f.meta.name==='agent:queued').payload;
  const refs=queued.images;
- assert(queued.queueId===calls[0].id&&refs[0].id==='later'&&refs[2].id==='first'&&refs[3].id==='later','queued replay refs are out of order');
+ assert(queued.queueId===calls[0].id&&refs[0].id===ref('later').id&&refs[2].id===ref('first').id&&refs[3].id===ref('later').id,'queued replay refs are out of order');
  assert(refs[1].id.startsWith(s.id+'_img_')&&refs.every(ref=>ref.mimeType===mimeType),'raw data did not take priority or MIME changed');
  assert(scans-before===1,'queued submit re-enumerated the same directory');
 });
@@ -112,7 +142,7 @@ await check('R15 metadata timer catches failures and retries',async()=>{
  let fail=false;const real=require('fs'),{e,h,s}=await create({modules:{'node:fs':{...real,promises:{...real.promises,writeFile:async(file,...args)=>{if(fail&&String(file).endsWith('.meta.json.tmp'))throw Error('injected ENOSPC');return real.promises.writeFile(file,...args);}}}}});h.routeEvent(s,{name:'agent:info',payload:{model:'updated'}});fail=true;let error;try{await [...e.timers.values()].find(t=>t.ms===500).fn();}catch(e){error=e.message;}assert(!error,'metadata failure escaped timer');const retry=[...e.timers.values()].find(t=>t.ms===5000);assert(retry,'no retry scheduled');fail=false;await retry.fn();assert(JSON.parse(fs.readFileSync(path.join(e.dir,'hub-sessions',s.id+'.meta.json'))).model==='updated','retry failed');return {uncaught:false,retried:true};
 });
 await check('R16 different skill source returns conflict',async()=>{
- const calls=[],e=env({modules:{'node:child_process':{execFile:(cmd,args,opts,cb)=>{calls.push(args);cb(null,'');}}}}),h=e.hub(),dir=path.join(e.dir,'skills','common');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'SKILL.md'),'from owner A');const r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:ownerB/common'}),r);assert(r.statusCode===409&&!calls.some(a=>a.includes('pull')||a.includes('clone')),'source collision not blocked');return {status:r.statusCode,skillContent:fs.readFileSync(path.join(dir,'SKILL.md'),'utf8'),gitCalls:calls};
+ const calls=[],e=env({modules:{'node:child_process':{execFile:(cmd,args,opts,cb)=>{calls.push(args);cb(null,args[0]==='--version'?'git version 2.50.1':'');}}}}),h=e.hub(),dir=path.join(e.dir,'skills','common');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'SKILL.md'),'from owner A');const r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:ownerB/common'}),r);assert(r.statusCode===409&&!calls.some(a=>a.includes('pull')||a.includes('clone')),'source collision not blocked');return {status:r.statusCode,skillContent:fs.readFileSync(path.join(dir,'SKILL.md'),'utf8'),gitCalls:calls};
 });
 
 await check('R17 deletion drains writes and seals history',async()=>{
@@ -125,14 +155,30 @@ await check('R18 title-only replay falls back to tree history',async()=>{
  await s._ensureBridge();const queries=s.replay.map(frame).filter(x=>x.meta.name==='agent:query');assert(s.store.buildMessages().length===2&&queries.length===1,'tree history hidden by title-only replay');return {contextMessages:s.store.buildMessages().length,visibleQueryFrames:queries.length,replayNames:s.replay.map(frame).map(x=>x.meta.name)};
 });
 await check('R19 model IDs are literal option values',async()=>{
- const u=ui(),sf=ast('web/js/config-panel.js'),n=find(sf,n=>ts.isVariableDeclaration(n)&&n.name?.text==='renderModelDatalist');const model='x"></option><img src="x" onerror="document.documentElement.dataset.audit=1">';const el=new El();Object.assign(u.e.context,{configModelList:el,providerEntry:()=>({models:[{id:model}]})});vm.runInContext('('+n.initializer.getText(sf)+')',u.e.context)('custom');assert(!(el.innerHTML??'').includes('<img')&&el.children.length===1&&el.children[0].value===model,'catalog interpreted as HTML');return {options:el.children.length};
+ const u=ui(),sf=ast('web/js/sse.js'),slot={contains:()=>false};
+ const read=name=>vm.runInContext('('+find(sf,n=>ts.isVariableDeclaration(n)&&n.name?.text===name).initializer.getText(sf)+')',u.e.context);
+ const model='x"></option><img src="x" onerror="document.documentElement.dataset.audit=1">';
+ Object.assign(u.e.context,{escapeAttr:read('escapeAttr'),displayModel:id=>id,modelRetryKey:()=>'',t:key=>key});
+ for(const unavailable of [false,true]){
+  read('renderAgentAntigravity')({querySelector:()=>slot},{providers:[{name:'antigravity',models:[{id:model}],cachedModelIds:[model],unavailable}]});
+  assert(!slot.innerHTML.includes('<img')&&slot.innerHTML.includes('data-model="x&quot;&gt;&lt;/option&gt;&lt;img src=&quot;x&quot; onerror=&quot;document.documentElement.dataset.audit=1&quot;&gt;"'),'catalog interpreted as HTML');
+ }
 });
 
 await check('R08 cancellation settles pending permissions and removes their timer',async()=>{
  const e=env(),{AshBridge}=e.load('src/bridges/ash.ts'),b=Object.create(AshBridge.prototype);EventEmitter.call(b);b.queryQueue=[];Object.assign(b,{pendingPermissions:new Map(),permissionSessionApproved:new Set(),childLifetime:new AbortController(),resourceCalls:new AbortController(),core:{bus:{emit(){}}},backendRegistered:true});
  const sf=ast('src/bridges/ash.ts'),node=find(sf,n=>ts.isCallExpression(n)&&n.expression.getText(sf)==='onPipe'&&n.arguments[0]?.text==='permission:request');
  e.context.testBridge=b;const permission=vm.runInContext(ts.transpileModule('(function(){ return ('+node.arguments[1].getText(sf)+'); }).call(testBridge)',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,e.context);
- const waiting=permission({kind:'file-write'});assert(b.pendingPermissions.size===1,'permission not registered');b.cancel();const result=await waiting;assert(result.decision.outcome==='denied'&&result.decision.reason==='cancelled'&&b.pendingPermissions.size===0&&e.timers.size===0,'cancel left permission pending');
+ b.explicitApprovals=new (e.load('src/host-operations.ts').ExplicitApprovals)(()=>{});
+ const overdue={kind:'command'};const late=permission(overdue);
+ e.clock(overdue.expiresAt+1);
+ b.decidePermission(overdue.requestId,'approved',true);
+ assert((await late).decision.outcome==='denied'&&!b.permissionSessionApproved.has('command'),'late decision persisted');
+ const waiting=permission({kind:'file-write'});assert(b.pendingPermissions.size===1,'permission not registered');
+ b.setAutoApprove(true,'all');assert(b.pendingPermissions.size===1,'setting settled an outstanding permission');
+ assert((await permission({kind:'command'})).decision.outcome==='approved','new request still prompted');
+ assert((await permission({kind:'command',signal:AbortSignal.abort()})).decision.outcome==='denied','cancelled command approved');
+ b.setAutoApprove(false);b.cancel();const result=await waiting;assert(result.decision.outcome==='denied'&&result.decision.reason==='cancelled'&&b.pendingPermissions.size===0&&e.timers.size===0,'cancel left permission pending');
  const controller=new AbortController();const waiting2=permission({kind:'file-write',signal:controller.signal});controller.abort();assert((await waiting2).decision.outcome==='denied'&&b.pendingPermissions.size===0,'signal did not deny');
 });
 await check('R11 archive storage failure leaves a retryable session',async()=>{
@@ -168,6 +214,29 @@ await check('archive deletion and restoration cannot change the same conversatio
  } finally { release();await deleting; }
  assert(deleted.statusCode===204&&changes===1&&!ss.has(s.id),'deletion did not settle exactly once');
  assert(!Object.hasOwn(JSON.parse(fs.readFileSync(index,'utf8')),s.id),'deleted archive remains indexed');
+});
+for (const archived of [false,true]) await check(`permanent deletion clears only the target network override (${archived?'archive retry':'active'})`,async()=>{
+ const real=require('node:fs');let unavailable;
+ const {e,h,s,ss}=await create({modules:{'node:fs':{...real,readFileSync(file,...args){
+   if(file===unavailable)throw Object.assign(Error('settings unavailable'),{code:'EIO'});
+   return real.readFileSync(file,...args);
+ }}}});
+ const settings=path.join(e.dir,'settings.json'),index=path.join(e.dir,'hub-sessions','archived.json');
+ const policy={proxyEnabled:false,sessions:{[s.id]:true,bbbbbbbb:true}};
+ fs.writeFileSync(settings,JSON.stringify({'ashub.network':policy,keep:1}));
+ const res=new Res();
+ if(archived){
+   await h.archiveSession(req({id:s.id}),new Res(),ss);
+   const entry=()=>JSON.parse(fs.readFileSync(index,'utf8'))[s.id];
+   const request=req({},'/','DELETE');request.headers['if-match']=`"${entry().revision}"`;
+   unavailable=settings;let rejected=false;
+   try{await h.deleteArchivedSession(request,new Res(),ss,s.id,()=>{});}catch(err){rejected=err.code==='EIO';}
+   assert(rejected&&entry()?.cleanup,'settings read failure lost cleanup retry');
+   unavailable=undefined;await h.deleteArchivedSession(request,res,ss,s.id,()=>{});
+   assert(res.statusCode===204&&!entry(),'archive cleanup not settled');
+ }else{await h.closeSession(res,ss,s.id);assert(res.statusCode===200,'active deletion failed');}
+ const saved=JSON.parse(fs.readFileSync(settings,'utf8')),network=saved['ashub.network'];
+ assert(saved.keep===1&&!network.proxyEnabled&&network.sessions.bbbbbbbb===true&&!Object.hasOwn(network.sessions,s.id),'wrong network overrides after deletion');
 });
 await check('a failed archive index read does not overwrite unrelated archives',async()=>{
  const real=require('node:fs');

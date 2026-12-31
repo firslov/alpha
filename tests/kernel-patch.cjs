@@ -53,6 +53,105 @@ test('partial prior patch can be completed safely', t => {
   assert.equal(apply(root), 0);
 });
 
+test('Codex commits once before HTTP EOF, reuses short tails and bounds abandoned bodies', {timeout: 12000}, async t => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const { setTimeout: wait } = require('node:timers/promises');
+  const { startProxy } = await import('../node_modules/agent-sh/dist/agent/extensions/codex-provider/proxy.js');
+  const { observeCodexUsage } = await import('../dist/providers/codex-usage.js');
+  const sockets = new Set(), replies = [], events = [];
+  let redirect = false, largeTerminal = false;
+  const server = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* consume body */ }
+    if (redirect && req.method === 'POST') return res.writeHead(303,{location:'/stream'}).end();
+    sockets.add(req.socket);
+    replies.push(res);
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    // Match the kernel's whole-block trim even when a trailing NBSP and a
+    // contradictory trailer arrive with the terminal in the same read.
+    const suffix = replies.length===2 ? '\u00a0\n\ndata: {"type":"response.failed"}' : '';
+    if (largeTerminal==='duplicate') {
+      // JSON.parse keeps the last key, even when its spelling is escaped.
+      res.write('data: {"type":"response.output_text.delta","delta":"FIRST"}\n\n' +
+        `data: {"type":"response.created","padding":"${'x'.repeat(4*1024*1024)}","t\\u0079pe":"response.completed","response":{"status":"completed"}}\n\n` +
+        'data: {"type":"response.failed"}\n\n');
+      return;
+    }
+    const padding = largeTerminal ? `,"padding":"${'x'.repeat(4*1024*1024)}"` : '';
+    res.write('data: {"type":"response.output_text.delta","delta":"FIRST"}\n\n' +
+      'data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":1}'+padding+'}}'+suffix+'\n\n');
+    // Deliberately let the client decide when to end HTTP, not a sleep racing the terminal.
+  });
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const upstreamURL = `http://127.0.0.1:${server.address().port}/responses`;
+  const openProxy = () => startProxy({ upstreamURL, secret:'local', originator:'test',
+    getCredentials: async () => ({access:'fixture',accountId:'fixture'}) });
+  const proxy = await openProxy();
+  const stop = observeCodexUsage(upstreamURL,'tail',()=>{},e=>events.push(e));
+  let closed = false;
+  t.after(async () => { stop(); if (!closed) await proxy.close(); server.close(); server.closeAllConnections(); });
+  async function readAnswer(endpoint) {
+    const n = replies.length;
+    const res = await fetch(endpoint.baseURL+'/chat/completions',{method:'POST',
+      headers:{authorization:'Bearer local','x-agent-sh-session':'tail','content-type':'application/json'},
+      body:JSON.stringify({model:'fixture',stream:true,messages:[{role:'user',content:'local'}]})});
+    const text = await res.text();
+    assert.equal((text.match(/FIRST/g)||[]).length,1); assert.match(text,/\[DONE\]/);
+    assert.equal(replies.length,n+1);
+    return replies[n];
+  }
+  async function complete() {
+    const reply = await readAnswer(proxy);
+    assert.equal(events.filter(e=>e.phase==='complete').length,replies.length);
+    return reply;
+  }
+  for (let i=0; i<6; i++) {
+    const reply = await complete();
+    assert(!reply.destroyed,'the proxy must deliver before aborting the HTTP tail');
+    reply.end('data: {"type":"response.failed"}\n\n'); // never observed after commit
+    await wait(30);
+  }
+  t.diagnostic(`short-tail requests=${replies.length} sockets=${sockets.size}`);
+  assert.equal(sockets.size,1,'do not cancel the connection between terminal and delayed EOF');
+  const completed = events.filter(e=>e.phase==='complete');
+  assert.deepEqual(completed.map(e=>e.socketSeen),[false,true,true,true,true,true]);
+  assert(completed.every(e=>e.transport==='undici' && e.dispatchMs>=0 && e.sendHeadersMs>=e.dispatchMs));
+  assert.equal(events.filter(e=>e.phase==='error'||e.phase==='cancelled').length,0);
+  redirect = true;
+  const followed = await complete();
+  redirect = false;
+  followed.end();
+  assert.equal(followed.req.method,'GET');
+  const redirected = events.filter(e=>e.phase==='complete').at(-1);
+  assert.equal(redirected.socketSeen,undefined,'redirect is not a unique socket sample');
+  assert.equal(redirected.sendHeadersMs,undefined);
+  assert.equal(redirected.bodySentMs,undefined);
+  assert.equal(redirected.alpn,undefined);
+  assert(completed.every(e=>e.pendingHeaders===0 && e.bodySentMs>=e.sendHeadersMs && e.headersMs>=e.bodySentMs && e.headersMs<=e.firstEventMs));
+  for (const mode of ['stuck','oversize','session-close']) {
+    const reply = await complete();
+    const ended = once(reply,'close',{signal:AbortSignal.timeout(1500)});
+    if (mode==='oversize') reply.write('x'.repeat(65536));
+    if (mode==='session-close') { await proxy.close(); closed=true; }
+    await ended;
+    assert(!reply.writableEnded,mode);
+  }
+  // A committed reply over the observation limit isn't a user cancellation
+  // or a transport failure, even when the remaining HTTP body hangs or resets.
+  const limited = await openProxy();
+  try {
+    for (const mode of ['idle','reset','duplicate']) {
+      largeTerminal = mode;
+      const start = events.length, huge = await readAnswer(limited);
+      const released = once(huge,'close',{signal:AbortSignal.timeout(1500)});
+      if (mode==='reset') huge.destroy();
+      await released;
+      const outcomes=events.slice(start).filter(e=>['complete','error','unobserved','cancelled'].includes(e.phase));
+      assert.deepEqual(outcomes.map(e=>[e.phase,e.code]),[['unobserved','OBSERVATION_LIMIT']],mode);
+    }
+  } finally { await limited.close(); }
+});
+
 test('installed file tools distinguish inspection from bounded batch computation', async () => {
   const { createBashTool } = await import('../node_modules/agent-sh/dist/agent/tools/bash.js');
   const { createReadFileTool } = await import('../node_modules/agent-sh/dist/agent/tools/read-file.js');
@@ -67,6 +166,51 @@ test('installed file tools distinguish inspection from bounded batch computation
   const read = createReadFileTool(() => process.cwd()).description;
   assert.match(read, /known paths directly.*offset and limit.*2–5 independent.*read_files if available/);
   assert.match(read, /Always read a file before editing it/);
+});
+
+test('edit plans install on clean and guarded kernels, atomically and idempotently', t => {
+  const installed = require('../scripts/patches/checked-batch.cjs');
+  // Keep one target per directory to assert that no staging files survive rollback.
+  const spec = {files:installed.files.map((f,i)=>({...f,path:`case-${i}/${path.basename(f.path)}`}))};
+  for (const upgrade of ['clean','checked','v1']) {
+    const root=fixture(t);
+    const originals=installed.files.map(({path:relative,hunks},i)=>{
+      const file=path.join(root,spec.files[i].path);
+      let source=fs.readFileSync(path.join(__dirname,'../node_modules/agent-sh',relative),'utf8');
+      // Peel nested additions before their parent anchors, regardless of install order.
+      const ordered=[...hunks].sort((a,b)=>b.after.length-a.after.length);
+      for (const h of ordered) if (h.after.includes('agent:edit-plan-v2')) source=source.replace(h.after,()=>h.before);
+      if (upgrade==='v1') {
+        for (const h of ordered) if (h.previous && !h.after.includes('detached = true') && !h.after.includes('confirmedEdits++'))
+          source=source.replace(h.after,()=>h.previous);
+      } else {
+        for (const h of ordered) if (/agent:edit-plan|hasEditPlan|tc.name === "edit_batch"|new TextDecoder/.test(h.after)) source=source.replace(h.after,()=>h.before);
+        if (upgrade==='clean') for (const h of ordered) source=source.replace(h.after,()=>h.before);
+      }
+      fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,source);
+      return {file,source};
+    });
+    assertPublicationRollback(originals,()=>applyHunks(root,spec,'edit plans'));
+    // assertPublicationRollback also commits once and verifies a zero-change reinstall.
+    for (const {file} of originals.filter(e=>e.file.includes('agent-loop.'))) {
+      const source=fs.readFileSync(file,'utf8');
+      for (const marker of ['define("agent:edit-plan"','define("agent:edit-plan-v2"','const resolved = toolCalls.map','const hasEditPlan','let confirmedEdits = 0;','edit_batch must be the only call.','args.alphaGuarded = true;'])
+        assert.equal(source.split(marker).length,2,marker);
+    }
+  }
+});
+
+test('locate hooks install together on both source and runtime, roll back, then reinstall cleanly', t => {
+  const root=fixture(t), installed=require('../scripts/patches/locate-read.cjs');
+  const spec={files:installed.files.map((f,i)=>({...f,path:`lookup-${i}/${path.basename(f.path)}`}))};
+  const originals=installed.files.map(({path:relative,hunks},i)=>{
+    const file=path.join(root,spec.files[i].path);
+    let source=fs.readFileSync(path.join(__dirname,'../node_modules/agent-sh',relative),'utf8');
+    for(const h of hunks){assert.equal(source.split(h.after).length,2);source=source.replace(h.after,()=>h.before);}
+    fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,source);
+    return {file,source};
+  });
+  assertPublicationRollback(originals,()=>applyHunks(root,spec,'location hooks'));
 });
 
 test('shell patch rolls back the source when publishing the runtime fails', t => {

@@ -53,13 +53,13 @@ export interface SessionLifecycleAdapters {
   };
   history: {
     Store: typeof SessionStore;
-    createCapture: typeof createCapture;
+    createCapture(session: Session, bridge: Bridge): ReturnType<typeof createCapture>;
     createCompactionStrategy: typeof createCompactionStrategy;
     withContextLock<T>(session: Session, fn: () => Promise<T>): Promise<T>;
     publishCompaction(session: Session, messages: unknown[]): Promise<void>;
     synthesizeBranchFrames(session: Session, messages: unknown[], entryIds?: (string | null)[]): string[];
     migrateLegacyQueryTags(session: Session): boolean;
-    tagLastQueryFrame(session: Session): Promise<void>;
+    tagLastQueryFrame(session: Session): void;
   };
   events: {
     routeEvent(session: Session, event: BusEvent): void;

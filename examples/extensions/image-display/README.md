@@ -1,14 +1,6 @@
 # 图文展示 / Image display
 
-Optional alpha plugin for showing useful images beside the explanation in a reply. No extra sidebar, configuration, model API or runtime dependency.
-
-## Install
-
-Requires an alpha build exposing the `image-resources` capability. Earlier released builds reject the package with a compatibility explanation.
-
-Included as a local extension in alpha builds with this feature. Open **Plugins → Local extensions → 图文展示** and enable it; no ZIP installation is required. It stays optional and disabled by default, like the other included extensions. A manually installed copy takes precedence, and disabling or uninstalling it is respected across upgrades.
-
-For a separate package installation, choose **Install from ZIP**. Restart alpha after installing if an existing conversation has already initialized its tools.
+Built into alpha for conversations with the `image-resources` service. Restart alpha after updating. No ZIP, plugin menu entry, or separate switch is required. An older manual copy is ignored.
 
 Try:
 
@@ -24,7 +16,7 @@ The `display_images` tool accepts 1–4 existing files and short captions. It re
 - Only regular files inside the requesting conversation's current working directory. Outside-directory paths and escaping symlinks are rejected by the host.
 - Files are copied to immutable conversation snapshots. Source edits/deletion do not break previous replies. A conversation retains up to 200 images / 256 MiB, deduplicated by content.
 - Desktop and authorized remote users can view the same snapshots. Remote reads require current device, account and conversation-directory authorization.
-- Disable/uninstall removes the tool; previously published images remain available with conversation history. Delete the conversation to remove its snapshots. Archiving retains them.
+- Previously published images remain available with conversation history. Delete the conversation to remove its snapshots. Archiving retains them.
 - No image bytes are placed in model context. The text references and captions still consume a small number of tokens. Viewing images using other tools can incur that model's normal image token cost.
 - No external image proxy, arbitrary URLs, SVG, animated images, or directory-wide scanning. Other plugins remain responsible for screenshots and image creation.
 

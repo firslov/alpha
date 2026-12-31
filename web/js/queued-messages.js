@@ -6,22 +6,21 @@ export function findQueued(root, payload, optimistic = true) {
   if (payload?.queueId) {
     const exact = boxes.find(b => b.dataset.queueId === payload.queueId);
     if (exact || !optimistic) return exact;
-    return boxes.find(b => !b.dataset.queueId && (b._queryText ?? b.dataset.queued) === (payload.query ?? ''));
   }
-  return boxes.find(b => (b._queryText ?? b.dataset.queued) === (payload?.query ?? ''));
+  if (payload?.submissionId) return boxes.find(b =>
+    (!payload.queueId || !b.dataset.queueId) && b.dataset.submissionId === payload.submissionId);
+  return boxes.find(b => !b.dataset.submissionId && !b.dataset.queueId &&
+    (b._queryText ?? b.dataset.queued) === (payload?.query ?? ''));
 }
-const paths = {
-  edit: '<path d="m13 4 3 3M4 16l3-.6L17 5a2.1 2.1 0 0 0-3-3L3.6 13z"/>',
-  withdraw: '<path d="m6 6 8 8M14 6l-8 8"/>',
-  promote: '<path d="M5 4h10M10 16V7m-4 4 4-4 4 4"/>',
-};
+import { icon } from './icons.js';
 function action(name, run) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'queue-action';
   button.dataset.action = name; button.title = t('queue.' + name); button.setAttribute('aria-label', button.title);
-  button.innerHTML = `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
+  button.innerHTML = icon(name === 'withdraw' ? 'close' : name);
   button.addEventListener('click', run); return button;
 }
 export function removeQueued(box) {
+  box._recoverQueueEdit?.();
   const prev = box.previousElementSibling; box.remove();
   if (prev?.classList.contains('turn-sep')) prev.remove();
 }
@@ -36,10 +35,14 @@ export function updateQueuedBox(box, item) {
   const text = box.querySelector('.q-text'); if (text) { text.textContent = box._queryText; text.title = box._queryText; }
   attachQueueEdit(box, box.dataset.queueSession, item.queueId || item.id, item.delivery, item.revision);
 }
-async function mutate(box, actionName, query, revision) {
+async function mutate(box, actionName, query) {
   if (box._queueBusy || !box.classList.contains('pending')) return false;
   const id = box.dataset.queueId, sid = box.dataset.queueSession;
-  const payload = actionName === 'withdraw' ? { id } : { id, action: actionName, query, revision: revision ?? Number(box.dataset.revision || 0) };
+  const revision = Number(box.dataset.revision || 0);
+  // While editing, the current queue text is hidden. Review a newer version
+  // before withdrawing it, just as we do before overwriting it.
+  if (box.querySelector('.queue-editor')?.reviewChange(revision)) return false;
+  const payload = actionName === 'withdraw' ? { id, revision } : { id, action: actionName, query, revision };
   const fingerprint = JSON.stringify(payload);
   if (box._queueRequest?.fingerprint !== fingerprint) box._queueRequest = { fingerprint, requestId: crypto.randomUUID() };
   box._queueBusy = true; box.querySelector('.queue-error')?.remove();
@@ -70,7 +73,7 @@ async function mutate(box, actionName, query, revision) {
 function edit(box) {
   if (box._queueBusy) return;
   if (box.querySelector('.queue-editor')) { box.querySelector('textarea')?.focus(); return; }
-  const revision = Number(box.dataset.revision || 0);
+  let revision = Number(box.dataset.revision || 0);
   const form = document.createElement('form'); form.className = 'queue-editor';
   const input = document.createElement('textarea'); input.value = box._queryText ?? box.dataset.queued ?? '';
   input.rows = 3; input.setAttribute('aria-label', t('queue.edit')); input.maxLength = 1000000;
@@ -78,9 +81,34 @@ function edit(box) {
   const hint = document.createElement('span'); hint.textContent = t('queue.position');
   const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = t('projects.cancel');
   const save = document.createElement('button'); save.type = 'submit'; save.textContent = t('projects.save');
-  const close = () => { form.remove(); box.classList.remove('queue-editing'); const promote = box.querySelector('[data-action="promote"]'); if (promote) promote.disabled = box.dataset.delivery === 'steer' || !!box._queueBusy; box.querySelector('[data-action="edit"]')?.focus(); };
-  cancel.onclick = close;
-  form.onsubmit = async e => { e.preventDefault(); if (await mutate(box, 'edit', input.value, revision)) close(); };
+  const close = () => {
+    const restoreFocus = form.contains(document.activeElement) || document.activeElement === document.body;
+    delete box._recoverQueueEdit;
+    form.remove(); box.querySelector('.queue-error')?.remove(); box.classList.remove('queue-editing');
+    const promote = box.querySelector('[data-action="promote"]');
+    if (promote) promote.disabled = box.dataset.delivery === 'steer' || !!box._queueBusy;
+    if (restoreFocus) box.querySelector('[data-action="edit"]')?.focus();
+  };
+  const original = input.value;
+  box._recoverQueueEdit = (accepted = box._queryText) => {
+    delete box._recoverQueueEdit;
+    if (input.value.trim() && input.value !== original && input.value !== accepted)
+      document.dispatchEvent(new CustomEvent('ash:queue-draft', {detail:{sessionId:box.dataset.queueSession,text:input.value}}));
+  };
+  cancel.onclick = () => close();
+  const latest = document.createElement('div');
+  latest.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:10em;overflow:auto';
+  form.reviewChange = current => {
+    if (current === revision) return false;
+    revision = current;
+    latest.textContent = t('queue.review') + '\n' + (box._queryText ?? '');
+    form.prepend(latest);
+    return true;
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (await mutate(box, 'edit', input.value)) close();
+  };
   form.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
     e.stopPropagation();

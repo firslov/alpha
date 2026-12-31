@@ -7,8 +7,8 @@ import * as yauzl from 'yauzl';
 import { satisfies, validRange } from 'semver';
 import { updateSettingsFile } from './settings-store.js';
 import { PLUGIN_AUTO_APPROVE } from './plugin-approvals.js';
-import { pluginCatalog, readPluginSettings, bundledPluginId, includedPackageIds, restorableApps, BUNDLED_ENABLED, BUNDLED_REMOVED, PLUGIN_DISABLED, PLUGIN_ENTRY_FILES } from './plugins.js';
-import { readPluginManifest, pluginCompatibility, packageMetadataCompatibility, validatePluginEntries, type NormalizedPluginManifest } from './extensions/manifest.js';
+import { pluginCatalog, readPluginSettings, bundledPluginId, includedPackageIds, restorableApps, BUNDLED_ENABLED, BUNDLED_REMOVED, PLUGIN_DISABLED, PLUGIN_ENTRY_FILES, isAppManagedPackage } from './plugins.js';
+import { pluginRelativePath, readPluginManifest, pluginCompatibility, packageMetadataCompatibility, validatePluginEntries, type NormalizedPluginManifest } from './extensions/manifest.js';
 import { RuntimeEnvironment, type RuntimeProvider } from './services/runtime-environment.js';
 
 export const MAX_PLUGIN_ZIP = 32 * 1024 * 1024;
@@ -16,17 +16,6 @@ const MAX_EXPANDED = 128 * 1024 * 1024, TTL = 30 * 60_000;
 const safeId = /^[a-z][a-z0-9-]{1,79}$/;
 const version = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
 const object = (v: any) => v && typeof v === 'object' && !Array.isArray(v);
-function text(v: unknown, max = 300): string {
-  if (typeof v !== 'string' || !v.trim() || v.length > max || /[\0-\x1f]/.test(v)) throw Error('Invalid plugin metadata');
-  return v;
-}
-function relative(v: unknown): string {
-  const name = text(v, 500);
-  // Enforce portable names, including case-insensitive Windows/macOS targets.
-  if (name.includes('\\') || name.startsWith('/') || name.split('/').some(p => !p || p === '.' || p === '..'
-    || /[:<>"|?*]/.test(p) || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) throw Error('Unsafe archive path');
-  return name;
-}
 function atLeast(actual: string, minimum: string) {
   if (!version.test(actual) || !/^\d+\.\d+\.\d+$/.test(minimum)) return false;
   // Keep preview checks consistent with the catalog's SemVer constraints:
@@ -35,19 +24,29 @@ function atLeast(actual: string, minimum: string) {
 }
 async function extractZip(data: Buffer, dest: string) {
   const zip = await new Promise<yauzl.ZipFile>((resolve, reject) => yauzl.fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (e, z) => e ? reject(e) : resolve(z!)));
-  const seen = new Set<string>(); let count = 0, total = 0;
+  const seen = new Set<string>(), directories = new Set<string>(); let count = 0, total = 0;
   await new Promise<void>((resolve, reject) => {
     let stopped = false;
     const fail = (e: unknown) => { if (!stopped) { stopped = true; zip.close(); reject(e); } };
     zip.on('error', fail); zip.on('end', () => { stopped = true; resolve(); });
     zip.on('entry', (entry: yauzl.Entry) => { void (async () => {
       if (++count > 4000 || entry.isEncrypted()) throw Error('Unsupported or oversized archive');
-      const dir = entry.fileName.endsWith('/'), name = relative(dir ? entry.fileName.slice(0, -1) : entry.fileName);
-      const key = name.normalize('NFC').toLowerCase();
-      if (seen.has(key)) throw Error('Duplicate archive path'); seen.add(key);
+      const dir = entry.fileName.endsWith('/'), name = pluginRelativePath(dir ? entry.fileName.slice(0, -1) : entry.fileName);
+      // Case-fold both ordinary and final forms (e.g. Greek sigma) before comparing parents.
+      const key = name.normalize('NFC').toLowerCase().toUpperCase().normalize('NFC');
+      if (seen.has(key) || (!dir && directories.has(key))) throw Error('Duplicate archive path');
+      // Implicit parents may later have explicit directory entries, but never files.
+      for (let i = key.lastIndexOf('/'); i > 0; i = key.lastIndexOf('/', i - 1)) {
+        const parent = key.slice(0, i);
+        if (directories.has(parent)) break;
+        if (seen.has(parent)) throw Error('Duplicate archive path');
+        directories.add(parent);
+      }
+      if (dir) directories.add(key);
+      seen.add(key);
       const mode = entry.externalFileAttributes >>> 16, kind = mode & 0o170000;
       if (kind && kind !== (dir ? 0o040000 : 0o100000)) throw Error('Links and special files are not allowed');
-      if (name.split('/').some(p => p === 'node_modules' || p === '.git')) throw Error('Do not include node_modules or .git in a plugin package');
+      if (key.split('/').some(p => p === 'NODE_MODULES' || p === '.GIT')) throw Error('Do not include node_modules or .git in a plugin package');
       total += entry.uncompressedSize;
       if (total > MAX_EXPANDED || entry.uncompressedSize > 32 * 1024 * 1024) throw Error('Expanded archive is too large');
       if (name.startsWith('__MACOSX/') || name.split('/').at(-1) === '.DS_Store') { if (!stopped) zip.readEntry(); return; }
@@ -76,6 +75,10 @@ interface Plan {
 }
 export interface PluginInstalledNotice { readonly jobId: string; readonly packageId: string; readonly name: string; readonly version: string; readonly target: string }
 interface Job { notificationError?: string; id: string; name: string; version: string; state: 'running' | 'succeeded' | 'failed'; step: string; error?: string; backup?: string; restartRequired: boolean }
+// A callback can reject with any value. Reporting it must not interrupt rollback or completion.
+function installationError(error: unknown): string {
+  try { return String(error); } catch { return 'Unknown installation error'; }
+}
 function json(file: string) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 // Keep approved identity, entry resolution and runtime requirements stable.
 // Setup may generate build outputs and update non-runtime descriptive metadata.
@@ -86,7 +89,17 @@ function stableMetadata(value: unknown): unknown {
   return value;
 }
 function packageMetadata(pkg: Record<string, unknown>): string {
-  return JSON.stringify(stableMetadata(Object.fromEntries(approvedPackageKeys.filter(key => Object.hasOwn(pkg, key)).map(key => [key, pkg[key]]))));
+  return JSON.stringify(Object.fromEntries(approvedPackageKeys.filter(key => Object.hasOwn(pkg, key)).map(key => {
+    const value = pkg[key];
+    if (key !== 'exports' && key !== 'imports') return [key, stableMetadata(value)];
+    // Sort only the subpath map. Node matches nested conditions in declaration order.
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const keys = Object.keys(value);
+      if (key === 'imports' || keys.every(k => k.startsWith('.')))
+        return [key, Object.fromEntries(keys.sort().map(k => [k, (value as Record<string, unknown>)[k]]))];
+    }
+    return [key, value];
+  })));
 }
 function validateApprovedPackage(plan: Plan): void {
   const pkg = json(path.join(plan.packageRoot, 'package.json'));
@@ -157,10 +170,20 @@ export class PluginInstaller {
     if (!Number.isFinite(notificationTimeoutMs) || notificationTimeoutMs <= 0) throw new Error('Invalid installation notification timeout');
     this.base = path.join(path.dirname(settingsFile), 'plugin-install');
   }
+  private readonly deferredCleanup = new Set<string>();
   private cleanup() {
-    for (const [token, p] of this.plans) if (p.expiresAt < Date.now() && this.jobs.get(token)?.state !== 'running') this.removePlan(token);
+    for (const [token, p] of this.plans) {
+      if (p.expiresAt >= Date.now() || this.jobs.get(token)?.state === 'running') continue;
+      // Expiration must take effect even if a file is temporarily locked.
+      try { this.removePlan(token); }
+      catch {
+        this.plans.delete(token); this.jobs.delete(token);
+        this.deferredCleanup.add(p.directory);
+      }
+    }
   }
   private target(id: string, packageName: string): string {
+    if (isAppManagedPackage(id) || isAppManagedPackage(packageName)) throw Error('此功能已内置，随 alpha 更新。Built into alpha.');
     if (id === 'ashub-kimi-coding-plan' || packageName === 'ashub-kimi-coding-plan') throw Error('Kimi Coding Plan is built into alpha. Use /kimi-login instead.');
     const root = path.join(path.dirname(this.settingsFile), 'extensions');
     const candidates = new Set<string>();
@@ -232,11 +255,13 @@ export class PluginInstaller {
     const revision = createHash('sha256').update(JSON.stringify(runtimes)).digest('hex');
     return { checks, setupEnv, revision };
   }
-  private prerequisites(p: Plan) {
+  private previewChecks(p: Plan) {
+    // Dependencies and active sessions may change while runtime probes are pending.
     const dynamic = p.environment.checks.filter(check => check.label === 'npm' || check.label === 'runtime' || check.label === 'system');
-    return [...this.staticChecks(p), ...dynamic].every(check => check.ok);
+    return [...this.staticChecks(p), ...dynamic];
   }
   preview(data: Buffer, requestId?: string) {
+    if (this.controller.signal.aborted) return Promise.reject(this.controller.signal.reason);
     if (requestId !== undefined && !/^[A-Za-z0-9-]{16,80}$/.test(requestId)) throw Error('Invalid preview request ID');
     if (requestId) {
       const existing = [...this.plans.values()].find(plan => plan.requestId === requestId);
@@ -298,7 +323,12 @@ export class PluginInstaller {
         target, previous: fingerprint(target), expiresAt: Date.now() + TTL, environment: { checks: [], setupEnv: {}, revision: '' }, environmentRefresh: 0 };
       p.environment = await this.checkEnvironment(p); this.controller.signal.throwIfAborted(); this.plans.set(token, p);
       return await this.previewStatus(token, false);
-    } catch (e) { this.plans.delete(token); fs.rmSync(directory, { recursive: true, force: true }); throw e; }
+    } catch (e) {
+      this.plans.delete(token);
+      try { fs.rmSync(directory, { recursive: true, force: true }); }
+      catch { this.deferredCleanup.add(directory); }
+      throw e;
+    }
     finally { this.previews--; }
   }
   previewStatus(token: string, refresh = true) {
@@ -326,7 +356,7 @@ export class PluginInstaller {
         p.environmentRefresh = sequence;
       }
     }
-    const { checks, revision: environmentRevision } = p.environment;
+    const checks = this.previewChecks(p), environmentRevision = p.environment.revision;
     return { token, requestId: p.requestId, name: p.name, version: p.version, target: p.target, previousVersion: p.previous ? json(path.join(p.target, 'package.json')).version : null,
       legacy: !p.manifest, checks, environmentRevision, canInstall: checks.every(c => c.ok), npm: p.npm, setup: p.manifest?.setup ?? null,
       manifest: p.manifest, compatibility: p.manifest ? pluginCompatibility(p.manifest, { ...this.host, nodeRange: p.nodeRange, packageOs: p.packageOs, packageCpu: p.packageCpu }) : undefined,
@@ -353,14 +383,14 @@ export class PluginInstaller {
   status(id: string) { this.cleanup(); const j = this.jobs.get(id); if (!j) throw Object.assign(Error('Installation not found; refresh the plugin list'), { status: 404 }); return { ...j }; }
   confirm(token: string, environmentRevision?: string) {
     this.controller.signal.throwIfAborted(); this.cleanup();
-    const p = this.plans.get(token); if (!p) throw Error('Preview expired; select the ZIP again');
+    const p = this.plans.get(token); if (!p) throw Object.assign(Error('Preview expired; select the ZIP again'), { status: 404 });
     if (environmentRevision !== undefined && environmentRevision !== p.environment.revision) {
       throw Object.assign(Error('Installation preview changed; refresh the preview and confirm again'), { status: 409 });
     }
     const existing = this.jobs.get(token); if (existing) return { ...existing };
     if (this.active) throw Error('Another plugin is being installed');
     if (fingerprint(p.target) !== p.previous) throw Error('Installed plugin changed; select the ZIP again');
-    if (!this.prerequisites(p)) throw Error('Resolve the prerequisites and refresh the installation preview');
+    if (!this.previewChecks(p).every(c => c.ok)) throw Error('Resolve the prerequisites and refresh the installation preview');
     const job: Job = { id: token, name: p.name, version: p.version, state: 'running', step: 'preparing', restartRequired: true };
     this.jobs.set(token, job);
     this.active = this.install(p, job, p.environment).finally(() => { this.active = undefined; });
@@ -385,6 +415,7 @@ export class PluginInstaller {
     const catalog = pluginCatalog(this.settingsFile, this.host);
     const entry = catalog.find(plugin => plugin.id === id);
     if (!entry) throw Error('Plugin no longer installed');
+    if (entry.appManaged) throw Error('Built into alpha; cannot uninstall');
     let target: string | undefined, backup: string | undefined;
     if (entry.directoryNames.length) {
       const root = path.join(path.dirname(this.settingsFile), 'extensions');
@@ -433,7 +464,7 @@ export class PluginInstaller {
     try {
       job.step = 'checking'; const current = await this.checkEnvironment(p);
       signal.throwIfAborted();
-      if (!current.checks.every(check => check.ok)) throw Error('External runtime prerequisites are no longer available; refresh the preview and retry');
+      if (!current.checks.every(check => check.ok)) throw Error('External runtime prerequisites are no longer available; restore them, select the ZIP again and confirm the new preview');
       if (current.revision !== approved.revision) throw Error('External runtime selection changed; select the ZIP again and confirm the new preview');
       if (fingerprint(p.target) !== p.previous) throw Error('Installed plugin changed before setup');
       if (!this.staticChecks(p).every(c => c.ok)) throw Error('A plugin dependency or active task changed before setup');
@@ -476,16 +507,20 @@ export class PluginInstaller {
       const replacedBundle = !p.previous && pluginCatalog(this.settingsFile, this.host).find(app => app.bundled && app.packageName === p.id);
       fs.mkdirSync(path.dirname(p.target), { recursive: true });
       if (p.previous) {
-        backup = path.join(this.base, 'backups', p.id + '-' + p.token); fs.mkdirSync(path.dirname(backup), { recursive: true });
-        fs.renameSync(p.target, backup);
+        const destination = path.join(this.base, 'backups', p.id + '-' + p.token);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.renameSync(p.target, destination);
+        backup = destination;
       }
-      try { fs.renameSync(p.packageRoot, p.target); placed = true; }
-      catch (e) { if (backup) fs.renameSync(backup, p.target); throw e; }
+      fs.renameSync(p.packageRoot, p.target);
+      placed = true;
       const replacesIncluded = !!replacedBundle || (!p.previous && (readPluginSettings(this.settingsFile)[BUNDLED_REMOVED] ?? []).includes(p.id));
+      // A former ZIP path can still belong to a pinned built-in. Roll back
+      // instead of committing an installation that discovery cannot manage.
+      const installed = pluginCatalog(this.settingsFile, this.host).find(plugin => plugin.packageRoot === p.target && !plugin.appManaged);
+      if (!installed) throw Error('Cannot identify the installed extension; check for a reserved installation path');
       if (p.manifest?.defaults || replacesIncluded) updateSettingsFile(this.settingsFile, settings => {
         if (replacesIncluded) {
-          const installed = pluginCatalog(this.settingsFile, this.host).find(plugin => plugin.packageRoot === p.target);
-          if (!installed) throw Error('Cannot identify the installed extension');
           if (!replacedBundle || !replacedBundle.enabled) settings[PLUGIN_DISABLED] = [...new Set([...(settings[PLUGIN_DISABLED] ?? []), installed.id])];
           // The new copy owns its own consent. Keep the replaced resource off
           // the catalog even if this manual installation later disappears.
@@ -499,10 +534,13 @@ export class PluginInstaller {
       });
       job.backup = backup; committed = true;
     } catch (e) {
-      job.state = 'failed'; job.error = String(e); job.step = 'failed';
-      if (placed) {
-        try { fs.renameSync(p.target, p.packageRoot); placed = false; if (backup) fs.renameSync(backup, p.target); }
-        catch (recovery) { job.error += `; recovery failed: ${String(recovery)}; backup: ${backup ?? 'none'}`; }
+      job.state = 'failed'; job.error = installationError(e); job.step = 'failed';
+      try {
+        if (placed) fs.renameSync(p.target, p.packageRoot);
+        if (backup) fs.renameSync(backup, p.target);
+      } catch (recovery) {
+        job.backup = backup;
+        job.error += `; recovery failed: ${installationError(recovery)}; backup: ${backup ?? 'none'}`;
       }
     }
     finally {
@@ -527,7 +565,7 @@ export class PluginInstaller {
             Promise.resolve().then(() => this.onInstalled!(notice)),
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Installation notification timed out')), this.notificationTimeoutMs); }),
           ]);
-        } catch (error) { job.notificationError = String(error); }
+        } catch (error) { job.notificationError = installationError(error); }
         finally { if (timer) clearTimeout(timer); }
       }
       job.state = 'succeeded'; job.step = 'done';
@@ -535,8 +573,8 @@ export class PluginInstaller {
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    this.controller.abort();
-    this.closing = (async () => {
+    // Publish the shared cleanup promise before abort listeners can re-enter close().
+    this.closing = Promise.resolve().then(async () => {
       // Preview extraction owns staging writes too. Wait for its abort check
       // and finally cleanup before announcing that installer shutdown is done.
       const active = this.active;
@@ -545,8 +583,13 @@ export class PluginInstaller {
       for (const key of [...this.plans.keys()]) {
         try { this.removePlan(key); } catch (error) { errors.push(error); }
       }
+      for (const directory of this.deferredCleanup) {
+        try { fs.rmSync(directory, { recursive: true, force: true }); } catch (error) { errors.push(error); }
+      }
+      this.deferredCleanup.clear();
       if (errors.length) throw new AggregateError(errors, 'Plugin installer cleanup failed');
-    })();
+    });
+    this.controller.abort();
     return this.closing;
   }
 }

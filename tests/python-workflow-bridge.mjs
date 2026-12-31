@@ -6,6 +6,15 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { reviewFailure } from '../dist/workflows/project-review.js';
+
+test('review classifies a socket close wrapped by fetch and the SDK, but not partial or explicitly final errors', () => {
+  const socket = Object.assign(new Error('closed'), { code: 'UND_ERR_SOCKET' });
+  const error = new Error('connection', { cause: new TypeError('fetch failed', { cause: socket }) });
+  assert.equal(reviewFailure(error), 'transport_error');
+  assert.equal(reviewFailure(Object.assign(error, { error: { partial: true } })), undefined);
+  assert.equal(reviewFailure(Object.assign(error, { error: { retryable: false } })), undefined);
+});
 
 test('macOS AshBridge runs an approved project script with a fresh text-only saved role', { skip: process.platform !== 'darwin', timeout: 25000 }, async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-python-bridge-')));
@@ -30,7 +39,7 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
   const server = http.createServer(async (request, response) => {
     try {
       let raw = '';
-      for await (const part of request) raw += part;
+      for await (const part of request.setEncoding('utf8')) raw += part;
       const body = JSON.parse(raw);
       requests.push(body);
       onLocalRequest?.();
@@ -46,6 +55,12 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
         }
       }
       const text = metricReply ? metricReply(body) : output;
+      if (text?.unavailable) {
+        response.writeHead(503, { 'Content-Type':'application/json', 'retry-after-ms':'1',
+          ...(text.noRetry ? {'x-should-retry':'false'} : {}) });
+        response.end(JSON.stringify({error:{message:'PRIVATE_FIXTURE_ERROR'}}));
+        return;
+      }
       if (text === null) {
         response.writeHead(401, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({ error: { message: 'Synthetic first-tier provider failure' } }));
@@ -54,7 +69,12 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
       const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'python-fixture', object: 'chat.completion.chunk',
         created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.end(chunk({ content: text }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+      if (text?.read || text?.submit) {
+        const fn = text.submit ? {name:'submit_result',arguments:text.submit} : {name:'read_file', arguments:JSON.stringify({path:text.read,offset:text.offset,limit:text.limit})};
+        const tool_calls=[{index:0,id:'read1',type:'function',function:fn}];
+        if(text.duplicate)tool_calls.push({index:1,id:'other',type:'function',function:{name:'submit_result',arguments:text.duplicate}});
+        response.end(chunk({tool_calls},null)+chunk({},'tool_calls')+'data: [DONE]\n\n');
+      } else response.end(chunk({ content: text }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n');
     } catch { response.writeHead(400).end(); }
   });
   server.listen(0, '127.0.0.1');
@@ -76,10 +96,12 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
   const live = { projectId: 'fixture-project', profiles: [role] };
   const sessionId = 'fixture-session';
   const member = 'fixture-member';
-  let localScopeCheck;
+  let localScopeCheck, resuming=false;
   const bridge = new AshBridge({ cwd, sessionId, provider: 'fixture', model: 'fixture-main',
+    selfDebug:{available:()=>false,resuming:()=>resuming,prepare:()=>assert.fail('unexpected restart')},
     customSubagents: () => live, customSubagentWriteAllowed: () => assert.fail('saved grant consulted'),
-    conversationAccess: { waitTasks: async () => assert.fail('no peer task should run'), deliver: async () => assert.fail('no peer delivery') },
+    conversationAccess: { waitTasks: async () => assert.fail('no peer task should run'), deliver: async () => assert.fail('no peer delivery'),
+      dispatchReceipt: async () => assert.fail('local iteration must not query peer receipts') },
     hostAccess: { catalog: async () => ({ currentId: sessionId, currentProjectId: live.projectId,
       conversations: [{ id: member, projectId: live.projectId, cwd }],
       projects: [{ id: live.projectId, cwd, sessionIds: [sessionId, member] }] }),
@@ -167,6 +189,9 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
 
   fs.writeFileSync(path.join(cwd, 'check.py'), source);
   const invoke = async (name, args, signal = AbortSignal.timeout(7000)) => {
+    // Independent scenarios leave unconfirmed and unreviewed attempts. Give
+    // each its own project; retries and status reads stay on the original one.
+    if (name === 'plan') live.projectId = `fixture-${args.work}`;
     const tool = tools.find(tool => tool.name === `project_work_${name}`);
     assert(tool, name);
     const result = await tool.execute(args, undefined, { signal });
@@ -477,6 +502,281 @@ test('macOS AshBridge runs an approved project script with a fresh text-only sav
       const calls=requests.length-at; assert.equal(calls,route==='pinned'?0:1);
       sub.diagnostic(JSON.stringify({fixtureOnly:true,route,acceptedSteps:1,modelHttpRequests:calls,revisions:0,planThroughReviewMs:+(performance.now()-start).toFixed(1)}));
     }
+    metricReply=undefined;
+  });
+  await t.test('local reviewers share one approval, return ordered receipts and do not grant writes', async t => {
+    const step='review', plan=(work,options)=>invoke('plan',{work,goal:'Read-only verification',steps:[{id:step,
+      executor:{kind:'subagent',task:'Check synthetic project',agent:'reviewer',model:'fixture-reader',parallel:2,...options},output:'observations',criteria:'checked'}]});
+    const before=requests.length, prior=approvals.length;
+    for(const [work,options] of [['bad-model',{model:'unknown'}],['bad-fast',{fast:true}],['bad-level',{thinking:'unknown'}]]){
+      assert.equal((await plan(work,options)).isError,false);
+      const refused=JSON.parse((await invoke('run_local',{work,step})).content);
+      assert.equal(refused.state,'not_started');
+      assert.equal(refused.reason,({'bad-model':'model_unavailable','bad-fast':'fast_unavailable','bad-level':'thinking_unavailable'})[work]);
+      assert.equal(refused.attempt,undefined);assert.equal((await invoke('status',{work,step})).data.totalAttempts,0);
+    }
+    assert.equal(requests.length,before);assert.equal(approvals.length,prior);
+    const work='parallel-review';assert.equal((await plan(work,{})).isError,false);
+    const run=await invoke('run_local',{work,step});assert.equal(run.data?.state,'completed',run.content);
+    assert.equal(approvals.length,prior+1);assert.equal(requests.length,before+2);
+    for(const body of requests.slice(before)){
+      assert.equal(body.model,'fixture-reader');const names=body.tools.map(t=>t.function.name);
+      assert(names.includes('read_file')&&names.every(n=>['read_file','grep','glob','ls'].includes(n)));
+    }
+    const receipt=(await invoke('status',{work,step})).data.history[0].localReceipt;
+    assert.deepEqual(receipt.result,[output,output]);assert.equal(receipt.usage.requests,2);
+    fs.writeFileSync(path.join(cwd,'audit.txt'),'PREVIEW_ONLY\n'.repeat(560)+'SYNTHETIC_READ_EVIDENCE\nAFTER_RANGE');
+    metricReply=body=>body.messages.some(m=>m.role==='tool')?output:{read:'audit.txt',offset:561,limit:1};
+    const readWork='verify-read';assert.equal((await plan(readWork,{parallel:1})).isError,false);
+    const read=await invoke('run_local',{work:readWork,step});assert.equal(read.data?.state,'completed',read.content);
+    const window=JSON.stringify(requests.at(-1).messages.find(m=>m.role==='tool'));
+    assert.match(window,/SYNTHETIC_READ_EVIDENCE/);assert.doesNotMatch(window,/PREVIEW_ONLY|AFTER_RANGE/);
+    fs.writeFileSync(path.join(root,'outside.txt'),'OUTSIDE_FIXTURE');
+    metricReply=body=>body.messages.some(m=>m.role==='tool')?output:{read:'../outside.txt'};
+    const deniedWork='verify-boundary';assert.equal((await plan(deniedWork,{parallel:1})).isError,false);
+    const denied=await invoke('run_local',{work:deniedWork,step});assert.equal(denied.data?.state,'completed',denied.content);
+    const blocked=JSON.stringify(requests.at(-1).messages.find(m=>m.role==='tool'));
+    assert.match(blocked,/no longer available/);assert.doesNotMatch(blocked,/OUTSIDE_FIXTURE/);
+    metricReply=body=>JSON.stringify(body.messages).includes('reviewer 2/2') ? null : output;
+    const broken='verify-one-failure';assert.equal((await plan(broken,{})).isError,false);
+    const failed=await invoke('run_local',{work:broken,step});
+    assert.equal(failed.isError,true);
+    const diagnostic={code:'subagent_failed',failed:[2],causes:['execution_error']};
+    assert.doesNotMatch(failed.content,/Synthetic first-tier/);
+    assert.deepEqual(JSON.parse(failed.content).diagnostic,diagnostic);
+    const incomplete=(await invoke('status',{work:broken,step})).data.history[0].localReceipt;
+    assert.deepEqual(incomplete.diagnostic,diagnostic);assert.equal(incomplete.result,undefined);
+    assert.deepEqual(incomplete.partial,[output,null]);
+    const attempt=JSON.parse(failed.content).attempt;
+    const supplement={attempt,resolution:'Second provider available; original checkout unchanged'};
+    const beforeRepair=requests.length, approvalsBefore=approvals.length;
+    assert((await invoke('run_local',{work:broken,step,supplement})).isError);
+    assert(!(await invoke('review',{work:broken,step,attempt,decision:'revise',reason:'missing partition 2'})).isError);
+    metricReply=()=> 'second report';
+    const repair=await invoke('run_local',{work:broken,step,supplement});
+    assert.equal(repair.data?.state,'completed',repair.content);
+    assert.equal(approvals.length,approvalsBefore+1);assert.equal(requests.length,beforeRepair+1);
+    assert.match(JSON.stringify(requests.at(-1).messages),/reviewer 2\/2/);
+    const repaired=(await invoke('status',{work:broken,step})).data.history;
+    assert.deepEqual(repaired[1].localReceipt.result,[output,'second report']);
+    assert.deepEqual(repaired[0].localReceipt,incomplete);
+    assert((await invoke('run_local',{work:broken,step,supplement})).isError);
+    assert.equal(requests.length,beforeRepair+1);
+    // Completed but unverified reports use the same original reviewer numbers.
+    const args={work:'review-gaps',step,round:1};
+    const slot=body=>Number(/reviewer (\d)\/4/.exec(JSON.stringify(body.messages))?.[1]);
+    const report=(id,gap=false)=>JSON.stringify({checks:[{criterion:1,observation:`slot ${id}`,
+      outcome:gap?'unverified':'met',evidence:gap?'':'audit.txt:561'}],roundResult:{outcome:gap?'stalled':'met'}});
+    const audit=await invoke('plan',{work:args.work,goal:'Verify fixture',iteration:{reviewStep:step,maxRounds:2,confirmations:2},
+      steps:[{id:step,executor:{kind:'subagent',task:'Check the assigned slot',agent:'reviewer',model:'fixture-reader',parallel:4},
+        output:'four checks',criteria:[{initialState:'fixture',action:'inspect',expected:'read'}]}]});
+    assert.equal(audit.isError,false,audit.content);
+    metricReply=body=>({submit:report(slot(body),[1,3].includes(slot(body)))});
+    const first=await invoke('run_local',args);
+    assert.equal(first.data?.state,'completed',first.content);
+    const original=first.data.attempt;
+    assert.equal((await invoke('review',{...args,attempt:original,decision:'revise',reason:'Missing lines'})).isError,false);
+    const start=requests.length, cards=approvals.length;
+    const input=[{role:'user',content:'[alpha self-debug / 自动接续]'}];
+    const projection=()=>bridge.core.handlers.call('conversation:request-history',input,tools).at(-1).content;
+    const resumeHint=/verified desktop restart/i;
+    assert.doesNotMatch(projection(),resumeHint);
+    resuming=true;
+    assert.match(projection(),resumeHint);
+    assert.doesNotMatch(input[0].content,resumeHint);
+    bridge.setAutoApprove(true,'all');
+    metricReply=body=>({submit:report(slot(body))});
+    const extra=await invoke('run_local',{...args,supplement:{attempt:original,resolution:'audit.txt:561'}});
+    bridge.setAutoApprove(false);resuming=false;
+    assert.equal(approvals.length,cards,'existing global setting covers the local step');
+    assert.doesNotMatch(projection(),resumeHint);
+    assert.equal(extra.data?.state,'completed',extra.content);
+    assert.deepEqual(requests.slice(start).map(slot).sort(),[1,3]);
+    const entries=(await invoke('status',args)).data.history;
+    assert.deepEqual(entries[1].localReceipt.result,[report(1),report(3)]);
+    // P22/P23: a reviewer researches past the old 8-call cap, corrects a
+    // rejected submission in the same child, and submits exactly once.
+    const single=async work=>{
+      const key={work,step,round:1};
+      const plan=await invoke('plan',{work,goal:'Recover on the same input',iteration:{reviewStep:step,confirmations:1},
+        steps:[{id:step,executor:{kind:'subagent',agent:'reviewer',task:'Review audit.txt'},output:'receipt',
+          criteria:[{initialState:'file',action:'read',expected:'verified'}]}]});
+      assert.equal(plan.isError,false,plan.content);
+      return key;
+    };
+    const same=await single('same-review'), beforeSame=approvals.length;
+    let reads=0;
+    metricReply=()=>++reads<=9 ? {read:'audit.txt',offset:561,limit:1} : {submit:reads===10 ?
+      JSON.stringify({...JSON.parse(report(1)),priority:'extra'}) : report(1)};
+    const corrected=await invoke('run_local',same);
+    assert.equal(corrected.data?.state,'completed',corrected.content);
+    assert.equal(reads,11);assert.equal(approvals.length,beforeSame+1);
+    const fixedReceipt=(await invoke('status',same)).data.history[0].localReceipt;
+    assert.equal(fixedReceipt.result,report(1));assert.equal(fixedReceipt.corrections[0].length,1);
+    for(const field of ['top','check','round']) await t.test(`a ${field} format correction cannot replace the vote`,async()=>{
+      const invalid=await single(`locked-vote-${field}`), bad=JSON.parse(report(1,true));reads=0;
+      ({top:bad,check:bad.checks[0],round:bad.roundResult})[field].priority='extra';
+      metricReply=()=>({submit:++reads===1?JSON.stringify(bad):report(1)});
+      const rejected=JSON.parse((await invoke('run_local',invalid)).content);
+      assert.deepEqual(rejected.diagnostic?.causes,['invalid_report']);assert.equal(reads,3);
+      assert.equal((await invoke('status',invalid)).data.history[0].localReceipt.result,undefined);
+    });
+    await t.test('late model change discards the vote but keeps completed request usage',async()=>{
+      const key=await single('changed-model');let switched=false;
+      const reset=bridge.core.handlers.advise('agent:get-model',(next,...args)=>{
+        const current=next(...args);return switched?{...current,model:'fixture-escalation'}:current;
+      });
+      metricReply=()=>{switched=true;return {submit:report(1)};};
+      try {await invoke('run_local',key);} finally {reset();}
+      const receipt=(await invoke('status',key)).data.history[0].localReceipt;
+      assert.equal(receipt?.state,'failed');assert.equal(receipt.diagnostic.code,'model_changed');
+      assert.equal(receipt.usage.requests,1);assert.equal(receipt.result,undefined);
+    });
+    // First valid submission wins, even on the last permitted model call.
+    const duplicate=await single('duplicate-vote');reads=0;
+    metricReply=()=>++reads<16?{read:'audit.txt',offset:561,limit:1}:{submit:report(1,true),duplicate:report(1)};
+    assert.equal((await invoke('run_local',duplicate)).data?.state,'completed');
+    assert.equal((await invoke('status',duplicate)).data.history[0].localReceipt.result,report(1,true));
+    const stuck=await single('review-limit'), index=requests.length;
+    metricReply=()=>({read:'audit.txt',offset:561,limit:1});
+    const stopped=JSON.parse((await invoke('run_local',stuck)).content);
+    assert.equal(stopped.state,'failed');assert.deepEqual(stopped.diagnostic.causes,['iteration_limit']);
+    assert.equal(requests.length-index,16);
+    assert.deepEqual(requests.at(-1).tools.map(t=>t.function.name),['submit_result']);
+    assert.deepEqual((await invoke('status',stuck)).data.history[0].localReceipt.diagnostic,stopped.diagnostic);
+    const pin={stage:'source',path:'audit.txt',sha256:createHash('sha256').update(fs.readFileSync(path.join(cwd,'audit.txt'))).digest('hex')};
+    await t.test('review preflight checks line coverage without a model request or a ledger attempt',async()=>{
+      const key=await single('preflight-coverage'),at=requests.length;
+      const files=[{stage:'source',path:'audit.txt'},{stage:'excerpt',path:'excerpt.txt'}];
+      fs.writeFileSync(path.join(cwd,'excerpt.txt'),'=== code.ts 4 6\n4 A\n6 SECRET\n');
+      const ranges=[{path:'audit.txt',from:561,to:561},{path:'code.ts',from:4,to:6}];
+      const run=()=>invoke('preflight',{...key,files,ranges});
+      const gap=await run();assert.deepEqual(gap.data?.missing,[{path:'code.ts',from:4,to:6}]);
+      assert.equal(gap.data.inputs,undefined);assert.doesNotMatch(gap.content,/SECRET/);
+      fs.writeFileSync(path.join(cwd,'excerpt.txt'),'=== code.ts 4 5\n4 A\n5 B\n=== code.ts 6 7\n6 SECRET\n');
+      const over=await invoke('preflight',{...key,files,ranges:[{path:'code.ts',from:4,to:7}]});
+      assert.equal(over.data?.missing.length,1);
+      const full=await run();assert.deepEqual(full.data?.inputs[0],pin);assert.equal(full.data.inputs.length,2);
+      assert.doesNotMatch(full.content,/SECRET/);assert.equal(requests.length,at);
+      assert.equal((await invoke('status',key)).data.totalAttempts,0);
+      assert((await invoke('preflight',{...key,files:[{stage:'bad',path:'../other'}],ranges})).isError);
+      fs.symlinkSync('audit.txt',path.join(cwd,'link.txt'));
+      for (const bad of [{...pin,path:'link.txt'},{...pin,sha256:'0'.repeat(64)}])
+        assert((await invoke('preflight',{...key,files:[bad],ranges})).isError);
+      decision='denied';try {assert((await run()).isError);} finally {decision='approved';}
+      assert.equal(requests.length,at);assert.equal((await invoke('status',key)).data.totalAttempts,0);
+    });
+    await t.test('a rejected unpinned review requires a pinned revision and fresh approval',async()=>{
+      const key=await single('fixed-source'),progress={outcome:'progress',progressKey:'fixture.source'};
+      const negative=JSON.parse(report(1));negative.checks[0].outcome='unmet';negative.roundResult=progress;
+      metricReply=()=>({submit:JSON.stringify(negative)});
+      const {attempt}=(await invoke('run_local',key)).data;
+      assert.equal((await invoke('review',{...key,attempt,decision:'revise',reason:'Wrong fixture'})).isError,false);
+      const pathAfter='revised.txt',bytes='corrected fixture';fs.writeFileSync(path.join(cwd,pathAfter),bytes);
+      const before={...pin,stage:'before'},after={stage:'after',path:pathAfter,sha256:createHash('sha256').update(bytes).digest('hex')};
+      const run=inputs=>invoke('run_local',{...key,recheck:{attempt,resolution:'Compare line 561 to revised.txt',inputs}});
+      const cards=approvals.length,at=requests.length;
+      assert((await run([after])).isError);assert((await run([before,{...after,sha256:pin.sha256}])).isError);
+      assert.equal(approvals.length,cards);assert.equal(requests.length,at);
+      const response=JSON.parse(report(1));response.roundResult=progress;response.checks[0].evidence='audit.txt:561 vs revised.txt:1';
+      const vote={submit:JSON.stringify(response)};
+      // A bare positive vote is insufficient even with a valid approval and hashes.
+      const sequence=[vote,{read:pin.path,offset:561,limit:1},{read:pathAfter,offset:1,limit:1},vote];
+      metricReply=()=>sequence.shift();
+      const fixed=await run([before,after]);assert.equal(fixed.data?.state,'completed',fixed.content);
+      assert.equal(approvals.length,cards+1);assert.equal(requests.length,at+4);
+      assert.match(JSON.stringify(requests[at+1].messages),/read_file.*revised\.txt/);
+      assert.match(JSON.stringify(requests.at(-1).messages),/corrected fixture/);
+      assert.match(JSON.stringify(requests.at(-1).messages),/revised\.txt/);
+      const {history}=(await invoke('status',key)).data;
+      assert.equal(history[0].review.decision,'revise');assert.equal(history[1].recheck.attempt,attempt);
+      assert.match(history[1].localReceipt.binding,/^[a-f0-9]{64}$/);
+      const close=await invoke('review',{...key,attempt:fixed.data.attempt,decision:'accepted',reason:'Checked changed bytes',
+        checks:[{criterion:1,outcome:'met',evidence:'revised.txt:1'}],roundResult:progress});
+      assert.equal(close.data?.round,2,close.content);assert.equal(close.data.streak,0);
+    });
+    await t.test('a revision gap preserves the approved snapshot, requires the appendix and never earns a clean round',async()=>{
+      const key=await single('revision-gap'), progress={outcome:'progress',progressKey:'verified.fixture'};
+      const vote=outcome=>({submit:JSON.stringify({...JSON.parse(report(1)),checks:[{criterion:1,observation:'fixture',outcome,evidence:'audit.txt:561'}],roundResult:progress})});
+      const file=(stage,name)=>({stage,path:name,sha256:createHash('sha256').update(fs.readFileSync(path.join(cwd,name))).digest('hex')});
+      fs.writeFileSync(path.join(cwd,'revision-original.txt'),'corrected fixture');
+      const inputs=[{...pin,stage:'before'},file('after','revision-original.txt')];
+      const block=attempt=>invoke('review',{...key,attempt,decision:'blocked',reason:'Check changed source',block:{resumeWhen:'New evidence'}});
+      metricReply=()=>vote('unmet');const original=await invoke('run_local',key);assert(!(await block(original.data.attempt)).isError);
+      metricReply=()=>vote('unverified');const fix=await invoke('run_local',{...key,recheck:{attempt:original.data.attempt,resolution:'corrected',inputs}});
+      assert(!(await block(fix.data.attempt)).isError);
+      fs.writeFileSync(path.join(cwd,'support.txt'),'extra source');const extra=file('support','support.txt');
+      const start=requests.length,cards=approvals.length;
+      const sequence=[{read:pin.path,offset:561,limit:1},{read:inputs[1].path},vote('met'),{read:'support.txt'},vote('met')];
+      metricReply=()=>sequence.shift();
+      const res=await invoke('run_local',{...key,supplement:{attempt:fix.data.attempt,resolution:'support.txt:1',inputs:[extra]}});
+      assert.equal(res.data?.state,'completed',res.content);assert.equal(requests.length,start+5);assert.equal(approvals.length,cards+1);
+      assert.match(JSON.stringify(requests.at(-2).messages),/Use read_file.*support\.txt/);
+      const decision={...key,attempt:res.data.attempt,decision:'accepted',reason:'checked',checks:[{criterion:1,outcome:'met',evidence:'support.txt:1'}]};
+      assert((await invoke('review',{...decision,roundResult:{outcome:'met'}})).isError);
+      const settled=await invoke('review',{...decision,roundResult:progress});
+      assert.equal(settled.data?.round,2,settled.content);assert.equal(settled.data.streak,0);
+    });
+    await t.test('adding evidence cannot replace a changed checkpoint, start another model or reset the budget',async()=>{
+      const key=await single('append-changed'),file='changed.txt',hash=data=>createHash('sha256').update(data).digest('hex');
+      fs.writeFileSync(path.join(cwd,file),'frozen');
+      assert((await invoke('checkpoint',{...key,stage:'fixed',path:file,sha256:hash('frozen')})).data.recorded);
+      metricReply=()=>({submit:report(1,true)});const {attempt}=(await invoke('run_local',key)).data;
+      assert(!(await invoke('review',{...key,attempt,decision:'revise',reason:'needs more data'})).isError);
+      fs.writeFileSync(path.join(cwd,file),'replacement');const start=requests.length;
+      const extra=await invoke('run_local',{...key,supplement:{attempt,resolution:'read audit',inputs:[pin]}});
+      assert.equal(JSON.parse(extra.content).reason,'input_changed');assert.equal(requests.length,start);
+      const status=(await invoke('status',key)).data;
+      assert.equal(status.step.execution.remaining,1);assert.equal(status.history[0].localReceipt.result,report(1,true));
+    });
+    for (const noRetry of [true,false]) await t.test(`503 before the first token: noRetry=${noRetry}`,async()=>{
+      const key=await single(`outage-${noRetry}`), prior=approvals.length;
+      assert((await invoke('checkpoint',{...key,...pin})).data.recorded);
+      metricReply=()=>approvals.length===prior+1?{unavailable:true,noRetry}:{submit:report(1)};
+      const result=await invoke('run_local',{...key,recoverOnce:true});
+      const {history}=(await invoke('status',key)).data;
+      assert.doesNotMatch(result.content,/PRIVATE_FIXTURE_ERROR/);
+      assert.equal(history[0].localReceipt.diagnostic.causes[0],noRetry?'execution_error':'provider_unavailable');
+      assert.equal(history.length,noRetry?1:2);assert.equal(approvals.length,prior+history.length);
+      if(!noRetry)assert.equal(history[1].localReceipt.result,report(1));
+    });
+    for (const changed of [false,true]) {
+      const interrupted=await single(changed?'correction-changed':'correction-outage');
+      assert((await invoke('checkpoint',{...interrupted,...pin})).data.recorded);
+      const file=path.join(cwd,pin.path), original=fs.readFileSync(file);
+      reads=0;
+      metricReply=()=>{
+        if (++reads===1) return {submit:JSON.stringify({...JSON.parse(report(1,true)),priority:'extra'})};
+        if (changed) fs.writeFileSync(file,'updated during correction');
+        return {unavailable:true};
+      };
+      try { await invoke('run_local',{...interrupted,recoverOnce:true}); }
+      finally { if (changed) fs.writeFileSync(file,original); }
+      const outage=(await invoke('status',interrupted)).data.history;
+      assert.equal(outage.length,1,'do not replace a rejected submission after an outage');
+      const receipt=outage[0].localReceipt;
+      if (changed) {
+        assert.equal(receipt.diagnostic.code,'input_changed');
+        assert.equal(receipt.binding,undefined);assert.equal(receipt.result,undefined);
+      } else assert.deepEqual(receipt.diagnostic.causes,['provider_unavailable']);
+      assert.equal(receipt.corrections?.[0].length,1,'keep rejected fingerprints even when the input changed');
+    }
+    const recover=await single('recover-once');
+    assert((await invoke('checkpoint',{...recover,...pin})).data?.recorded);
+    reads=0;
+    metricReply=()=>++reads<=16?{read:'audit.txt',offset:561,limit:1}:{submit:report(1)};
+    const recovered=await invoke('run_local',{...recover,recoverOnce:true});
+    assert.equal(recovered.data?.state,'completed',recovered.content);
+    assert.equal(reads,17);
+    const [initial,after]= (await invoke('status',recover)).data.history;
+    assert.equal(initial.id,after.recoveryOf);assert.equal(initial.id,recovered.data.recoveryOf);
+    assert.equal(initial.localReceipt.diagnostic.causes[0],'iteration_limit');
+    assert.equal(after.localReceipt.binding,initial.localReceipt.binding);assert.equal(after.localReceipt.result,report(1));
+    assert.equal((await invoke('run_local',recover)).data.attempt,after.id);assert.equal(reads,17);
+    const changed=await single('changed-source');
+    assert((await invoke('checkpoint',{...changed,...pin,sha256:'0'.repeat(64)})).data.recorded);
+    assert.equal(JSON.parse((await invoke('run_local',{...changed,recoverOnce:true})).content).reason,'input_changed');
+    assert.equal(reads,17);
     metricReply=undefined;
   });
 });

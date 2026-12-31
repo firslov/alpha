@@ -8,7 +8,8 @@
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#272824' : '#f4f2ec');
   }
   sync();
-  system.addEventListener?.('change', sync);
+  if (system.addEventListener) system.addEventListener('change', sync);
+  else system.addListener?.(sync);
   window.addEventListener('pageshow', sync);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
 })();

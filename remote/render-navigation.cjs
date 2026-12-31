@@ -30,9 +30,6 @@ const server=http.createServer((req,res)=>{
   if(u.pathname.endsWith('/devices'))return res.end(JSON.stringify([{id:'desktop',name:'我的 Mac',online:true}]));
   if(u.pathname.endsWith('/rpc')){let body='';req.on('data',d=>body+=d);return req.on('end',()=>{
    const {op,args}=JSON.parse(body);
-   if(op==='project-tasks')return res.end(JSON.stringify(args.taskId ? {terminal:true,hasMore:false,
-     text:'任务结论：'+('LongWord'.repeat(60))+'\n\n- 核对资料'}
-     : [{id:'task-1',sourceId:'leader',recipientId:'research',message:'整理调查结果',state:'completed'}]));
    if(op==='plugin-resource'){
     resourceCalls.push(args);if(args.projectId!=='alpha'||!enabledProgress.some(e=>e.sessionId===args.session&&e.resourceId===args.resourceId)){res.writeHead(403);return res.end('{}');}
     if(args.receipt)return res.end(JSON.stringify({view:results.get(args.receipt)}));
@@ -86,20 +83,8 @@ const server=http.createServer((req,res)=>{
   await page.locator('[data-group-id="alpha"] .nav-group-toggle').tap();
   assert.deepEqual(await page.locator('[data-group-id="alpha"] .session-button').evaluateAll(es=>es.map(e=>e.dataset.sessionId)),['leader','research','executor']);
   await page.screenshot({path:'/tmp/ashub-navigation-home.png'});
-  for(const width of [320,390]) {
-   await setViewportSize({width,height:844});
-   await page.getByRole('button',{name:'协作任务',exact:true}).click();
-   assert.equal(await page.getByRole('button',{name:/整理调查结果/}).count(),0);
-   await page.getByRole('button',{name:'已结束的任务（1）'}).click();
-   await page.getByRole('button',{name:/整理调查结果/}).click();
-   const output=page.locator('.task-output'); await output.locator('li').waitFor();
-   assert.match(await output.textContent(),/^任务结论：/);
-   assert.equal(await output.locator('li').textContent(),'核对资料');
-   assert(await page.locator('#modal').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'task text must wrap within the dialog at '+width);
-   await page.evaluate(()=>$('modal').close());
-  }
   const plans=page.getByRole('button',{name:'工作流',exact:true});
-  assert.equal(await plans.count(),0,'older desktops offer tasks, not invented plan progress');
+  assert.equal(await plans.count(),0,'older desktops without progress do not get a workflow button');
   enabledProgress=[{...sources[1],placement:null},{...sources[1],placement:{...placement,projectId:'paper'}},
     {...sources[0],resourceId:'../invalid'},{...sources[0],sessionId:'reviewer'}];
   await page.evaluate(()=>refreshSessions());assert.equal(await plans.count(),0,'invalid explicit placement cannot fall back to the legacy ID');
@@ -107,8 +92,25 @@ const server=http.createServer((req,res)=>{
   await page.evaluate(()=>refreshSessions());await plans.click();
   for(const id of ['work-board','progress-alpha-leader'])assert.equal(await page.getByRole('dialog').getByRole('button',{name:`调度中枢 · ${id}`,exact:true}).count(),1);
   await page.locator('#modal-close').click();
-  enabledProgress=sources;
+  enabledProgress=sources.map(s=>({...s,progress:{running:1,confirmation:0}}));
+  await page.evaluate(()=>refreshSessions());await page.locator('[data-group-id="alpha"] .nav-workflow-signal').tap();
+  const runningOwners=page.locator('.workflow-coordinators button');
+  assert.equal(await runningOwners.count(),2);await runningOwners.first().focus();
+  enabledProgress.push({sessionId:'executor',resourceId:'progress-alpha-executor',pluginId:'fixture-plugin',progress:{running:0,confirmation:1}});
+  await page.evaluate(()=>refreshSessions());
+  assert.equal(await runningOwners.filter({hasText:'执行队员'}).getByText('需在桌面确认').count(),1,'an open chooser must include a newly shared pending workflow');
+  assert(await runningOwners.first().evaluate(b=>b===document.activeElement),'adding a coordinator must not replace the focused button');
+  await page.locator('#modal-close').click();
+  enabledProgress=[{...sources[0],progress:{running:1,confirmation:0}},sources[1]];
   await page.evaluate(()=>refreshSessions());await plans.click();
+  const chooser=page.locator('.workflow-coordinators'), activeOwner=chooser.getByRole('button',{name:/调度中枢/});
+  await activeOwner.focus();assert.equal(await chooser.getByText('进行中',{exact:true}).count(),1);
+  enabledProgress=[{...sources[0],progress:{running:0,confirmation:1}},sources[1]];
+  await page.evaluate(()=>refreshSessions());
+  assert.equal(await activeOwner.getByText('需在桌面确认').count(),1);
+  assert(await activeOwner.evaluate(b=>b===document.activeElement && b.scrollWidth<=b.clientWidth+1));
+  enabledProgress=sources;await page.evaluate(()=>refreshSessions());
+  assert.equal(await chooser.locator('.workflow-record-status:visible').count(),0);
   await page.getByRole('dialog').getByRole('button',{name:'调度中枢'}).click();await page.getByText('进行中的计划',{exact:true}).waitFor();
   const runningBadge=page.locator('.workflow-record-status').filter({hasText:'成员执行中'});
   assert.equal(await runningBadge.getAttribute('data-tone'),'active');
@@ -171,6 +173,18 @@ const server=http.createServer((req,res)=>{
   assert.equal(await page.evaluate(()=>session),'leader','unchanged polling must preserve an in-progress tap');
   await page.waitForFunction(()=>session==='leader'&&streamReady);
   assert.equal(await page.locator('#chat-project').textContent(),'寻找阿尔法');
+  const checkModel=async route=>{
+   const {op,args}=route.request().postDataJSON();
+   if(!['thinking','set-thinking','models'].includes(op))return route.fallback();
+   return route.fulfill({json:op==='models'?{providers:[{name:'codex',models:['gpt-5.4']}]}:
+     {model:'gpt-5.4',provider:'codex',level:'high',levels:['low','medium','high','xhigh'],supported:true,codexFast:args.codexFast===true}});
+  };
+  await page.route('**/rpc',checkModel);
+  await page.evaluate(()=>{capabilities.thinking=true;capabilities.codexFast=true;});
+  await page.locator('#model').click();const fast=page.locator('.model-fast');await fast.click();
+  await page.locator('.model-fast[aria-pressed=true]').waitFor();
+  assert(await fast.evaluate(e=>e.offsetHeight>=44 && e.scrollWidth<=e.clientWidth+1));
+  await page.locator('#modal-close').click();await page.unroute('**/rpc',checkModel);
   await page.waitForFunction(()=>{const e=document.getElementById('messages');return e.scrollHeight-e.scrollTop-e.clientHeight<5});
   await page.locator('#query').fill('保留这条草稿');
   await page.locator('#menu').tap();

@@ -4,11 +4,29 @@ import { createUserBox } from './actions.js';
 import { extractMath, renderMathIn } from './math.js';
 import { artifactLink } from './links.js';
 import { addReplyCopyBtn, enableReplyExcerpt } from './stream/reply.js';
-import { embedActivity } from './stream/activity.js';
+import { embedActivity, joinActivityTail, refreshActivity, toggleInspector } from './stream/activity.js';
+import { buildToolRow, renderToolIcon } from './stream/renderers.js';
+import { ensureStepInspector } from './stream/live-output.js';
 
 const cursor = value => typeof value === 'string' && value ? value : null;
 const element = (tag, className) => Object.assign(document.createElement(tag), { className });
 let nextRoleId = 0;
+
+// A journal entry has a result but no reliable success flag or start time.
+// Parse only complete inputs for the preview; the original stays paginated.
+function savedStep(item, record) {
+  let rawInput;
+  if (record.input?.text && !record.input.more) {
+    try { rawInput = JSON.parse(record.input.text); } catch { /* legacy plain text */ }
+  }
+  const step = element('div', 'history-step');
+  const row = buildToolRow({ name: record.name, rawInput });
+  row.classList.add('recorded');
+  item.replaceWith(step);
+  step.append(row);
+  ensureStepInspector(row).append(item);
+  return step;
+}
 
 function releaseOffscreenActions(event) {
   const host = event.currentTarget;
@@ -56,11 +74,27 @@ export class ConversationHistory {
   }
 
   toolHistory(info) {
-    return globalThis.AsHubConversationPresentation?.historyActivity(info, {
+    const card = globalThis.AsHubConversationPresentation?.historyActivity(info, {
       read: key => this.get('detail', key, AbortSignal.any([this.activityReads.signal, AbortSignal.timeout(12000)])),
       change: fn => this.mutate(fn), language: lang.value,
-      onRecords: (card, items) => this.pairOriginals(card, items),
+      onRecords: (card, items, records) => {
+        const steps = items.map((item, i) => savedStep(item, records[i]));
+        this.pairOriginals(card.closest('.execution-activity') ?? card, steps);
+      },
     });
+    if (!card) return card;
+    const list = card.querySelector('.history-activity-list');
+    list.classList.add('execution-activity');
+    list.dataset.state = 'settled';
+    list.addEventListener('click', toggleInspector);
+    list.addEventListener('keydown', toggleInspector);
+    const title = card.querySelector('summary');
+    const icon = element('span', 'execution-activity-dot');
+    icon.innerHTML = renderToolIcon('mcp');
+    const label = element('span', 'execution-activity-label');
+    label.textContent = lang.value === 'zh' ? `处理记录 · ${info.count} 步` : `Work log · ${info.count} ${info.count === 1 ? 'step' : 'steps'}`;
+    title.replaceChildren(icon, label, element('span', 'execution-activity-arrow'));
+    return card;
   }
 
   plans = new Map();
@@ -78,20 +112,21 @@ export class ConversationHistory {
 
   attachActivity(id, box) {
     if (!/^[a-f0-9]{8}$/.test(id)) return;
-    const article = this.messages.querySelector(`.history-assistant[data-history-id="${id}"]`);
+    const article = this.messages.querySelector(`.conversation-history-message[data-history-id="${id}"]`);
     if (!article && !this.before) return;
     let boxes = this.replayActivity.get(id);
     if (!boxes) this.replayActivity.set(id, boxes = []);
     boxes.push(box);
     if (article) this.mountActivity(article, box);
-    // The linked reply may be on an older page. Keep diagnostics readable
+    // The linked row may be on an older page. Keep diagnostics readable
     // above the visible window until that page arrives.
     else this.messages.before(box);
   }
 
   mountActivity(article, box) {
-    const card = article.querySelector('.history-activity');
-    if (!card) article.querySelector('.conversation-history-prose').before(box);
+    const prior = article.previousElementSibling;
+    const card = prior?.dataset.beforeMessage === article.dataset.historyId ? prior : article.querySelector('.history-activity');
+    if (!card) (article.querySelector('.conversation-history-prose') ?? article).before(box);
     else {
       embedActivity(box);
       const list = card.querySelector('.history-activity-list');
@@ -103,29 +138,76 @@ export class ConversationHistory {
   // A saved result can have a richer replay renderer (a diff, child or
   // failure). Offer its raw fields on that call instead of listing it twice.
   // Match only inside this reply, never globally by a provider's call ID.
+  stepAnchors = new WeakMap();
   pairOriginals(card, items) {
+    // Older pages are prepended. A comment in the list marks the first
+    // already paired step on the newer page, even across several loads.
+    const nextOwner = this.stepAnchors.get(items.at(-1)?.nextSibling);
     const calls = new Map();
     for (const row of card.querySelectorAll('.activity-call > .tool-row[data-call-id], .subagent-block[data-call-id]')) {
       const id = row.dataset.callId;
       calls.set(id, calls.has(id) ? null : row);
     }
-    for (const item of items) {
+    const preceding = [], changed = new Set();
+    const insertBefore = owner => {
+      for (const prior of preceding.splice(0)) {
+        const slot = document.createComment('saved step');
+        this.stepAnchors.set(slot, prior);
+        prior.replaceWith(slot);
+        prior.classList.add('activity-call');
+        owner.before(prior);
+        changed.add(owner.closest('.execution-activity'));
+        this.restoreOriginals.push(() => {
+          prior.classList.remove('activity-call'); prior.hidden = false; slot.replaceWith(prior);
+        });
+      }
+    };
+    for (const step of items) {
+      const item = step.querySelector('.history-activity-item');
       const row = calls.get(item.dataset.callId);
-      if (!row || (row.dataset.toolName && row.dataset.toolName !== item.dataset.toolName)) continue;
+      if (!row || (row.dataset.toolName && row.dataset.toolName !== item.dataset.toolName)) {
+        preceding.push(step);
+        continue;
+      }
       const owner = row.closest('.activity-call') ?? row;
-      if (owner.querySelector(':scope > .history-original')) continue;
+      const panel = row === owner ? row.querySelector('.subagent-body') : ensureStepInspector(row);
+      if (!panel || panel.querySelector(':scope > .history-original')) continue;
+      insertBefore(owner);
       const original = element('details', 'history-original');
       const title = element('summary', 'history-original-title');
       title.textContent = lang.value === 'zh' ? '原始输入与结果' : 'Original input and result';
       const slot = document.createComment('original');
-      item.replaceWith(slot);
+      this.stepAnchors.set(slot, owner);
+      step.replaceWith(slot);
+      original.open = !panel.childElementCount && row !== owner;
       original.append(title, item);
-      owner.append(original);
-      this.restoreOriginals.push(() => slot.replaceWith(item));
+      panel.append(original);
+      this.restoreOriginals.push(() => {
+        step.querySelector('.step-inspect').append(item);
+        slot.replaceWith(step);
+      });
     }
+    if (nextOwner) insertBefore(nextOwner);
+    for (const box of changed) refreshActivity(box);
+  }
+
+  joinTail() {
+    const card = this.tail.firstElementChild;
+    if (!card || !this.overlap) return;
+    let box = this.root.nextElementSibling;
+    if (box && box === this.view.loadingEl) box = box.nextElementSibling;
+    if (!joinActivityTail(box, card, this.overlap)) return;
+    this.restoreOriginals.push(() => {
+      card.querySelector('summary').hidden = false;
+      card.removeAttribute('id');
+      this.tail.append(card);
+    });
+    const list = card.querySelector('.history-activity-list');
+    if (list.childElementCount) this.pairOriginals(box, [...list.children]);
   }
 
   updateTail(info) {
+    this.overlap = info?.overlap;
     if (cursor(info?.cursor) === this.tailCursor) return;
     this.tailCursor = cursor(info?.cursor);
     const card = this.toolHistory(info);
@@ -187,11 +269,17 @@ export class ConversationHistory {
     this.activityReads = new AbortController();
     const before = cursor(metadata.before);
     const stale = this.error === 'history.stale';
+    // A failed archive can return a temporary 409 without changing the
+    // branch. Same-scope cursors still address the exact next unread chunk.
+    for (const status of this.root.querySelectorAll('.conversation-history-detail [data-i18n="history.stale"]')) {
+      this.setLabel(status, null);
+      status.previousElementSibling.hidden = false;
+    }
     if (metadata.canonical && Array.isArray(metadata.context)) {
       const incoming = new Set(metadata.context.map(message => message.id));
       const overlap = [...this.messages.children].some(node => incoming.has(node.dataset.historyId));
       if (!this.earlierLoaded || !overlap) {
-        for (const node of [...this.messages.children]) if (!incoming.has(node.dataset.historyId)) {
+        for (const node of [...this.messages.children]) if (!incoming.has(node.dataset.historyId ?? node.dataset.beforeMessage)) {
           const actions = node.querySelector('.conversation-history-copy');
           if (actions) this.actionObserver?.unobserve(actions);
           this.ids.delete(node.dataset.historyId); node.remove();
@@ -253,7 +341,11 @@ export class ConversationHistory {
       const content = user ? article.querySelector('.q-text') : element('div', 'conversation-history-prose agent-reply');
       const card = !pin && this.toolHistory(message.activity);
       article.prepend(role);
-      if (card) role.after(card);
+      // A steer is a boundary for the preceding work, not the author of it.
+      if (card && user) {
+        card.dataset.beforeMessage = message.id;
+        batch.append(card);
+      } else if (card) role.after(card);
       if (!user) article.append(content);
       const presentation = globalThis.AsHubConversationPresentation;
       const when = !user && presentation?.activityTimestamp({ ts: message.ts });
@@ -359,7 +451,7 @@ export class ConversationHistory {
           } catch (err) {
             if (!ownsReply()) return;
             this.mutate(() => {
-              if (err.stale) { more = null; hide(); }
+              if (err.stale) hide();
               this.setLabel(status, err.stale ? 'history.stale' : 'history.detailFailed');
             });
           } finally {
@@ -372,8 +464,8 @@ export class ConversationHistory {
         footer.append(button, status);
         article.insertBefore(footer, article.querySelector('.conversation-history-time'));
       }
-      if (!user) for (const box of this.replayActivity.get(message.id) ?? []) this.mountActivity(article, box);
       batch.append(article);
+      if (!pin) for (const box of this.replayActivity.get(message.id) ?? []) this.mountActivity(article, box);
       const plan = user && !pin && this.plans.get(message.id);
       if (plan) {
         const marker = plan.previousElementSibling;
@@ -406,8 +498,8 @@ export class ConversationHistory {
     const request = this.pendingPage = new AbortController();
     try {
       const page = await this.get('before', token, request.signal);
-      if (!page || this.pendingPage !== request) return;
-      if (!Array.isArray(page.messages) || cursor(page.before) === token) throw new Error('Invalid history page');
+      if (this.pendingPage !== request || request.signal.aborted || this.requests.signal.aborted) return;
+      if (!Array.isArray(page?.messages) || cursor(page.before) === token) throw new Error('Invalid history page');
       this.mutate(() => {
         this.before = cursor(page.before);
         this.loading = false;
@@ -428,7 +520,12 @@ export class ConversationHistory {
   }
 }
 
-const signature = node => node.dataset.entryId || `${node.classList[0]}:${node.textContent.slice(0, 120)}`;
+// Reconnect rebuilds pending cards from the live queue, including identical prompts.
+function signature(node) {
+  if (node.dataset.entryId) return `entry:${node.dataset.entryId}`;
+  if (node.dataset.queueId) return `queue:${node.dataset.queueId}`;
+  return `text:${node.classList[0]}:${node.textContent.slice(0, 120)}`;
+}
 
 export function captureTranscriptAnchor(view) {
   const stream = view.streamEl;

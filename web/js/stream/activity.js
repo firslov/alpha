@@ -1,16 +1,23 @@
-import { t } from "../i18n.js";
+import { t, lang } from "../i18n.js";
+import { icon as glyph } from '../icons.js';
+import '../conversation-presentation.js';
+import { renderToolIcon } from './renderers.js';
 import { createTurnProgress } from './auto-progress.js';
 import { maybeScroll } from './scroll.js';
-import "../conversation-presentation.js";
 
-const { toolActivityKey, activityTimestamp, renderActivityTime, turnLifecycle, activityState } = globalThis.AsHubConversationPresentation;
+const { toolActivityKey, activityTimestamp, renderActivityTime, turnLifecycle, activityState,
+  toolCategory, summarizeActivityHeader, formatStepDuration } = globalThis.AsHubConversationPresentation;
 
 // Presentation only: every original node, result and event listener is retained.
 // Explicit lifecycle hooks avoid observing or rescanning streaming log text.
 const sessions = new WeakMap();
 const records = new WeakMap();
+// A late summary belongs to the work sealed by this exact reply, not to
+// the next live phase (or an unrelated record next to a replay boundary).
+const replyRecords = new WeakMap();
 let disclosureId = 0;
-const previewLimit = 5;
+const previewLimit = 12;
+const batchThreshold = 5; // independent of the number of visible calls
 const technical = (node) => ["tool-group", "thinking-block", "subagent-block", "reasoning-phase"]
   .some((name) => node.classList?.contains(name));
 
@@ -40,7 +47,31 @@ export function beginActivityFrame(session, meta) {
   if (state) state.timestamp = activityTimestamp(meta);
 }
 
-const toolLabel = (row) => toolActivityKey({ kind: row?.dataset.kind, name: row?.dataset.toolName });
+export function activityFrameTime(session) {
+  const stamp = sessions.get(session)?.timestamp;
+  // Use only event timestamps: delivery time is not comparable with a recorded start or end.
+  return stamp ? Date.parse(stamp.iso) : null;
+}
+
+const describe = row => ({ kind: row.dataset.kind, name: row.dataset.toolName });
+function toolLabel(row) {
+  const tool = describe(row);
+  const key = toolActivityKey(tool);
+  if (key !== 'activity.working') return key;
+  return ({desktop:'activity.desktop', browser:'activity.browser', exec:'activity.executing',
+    collab:'activity.delegating', read:'activity.reading', search:'activity.searching', edit:'activity.writing'})[toolCategory(tool)] || key;
+}
+
+export function toggleInspector(event) {
+  if (event.type === 'keydown' && (event.repeat || event.isComposing || !['Enter',' '].includes(event.key))) return;
+  const row = event.target.closest('.tool-row');
+  const panel = row?.nextElementSibling;
+  if (row?.dataset.inspectable !== '1' || !panel?.classList.contains('step-inspect')) return;
+  if (event.type === 'keydown') event.preventDefault();
+  panel.dataset.interacted = '1';
+  panel.hidden = !panel.hidden;
+  row.setAttribute('aria-expanded', String(!panel.hidden));
+}
 
 const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
@@ -51,37 +82,29 @@ function noteWorkTime(record) {
 
 const notableStatuses = ["err", "partial", "cancelled"];
 const notableRow = row => notableStatuses.some(status => row.classList.contains(status));
-const pendingRow = row => !row.classList.contains("ok") && !notableRow(row);
+const pendingRow = row => !row.classList.contains('recorded') && !row.classList.contains('ok') && !notableRow(row);
 
 function refreshPreview(record) {
   if (record.body.hidden) return;
   const calls = Array.from(record.content.querySelectorAll(".activity-call"));
-  let preview = null;
-  if (!record.showAll && calls.length > previewLimit) {
-    // Select useful entries without changing the order of the timeline.
-    const buckets = [[], [], [], []];
-    for (const call of calls) {
-      const row = call.querySelector(".tool-row");
-      const rank = notableRow(row) ? 0 : call.querySelector(".diff-path") ? 1
-        : record.box.dataset.state !== "settled" && pendingRow(row) ? 2 : 3;
-      if (buckets[rank].length < previewLimit) buckets[rank].push(call);
-    }
-    preview = new Set(buckets.flat().slice(0, previewLimit));
-  }
+  record.previewCount = calls.length;
+  // Always show a chronological prefix. A replay merge can move a focused
+  // control past the cut; expand rather than silently removing its focus.
+  if (!record.showAll && calls.some((call,i) => i >= previewLimit && call.contains(document.activeElement))) record.showAll = true;
   let hidden = 0;
-  for (const call of calls) {
-    const hide = preview && !preview.has(call) && !call.contains(document.activeElement)
-      && (call.hidden || !call.querySelector(".tool-body.expanded, .diff-block:not(.wrapped), .tool-cmd-expanded"));
+  for (const [index,call] of calls.entries()) {
+    const hide = !record.showAll && index >= previewLimit;
     if (call.hidden !== !!hide) call.hidden = !!hide;
     if (hide) hidden++;
   }
-  record.more.hidden = calls.length <= previewLimit || (!record.showAll && hidden === 0);
+  record.more.hidden = calls.length <= previewLimit;
   record.more.setAttribute("aria-expanded", String(record.showAll));
   setText(record.more, t(record.showAll ? "activity.showLess" : "activity.showMore", { n: hidden }));
 }
 
 function setDisclosure(record, open) {
   record.body.hidden = !open;
+  if (record.journal) record.journal.open = open;
   record.head.setAttribute("aria-expanded", String(open));
 }
 
@@ -101,12 +124,11 @@ function refreshWork(record, target = record.box.parentNode, node) {
       return;
     }
     const { session } = record.state;
-    // Keep the initial preview synchronous. Beyond it, don't flash overflow
-    // rows before ranking, or hide an existing row the reader is using.
+    // Batch long bursts without flashing overflow rows before the next paint.
     const appended = node?.classList.contains('activity-call');
-    if (record.state.current === record && record.rowCount >= previewLimit && !session.state?.replaying &&
+    if (record.state.current === record && record.rowCount >= batchThreshold && !session.state?.replaying &&
         (appended || node?.parentNode?.classList?.contains('activity-call'))) {
-      if (appended && !record.body.hidden && !record.showAll) node.hidden = true;
+      if (appended && !record.body.hidden && !record.showAll && ++record.previewCount > previewLimit) node.hidden = true;
       record.refreshTimer ??= setTimeout(() => {
         refresh(record);
         if (!record.body.hidden && session.scroll?.stickToBottom) maybeScroll(session);
@@ -125,10 +147,8 @@ function refresh(record) {
   record.rowCount = rows.length;
   count.hidden = rows.length === 0;
   setText(count, rows.length ? t("activity.steps", { n: rows.length }) : "");
-  const failures = body.querySelectorAll('.job-note[data-status="failed"]').length;
-  record.failures.hidden = !failures;
-  setText(record.failures, failures ? t('activity.failedJobs', { n: failures }) : '');
   const pending = rows.filter(pendingRow);
+  const returned = rows.length - pending.length;
   const delegated = body.querySelector(".subagent-spinner");
   const thinking = Array.from(body.querySelectorAll(".thinking-block"))
     .some((block) => block.dataset.activityDone !== "1");
@@ -147,18 +167,65 @@ function refresh(record) {
   // outcome of the reply: the model may recover or use another approach.
   // Only a terminal error from the main agent warrants an outer warning.
   box.dataset.attention = record.finished === "error" ? "true" : "false";
+  // A returned workflow or a background child can outlive its launch call.
+  // Don't cover the active foreground request with that earlier status.
+  const request = running && !waiting && !pending.length && record.requestLabel;
+  box.dataset.request = request ? 'true' : 'false';
   const key = waiting ? "activity.waiting" : running
-    ? delegated ? "activity.delegating" : pending.length ? toolLabel(pending.at(-1)) : record.requestLabel || "activity.thinking"
+    ? request || (delegated ? "activity.delegating" : pending.length ? toolLabel(pending.at(-1)) : "activity.thinking")
     : record.finished === "stopped" ? "activity.stopped"
     : record.finished === "error" ? "activity.interrupted"
     : record.finished === "done" ? "activity.done"
     : pending.length || thinking ? "activity.ended" : "activity.done";
-  setText(label, t(key));
-  // Report only actual returned diffs, never infer successful edits from a tool name.
-  const paths = new Set(Array.from(body.querySelectorAll(".diff-path"))
-    .map((el) => el.textContent.trim()).filter(Boolean));
+  // A failed attempt is not a completed action. Only returned diffs provide
+  // evidence for a file count; never parse commands or log output as edits.
+  const paths = new Set();
+  for (const el of body.querySelectorAll('.diff-path')) {
+    const owner = el.closest('.activity-call')?.querySelector('.tool-row');
+    const path = el.textContent.trim();
+    if (path && (!owner || owner.classList.contains('ok'))) paths.add(path);
+  }
   changes.hidden = paths.size === 0;
-  changes.textContent = paths.size ? t("activity.files", { n: paths.size }) : "";
+  setText(changes, paths.size ? t('activity.files', { n: paths.size }) : '');
+  const blocks = body.querySelectorAll('.subagent-block');
+  const stats = { total: rows.length, returned, files: paths.size,
+    thinking: !rows.length && !blocks.length && !!body.querySelector('.thinking-block') };
+  let icon = stats.thinking ? 'thought' : 'mcp';
+  if (!running) {
+    for (const row of rows) {
+      if (!row.classList.contains('ok')) continue;
+      const kind = toolCategory(describe(row));
+      stats[kind] = (stats[kind] || 0) + 1;
+      if (kind === 'desktop' && row.dataset.app) stats.app ||= row.dataset.app;
+    }
+    if (blocks.length) {
+      // A batch receipt and its children describe the same work. Only fold
+      // receipts with a matching child here — replay may omit the children.
+      const launches = new Set();
+      for (const block of blocks) if (block._launchCallId) launches.add(block._launchCallId);
+      let tasks = blocks.length;
+      for (const block of blocks) {
+        if (block._batchLaunch && launches.has(block.dataset.callId)) tasks--;
+        else if (block.classList.contains('subagent-swarm') && block.querySelector('.subagent-block')) tasks--;
+      }
+      stats.total += tasks;
+      stats.collab = tasks + (stats.collab || 0);
+    }
+    icon = ['desktop','browser','collab','edit','exec','search','read'].find(k => stats[k]) || icon;
+  }
+  if (record.dot.dataset.kind !== icon) {
+    record.dot.dataset.kind = icon;
+    record.dot.innerHTML = renderToolIcon(icon);
+  }
+  const summary = !running && (stats.total || stats.thinking) && key === 'activity.done'
+    ? summarizeActivityHeader(stats, lang?.value) : '';
+  setText(label, summary || t(key));
+  record.returned.hidden = !returned || (!running && record.finished !== 'stopped' && record.finished !== 'error');
+  setText(record.returned, record.returned.hidden ? '' : t('activity.returned', {n: returned}));
+  const end = running ? record.lastWorkAt : record.settledAt;
+  const elapsed = end && record.startedAt ? Date.parse(end.iso) - Date.parse(record.startedAt.iso) : 0;
+  record.duration.hidden = elapsed <= 0;
+  setText(record.duration, elapsed > 0 ? formatStepDuration(elapsed) : '');
   refreshPreview(record);
 }
 
@@ -169,12 +236,13 @@ function mergeAdjacent(record) {
   if (!eligible(record) || !Number.isInteger(record.turnId) || record.turnId < 0) return;
   const merge = (left, right) => {
     if (!eligible(left) || !eligible(right) || left.state !== right.state || left.turnId !== right.turnId ||
-        left.replyId !== right.replyId) return false;
+        left.anchorId !== right.anchorId) return false;
     const active = document.activeElement;
     const restore = right.box.contains(active) ? (active === right.head ? left.head : active === right.more ? left.more : active) : null;
     setDisclosure(left, !left.body.hidden || !right.body.hidden);
     left.showAll ||= right.showAll;
     if (right.settledAt && (!left.settledAt || right.settledAt.iso > left.settledAt.iso)) left.settledAt = right.settledAt;
+    if (right.startedAt && (!left.startedAt || right.startedAt.iso < left.startedAt.iso)) left.startedAt = right.startedAt;
     left.content.append(...right.content.children);
     if (right.compaction) updateCompactionBadge(left);
     right.merged = true;
@@ -224,8 +292,8 @@ function updateCompactionBadge(record) {
     const icon = document.createElement('span');
     icon.className = 'execution-compaction';
     icon.setAttribute('role', 'img');
-    icon.innerHTML = '<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6l8-4 8 4-8 4zM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>';
-    record.failures.after(icon);
+    icon.innerHTML = glyph('layers');
+    record.changes.after(icon);
     record.compaction = icon;
   }
   const title = Array.from(record.content.querySelectorAll('.cm-summary'), summary =>
@@ -243,25 +311,18 @@ export function prepareActivityNode(session, node, target) {
   // anchored thinking summary. Idle notifications remain standalone.
   const phase = state.current;
   const compaction = node.classList?.contains('compaction-marker');
-  if ((compaction || node.classList?.contains('job-note')) && phase && !phase.replyAnchor && phase.box.parentNode === target) {
+  const canJoin = phase && phase.box.parentNode === target;
+  // A checkpoint can be the first step after a prose boundary. Open the next
+  // disclosure there instead of leaving the marker outside subsequent tools.
+  const foldMarker = compaction && (canJoin || state.processing || session.state?.isProcessing);
+  if (foldMarker || (canJoin && node.classList?.contains('job-note'))) {
     if (session.toolGroup) session.toolGroup.current = null;
-    phase.content.append(node);
-    if (compaction) {
-      // Token receipts can update this same marker after a replay merge.
-      node.onCompactionUpdate = () => {
-        const owner = records.get(node.closest('.execution-activity'));
-        if (owner) updateCompactionBadge(owner);
-      };
-      updateCompactionBadge(phase);
-    }
-    refreshWork(phase, target);
-    return null;
-  }
-  if (!technical(node)) {
+  } else if (!technical(node)) {
     // Thinking dots are a transient idle indicator, not a content boundary.
-    if (!node.classList?.contains("thinking") && state.current) {
-      state.current.sealed = true;
-      refresh(state.current);
+    if (!node.classList?.contains("thinking") && phase) {
+      if (node.classList?.contains('agent-reply')) replyRecords.set(node, phase);
+      phase.sealed = true;
+      refresh(phase);
       state.current = null;
     }
     return node;
@@ -277,10 +338,11 @@ export function prepareActivityNode(session, node, target) {
   // the same text node, without splitting Markdown or duplicating final text.
   const replyAnchor = node.classList?.contains("thinking-block") && session.reply?.current?.parentNode === target
     ? session.reply.current : null;
-  let record = state.current;
-  // Tools following the reply must not join its earlier summary disclosure.
-  if (record?.replyAnchor && record.replyAnchor !== replyAnchor) record = null;
-  if (record && record.box.parentNode !== target) record = null;
+  let record = canJoin ? phase : null;
+  if (replyAnchor) {
+    record = replyRecords.get(replyAnchor);
+    if (record && (!state.turn.has(record) || record.finished || record.turnId !== session.state?.currentTurn)) record = null;
+  }
   let newBox = null;
   if (!record) {
     const box = document.createElement("div");
@@ -305,9 +367,11 @@ export function prepareActivityNode(session, node, target) {
     const time = document.createElement('time');
     time.className = 'execution-activity-time';
     time.hidden = true;
-    const failures = document.createElement('span');
-    failures.className = 'execution-activity-failures';
-    head.append(dot, label, count, changes, failures, arrow, time);
+    const returned = document.createElement('span');
+    returned.className = 'execution-activity-returned';
+    const duration = document.createElement('span');
+    duration.className = 'execution-activity-duration';
+    head.append(dot, label, count, changes, returned, duration, arrow, time);
     const body = document.createElement("div");
     body.className = "execution-activity-body";
     const id = ++disclosureId;
@@ -324,12 +388,17 @@ export function prepareActivityNode(session, node, target) {
     more.setAttribute("aria-controls", content.id);
     body.append(content, more);
     box.append(head, body);
-    record = { box, head, body, content, more, showAll: false, label, changes, count, failures, time, state, turnId: session.state?.currentTurn,
+    content.addEventListener('click', toggleInspector);
+    content.addEventListener('keydown', toggleInspector);
+    record = { box, head, body, content, more, showAll: false, dot, label, changes, count, returned, duration, time, state,
+      startedAt: state.timestamp, turnId: session.state?.currentTurn, after: state.after,
       replayTarget: session.state?.replaying ? session._replayFrag : null, refreshTimer: null,
-      settledAt: null, sealed: false, finished: "", waiting: state.waiting, requestLabel: state.requestLabel };
+      settledAt: null, sealed: !!replyAnchor, finished: "", waiting: state.waiting, requestLabel: state.requestLabel };
     records.set(box, record);
-    record.replyAnchor = replyAnchor;
-    state.current = record;
+    // Prose has already started. A summary without preceding tools settles
+    // with its thinking block and must never own subsequent tool calls.
+    if (replyAnchor) replyRecords.set(replyAnchor, record);
+    else state.current = record;
     state.turn.add(record);
     head.addEventListener("click", () => {
       setDisclosure(record, body.hidden);
@@ -343,9 +412,35 @@ export function prepareActivityNode(session, node, target) {
     newBox = box;
   }
   record.content.appendChild(node);
+  if (compaction) {
+    // A later token receipt can update this marker after a replay merge.
+    node.onCompactionUpdate = () => {
+      const owner = records.get(node.closest('.execution-activity'));
+      if (owner) updateCompactionBadge(owner);
+    };
+    updateCompactionBadge(record);
+  }
   refreshWork(record, target);
   if (newBox && replyAnchor) { target.insertBefore(newBox, replyAnchor); return null; }
   return newBox;
+}
+
+// At an unfinished capture boundary the live button must remain in charge:
+// status, time, checkpoint badges and future tool events still belong to it.
+export function joinActivityTail(box, card, key) {
+  const record = records.get(box);
+  if (!record || !key?.after || key.after !== record.after || record.anchorId) return false;
+  const matches = [...record.content.querySelectorAll('.activity-call > .tool-row, .subagent-block')]
+    .filter(row => row.dataset.callId === key.callId);
+  if (matches.length !== 1 || matches[0].dataset.toolName !== key.name) return false;
+  record.journal = card;
+  card.querySelector('summary').hidden = true;
+  card.id = `${record.body.id}-journal`;
+  record.head.setAttribute('aria-controls', `${record.body.id} ${card.id}`);
+  box.append(card);
+  setDisclosure(record, card.open || !record.body.hidden);
+  refresh(record);
+  return true;
 }
 
 // The journal disclosure owns the single toggle. Keep the original body,
@@ -362,7 +457,12 @@ export function activityEvent(session, name, payload) {
   const state = sessions.get(session);
   if (!state) return;
   const lifecycle = turnLifecycle(name);
+  if (lifecycle) {
+    state.processing = lifecycle.started;
+    if (!lifecycle.started) state.after = null;
+  }
   if (name === 'hub:compaction-gap' && (payload?.query || payload?.replyId)) {
+    state.after = payload.query ? payload.userId : payload.replyId;
     // Saved prose was already mounted. Treat its gap like the original
     // message, never letting a later tool join the preceding reply's group.
     if (session.toolGroup) session.toolGroup.current = null;
@@ -370,13 +470,14 @@ export function activityEvent(session, name, payload) {
     for (const record of state.turn) {
       if (record.boundary) continue;
       record.boundary = true;
-      record.replyId = payload.replyId;
+      record.anchorId = payload.query ? payload.userId : payload.replyId;
       record.sealed = true;
-      if (record.replyId) session.conversationHistory?.attachActivity(record.replyId, record.box);
+      if (record.anchorId) session.conversationHistory?.attachActivity(record.anchorId, record.box);
       refresh(record);
     }
   } else if (name === 'agent:query' || name === 'agent:response-segment') {
     // Unmatched text owns its own preceding work, not the next saved row.
+    state.after = null;
     for (const record of state.turn) record.boundary = true;
   }
   if (lifecycle?.started || name === 'hub:replay-done') {
@@ -403,17 +504,20 @@ export function activityEvent(session, name, payload) {
     return;
   }
   if (name === "permission:request" || name === "permission:resolved" || name === "permission:request-cleanup") {
-    const root = (session.state?.replaying && session._replayFrag) || session.streamEl;
-    state.waiting = Array.from(root?.querySelectorAll(".permission-card") ?? [])
-      .some((card) => !card.classList.contains("decided"));
+    state.waiting = [session._replayFrag, session.streamEl].some(root =>
+      Array.from(root?.querySelectorAll(".permission-card") ?? []).some(card => !card.classList.contains("decided")));
     for (const record of state.turn) { record.waiting = state.waiting; refresh(record); }
     return;
   }
   if (!lifecycle) return;
+  // Error cards can already have sealed the current disclosure. Only the
+  // last phase of this message owns its failure, not earlier work or a
+  // previous message before a steering correction.
+  let tail;
+  for (const record of state.turn) tail = record;
   for (const record of state.turn) {
-    // Cleanup emits processing-done after cancellation/errors as well.
-    // It ends the turn, but must not overwrite its terminal outcome.
-    record.finished = turnLifecycle(name, record.finished).outcome;
+    const terminal = record === tail && record.turnId === session.state?.currentTurn && !record.finished;
+    record.finished = turnLifecycle(terminal ? name : 'agent:processing-done', record.finished).outcome;
     record.waiting = false;
     record.requestLabel = null;
     refresh(record);

@@ -31,11 +31,12 @@ function pickerUi() {
  // The extracted picker also reads store bindings when checking backend eligibility.
  const inventory=new Map([[s.id,s]]);
  const {signal}=u.modules['../vendor/signals-core.js'];
- Object.assign(u.e.context,{activeSession:u.active,getSession:id=>inventory.get(id),pinnedIds:signal(new Set()),conversationEntries:signal([]),
+ Object.assign(u.e.context,{activeSession:u.active,composerModelBtn:s.modelEl,getSession:id=>inventory.get(id),pinnedIds:signal(new Set()),conversationEntries:signal([]),
   refreshThinkingDropdown:async()=>{},getSharedDropdown:()=>dropdown,
   emptyModelCatalog:variable('web/js/sse.js','emptyModelCatalog',u.e.context),effect:u.modules['../vendor/signals-core.js'].effect,
   buildModelDropdown(){},updateModelDropdownSelection(){},MutationObserver:class{observe(){} disconnect(){}},toast:(...x)=>u.toasts.push(x),t:x=>x});
- vm.runInContext(lifecycle+'\n_sharedDropdown=getSharedDropdown();',u.e.context);
+ const transport=fs.readFileSync(path.join(root,'web/js/model-catalog.js'),'utf8').replace(/^export /gm,'');
+ vm.runInContext(transport+lifecycle+'\n_sharedDropdown=getSharedDropdown();',u.e.context);
  const toggle=variable('web/js/sse.js','toggleModelDropdown',u.e.context);
  return {...c,dropdown,open:()=>toggle(s)};
 }

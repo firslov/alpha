@@ -64,7 +64,7 @@ export function recentOriginals(assistant,id,currentText) {
   return result;
 }
 
-function currentHistorySource(api,grantId,id,turn) {
+export function currentHistorySource(api,grantId,id,turn) {
   if(!turn)return null;
   if(turn.sourceId) {
     try {

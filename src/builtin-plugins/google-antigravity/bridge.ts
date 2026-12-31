@@ -1,4 +1,7 @@
-import { AcpBridge, type AcpBridgeExtra } from "../../bridges/acp.js";
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import path from 'node:path';
+import { AcpBridge, AcpStartupError, type AcpBridgeExtra, type AcpProxyIssue, type CatalogPoll } from "../../bridges/acp.js";
 import type { BridgeOpts } from "../../bridges/types.js";
 import { RuntimeEnvironment } from "../../services/runtime-environment.js";
 
@@ -17,24 +20,54 @@ export function antigravityProxyUrl(resolution: string): string | undefined {
   } catch { return; }
 }
 
-function resolveSystemProxy(resolveProxy: ResolveProxy, signal: AbortSignal): Promise<string | undefined> {
+function resolveSystemProxy(resolveProxy: ResolveProxy, signal: AbortSignal): Promise<{ proxy?: string; issue?: AcpProxyIssue }> {
   return new Promise(resolve => {
-    const finish = (proxy?: string) => {
+    const finish = (issue?: AcpProxyIssue, proxy?: string) => {
       clearTimeout(timer);
-      signal.removeEventListener("abort", fallback);
-      resolve(proxy);
+      signal.removeEventListener("abort", cancel);
+      resolve({ issue, proxy });
     };
-    const fallback = () => finish();
-    const timer = setTimeout(fallback, 2000);
-    signal.addEventListener("abort", fallback, { once: true });
-    Promise.resolve().then(() => signal.aborted ? undefined : resolveProxy()).then(finish, fallback);
+    const cancel = () => finish();
+    const timer = setTimeout(() => finish('timeout'), 2000);
+    signal.addEventListener("abort", cancel, { once: true });
+    Promise.resolve().then(() => signal.aborted ? undefined : resolveProxy()).then(route => {
+      if (route === undefined || route.split(';')[0].trim() === 'DIRECT') return finish();
+      const proxy = antigravityProxyUrl(route);
+      finish(proxy ? undefined : 'unsupported', proxy);
+    }).catch(() => finish('failed'));
   });
+}
+
+// agy can return a populated session/new despite a failed background poll.
+// Read only this launch's default log prefix, before any prompt. Never search
+// the log directory, redirect CLI output or expose paths, URLs or error text.
+async function observePoll(pid: number, launched: number): Promise<CatalogPoll> {
+  const home = process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME;
+  if (!home || !path.isAbsolute(home)) return 'unknown';
+  for (const ms of [launched, launched + 1000]) {
+    const stamp = new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '_');
+    const file = path.join(home, '.gemini', 'antigravity-cli', 'log', `acp-server-${stamp}-${pid}.log`);
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+    if (!handle) continue;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.mtimeMs < launched - 1000) return 'unknown';
+      const {buffer, bytesRead} = await handle.read(Buffer.alloc(32768), 0, 32768, 0);
+      const prefix = buffer.toString('utf8', 0, bytesRead);
+      const failure = /^[EW]\d{4} [^\r\n\]]+\] Failed to poll FetchAvailableModels: ([^\r\n]*)\r?\n/m.exec(prefix);
+      if (!failure) return /\] Advertising available models to client:/.test(prefix) ? 'no_failure_seen' : 'unknown';
+      if (failure[1].endsWith('TLS handshake timeout')) return 'tls_timeout';
+      if (/\bEOF$/.test(failure[1])) return 'eof';
+      return /(?:timeout|deadline exceeded)$/.test(failure[1]) ? 'timeout' : 'failed';
+    } finally { await handle.close(); }
+  }
+  return 'unknown';
 }
 
 export function antigravityOptions(isolated: boolean, resolveProxy?: ResolveProxy, direct = false): AcpBridgeExtra {
   const runtime = new RuntimeEnvironment();
   const command = runtime.resolveCommand("agy");
-  if (!command) throw new Error("Antigravity CLI (agy) is missing. Install it and run agy acp --login.");
+  if (!command) throw new AcpStartupError('cli_missing');
   const inherited = runtime.commandEnvironment();
   // Isolated CLI processes need normal OS/login/proxy settings, not the host's other API keys,
   // alpha access token, Node preload options, or agent-sh home override.
@@ -50,17 +83,14 @@ export function antigravityOptions(isolated: boolean, resolveProxy?: ResolveProx
     resolveProxy = undefined;
   }
   const proxyResolver = resolveProxy;
+  const antigravity: { proxyIssue?: AcpProxyIssue; observePoll?: typeof observePoll } = isolated ? { observePoll } : {};
   return {
-    command, args: ["acp"], env,
-    promptFormat: "text",
-    emitCancelledEvent: true,
-    initializeTimeoutMessage: "Antigravity session startup timed out. Check your Google sign-in and system proxy, then try again.",
-    formatRpcError: error => error.code === -32000 && /auth|sign.in|log.in/i.test(error.message)
-      ? "Sign in to Antigravity with your Google account in Terminal using agy acp --login, then try again."
-      : error.message,
+    command, args: ["acp"], env, antigravity,
     prepareEnv: proxyResolver && !env.HTTPS_PROXY && !env.https_proxy ? async signal => {
-      // The CLI is a subprocess and needs Chromium's current route in its own environment.
-      const proxy = antigravityProxyUrl(await resolveSystemProxy(proxyResolver, signal) ?? "");
+      // A failed lookup still permits the existing fallback. Report it only as a
+      // separate observation if startup fails, never as the cause of that failure.
+      const { proxy, issue } = await resolveSystemProxy(proxyResolver, signal);
+      antigravity.proxyIssue = issue;
       if (proxy) env.HTTPS_PROXY = proxy;
       return env;
     } : undefined,

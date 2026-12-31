@@ -158,6 +158,9 @@
         const data = await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(voiceError('readFailed'));r.readAsDataURL(blob);});
         if (!current(t)) return;
         t.started = true;
+        // Replace the recorder watchdog. One budget covers both upload and polling.
+        const timeout = 95000, deadline = Date.now() + timeout;
+        t.stopTimer = setTimeout(() => { if (current(t)) cancel('transcriptionTimeout'); }, timeout);
         const receipt = {input:t.input.id, requestId:t.id};
         let result = {state:'pending'}, startError;
         try {
@@ -167,11 +170,13 @@
           // If the acknowledgement was lost, look up this ID without resending audio.
           startError = error;
         }
-        const deadline = Date.now()+95000;
-        while(current(t) && result.state === 'pending') {
-          if(Date.now()>deadline) throw voiceError('transcriptionTimeout');
+        while(current(t)) {
+          // A late reply can run before a delayed timer callback.
+          if(Date.now()>=deadline) throw voiceError('transcriptionTimeout');
+          if(result.state !== 'pending') break;
           await new Promise(resolve=>{const done=()=>{clearTimeout(timer);t.controller.signal.removeEventListener('abort',done);resolve();};const timer=setTimeout(done,700);t.controller.signal.addEventListener('abort',done,{once:true});});
           if(!current(t)) return;
+          if(Date.now()>=deadline) throw voiceError('transcriptionTimeout');
           try {
             result = await request(t.owner, 'status', receipt, t.controller.signal);
             startError = undefined;
@@ -186,6 +191,7 @@
           cancel(knownError(result.errorCode) ? result.errorCode : result.state === 'cancelled' ? 'transcriptionCancelled' : 'transcriptionFailed');
           return;
         }
+        clearTimeout(t.stopTimer);
         insert(t,result.text);
       } catch(e) { if(current(t)) cancel(failure(e, 'transcriptionFailed')); }
     }

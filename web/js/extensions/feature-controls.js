@@ -10,8 +10,11 @@ export function mountFeatureControls(list) {
   const rows = new Map();
   const render = snapshot => {
     const owners = new Map([...list.querySelectorAll('.plugin-bound-features')].map(el => [el.dataset.pluginId, el]));
-    feedback.textContent = owners.size && snapshot.error ? `${t('features.failed')} · ${snapshot.error}` : '';
-    const bound = snapshot.features.filter(feature => owners.has(feature.pluginId));
+    // The migration fallback belongs to the Hub, not a plugin. Keep its
+    // shutdown control outside the inventory that reloads on panel open.
+    const legacy = snapshot.features.find(f => f.id === 'mobile-access' && f.scope === 'application' && !f.pluginId);
+    feedback.textContent = (owners.size || legacy) && snapshot.error ? `${t('features.failed')} · ${snapshot.error}` : '';
+    const bound = snapshot.features.filter(feature => feature === legacy || owners.has(feature.pluginId));
     const present = new Set(bound.map(feature => feature.id));
     for (const [id, row] of rows) { if (!present.has(id)) { row.item.remove(); rows.delete(id); } }
     for (const feature of bound) {
@@ -32,14 +35,17 @@ export function mountFeatureControls(list) {
         });
         row = { item, name, toggle, description }; rows.set(feature.id, row);
       }
-      if (row.item.parentElement !== owner) owner.append(row.item);
-      const packageManaged = feature.capabilities?.includes('package-managed-feature');
-      const packageEnabled = owner.dataset.pluginEnabled === 'true';
+      const standalone = feature === legacy;
+      if (standalone) {
+        if (row.item.parentElement !== list.parentElement) list.before(row.item);
+      } else if (row.item.parentElement !== owner) owner.append(row.item);
+      const packageManaged = !standalone && feature.capabilities?.includes('package-managed-feature');
+      const packageEnabled = owner?.dataset.pluginEnabled === 'true';
       const pausedPanel = packageManaged && packageEnabled && !feature.enabled;
-      row.name.textContent = t(pausedPanel ? 'plugins.panelPaused' : 'plugins.featureService');
+      row.name.textContent = standalone ? feature.name : t(pausedPanel ? 'plugins.panelPaused' : 'plugins.featureService');
       row.name.parentElement.hidden = !!packageManaged && !pausedPanel;
-      row.description.textContent = t('plugins.enableForSettings');
-      row.description.hidden = !packageManaged || packageEnabled;
+      row.description.textContent = standalone ? feature.description || '' : t('plugins.enableForSettings');
+      row.description.hidden = standalone ? !feature.description : !packageManaged || packageEnabled;
       if (feature.ui?.panels) {
         row.entries ??= new Map();
         const present = new Set();

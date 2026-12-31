@@ -6,6 +6,8 @@ export { activeSessionId, openTabs } from "./store.js";
 
 export const sessions = new Map();
 export const sessionKinds = new Map();
+// Back/Forward and tab actions can run before the startup inventory arrives.
+let removedDuringStartup = new Set();
 export const sessionProjectWorker = id => {
   const info = getSession(id);
   return info ? info.projectWorker === true : sessions.get(id)?.workerMode?.value;
@@ -46,6 +48,7 @@ export const closeTab = async (id, { backendClosed = false } = {}) => {
   if (list.length !== openTabs.peek().length) openTabs.value = list;
   const idx = list.indexOf(id);
   if (idx < 0) return;
+  removedDuringStartup?.add(id);
   // Cancel a pending rename only once this close is confirmed.
   document.dispatchEvent(new CustomEvent("ash:tab-closing", { detail: { id } }));
   const next = list.filter((x) => x !== id);
@@ -132,14 +135,6 @@ effect(() => {
     });
   }
 
-  // Reset chrome (spinner) when switching to a non-busy session.
-  // Prevents stale busy state from a deleted/background session from
-  // blocking input clicks on Windows.
-  const s = activeSession.peek();
-  if (s && !s.state?.isProcessing) {
-    const spinner = document.getElementById("spinner");
-    if (spinner) spinner.hidden = true;
-  }
   return () => {
     if (focusFrame !== undefined) cancelAnimationFrame(focusFrame);
   };
@@ -291,7 +286,7 @@ export const preloadSession = (id, kind, { defer = false, startupInfo = undefine
   if (sessions.has(id)) return sessions.get(id);
   const resolvedKind = kind ?? getSession(id)?.kind ?? startupInfo?.kind ?? sessionKinds.get(id) ?? "agent";
   const surface = document.querySelector(".chat-surface");
-  const form = surface?.querySelector(".live-input");
+  const form = surface?.querySelector(".composer-stage");
   const parent = surface ?? document.body;
   const el = document.createElement("session-view");
   el.kind = resolvedKind;
@@ -314,6 +309,7 @@ export const switchTo = (id, { push = true } = {}) => {
 };
 
 export const replaceSessionTab = (from, to, kind) => {
+  removedDuringStartup?.add(from);
   replacedSessions.set(from, to);
   while (replacedSessions.size > 128) replacedSessions.delete(replacedSessions.keys().next().value);
   try { sessionStorage.setItem(replacementKey, JSON.stringify([...replacedSessions])); } catch {}
@@ -333,7 +329,9 @@ export const replaceSessionTab = (from, to, kind) => {
   document.dispatchEvent(new CustomEvent("ash:sessions-changed"));
 };
 
-window.addEventListener("popstate", (ev) => {
+let historyVisit = 0;
+window.addEventListener("popstate", async (ev) => {
+  const visit = ++historyVisit;
   const original = ev.state?.sessionId
     ?? (location.pathname.match(/^\/([0-9a-f]{4,32})\/?$/) ?? [])[1];
   let id = original;
@@ -341,6 +339,18 @@ window.addEventListener("popstate", (ev) => {
   while (id && replacedSessions.has(id) && !visited.has(id)) {
     visited.add(id);
     id = replacedSessions.get(id);
+  }
+  // A closed tab may still be live, or its session may have been archived.
+  // Check before recreating its view; the sidebar's snapshot can lag the close.
+  if (id && startupReady.peek() && !sessions.has(id)) {
+    const url = location.href;
+    const list = await fetchSessionInventory();
+    if (visit !== historyVisit || location.href !== url) return;
+    if (Array.isArray(list) && !list.some(row => row?.instanceId === id)) {
+      const current = activeSessionId.peek();
+      history.replaceState({ sessionId: current }, "", current ? `/${current}/` : "/");
+      return;
+    }
   }
   if (id && id !== original) history.replaceState({ ...ev.state, sessionId: id }, "", `/${id}/`);
   if (id) switchTo(id, { push: false });
@@ -360,13 +370,13 @@ const isValidId = (s) => typeof s === "string" && /^[0-9a-f]{4,32}$/i.test(s);
 
 // The initial nosession describes subscriptions, not the result of tab restore.
 export const startupReady = signal(false);
-const fetchStartupInventory = () => fetch('/sessions', { signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS) })
-  .then(r => r.ok ? r.json() : [])
-  .catch(() => []);
+const fetchSessionInventory = () => fetch('/sessions', { cache: 'no-store', signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS) })
+  .then(r => r.ok ? r.json() : null)
+  .catch(() => null);
 
 Promise.all([
   customElements.whenDefined("session-view"),
-  fetchStartupInventory(),
+  fetchSessionInventory(),
 ]).then(([, list]) => {
   const inventory = new Map();
   if (Array.isArray(list)) for (const row of list) {
@@ -385,7 +395,7 @@ Promise.all([
     if (raw) {
       const ids = JSON.parse(raw);
       if (Array.isArray(ids)) {
-        const restored = ids.filter(isValidId);
+        const restored = ids.filter(id => isValidId(id) && !removedDuringStartup.has(id));
         for (const id of restored) {
           // Defer subscription for restored tabs that are not (or not yet)
           // the active view — only the active one replays at startup.
@@ -401,6 +411,6 @@ Promise.all([
   effect(() => {
     try { sessionStorage.setItem(LS_OPEN_TABS, JSON.stringify(openTabs.value)); } catch {}
   });
-}).finally(() => { startupReady.value = true; });
+}).finally(() => { removedDuringStartup = undefined; startupReady.value = true; });
 
 window.__ash = { preload: preloadSession, switchTo, sessions, activeSessionId, openTabs, openTab, closeTab };

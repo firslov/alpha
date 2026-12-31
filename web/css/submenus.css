@@ -1,0 +1,40 @@
+/* Shared raised surfaces. Keep hidden/popover display under native control. */
+.p-group { min-width:0; background:var(--surface-inset); border:var(--hairline-w) solid var(--border-light); border-radius:12px; }
+.p-footer { flex:none; display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-height:50px; box-sizing:border-box; padding:10px 16px; background:var(--sticky-footer-bg); backdrop-filter:blur(12px); border-top:var(--hairline-w) solid var(--border); }
+.p-popover { position:fixed; inset:auto; margin:0; box-sizing:border-box; padding:5px; width:min(232px,calc(100vw - 16px)); max-height:calc(100dvh - 16px); overflow:auto; overscroll-behavior:contain; border:var(--hairline-w) solid var(--border-mid); border-radius:13px; background:var(--popover-bg); backdrop-filter:blur(14px); color:var(--text); box-shadow:var(--popover-shadow); }
+.p-popover-head { padding:7px 9px; margin-bottom:4px; border-radius:9px; background:var(--surface-inset); }
+.p-popover > button:not([hidden]) { display:flex; width:100%; align-items:center; gap:8px; padding:5px 9px; min-height:32px; font:inherit; font-size:var(--fs-sm); text-align:start; cursor:pointer; border:0; border-radius:7px; background:transparent; color:var(--text-dim); overflow-wrap:anywhere; }
+.p-popover > button svg { flex:none; }
+.p-popover > button:hover:not(:disabled) { color:var(--text); background:var(--bg3); }
+.p-popover > button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.p-popover > button:disabled { opacity:.5; cursor:default; }
+.p-popover > button[aria-pressed=true]::after { content:'✓' / ''; margin-left:auto; color:var(--accent); }
+.p-popover-sep { border:0; border-top:var(--hairline-w) solid var(--border-light); margin:4px 6px; }
+.p-popover > button:is(.project-chat-delete,.session-close):not([hidden]) { color:var(--error); }
+.p-popover > button:is(.project-chat-delete,.session-close):hover { background:var(--error-bg); }
+.rail-tool-menu.p-popover { width:min(242px,calc(100vw - 80px)); padding:6px; }
+.rail-tool-menu header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:7px 8px; font-size:var(--fs-sm); font-weight:550; }
+.rail-tool-menu small { color:var(--text-dim); font:400 var(--fs-xs) var(--font-mono); }
+.rail-tool-menu button[aria-pressed] { display:grid; place-items:center; min-height:26px; width:26px; padding:0; flex:none; }
+.p-drawer .p-seg, .resource-view-filters { background:var(--chrome-well-bg); box-shadow:var(--chrome-well-shadow); border-radius:10px; }
+.p-drawer .p-seg-item.active, .resource-view-filter[aria-pressed=true] { background:var(--bg-elevated); box-shadow:var(--chrome-elev-shadow); border-radius:7px; }
+.resource-selection-toolbar { background:var(--bg-elevated); }
+.p-drawer .p-meta { min-width:0; overflow:hidden; text-overflow:ellipsis; font-family:var(--font-mono); }
+:is(.p-drawer,.project-dialog) :is(.p-input,.p-select,.plugin-config-editor,.prompt-textarea), #config-editor { background:var(--surface-field); border-color:var(--border-mid); box-shadow:inset 0 1px 2px rgb(0 0 0 / 2.5%); }
+:is(.p-drawer,.project-dialog) :is(.p-input,.p-select,.plugin-config-editor,.prompt-textarea):focus, #config-editor:focus { background:var(--composer-focus-bg); border-color:var(--accent); box-shadow:inset 0 0 0 .5px rgba(var(--accent-rgb),.15); }
+@media (forced-colors:none) {
+  :is(.p-drawer,.project-dialog) :is(.p-input,.p-select,.plugin-config-editor,.prompt-textarea):focus-visible, #config-editor:focus-visible { outline:1px solid var(--accent); outline-offset:-1px; }
+}
+#config-overlay .config-toggle-slider, .plugin-toggle .plugin-switch-track { position:relative; display:inline-flex; box-sizing:border-box; width:30px; height:17px; flex:none; padding:0; border-radius:999px; background:var(--switch-track-off); box-shadow:inset 0 1px 2px rgb(0 0 0 / 12%); }
+#config-overlay .config-toggle-slider::after, .plugin-toggle .plugin-switch-track::after { content:''; position:absolute; left:2px; top:2px; width:13px; height:13px; border-radius:50%; background:#fff; }
+#config-overlay .config-toggle input:checked + .config-toggle-slider, [aria-checked=true] > .plugin-switch-track { background:var(--accent); box-shadow:inset 0 1px 0 rgb(255 255 255 / 22%); }
+#config-overlay .config-toggle input:checked + .config-toggle-slider::after, [aria-checked=true] > .plugin-switch-track::after { transform:translateX(13px); background:var(--switch-thumb-on); }
+.resource-inline-toggle::before { left:7px; top:calc(50% - 8.5px); width:30px; height:17px; background:var(--switch-track-off); opacity:1; }
+.resource-inline-toggle::after { left:9px; top:calc(50% - 6.5px); width:13px; height:13px; }
+.resource-inline-toggle[aria-checked=true]::after { transform:translateX(13px); background:var(--switch-thumb-on); }
+@media (pointer:coarse) {
+  .p-popover > button:not([hidden]), .rail-tool-menu button, .rail-tool-menu button[aria-pressed], .p-drawer :is(.p-icon-btn,.p-seg-item,.config-toggle,[role=switch]), .project-editor button { min-height:40px; min-width:40px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  :is(.p-popover,.p-drawer,.project-dialog,.sidebar) :is(button,input,select,.config-toggle-slider,.session-actions), .config-toggle-slider::after { transition:none; }
+}

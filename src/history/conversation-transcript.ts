@@ -26,7 +26,7 @@ export interface TranscriptIndex {
   activityBefore(id: string): TranscriptActivity | undefined;
   /** IDs come from activity anchors or verified, scope-bound cursors. */
   toolResult(id: string): TranscriptToolResult | undefined;
-  toolLink(id: string): (TranscriptActivity & { before?: string; callId?: string; userId?: string }) | undefined;
+  toolLink(id: string): (TranscriptActivity & { before?: string; callId?: string; name?: string; userId?: string }) | undefined;
   matchesRebuiltTool(id: string, name: unknown, input: unknown, output: string): boolean;
   image(id: string, index: number): { mimeType: string; data: string } | undefined;
 }
@@ -42,7 +42,7 @@ export interface TranscriptToolResult {
   imagesOmitted: number;
 }
 
-export function transcriptTextPart(part: string | { type?: unknown; thought?: unknown; text?: unknown; content?: unknown } | null): string {
+function transcriptTextPart(part: string | { type?: unknown; thought?: unknown; text?: unknown; content?: unknown } | null): string {
   if (typeof part === "string") return part;
   // Untyped text parts occur in old journals. Do not count typed thought,
   // tool, or media blocks as text even when they have a text property.
@@ -90,6 +90,8 @@ interface Position {
   /** Only used for non-leading legacy checkpoint markers, where imported
    * rows can have different predecessors than on their original branch. */
   readonly predecessors?: ReadonlyMap<string, string | undefined>;
+  readonly rowActivity?: ReadonlyMap<string, ToolRecord | undefined>;
+  readonly toolLinks?: ReadonlyMap<string, ToolRecord>;
 }
 const EMPTY: Position = {};
 
@@ -182,6 +184,8 @@ export class ConversationTranscript {
       latestAssistant: role === "assistant" ? id : parent.latestAssistant,
       batch: parent.batch,
       predecessors: parent.predecessors,
+      rowActivity: parent.rowActivity,
+      toolLinks: parent.toolLinks,
     };
   }
 
@@ -212,6 +216,10 @@ export class ConversationTranscript {
     return links?.has(id) ? links.get(id) : this.rows.get(id)?.before;
   }
 
+  private activityAt(position: Position, id: string) {
+    return position.rowActivity?.has(id) ? position.rowActivity.get(id) : this.rows.get(id)?.activity;
+  }
+
   private merge(parent: Position, prefix: Position): Position {
     if (!parent.latest) return prefix;
     if (!prefix.latest) return parent;
@@ -225,20 +233,50 @@ export class ConversationTranscript {
     }
     if (!imported.length) return parent;
     const predecessors = new Map(parent.predecessors);
-    let position: Position = { ...parent, predecessors };
+    const rowActivity = new Map(parent.rowActivity);
+    const toolLinks = new Map(parent.toolLinks);
+    // A fork may already contain part of the source tool chain. Keep each
+    // result once and re-link only in this view, never in the journal.
+    const used = new Set<string>();
+    const collect = (from: Position, tail?: ToolRecord) => {
+      const chain: ToolRecord[] = [];
+      while (tail && !used.has(tail.id)) {
+        used.add(tail.id);
+        chain.push(tail);
+        tail = tail.before ? from.toolLinks?.get(tail.before) ?? this.tools.get(tail.before) : undefined;
+      }
+      return chain.reverse();
+    };
+    collect(parent, parent.activity);
+    for (const id of seen) collect(parent, this.activityAt(parent, id));
+    const appendTools = (tail?: ToolRecord, source?: ToolRecord) => {
+      for (const tool of collect(prefix, source)) {
+        const count = (tail?.count ?? 0) + 1;
+        tail = tool.before === tail?.id && tool.count === count ? tool : { ...tool, before: tail?.id, count };
+        if (tail !== this.tools.get(tool.id)) toolLinks.set(tool.id, tail);
+      }
+      return tail;
+    };
+    let position: Position = { ...parent, predecessors, rowActivity, toolLinks };
     for (const id of imported.reverse()) {
+      const tail = appendTools(position.activity, this.activityAt(prefix, id));
+      if (tail !== this.rows.get(id)?.activity) rowActivity.set(id, tail);
       predecessors.set(id, position.latest);
       position = this.extend(position, id, this.rows.get(id)!.entry.role);
     }
+    // Only import trailing tools when their visible predecessor was imported
+    // as the new tail. Never attach them to an unrelated overlapping fork.
+    if (position.latest === prefix.latest) return { ...position, activity: appendTools(undefined, prefix.activity), batch: prefix.batch };
     return position;
   }
 
   view(leaf: string, scope: string): TranscriptIndex {
-    const { latest, latestUser, latestAssistant, predecessors, activity } = this.positions.get(leaf) ?? EMPTY;
+    const position = this.positions.get(leaf) ?? EMPTY;
+    const { latest, latestUser, latestAssistant, predecessors, activity, toolLinks } = position;
     const anchor = (value?: ToolRecord) => value && { id: value.id, count: value.count };
     return Object.freeze({
       latest, latestUser, latestAssistant, scope, trailingActivity: anchor(activity),
-      activityBefore: (id: string) => anchor(this.rows.get(id)?.activity),
+      activityBefore: (id: string) => anchor(this.activityAt(position, id)),
       before: (id: string) => predecessors?.has(id) ? predecessors.get(id) : this.rows.get(id)?.before,
       entry: (id: string) => {
         const row = this.rows.get(id)?.entry;
@@ -251,15 +289,15 @@ export class ConversationTranscript {
         let imageCount = 0;
         if (row.entry.role === 'user') for (const _ of this.images(row.entry.content)) imageCount++;
         return { id, role: row.entry.role, text: transcriptText(row.entry.role, row.entry.content), timestamp: row.timestamp,
-          imageCount, activity: anchor(row.activity),
+          imageCount, activity: anchor(this.activityAt(position, id)),
           ...(row.delivery && { delivery: row.delivery }) };
       },
       toolLink: (id: string) => {
-        const item = this.tools.get(id);
-        return item && { id, count: item.count, before: item.before, callId: item.call?.id, userId: item.userId };
+        const item = toolLinks?.get(id) ?? this.tools.get(id);
+        return item && { id, count: item.count, before: item.before, callId: item.call?.id, name: item.call?.function?.name, userId: item.userId };
       },
       matchesRebuiltTool: (id: string, name: unknown, input: unknown, output: string) => {
-        const item = this.tools.get(id);
+        const item = toolLinks?.get(id) ?? this.tools.get(id);
         if (!item?.call || (item.call.function?.name ?? 'tool') !== name) return false;
         // Branch replay serializes the kernel's textual representation. The
         // history detail instead exposes a clean transcript and an image count.
@@ -268,7 +306,7 @@ export class ConversationTranscript {
         return JSON.stringify(args) === JSON.stringify(input) && extractText(item.message.content) === output;
       },
       toolResult: (id: string) => {
-        const item = this.tools.get(id);
+        const item = toolLinks?.get(id) ?? this.tools.get(id);
         if (!item) return undefined;
         const { message, call, before, timestamp } = item;
         const content = Array.isArray(message.content) ? message.content.filter(p => p?.type !== 'image_url') : message.content;

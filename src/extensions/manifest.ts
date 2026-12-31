@@ -35,7 +35,7 @@ function keys(value: Record<string, unknown>, allowed: string[], label: string) 
 export function pluginRelativePath(value: unknown): string {
   text(value, 500);
   if (value.includes('\\') || value.startsWith('/') || value.split('/').some(p => !p || p === '.' || p === '..'
-    || /[:<>"|?*]/.test(p) || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) throw Error('Unsafe plugin path');
+    || /[:<>"|?*]/.test(p) || /[. ]$/.test(p) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(p))) throw Error('Unsafe plugin path');
   return value;
 }
 export interface PluginDependency { id: string; minVersion: string }
@@ -207,7 +207,7 @@ export function parsePluginManifest(raw: unknown, packageName: string, legacySes
     if (!Array.isArray(m.dependencies) || m.dependencies.length > 10) throw Error('Invalid plugin dependencies');
     const seen = new Set<string>();
     for (const d of m.dependencies) {
-      if (!object(d) || !safeId.test(d.id) || d.id === m.id || seen.has(d.id) || typeof d.minVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(d.minVersion) || !valid(d.minVersion)) throw Error('Invalid plugin dependencies');
+      if (!object(d) || typeof d.id !== 'string' || !safeId.test(d.id) || d.id === m.id || seen.has(d.id) || typeof d.minVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(d.minVersion) || !valid(d.minVersion)) throw Error('Invalid plugin dependencies');
       keys(d, ['id', 'minVersion'], 'dependency field'); seen.add(d.id);
     }
   }

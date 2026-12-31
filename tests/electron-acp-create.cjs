@@ -63,7 +63,7 @@ app.whenReady().then(async () => {
       // A still-pending startup frame may otherwise refocus the composer while
       // the picker is awaiting its backend catalog and cancel the open intent.
       await wait(`(() => {
-        const chip = document.querySelector('session-view:not([hidden]) .usage-model-balance:not([hidden]):not(:disabled)');
+        const chip = document.querySelector('#form .usage-model-balance:not([hidden]):not(:disabled)');
         if (!(${at(a.instanceId)}) || !chip?.getClientRects().length) return false;
         chip.focus({preventScroll:true});
         if (document.activeElement !== chip) return false;

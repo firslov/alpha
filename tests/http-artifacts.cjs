@@ -28,6 +28,22 @@ const {once}=require('node:events');
       assert.equal(res.headers.get('cache-control'),'no-store');
     }
   }
+  // Freeze the race at the original size check, before the first file read.
+  const changing=path.join(cwd,'out/changing.bin');
+  for(const bytes of ['short','original plus more']){
+    fs.writeFileSync(changing,'original');
+    const closed=new Promise(resolve=>hub.server.prependOnceListener('request',(_req,res)=>{
+      const writeHead=res.writeHead;
+      res.writeHead=function(...args){fs.writeFileSync(changing,bytes);return writeHead.apply(this,args);};
+      res.on('close',()=>resolve(res.writableFinished));
+    }));
+    const read=fetch(endpoint('out/changing.bin'),{headers,signal:AbortSignal.timeout(3000)}).then(r=>r.text());
+    if(bytes==='short'){
+      await assert.rejects(read,e=>e.name==='TypeError');
+      assert.equal(await closed,false,'must close the incomplete response rather than leave a keep-alive reader waiting');
+    }else{assert.equal(await read,'original');assert.equal(await closed,true);}
+  }
+  console.log('PASS artifact truncation terminates the response and growth respects Content-Length');
   const meta = await fetch(endpoint('out/changes.md'), {headers, method:'HEAD'});
   const version = meta.headers.get('x-artifact-version'); assert.match(version, /^[a-f0-9]{64}$/);
   // Match the OS-native canonical path: Windows TEMP may use an 8.3 alias.
@@ -63,6 +79,20 @@ const {once}=require('node:events');
   assert.equal((await fetch(base+`/${id}/js/client.js`,{headers})).status,200);
   assert.equal((await fetch(base+`/${id}/`,{headers})).status,200);
   assert.equal(made,1,'artifact reads must not create another kernel');
+  const alias=path.join(e.dir,'workspace alias');
+  fs.symlinkSync(cwd,alias,process.platform==='win32'?'junction':'dir');
+  const session=await fetch(base+'/sessions',{method:'POST',headers,body:JSON.stringify({cwd:alias})});
+  assert.equal(session.status,200);
+  const {instanceId:linked}=await session.json();
+  const get=name=>fetch(base+`/${linked}/artifacts?path=`+encodeURIComponent(name),{headers});
+  const canonical=await fs.promises.realpath(path.join(cwd,'out/changes.md'));
+  for(const name of ['out/changes.md',canonical,path.join(alias,'out/changes.md')]){
+    const res=await get(name);assert.equal(res.status,200,name);
+    assert.equal(await res.text(),'updated and longer content');assert.equal(await hub.resolveArtifact(linked,name),canonical);
+  }
+  assert.equal((await get(path.join(e.dir,'secret.txt'))).status,403);
+  if(process.platform!=='win32')assert.equal((await get(path.join(alias,'escape.txt'))).status,403);
+  console.log('PASS workspace alias absolute and real paths agree for downloads and desktop actions');
   console.log('PASS artifact GET/HEAD, legacy URLs, Unicode names, binary contents, auth, containment, attachment headers and app routes');
  } finally {await hub.shutdown();fs.rmSync(e.dir,{recursive:true,force:true});}
 })().catch(e=>{console.error(e);process.exitCode=1;});

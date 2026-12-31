@@ -1,19 +1,26 @@
-/* Shared sidebar rhythm: 12px outer gutter, 16px tree step, 32px actions. */
+/* Shared sidebar rhythm and selection across conversations and projects. */
 .sidebar {
   --nav-edge: 12px;
   --nav-step: 16px;
   --nav-row: 36px;
-  --nav-size: var(--fs-sm);
+  --nav-size: var(--fs-nav);
   font-family: var(--font-sans);
 }
 @media (pointer: coarse) { .sidebar { --nav-row: 44px; } }
 .sidebar .conversation-entries { margin: 10px var(--nav-edge) 4px; gap: 4px; }
-.sidebar .conversation-entry { border-radius: 10px; }
-.sidebar .conversation-entry button { font-size: var(--nav-size); font-weight: 500; }
-.sidebar .sidebar-head { padding: 4px var(--nav-edge); gap: 4px; }
+.sidebar .sidebar-head {
+  height: 30px;
+  padding: 2px var(--nav-edge);
+  gap: 4px;
+  font: 600 11.8px/1.4 var(--font-sans);
+  letter-spacing: .015em;
+  color: var(--text-dim);
+}
 .sidebar .projects-head > span, .sidebar #ordinary-toggle { padding-inline-start: 6px; gap: 6px; }
-.sidebar :is(#project-create,#sidebar-create,#sidebar-search-toggle) { border-radius: 8px; }
-.sidebar .sidebar-head .sidebar-icon-btn svg { width: 16px; height: 16px; stroke-width: 1.6; }
+.sidebar #ordinary-toggle { padding-block: 3px; font: inherit; letter-spacing: inherit; }
+.sidebar #ordinary-toggle > svg { width: 13.5px; height: 13.5px; stroke-width: 1.7; }
+.sidebar .sidebar-head .sidebar-icon-btn svg { width: 14.5px; height: 14.5px; stroke-width: 1.7; }
+@media (pointer: coarse) { .sidebar .sidebar-head { height: 44px; } }
 .sidebar :is(#project-create,#sidebar-create):not(:hover,:disabled,:focus-visible) { background: transparent; color: var(--text-mid); }
 .sidebar :is(#project-create,#sidebar-create):focus-visible { color: var(--accent-dim); }
 .sidebar #ordinary-toggle::after { width: 6px; height: 6px; }
@@ -35,8 +42,16 @@
   border-inline-start: 0;
 }
 .sidebar #ordinary-group #sessions:has(> .side-empty) { padding-inline-start: var(--nav-edge); }
-.sidebar #sessions .session-group-head { padding: 4px 8px; }
-.sidebar .project-details { margin-inline-start: var(--nav-step); padding-inline-start: 0; border-inline-start: 0; }
+.sidebar #sessions .session-group-head { padding: 6px 8px 4px 10px; font-size: var(--fs-micro); color: var(--text-faint); font-weight: 520; }
+.sidebar #sessions .bucket-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.sidebar .project-details { margin-inline-start: 10px; padding-inline-start: 10px; border-inline-start: 1px solid rgba(var(--accent-rgb), .2); }
+@container project-list (max-width: 205px) { .sidebar .project-details { margin-inline-start: 5px; padding-inline-start: 4px; } }
+.sidebar .sidebar-search { border-radius: 9px; background: var(--chrome-well-bg); box-shadow: var(--chrome-well-shadow); }
+.sidebar .sidebar-search:focus-within { background:var(--composer-focus-bg); border-color:var(--composer-focus-border); box-shadow:inset 0 0 0 .5px rgba(var(--accent-rgb),.12); }
+@media (pointer: fine) {
+  .sidebar .sidebar-head .sidebar-icon-btn, .sidebar .sidebar-search .sidebar-icon-btn { width: 26px; height: 26px; border-radius: 7px; }
+  .sidebar .sidebar-search .sidebar-filter { height: 26px; min-height: 0; }
+}
 .sidebar #projects :is(.project-toggle,.project-chat,.project-other-toggle) {
   min-height: var(--nav-row);
   font: 450 var(--nav-size)/1.5 var(--font-sans);
@@ -78,46 +93,17 @@
 .sidebar .project-details .project-chat { padding-inline-start: 6px; gap: 8px; }
 .sidebar .project-details .project-directory { padding: 3px 8px 5px; gap: 6px; }
 .sidebar #ordinary-group #sessions li:not(.current) .session-title,
-.sidebar .project-details .project-chat:not(.current) .project-chat-name { font-weight: 450; }
+.sidebar .project-details .project-chat:not(.current) .project-chat-name { font-weight: 460; color: var(--text-dim); }
 .sidebar #ordinary-group #sessions .session-title,
-.sidebar #sessions .session-title-edit { font-size: var(--nav-size); line-height: 1.5; }
-.sidebar #sessions li > a { padding-block: 6px; padding-inline-start: 24px; }
+.sidebar .project-details .project-chat-name,
+.sidebar #sessions .session-title-edit { font-size: var(--nav-size); line-height: 1.38; }
 .sidebar #sessions li, .sidebar .project-chat-row { margin-block: 2px; border-radius: 8px; }
-.sidebar :is(.session-group-head,.project-other-label,.project-directory,.session-meta) {
+.sidebar :is(.session-group-head,.project-other-label,.project-directory) {
   font: 450 var(--fs-xs)/1.5 var(--font-sans);
   color: var(--text-dim);
 }
-/* Selection uses the row tint and title weight; dots only indicate status. */
-.sidebar .session-list > li.current,
-.sidebar .project-details .project-chat.current { box-shadow: none; }
 .sidebar :is(.project-chat,.project-toggle,.project-other-toggle):focus-visible { outline-offset: -2px; }
-.sidebar #ordinary-label,
-.sidebar .projects-head > span {
-  font-family: var(--font-sans);
-  font-size: var(--fs-sm);
-  line-height: 1.5;
-  color: var(--text-mid);
-  font-weight: 550;
-  letter-spacing: normal;
-}
-.sidebar .session-list > li .session-title {
-  font-size: var(--fs-md);
-  line-height: 1.45;
-  color: var(--text-mid);
-}
-.sidebar .session-list > li .session-meta {
-  margin-top: 2px;
-  gap: 8px;
-  line-height: 1.45;
-  color: var(--text-dim);
-}
-.sidebar .session-meta .session-time:not(.needs-attention) { color: var(--text-dim); }
-.sidebar .session-meta .session-time {
-  flex: none;
-  margin-inline-start: auto;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
+.sidebar #ordinary-label, .sidebar .projects-head > span { font: inherit; color: inherit; letter-spacing: inherit; }
 .sidebar .session-list > li.current > a {
   box-shadow: none;
   border-radius: inherit;
@@ -130,36 +116,47 @@
 .sidebar #ordinary-count,
 .sidebar .project-count {
   color: var(--text-dim);
-  font-size: var(--fs-xs);
-  font-weight: 400;
+  font: 450 10.4px/1.4 var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
-.sidebar .project-details, #ordinary-group #sessions { border-inline-start-color: transparent; }
-.sidebar .projects-head { background-image: none; margin-block-start: 6px; }
+.sidebar .projects-head {
+  margin-block-start: 12px; position: relative; background-image: none;
+}
+.sidebar .projects-head::after {
+  content: ''; position: absolute; top: -6px; inset-inline: 16px; height: var(--hairline-w); background: var(--border);
+}
 #sessions .session-group-head::after { background: none; }
-.title-brand .brand-wordmark { transform: translateY(1px) scale(1.08); }
-.win-title-bar-drag .brand-wordmark { transform: scale(1.06); }
+.sidebar .conversation-entry button { font-size: var(--nav-size); font-weight: 500; }
 .sidebar .project-toggle[aria-current="true"] .project-caret {
   color: var(--accent-dim);
 }
-.sidebar .session-list > li.current,
-.sidebar .project-chat.current {
-  background-color: rgba(var(--accent-rgb), .135);
-  border-radius: var(--radius-sm);
+.sidebar #sessions > li.current,
+.sidebar .project-details .project-chat.current {
+  position: relative;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 var(--hairline-w) var(--border-light), var(--chrome-elev-shadow);
 }
-.sidebar .session-list > li.current .session-title,
-.sidebar .project-chat.current .project-chat-name {
-  color: color-mix(in srgb, var(--accent-dim) 72%, var(--text));
-  font-weight: 600;
+.sidebar #sessions > li.current { border-radius: 9px; }
+.sidebar #sessions > li.current::before,
+.sidebar .project-chat.current::before {
+  content: ''; position: absolute; inset: 7px auto 7px 4px; width: var(--chrome-anchor-w);
+  background: var(--accent); border-radius: 3px; pointer-events: none;
 }
+.sidebar #ordinary-group #sessions > li.current .session-title,
+.sidebar .project-details .project-chat.current .project-chat-name { color: var(--text); font-weight: 580; }
+.sidebar .project-details .project-chat.current { padding-inline-start: 11px; }
 
 .sidebar #sidebar-search-toggle[aria-expanded="true"] {
   background-color: var(--accent-soft);
   color: var(--accent-dim);
 }
 .sidebar .sidebar-search-option[aria-selected="true"] {
-  box-shadow: inset 0 0 0 1px var(--accent-border);
+  background:var(--bg-elevated); box-shadow:inset 2.5px 0 var(--accent),var(--chrome-elev-shadow);
 }
+.sidebar .sidebar-search-option mark { background:rgba(var(--accent-rgb),.14); color:var(--accent); border-radius:3px; }
+.sidebar .sidebar-search-group-label { display:flex; justify-content:space-between; }
+.sidebar .sidebar-search-group-label::after { content:attr(data-count); font-family:var(--font-mono); }
+.sidebar .origin-tag { justify-self:start; max-width:100%; border-radius:6px; background:var(--chrome-well-bg); padding-inline:5px; box-sizing:border-box; }
 .sidebar .sidebar-search-option[aria-selected="true"] .sidebar-search-title {
   color: var(--accent-dim);
 }
@@ -200,20 +197,17 @@
 }
 
 /* Right rail and its detached overflow menu. Leave label visibility and pinning to workspace.css. */
-#toolbar > .toolbar-btn,
-.rail-tool-menu,
-.rail-tool-menu button,
-.p-drawer :is(.p-icon-btn, .p-btn, .p-btn-primary, .p-btn-danger, .p-input, .p-select, .p-row, .p-card, .p-seg, .p-seg-item) {
-  border-radius: 8px;
-}
-/* Soften utility glyphs without shifting the label column or hit targets. */
-#toolbar > :is(.rail-labels-toggle, #export-btn, #lang-toggle, #theme-toggle) > svg {
-  box-sizing: border-box;
-  padding: 1px;
-}
-[data-tool-labels] #toolbar > .toolbar-btn[title]:not(.rail-labels-toggle, .rail-more)::after {
-  font-size: var(--fs-sm);
-  font-weight: 500;
+#toolbar > .toolbar-btn { border-radius: 9px; }
+.rail-tool-menu { border-radius: 12px; border-width: var(--hairline-w); }
+.rail-tool-menu button { min-height: 32px; border-radius: 7px; }
+.p-drawer :is(.p-btn, .p-btn-primary, .p-btn-danger, .p-input, .p-select, .p-row, .p-card) { border-radius: 8px; }
+.p-drawer .p-icon-btn { border-radius: 7px; }
+.p-drawer .p-seg-item { border-radius: 6px; }
+@media (min-width: 1100px) {
+  [data-tool-labels] #toolbar > .toolbar-btn[title]:not(.rail-labels-toggle, .rail-more)::after {
+    font-size: 12.6px; font-weight: 450;
+  }
+  [data-tool-labels] #toolbar > .toolbar-btn.active[title]:not(.rail-labels-toggle, .rail-more)::after { font-weight: 540; }
 }
 .rail-tool-menu > div > button:first-child,
 .p-drawer :is(.p-title, .p-row-main, .p-seg-item, .p-btn, .p-btn-primary, .p-btn-danger),
@@ -229,7 +223,7 @@
   font-size: var(--fs-sm);
   font-weight: 550;
 }
-.p-drawer :is(.p-meta, .p-row-meta, .p-empty, .p-section),
+.p-drawer :is(.p-meta, .p-empty, .p-section),
 #archive-panel .archive-meta,
 #skills-overlay :is(.sk-desc, .sk-meta),
 #prompt-overlay .prompt-preview,
@@ -240,9 +234,12 @@
 #toolbar > .toolbar-btn:is(.active, [aria-expanded="true"]),
 .rail-tool-menu button.active,
 .p-drawer .p-seg-item.active {
-  background-color: var(--accent-soft);
+  background-color: var(--bg-elevated);
+  box-shadow: inset 0 0 0 var(--hairline-w) var(--border-light), var(--chrome-elev-shadow);
   color: var(--accent-dim);
 }
+.p-drawer .p-seg-item.active { color: var(--text); }
+.p-drawer .p-title { font-size: var(--fs-h3); font-weight: 620; }
 #plugins-overlay .plugin-config-disclosure[open] > summary,
 #config-overlay .desktop-background[open] > summary {
   color: var(--accent-dim);

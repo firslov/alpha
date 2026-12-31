@@ -3,11 +3,10 @@ import { conversationEntries } from './extensions/entry-state.js';
 import { getSession } from './store.js';
 import { hydrateImages } from './stream/reply.js';
 import { resetActivity, disposeActivity, activityEvent, beginActivityFrame, mergeActivityAtReplayBoundary } from "./stream/activity.js";
-import { handlers, onReplayDone, hidePageLoader, seedSessionInfo, REPLAY_FLUSH_DELAY } from "./sse.js";
+import { handlers, onReplayDone, hidePageLoader, seedSessionInfo, hideUsage, REPLAY_FLUSH_DELAY } from "./sse.js";
 import { activeSessionId, registerSession, unregisterSession, subscribeSession, unsubscribeSession, resyncSession, sessionProjectWorker } from "./session-manager.js";
 import { compactReasoning } from "./stream/compact.js";
 import { forceScrollBottom } from "./stream/scroll.js";
-import { hideUsage } from "./stream/renderers.js";
 import { discardPendingThinking, resumeLiveThinking } from "./stream/thinking.js";
 import { createLiveOutputState } from "./stream/live-output.js";
 import { ConversationHistory, captureTranscriptAnchor, restoreTranscriptAnchor } from "./conversation-history.js";
@@ -46,7 +45,6 @@ class SessionView extends HTMLElement {
     if (this._initialized) return;
     this._initialized = true;
     this.initStreamShell();
-    if (this.usageStripEl) this.usageStripEl.hidden = false;
     if (!this.id) { hidePageLoader(); return; }
     this.enterReplayMode();
     subscribeSession(this.id);
@@ -127,13 +125,6 @@ class SessionView extends HTMLElement {
     });
     this.loadingEl = this.querySelector(".stream-loading");
     this.pillEl = this.querySelector(".scroll-pill");
-    this.usageStripEl = this.querySelector(".usage-strip");
-    this.usageEl = this.querySelector(".chat-usage");
-    this.branchEl = this.querySelector(".usage-location");
-    this.modelEl = this.querySelector(".usage-model-balance");
-    this.balanceEl = this.querySelector(".usage-model-balance");
-    this.modelPickerEl = this.querySelector(".model-picker");
-    this.cwdEl = this.querySelector(".usage-location");
 
     this.state = { ...STATE_DEFAULTS,
       cwd: this.state?.cwd ?? STATE_DEFAULTS.cwd,
@@ -224,11 +215,13 @@ class SessionView extends HTMLElement {
     if (!this.id || !this.streamEl) return;
     if (this.replayFlushTimer) { clearTimeout(this.replayFlushTimer); this.replayFlushTimer = null; }
     this.controller?.abort();
+    this.releaseStreamCards();
     this.clearConversationHistory();
     globalThis.AsHubConversationPresentation.resetCompactions(this);
     this._todoBlock = null; // let any pending sticky watcher exit
     this.innerHTML = "";
     this.initStreamShell();
+    hideUsage(this);
     this.enterReplayMode();
     resyncSession(this.id);
   }
@@ -283,19 +276,26 @@ class SessionView extends HTMLElement {
     if (!scroll.pendingBottom) this.captureScrollPosition();
   }
 
+  releaseStreamCards() {
+    // A replay batch may still own active countdowns outside the mounted DOM.
+    for (const root of [this._replayFrag, this.streamEl]) {
+      for (const card of root?.querySelectorAll('.permission-card') ?? []) {
+        clearInterval(card._timer);
+        card._disarm?.();
+      }
+    }
+    this._replayFrag = null;
+    this._replayInsertToken = (this._replayInsertToken ?? 0) + 1;
+  }
+
   resetForBranchSwitch({ preserveHistory = false } = {}) {
     if (!preserveHistory) this.clearConversationHistory();
     resetActivity(this);
     globalThis.AsHubConversationPresentation.resetCompactions(this);
     discardPendingThinking(this);
     const wasReplaying = this.state.replaying;
+    this.releaseStreamCards();
     if (this.streamEl) {
-      // Permission-card countdown/confirm timers would keep firing on
-      // detached nodes after the stream is cleared — disarm them first.
-      for (const card of this.streamEl.querySelectorAll(".permission-card")) {
-        clearInterval(card._timer);
-        card._disarm?.();
-      }
       this.streamEl.innerHTML = "";
       // Replay resets must keep the welcome and loading nodes connected.
       // Their listeners belong to this view and remain valid after reattachment.
@@ -305,7 +305,6 @@ class SessionView extends HTMLElement {
       // child count would make compactReasoning early-return forever.
       this.streamEl._compactedUntil = 0;
     }
-    this._replayFrag = null;
     this.state = { ...STATE_DEFAULTS,
       cwd: this.state?.cwd ?? STATE_DEFAULTS.cwd,
       contextWindow: this.state?.contextWindow ?? STATE_DEFAULTS.contextWindow,
@@ -344,13 +343,7 @@ class SessionView extends HTMLElement {
     discardPendingThinking(this);
     if (this.replayFlushTimer) clearTimeout(this.replayFlushTimer);
     this.controller?.abort();
-    // Permission-card countdown/confirm timers would keep firing on detached
-    // nodes for up to 30s after the view is torn down — disarm them first
-    // (same treatment as resetForBranchSwitch).
-    for (const card of this.querySelectorAll(".permission-card")) {
-      clearInterval(card._timer);
-      card._disarm?.();
-    }
+    this.releaseStreamCards();
     this._todoBlock = null; // let any pending sticky watcher exit
     if (this.id) unsubscribeSession(this.id);
     unregisterSession(this);
@@ -496,6 +489,7 @@ class SessionView extends HTMLElement {
     if (this.loadingEl) this.loadingEl.hidden = true;
     hidePageLoader();
     resumeLiveThinking(this);
+    if (this._historyReplay) this.conversationHistory?.joinTail();
     this._historyReplay = false;
     const preserveScroll = !!this._historyReplayAnchor && this._historyReplayAnchor.distance > 1;
     if (!preserveScroll && !this._awaitingHistoryMetadata) this._historyReplayAnchor = null;

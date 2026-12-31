@@ -65,6 +65,10 @@ export class CodexProviderHost {
   private lastRegisteredId?: string;
 
   get lastRegisteredProviderId(): string | undefined { return this.lastRegisteredId; }
+  // Use the actual registered transport, not a model name or a settings file
+  // which could already have changed while a session is still running.
+  private officialProxy?: string;
+  ownsOfficialEndpoint(url?: string) { return !!url && url === this.officialProxy; }
   private pending: Promise<void> | null = null;
   private dispose: (() => void) | null = null;
   private commands = new Map<string, (args: string) => void | Promise<void>>();
@@ -72,6 +76,34 @@ export class CodexProviderHost {
   constructor(private ctx: Context, private onUsage?: (usage: CodexUsage) => void,
     private onRequest?: (event: RequestDiagnostic) => void, private selected?: string) {}
 
+  readonly fastModels = new Set<string>();
+
+  fastMode(provider: string, model: string): boolean | undefined {
+    if (this.closed || !provider || provider !== this.lastRegisteredId) return;
+    const entry = codexModels().find(m => m.slug === model);
+    // New catalogs expose the wire ID. Older ones advertise only the UI alias.
+    const supported = Array.isArray(entry?.service_tiers)
+      ? entry.service_tiers.some(t => t?.id === 'priority')
+      : Array.isArray(entry?.additional_speed_tiers) && entry.additional_speed_tiers.includes('fast');
+    return supported ? this.fastModels.has(model) : undefined;
+  }
+
+  #boundAccount?: string;
+  #reviewProxy?: {url:string; secret:string; upstream:string; originator:string};
+
+  // Only the exact live built-in registration may replace its ephemeral loopback
+  // address and secret with a durable identity. Never infer this from a URL.
+  reviewIdentity(provider:string, url?:string, secret?:string): string | undefined {
+    const proxy=this.#reviewProxy, profile=this.selected;
+    if (!proxy || !profile || provider!==this.lastRegisteredId || !secret || proxy.secret!==secret || proxy.url!==url) return;
+    const login=readCodexProfile(profile);
+    if (!login?.renewable || !this.matchesAccount(login.accountId)) return;
+    return createHash('sha256').update(JSON.stringify(['managed-codex-review-v1',provider,profile,
+      login.accountId,proxy.upstream,proxy.originator])).digest('hex');
+  }
+  matchesAccount(accountId: string) {
+    return !this.closed && !this.pending && this.#boundAccount === accountId;
+  }
   get profile() { return this.selected; }
   catalogChanged(version: string) { return this.catalogVersion !== version; }
 
@@ -100,7 +132,10 @@ export class CodexProviderHost {
     if (this.pending) return this.pending.then(() => this.sync());
     const profile = this.selected ?? activeCodexProfile();
     const status = codexStatus(profile);
-    const signature = JSON.stringify([profile, status, (getSettings() as unknown as Record<string, unknown>)["codex-provider"]]);
+    // This opt-out is sampled per model request. Rotating the proxy for it
+    // would invalidate the independent endpoint scopes of resumable children.
+    const { cacheInstructions: _wireOnly, lazyTools: _catalogOnly, ...transport } = (getSettings() as Record<string, any>)["codex-provider"] ?? {};
+    const signature = JSON.stringify([profile, status, transport]);
     if (signature === this.signature) {
       this.refreshCatalog?.();
       const version = codexCatalogVersion(profile);
@@ -123,6 +158,7 @@ export class CodexProviderHost {
     // including when loading the replacement fails and settings are reverted.
     const active = this.ctx.call("agent:get-model") as { provider?: string; model?: string } | undefined;
     this.signature = "";
+    this.#boundAccount = undefined;
     this.refreshCatalog = undefined;
     this.dispose?.();
     this.dispose = null;
@@ -147,13 +183,20 @@ export class CodexProviderHost {
     if (!agent) return;
     const id = this.ctx.call("session:current-id");
     const sessionId = typeof id === "string" && id ? id : undefined;
+    const official = 'https://chatgpt.com/backend-api/codex/responses';
+    const config = this.ctx.getExtensionSettings("codex-provider", { upstreamURL: official, originator:'agent-sh' });
+    const officialSession = !!sessionId && config.upstreamURL === official;
     if (sessionId) {
-      const config = this.ctx.getExtensionSettings("codex-provider", {
-        upstreamURL: "https://chatgpt.com/backend-api/codex/responses",
-      });
       cleanups.push(registerNetworkEndpoint(config.upstreamURL, sessionId));
-      if (this.onUsage || this.onRequest) cleanups.push(observeCodexUsage(config.upstreamURL, sessionId, this.onUsage ?? (() => {}), this.onRequest));
+      cleanups.push(observeCodexUsage(config.upstreamURL, sessionId, this.onUsage ?? (() => {}), this.onRequest, () => {
+        if (!this.fastModels.size || disposed) return;
+        const active = this.ctx.call('agent:get-model') as { provider?: string; model?: string } | undefined;
+        if (active?.model && active.provider && this.fastMode(active.provider, active.model)) return active.model;
+      }));
     }
+    // Match the kernel's selection at activation, not a later catalog refresh.
+    // Signed-out sessions register their first proxy only after login.
+    const initialAccount = readCodexProfile(profile)?.accountId;
     const context = {
       ...this.ctx,
       // The extension pins the selected store and account for the lifetime of
@@ -172,6 +215,9 @@ export class CodexProviderHost {
           register: (reg: Parameters<typeof agent.providers.register>[0]) => {
             if (disposed || this.closed) { dispose(); return () => {}; }
             let unregister = agent.providers.register(reg);
+            this.#boundAccount = initialAccount ?? readCodexProfile(profile)?.accountId;
+            this.#reviewProxy = reg.baseURL && reg.apiKey && config.upstreamURL ? {url:reg.baseURL,secret:reg.apiKey,
+              upstream:config.upstreamURL,originator:config.originator} : undefined;
             let modelSignature = JSON.stringify(reg.models);
             this.refreshCatalog = () => {
               if (disposed || this.closed) return;
@@ -195,6 +241,7 @@ export class CodexProviderHost {
             };
             this.refreshCatalog();
             this.lastRegisteredId = reg.id;
+            if (officialSession) this.officialProxy = reg.baseURL;
             const untrackEndpoint = registerCodexEndpoint(reg.baseURL);
             let registered = true;
             return () => {
@@ -202,6 +249,9 @@ export class CodexProviderHost {
               // would otherwise remove a newer activation with the same id.
               if (!registered) return;
               registered = false;
+              this.#boundAccount = undefined;
+              this.#reviewProxy = undefined;
+              if (this.officialProxy === reg.baseURL) this.officialProxy = undefined;
               untrackEndpoint();
               unregister();
             };

@@ -1,5 +1,5 @@
 import { BackendUnavailable } from '../integrations.js';
-import { committedReplay } from '../history/replay-writer.js';
+import { committedReplayBytes, replayFrames } from '../history/replay-writer.js';
 import { recoverSubagentReplay } from '../history/replay-frame.js';
 import { createHistoryReader } from "../history/history-reader.js";
 import * as fs from "node:fs";
@@ -9,6 +9,26 @@ import { isExternalConversationKind, type Bridge, type CompactionStrategyHook } 
 import type { Session } from "./session-types.js";
 import type { SessionLifecycleAdapters, SessionLifecycleOptions } from "./session-lifecycle-types.js";
 
+// Without a sidecar, compare the ordered visible history, not just the last
+// text: a repeated prompt must not make an old projection look current.
+function staleLegacyReplay(tree: NonNullable<Session['store']>, bytes: Buffer) {
+  if (tree.getBranch().length !== tree.getAllEntries().length) return true;
+  const index = tree.getTranscript(), ids: string[] = [];
+  for (let id = index.latest; id; id = index.before(id)) ids.push(id);
+  for (const frame of replayFrames(bytes)) {
+    try {
+      const { meta, payload } = JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null');
+      const query = meta?.name === 'agent:query' && !payload?.command;
+      if (!query && meta?.name !== 'agent:response-segment') continue;
+      const id = ids.pop(), row = id && index.textEntry(id);
+      if (!row || row.role !== (query ? 'user' : 'assistant')) return true;
+      if (payload?.entryId && payload.entryId !== id) return true;
+      if ((query ? payload?.query : payload?.text) !== row.text) return true;
+    } catch { return true; }
+  }
+  return ids.length !== 0;
+}
+
 // Undefined means there is no ordinary query evidence in the legacy replay.
 function replayFirstTurnDone(replay: readonly string[], parseFrameName: (frame: string) => string): boolean | undefined {
   let observed = false, pending = false;
@@ -16,7 +36,7 @@ function replayFirstTurnDone(replay: readonly string[], parseFrameName: (frame: 
     switch (parseFrameName(frame)) {
       case "agent:query": {
         try {
-          const payload = JSON.parse(frame.match(/^data: (.+)$/m)?.[1] ?? 'null')?.payload;
+          const payload = JSON.parse(frame.match(/^data: ([^\r\n]+)$/m)?.[1] ?? 'null')?.payload;
           if (payload?.steering) break;
           pending = typeof payload?.query === "string" && !payload.command;
           observed ||= pending;
@@ -76,39 +96,11 @@ export function installLazySessionRestore(
         try {
           let loadedReplay = false;
           let replayBytes: Buffer | undefined;
-          const decodeReplay = (raw: string) => raw.split("\n\n").filter(l => l.trim()).map(l => l + "\n\n").filter(f => !isDroppedRestoreFrame(f));
-          // Load replay file
+          // Keep bytes private until the checkpoint and branch are verified:
+          // SSE can still serve session.replay when a restore rejects.
           try {
             const replayPath = path.join(SESSIONS_DIR, `${id}.replay.jsonl`);
             replayBytes = await Promise.race([fs.promises.readFile(replayPath), cancelledRestore]);
-            const replayRaw = replayBytes.toString("utf8");
-            const replayFrames = replayRaw.split("\n\n").filter((l) => l.trim()).map((l) => l + "\n\n")
-              // Drop transient UI frames and legacy thinking-chunk frames
-              // (no longer persisted; they only inflate the frame count).
-              // Cheap substring pre-filter — no JSON.parse per frame.
-              .filter((f) => !isDroppedRestoreFrame(f));
-            if (replayFrames.some(f => !["session:title", "agent:info"].includes(parseFrameName(f) ?? ""))) {
-              // Keep the FULL history: tail=100 resyncs slice at send time
-              // (openSseMulti), so truncating here only loses old turns.
-              session.replay = replayFrames;
-              loadedReplay = true;
-              // SSE control frames (hub:replay-starting/done, ui:error,
-              // reemit agent:info) are written straight to clients without
-              // touching meta lastFrameSeq, and an idle session has no 2s
-              // flush timer — so the persisted counters can lag the ids a
-              // client has already seen.  Raise frameSeq past the max id in
-              // the restored file (ids are monotonic, so the last frame's
-              // id is the max; the file was just fully read, so this is
-              // free) — otherwise a restart could reissue old ids and a
-              // since=N incremental reconnect would filter new frames
-              // permanently.  Monotonicity is preserved: the raised
-              // counter keeps every new frame id larger than replayed ones.
-              const lastId = replayFrameId(replayFrames[replayFrames.length - 1]!);
-              if (lastId !== null) {
-                advanceFrameSequence(lastId, true);
-                if (lastId > session.lastFrameSeq) session.lastFrameSeq = lastId;
-              }
-            }
           } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
 
           if (session._closing || session._closed) throw new Error("session closing");
@@ -131,56 +123,60 @@ export function installLazySessionRestore(
             }
           }
 
-          // A checkpoint mismatch invalidates the projection. Missing legacy
-          // checkpoints do not invalidate independent shell/command history.
-          if (session.store && treeReplay) {
+          // All backends write a commit boundary. Only native sessions can
+          // reconstruct a rejected projection from the active tree.
+          {
+            const tree = treeReplay ? session.store : undefined;
             const checkpoint = path.join(SESSIONS_DIR, `${id}.replay-state.json`);
             let raw: string | undefined;
             try {
               raw = await Promise.race([fs.promises.readFile(checkpoint, "utf-8"), cancelledRestore]);
               const saved = JSON.parse(raw);
-              if (!saved || typeof saved.leaf !== "string") throw new SyntaxError("invalid replay checkpoint");
-              if (replayBytes && (saved.bytes !== undefined || saved.sha256 !== undefined)) {
-                const committed = committedReplay(replayBytes, saved);
-                if (Buffer.byteLength(committed) !== replayBytes.length) {
-                  session.replay = decodeReplay(committed);
-                  loadedReplay = session.replay.some(f => !["session:title", "agent:info"].includes(parseFrameName(f) ?? ""));
-                  replayNeedsCheckpoint = true;
-                }
-              }
-              if (saved.leaf !== session.store.getActiveLeaf()) {
-                loadedReplay = false;
+              if (!saved || (typeof saved.leaf !== "string" && (tree || saved.leaf !== null))) throw new SyntaxError("invalid replay checkpoint");
+              const committed = committedReplayBytes(replayBytes ?? Buffer.alloc(0), saved);
+              replayNeedsCheckpoint = !!tree && committed.length !== replayBytes?.length;
+              replayBytes = committed;
+              if (tree && saved.leaf !== tree.getActiveLeaf()) {
+                replayBytes = undefined;
                 replayNeedsCheckpoint = true;
               }
             } catch (err) {
-              if (err instanceof SyntaxError) {
-                // Keep both source artifacts before replacing the projection.
+              const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
+              if (!tree) {
+                // Permit old files with no sidecar, but never overwrite the
+                // only copy of an external conversation on a failed read.
+                if (!missing) throw err;
+              } else if (err instanceof SyntaxError || (missing && replayBytes?.length && fs.existsSync(treePath) && staleLegacyReplay(tree, replayBytes))) {
+                // An unbound replay cannot identify the active fork after a
+                // rewind. Preserve it before rebuilding from the journal.
                 await withContextLock(session, async () => {
                   if (session._closing || session._closed) throw new Error("session closing");
                   const suffix = `.recovery-${Date.now()}-${randomBytes(4).toString("hex")}`;
-                  await fs.promises.writeFile(checkpoint + suffix, raw ?? "", { flag: "wx" });
+                  if (!missing) await fs.promises.writeFile(checkpoint + suffix, raw ?? "", { flag: "wx" });
                   const replayPath = path.join(SESSIONS_DIR, `${id}.replay.jsonl`);
                   try { await fs.promises.copyFile(replayPath, replayPath + suffix, fs.constants.COPYFILE_EXCL); }
                   catch (backupError) { if ((backupError as NodeJS.ErrnoException).code !== "ENOENT") throw backupError; }
                 });
-                loadedReplay = false;
-              } else if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-                if (fs.existsSync(treePath) && !session.store.buildMessages().length) {
-                  // Empty trees can still have legitimate shell history. Only
-                  // stale conversation frames require an empty projection.
-                  const hasConversation = session.replay.some(frame => {
-                    try {
-                      const line = frame.split("\n").find(l => l.startsWith("data: "));
-                      if (!line) return false;
-                      const { meta, payload } = JSON.parse(line.slice(6));
-                      return (meta?.name === "agent:query" && !payload?.command)
-                        || meta?.name === "agent:response-segment";
-                    } catch { return false; }
-                  });
-                  if (hasConversation) loadedReplay = false;
-                }
-              } else { throw err; }
-              replayNeedsCheckpoint = true;
+                replayBytes = undefined;
+              } else if (!missing) { throw err; }
+              replayNeedsCheckpoint = !!tree;
+            }
+          }
+          if (replayBytes) {
+            const frames: string[] = [];
+            for (const frame of replayFrames(replayBytes)) {
+              if (!isDroppedRestoreFrame(frame)) frames.push(frame);
+            }
+            if (frames.some(f => !['session:title', 'agent:info'].includes(parseFrameName(f) ?? ''))) {
+              session.replay = frames;
+              loadedReplay = true;
+              // Metadata can trail committed SSE ids after a restart. Never
+              // advance past an uncommitted tail or an unsafe integer.
+              const lastId = replayFrameId(frames[frames.length - 1]!);
+              if (lastId !== null && Number.isSafeInteger(lastId)) {
+                advanceFrameSequence(lastId, true);
+                if (lastId > session.lastFrameSeq) session.lastFrameSeq = lastId;
+              }
             }
           }
           if (session.store && !loadedReplay && treeReplay) {
@@ -202,10 +198,8 @@ export function installLazySessionRestore(
                 { source: id, ts: Date.now(), id: `hub:${id}:recovery`, name: "agent:cancelled" },
                 {},
               );
-              // Deliberately NOT persisted (recovery marker, rebuilt on the
-              // next restore) — but like pushFrame it must still track the
-              // per-session high-water mark so meta lastFrameSeq never lags
-              // an id a client may have seen.
+              // A repaired checkpoint can include this marker. Track the
+              // high-water mark even if no checkpoint is written this time.
               session.replay.push(frame);
               const m = frame.match(frameIdRe);
               if (m) session.lastFrameSeq = Math.max(session.lastFrameSeq, Number(m[1]));
@@ -251,17 +245,22 @@ export function installLazySessionRestore(
       }
       session.bridge = b;
       if (!ordinaryExternal) session.firstTurnDone = !!(msgs?.length);
-      b.onEvent((e) => { try { routeEvent(session, e); } catch (err) { console.error("[hub] routeEvent error:", err); } });
+      b.onEvent((e) => {
+        if (session.bridge !== b) return;
+        try { routeEvent(session, e); } catch (err) { console.error("[hub] routeEvent error:", err); }
+      });
       b.onClose(() => {
-        if (isExternalConversationKind(session.kind) && session.bridge === b && !session._restorePromise
+        if (session.bridge !== b) return;
+        if (isExternalConversationKind(session.kind) && !session._restorePromise
           && !session._closing && !session._closed) {
           session.bridge = null as unknown as Bridge;
           installLazySessionRestore(sessions, opts, session, treePath, compactionStrategy, adapters);
           return;
         }
-        try { if (session.bridge !== b) return; if (session._restorePromise) { cancelRestore(); return; } session.collaboration?.stopSession(session.id); session._closed = true; stopIdleWatchdog(session); if (sessions.get(id) === session) sessions.delete(id); for (const r of session.sseClients) { try { r.end(); } catch {} } session.sseClients.clear(); releaseClosedReplay(session); } catch (err) { console.error("[hub] bridge onClose error:", err); }
+        try { if (session._restorePromise) { cancelRestore(); return; } session.collaboration?.stopSession(session.id); session._closed = true; stopIdleWatchdog(session); if (sessions.get(id) === session) sessions.delete(id); for (const r of session.sseClients) { try { r.end(); } catch {} } session.sseClients.clear(); releaseClosedReplay(session); } catch (err) { console.error("[hub] bridge onClose error:", err); }
       });
       b.onError((err) => {
+        if (session.bridge !== b) return;
         try { routeEvent(session, { name: "agent:error", payload: { message: String(err) } }); } catch (e) { console.error("[hub] bridge onError error:", e); }
       });
       // The capture IDs must describe the exact branch handed to the bridge.
@@ -272,11 +271,7 @@ export function installLazySessionRestore(
         throw new Error("Conversation history changed during bridge setup; reopen to retry.");
       }
       if (entryIds) {
-        session.capture = createCapture(b, () => session.store ?? null, {
-          onWarn: (msg) => console.error(`[hub] ${id}: ${msg}`),
-          onFlushResult: session._historyWriterLifecycle?.onCaptureResult,
-          shutdownSignal: session._historyWriterLifecycle?.shutdownSignal,
-        });
+        session.capture = createCapture(session, b);
         session.capture.resetTo(entryIds);
       }
       await Promise.race([b.ready(), cancelledRestore]);

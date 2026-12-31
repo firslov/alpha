@@ -5,7 +5,7 @@ import type { AgentMessage, CompactionEntry, SessionStore } from "./session-stor
 import type { CompactionStrategyHook } from "../bridges/types.js";
 import { isSystemNoteMessage } from "./summarize.js";
 import { projectToolCalls } from "./tool-call-projection.js";
-import { estimateContextTokens, estimateToolTokens, measureContext, fallbackMemory, recoverMemory, inputAnchor, onlySourceReads, parseMemory, summaryInput, validateCheckpointMemory, type ContextCheckpoint } from "./context-memory.js";
+import { estimateContextTokens, estimateToolTokens, measureContext, fallbackMemory, recoverMemory, anchorSummaryGoal, onlySourceReads, parseMemory, summaryInput, validateCheckpointMemory, type ContextCheckpoint } from "./context-memory.js";
 import { previewToolResults } from './tool-result-preview.js';
 import { assignmentMemory, indexArchived, projectAssignments, type AssignmentHistory } from './assignment-context.js';
 import { SummaryOutputLimitError } from "./summary-client.js";
@@ -95,17 +95,24 @@ export function meaningfulSavings(before: number, after: number): boolean {
 
 /** Cut between completed tool interactions, including parallel batches. */
 export function safeCutPoints(messages: AgentMessage[]): number[] {
-  const points: number[] = [], pending = new Set<string>();
+  const points: number[] = [], pending = new Map<string, number>();
   let unknownCall = false;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
+    // Legacy batches may repeat an ID. Each result settles just one call,
+    // and a later assistant batch cannot settle an earlier one.
+    if (m.role === "assistant" && pending.size) return [];
     if (i > 0 && !pending.size && !unknownCall && m.role !== "tool" && !isSystemNoteMessage(m)) points.push(i);
     for (const call of m.tool_calls ?? []) {
-      if (call.id) pending.add(call.id); else unknownCall = true;
+      if (call.id) pending.set(call.id, (pending.get(call.id) ?? 0) + 1); else unknownCall = true;
     }
-    if (m.role === "tool" && m.tool_call_id) pending.delete(m.tool_call_id);
+    if (m.role === "tool" && m.tool_call_id) {
+      const count = pending.get(m.tool_call_id) ?? 0;
+      if (count > 1) pending.set(m.tool_call_id, count - 1);
+      else pending.delete(m.tool_call_id);
+    }
   }
-  return points;
+  return pending.size ? [] : points;
 }
 
 function fingerprint(value: unknown): string {
@@ -178,6 +185,11 @@ export function createCompactionStrategy(
     running = true;
     const started = Date.now();
     const diagnostic: CompactionDiagnostic = { outcome: "unchanged" };
+    const progress = (phase: import('../request-diagnostics.js').CompactionPhase) => {
+      if (helpers.signal?.aborted || !request || request.reason === 'manual') return;
+      try { helpers.progress?.(phase); } catch { /* UI failures cannot change a checkpoint. */ }
+    };
+    progress('compacting');
     let recoveryFailed = false, reportDiagnostic = true;
     try {
       // The kernel budget belongs to the model at entry, not the model after capture I/O.
@@ -254,6 +266,8 @@ export function createCompactionStrategy(
       const target = typeof requested === "number" && Number.isFinite(requested) && requested > 0
         ? Math.min(requested, budget?.promptLimit ?? Infinity) : budget?.target ?? 20000 + overhead;
       diagnostic.target = target;
+      const defaultAuto = !force && request?.reason === 'auto' && budget?.defaultThreshold === true &&
+        budget.shouldCompact && target === budget.target && (!requested || requested === target);
       if (!force && request?.reason !== "overflow" && before <= target && requested !== 0) { diagnostic.reason = "below-target"; return null; }
       const key = `${snapshot.revision}:${snapshot.contextKey}:${target}:${budget?.codex}:${budget?.toolPreviews}:${snapshot.fingerprint}`;
       if (key === lastUnproductive) return null;
@@ -311,8 +325,15 @@ export function createCompactionStrategy(
           else hi = mid;
         }
       }
+      // Only deepen a source-only cut on a long, recoverable Codex run. Keep
+      // the normal candidate if another batch contains a decision, failure,
+      // correction, or would cut substantially past 55%. Bound extra scans.
+      const deeper = defaultAuto && budget?.codex && allowLocalReads && !assignment && !reproject &&
+        budget.promptLimit >= 100_000 && messages.at(-1)?.role === 'tool'
+        ? Math.floor(budget.promptLimit * 0.55) : 0;
       const search = (from: number) => {
-        let best: typeof chosen;
+        let best: typeof chosen, normal: typeof chosen;
+        let extra = 0;
         for (const cut of boundaries.slice(from)) {
           const firstKeptId = snapshot.ids[cut]!;
           const end = sourcePositions.get(firstKeptId) ?? -1;
@@ -324,8 +345,15 @@ export function createCompactionStrategy(
           const memory = withReceipts(fallbackMemory(receipts.residual, previous, readsOnly), receipts.notes, previous), tail = tailAt(cut);
           const estimate = overhead + historyTokens([{ role: "user", content: assignmentMemory(evicted, memory, "fallback", userQuotes, archived) }, ...tail]);
           if (!best || estimate < best.estimate) best = { cut, firstKeptId, evicted, delta, receipts, memory, estimate, readsOnly };
-          if (estimate <= target || estimateContextTokens(tail, budget?.codex) < minTail) break;
+          if (normal && (!readsOnly || estimate < deeper - 2048 || ++extra > 8 || estimateContextTokens(tail, true) < minTail)) return normal;
+          if (estimate <= target) {
+            if (normal && estimate <= deeper) diagnostic.adaptiveTarget = deeper;
+            if (!deeper || !readsOnly || estimate <= deeper) break;
+            normal ??= best;
+          }
+          if (estimateContextTokens(tail, budget?.codex) < minTail) return normal ?? best;
         }
+        if (normal && best && best.estimate > deeper) return normal;
         return best;
       };
       chosen = search(start);
@@ -387,11 +415,20 @@ export function createCompactionStrategy(
             // Bound a silent provider separately from a visibly progressing
             // stream. Partial JSON is never accepted. Even a trickle hits a
             // fixed wall and a late callback cannot resurrect either timer.
-            const idleMs = deadline(input.inputTokens);
-            const expire = () => controller.abort(timedOut);
-            const idle = setTimeout(expire, idleMs);
-            const hard = setTimeout(expire, Math.min(85_000, idleMs * 2));
-            const onText = () => { if (!controller.signal.aborted) idle.refresh(); };
+            const idleMs = deadline(input.inputTokens), summaryStart = Date.now();
+            const expire = (hardLimit: boolean) => {
+              if (controller.signal.aborted) return;
+              diagnostic.summaryWait = hardLimit ? 'hard-limit' : diagnostic.firstTextMs === undefined ? 'first-text' : 'after-text';
+              controller.abort(timedOut);
+            };
+            const idle = setTimeout(() => expire(false), idleMs);
+            const hard = setTimeout(() => expire(true), Math.min(85_000, idleMs * 2));
+            const onText = () => {
+              if (!controller.signal.aborted) {
+                diagnostic.firstTextMs ??= Date.now() - summaryStart;
+                idle.refresh();
+              }
+            };
             let rejectAbort!: (reason: unknown) => void;
             const abort = new Promise<never>((_, reject) => { rejectAbort = reject; });
             const onAbort = () => rejectAbort(controller.signal.reason);
@@ -404,6 +441,8 @@ export function createCompactionStrategy(
             const summarize = Promise.resolve().then(() => {
               controller.signal.throwIfAborted();
               if (helpers.contextKey?.() !== contextKey) return null;
+              progress('summarizing');
+              controller.signal.throwIfAborted();
               attempted = true;
               inputTokens = input.inputTokens;
               return helpers.summarize!(input.messages, summaryLimits.summaryOutputTokens, controller.signal,
@@ -430,6 +469,7 @@ export function createCompactionStrategy(
             } finally {
               clearTimeout(idle);
               clearTimeout(hard);
+              diagnostic.summaryMs = Date.now() - summaryStart;
               parent?.removeEventListener("abort", onCancel);
               controller.signal.removeEventListener("abort", onAbort);
             }
@@ -437,23 +477,34 @@ export function createCompactionStrategy(
         }
       }
       if (parent?.aborted) return null;
+      progress('checkingContext');
       const estimate = (m: typeof memory, kind: typeof mode) => overhead + historyTokens([
         { role: "user", content: assignmentMemory(chosen!.evicted, m, kind, userQuotes, archived) }, ...tailAt(chosen!.cut),
       ]);
-      // A longer semantic answer cannot consume the runway reserved by planning.
+      diagnostic.omittedRecords = omittedRecords;
+      // A default automatic cut is a soft target, never a larger model budget.
+      // Keep at least 98% of the planned runway; explicit targets remain strict.
       if (mode === 'semantic') {
         // A syntactically valid summary can still omit the newest instruction
         // or copy an older goal. Pin the actual input before accepting the cut.
         const lastUser = chosen.evicted.slice().reverse().find(e => e.message.role === 'user');
-        if (lastUser && !memory.state.goal.some(item => item.sourceIds.includes(lastUser.id))) {
-          memory.state.goal = [inputAnchor(lastUser)];
-        }
+        if (lastUser) anchorSummaryGoal(memory, lastUser);
         const merged = restoreEvidence(memory, chosen.memory);
         const validMerge = merged && validateCheckpointMemory({version:1,mode,memory:merged} as ContextCheckpoint, new Set(sourcePositions.keys()));
         const size = validMerge ? estimate(validMerge, mode) : Infinity;
-        if (!merged || size > Math.max(target, chosen.estimate) || !meaningfulSavings(before, size)) {
+        const slack = defaultAuto && budget && chosen.estimate <= target
+          ? Math.max(0, Math.min(1024, Math.floor((Math.min(budget.threshold, budget.promptLimit) - target) * 0.02))) : 0;
+        if (Number.isFinite(size)) diagnostic.summaryOverTarget = Math.max(0, size - target);
+        const rejection = !merged ? 'merge' : !validMerge ? 'evidence'
+          : size > Math.max(target + slack, chosen.estimate) || (budget && size > budget.promptLimit) ? 'budget'
+          : !meaningfulSavings(before, size) ? 'savings' : undefined;
+        if (rejection || !merged) {
+          diagnostic.summaryFit = rejection;
           memory = chosen.memory; mode = 'fallback'; diagnostic.reason = 'summary-too-large';
-        } else memory = merged;
+        } else {
+          if (size > Math.max(target, chosen.estimate)) diagnostic.summaryFit = 'elastic';
+          memory = merged;
+        }
       }
       const checkpoint: ContextCheckpoint = { version: 1, sourceLeaf: snapshot.leaf, mode, memory, userQuotes,
         diagnostics: { target, estimatedAfter: estimate(memory, mode), elapsedMs: Date.now() - started,

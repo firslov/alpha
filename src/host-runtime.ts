@@ -32,7 +32,7 @@ export interface DesktopServices extends Pick<HubOpts, 'remoteSecretStore' | 'pl
 
 // The shell owns native handles. Only the capabilities it explicitly supplies
 // are available to this local Hub; never serialize them into the Web API.
-export async function prepareDesktopHub({ webRoot, port }: Pick<HubOpts, 'webRoot' | 'port'>, services: DesktopServices) {
+export async function prepareDesktopHub({ webRoot, port, confirmReplayRetry, selfDebug }: Pick<HubOpts, 'webRoot' | 'port' | 'confirmReplayRetry' | 'selfDebug'>, services: DesktopServices) {
   const { startHub, AshBridge } = await loadHostRuntime(services.transport);
   const { createDesktopIntegrations } = await import('./integrations.js');
   const desktopIntegrations = await createDesktopIntegrations(services.resolveProxy ?? (() => undefined));
@@ -44,7 +44,7 @@ export async function prepareDesktopHub({ webRoot, port }: Pick<HubOpts, 'webRoo
   const prepareTypeScript = () => loading ??= Promise.resolve().then(beforeTypeScript)
     .then(() => ensureTsSupport()).finally(() => { loading = undefined; });
   const options: HubOpts = {
-    host: '127.0.0.1', port, webRoot, desktopIntegrations, prepareTypeScript,
+    host: '127.0.0.1', port, webRoot, desktopIntegrations, prepareTypeScript, confirmReplayRetry, selfDebug,
     remoteSecretStore, pluginSecretStore, openBackendWorkspace, revealPluginResource,
     enableBrowserPages: browser?.enable,
     onConversationTurnSettled: browser?.turnSettled,

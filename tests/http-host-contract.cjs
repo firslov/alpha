@@ -63,7 +63,8 @@ test('real host snapshots/invalidations agree with legacy routes and optional fe
     assert.equal((await f.api('/api/projects')).value[0].sessionIds[0], id);
     assert.equal((await f.api('/' + id + '/submit', { query: 'Fixture core-only turn' })).status, 200);
     assert.equal((await f.api('/' + id + '/cancel', {})).status, 200);
-    assert.equal((await f.api('/' + id + '/export')).status, 200);
+    assert.equal((await f.api('/' + id + '/autocomplete')).status, 200);
+    assert.equal((await f.api('/' + id + '/export')).status, 404);
     const reenabled = await f.api('/api/extensions/provider-balance/enabled', { enabled: true });
     assert.equal(reenabled.status, 200);
     assert.equal((await f.api('/api/balance?provider=fixture')).status, 200, 'ordinary disable must not permanently close the service');
@@ -123,6 +124,26 @@ test('HTTP shutdown drains a response that becomes idle after server.close', asy
     assert.equal(failures.length, 0, 'shutdown failed: ' + failures.map(String).join('; '));
   } finally {
     agent.destroy();
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('HTTP shutdown reports the deadline and releases a response that never drained', async () => {
+  const { shutdownHub } = env({ globals: { setTimeout, clearTimeout, setInterval, clearInterval } }).hub();
+  let socket;
+  const server = http.createServer((req, res) => { socket = req.socket; res.write('pending'); });
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const request = http.get({ host: '127.0.0.1', port: server.address().port, agent: false });
+    const [response] = await once(request, 'response');
+    response.resume();
+    const failures = await shutdownHub(server);
+    assert.equal(failures.length, 1);
+    assert.match(String(failures[0]), /HTTP server shutdown timed out/);
+    assert.equal(socket.destroyed, true, 'overdue HTTP response must not keep the host alive');
+  } finally {
     server.closeAllConnections();
     if (server.listening) await new Promise(resolve => server.close(resolve));
   }
@@ -549,7 +570,7 @@ test('shutdown preserves a fully submitted skill installation and its final HTTP
   const executing = new Promise(resolve => { entered = resolve; });
   const f = await fixture({ modules: { 'node:child_process': { ...require('node:child_process'),
     execFile(_file, args, _options, callback) {
-      if (args[0] === '--version') { releaseGit = () => callback(null, 'git fixture', ''); entered(); return; }
+      if (args[0] === '--version') { releaseGit = () => callback(null, 'git version 2.50.1', ''); entered(); return; }
       assert.equal(args[0], 'clone');
       const destination = args.at(-1);
       fs.mkdirSync(destination, { recursive: true });

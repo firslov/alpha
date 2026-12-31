@@ -14,6 +14,14 @@ const {env,Bridge,path,root,fs}=require('./harness.cjs');const assert=require('n
  const response=await fetch(url,{headers});assert.deepEqual(Buffer.from(await response.arrayBuffer()),png);
  const chunk=await(await fetch(url+'?offset=0',{headers})).json();assert.deepEqual(Buffer.from(chunk.data,'base64'),png);
  assert.equal((await fetch(url+'?offset=-1',{headers})).status,400);
+ const snapshot=path.join(e.dir,'hub-sessions','image-resources',id,resource.id);
+ const statuses=[];
+ for(const change of [()=>fs.writeFileSync(snapshot,Buffer.alloc(png.length)),()=>fs.unlinkSync(snapshot)]){
+  change();
+  for(const method of ['GET','HEAD']){const r=await fetch(url,{method,headers});await r.arrayBuffer();statuses.push(r.status);}
+ }
+ assert.deepEqual(statuses,[409,409,404,404],'HEAD must agree with GET on damaged and missing snapshots');
+ console.log('PASS missing and damaged image snapshots have consistent GET/HEAD status');
  await fetch(base+`/${id}/`,{method:'DELETE',headers});assert.equal((await fetch(url,{headers})).status,404);await assert.rejects(bridges[0].opts.imageResources.publish('image.png'));
  console.log('PASS image resources: real HTTP auth, session isolation, snapshots, HEAD, chunk reads, deletion and stale services');
  }finally{await hub.shutdown();fs.rmSync(e.dir,{recursive:true,force:true});}

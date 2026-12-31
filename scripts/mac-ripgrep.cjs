@@ -13,10 +13,29 @@ function checkPackage(directory, arch, version) {
   const pkg = readJSON(path.join(directory, 'package.json'));
   if (pkg.name !== `@vscode/ripgrep-darwin-${arch}` || pkg.version !== version) throw Error(`Incorrect macOS ripgrep package: ${directory}`);
   const binary = path.join(directory, 'bin', 'rg');
-  const fd = fs.openSync(binary, 'r'), header = Buffer.alloc(8);
-  try { if (fs.readSync(fd, header, 0, 8, 0) !== 8) throw Error('Truncated ripgrep binary'); }
-  finally { fs.closeSync(fd); }
-  if (header.readUInt32LE(0) !== 0xfeedfacf || header.readUInt32LE(4) !== arches[arch]) throw Error(`Wrong ripgrep binary architecture: expected ${arch}`);
+  // Cross-packing cannot execute the other CPU's rg. Validate the thin Mach-O
+  // header, load commands and file-backed segments, not just the CPU prefix.
+  const image = fs.readFileSync(binary);
+  if (image.length < 8) throw Error('Truncated ripgrep binary');
+  if (image.readUInt32LE(0) !== 0xfeedfacf || image.readUInt32LE(4) !== arches[arch]) throw Error(`Wrong ripgrep binary architecture: expected ${arch}`);
+  if (image.length < 32) throw Error('Truncated ripgrep header');
+  if (image.readUInt32LE(12) !== 2) throw Error('Expected a Mach-O executable');
+  const count = image.readUInt32LE(16), end = 32 + image.readUInt32LE(20);
+  if (end > image.length) throw Error('Truncated ripgrep load commands');
+  let offset = 32, fileBacked = false;
+  for (let i = 0; i < count; i++) {
+    if (offset + 8 > end) throw Error('Truncated ripgrep load command');
+    const size = image.readUInt32LE(offset + 4);
+    if (size < 8 || offset + size > end) throw Error('Invalid ripgrep load command');
+    if (image.readUInt32LE(offset) === 0x19) { // LC_SEGMENT_64
+      if (size < 72) throw Error('Truncated ripgrep segment command');
+      const length = image.readBigUInt64LE(offset + 48);
+      if (image.readBigUInt64LE(offset + 40) + length > BigInt(image.length)) throw Error('Truncated ripgrep segment');
+      if (length) fileBacked = true;
+    }
+    offset += size;
+  }
+  if (offset !== end || !fileBacked) throw Error('Invalid ripgrep executable segments');
   if (!(fs.statSync(binary).mode & 0o111)) throw Error(`ripgrep is not executable: ${binary}`);
   return binary;
 }

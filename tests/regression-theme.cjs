@@ -40,6 +40,23 @@ function fixture(saved,systemDark=false,blocked=false){
   u.e.context.window.dispatchEvent({type:'storage',key:'ash-theme',newValue:'unknown'});
   assert(u.doc.documentElement['data-theme']==='dark','invalid stored theme applied');
  });
+ await check('THEME queued storage events cannot undo newer window preferences',()=>{
+  const u=fixture('light');u.e.load('web/js/prefs.js');
+  const area=u.e.context.localStorage,labels=u.doc.getElementById('rail-labels-toggle');
+  const send=(key,newValue,storageArea=area)=>u.e.context.window.dispatchEvent({type:'storage',key,newValue,storageArea});
+  // A detached window queued blue / hidden. This window then clicked dark / shown.
+  u.storage.set('ash-theme','blue');u.storage.set('ash.toolbar.labels','0');
+  u.doc.getElementById('theme-toggle').dispatchEvent({type:'click'});labels.dispatchEvent({type:'click'});
+  assert(u.storage.get('ash-theme')==='dark'&&u.storage.get('ash.toolbar.labels')==='1','missing newer writes');
+  let writes=0;area.setItem=()=>writes++;
+  send('ash-theme','blue');send('ash.toolbar.labels','0');send(null,null);
+  assert(u.doc.documentElement['data-theme']==='dark'&&u.native.at(-1)==='dark'&&labels['aria-pressed']==='true','late storage reverted local preferences');
+  u.storage.set('ash-theme','blue');u.storage.delete('ash.toolbar.labels');send('ash-theme','blue');send(null,null);
+  assert(u.native.at(-1)==='blue'&&labels['aria-pressed']==='false','fresh theme or clear lost');
+  send('ash-theme','dark',u.e.context.sessionStorage);
+  area.getItem=()=>{throw Error('blocked')};send('ash-theme','dark');send('ash.toolbar.labels','1');
+  assert(!writes&&u.native.at(-1)==='blue'&&labels['aria-pressed']==='false','wrong store, blocked read or write-back');
+ });
  await check('THEME unavailable storage still permits switching',()=>{
   const u=fixture(null,true,true);u.e.load('web/js/prefs.js');u.doc.getElementById('theme-toggle').dispatchEvent({type:'click'});
   assert(u.doc.documentElement['data-theme']==='dark','storage failure broke toggle');

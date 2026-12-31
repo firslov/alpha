@@ -11,8 +11,8 @@ const VALID_STATUS = new Set(["pending", "in_progress", "done"]);
 const liveBlock = (session) => {
   const block = session?._todoBlock;
   if (!block) return null;
-  const root = (session.state.replaying && session._replayFrag) || session.streamEl;
-  return root?.contains(block) || (block._planOwner && session.conversationHistory?.plans?.get(block._planOwner) === block) ? block : null;
+  if (session._replayFrag?.contains(block) || session.streamEl?.contains(block)) return block;
+  return block._planOwner && session.conversationHistory?.plans?.get(block._planOwner) === block ? block : null;
 };
 
 // Hidden sessions and replay fragments have no measurable layout. Let CSS

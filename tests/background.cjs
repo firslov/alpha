@@ -168,13 +168,21 @@ test('main process marks explicit quits before windows close and awaits Hub shut
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
   const block = source.slice(source.indexOf('  app.on("before-quit"'), source.lastIndexOf('\n}'));
   let count = 0, quits = 0; const app = new EventEmitter(); app.quit = () => quits++;
-  const context = { app, mainWindow: null, _shuttingDown: false, shutdownHubRef: () => {}, prepareShutdown: async () => { count++; }, console };
+  const context = { app, selfDebug: undefined, mainWindow: null, _shuttingDown: false, shutdownHubRef: () => {}, prepareShutdown: async () => { count++; }, console };
   vm.runInNewContext(block, context);
   const event = { preventDefault() { this.prevented = true; } };
   app.emit('before-quit', event); assert.equal(context._shuttingDown, true); assert.equal(event.prevented, true);
+  const repeat = { preventDefault() { this.prevented = true; } };
+  app.emit('before-quit', repeat); assert.equal(repeat.prevented, true, 'shutdown still pending');
   await settle(); assert.equal(count, 1); assert.equal(quits, 1);
-  app.emit('before-quit', { preventDefault() { assert.fail('second quit must proceed'); } });
+  app.emit('before-quit', { preventDefault() { assert.fail('final quit must proceed'); } });
   assert.equal(count, 1);
+  context._shuttingDown = false; context.shutdownHubRef = () => {};
+  context.autoUpdater = { autoInstallOnAppQuit: true };
+  context.prepareShutdown = async () => { throw Error('unsaved history'); };
+  context.console = { error() {} };
+  app.emit('before-quit', event); await settle();
+  assert.equal(context.autoUpdater.autoInstallOnAppQuit, false); assert.equal(quits, 2);
   context._shuttingDown = false; context.shutdownHubRef = null;
   app.emit('before-quit', {}); assert.equal(context._shuttingDown, true);
 });
@@ -183,12 +191,16 @@ test('installer bypass is active before quitAndInstall and is cleared on failed 
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
   const block = source.slice(source.indexOf('  ipcMain.handle("quit-and-install"'), source.indexOf('  // Manual-install helper'));
   let handler, restarts = 0;
-  const app = new EventEmitter();
+  const app = new EventEmitter(), native = new EventEmitter();
   const context = { ipcMain: { handle: (_, f) => handler = f }, app, hasDownloadedUpdate: () => true, isAdhocSigned: false,
+    require(id) { assert.equal(id, 'electron'); return { autoUpdater: native }; },
     prepareShutdown: () => context.shutdownPromise ??= Promise.resolve(), _installOnQuit: false, restartHubRef: () => restarts++,
     autoUpdater: { quitAndInstall: () => { assert.equal(context._installOnQuit, true); } }, console: { log() {}, error() {} }, setTimeout: cb => cb() };
-  vm.runInNewContext(block, context); const result = await handler();
+  context.installing = false;
+  vm.runInNewContext(block, context);
+  const [result,duplicate] = await Promise.all([handler(),handler()]);
   assert.equal(result.ok, false); assert.equal(context._installOnQuit, false); assert.equal(restarts, 1);
+  assert.equal(duplicate.ok,false); assert.match(duplicate.error,/in progress/);
   context.shutdownPromise = Promise.resolve();
   context.restartHubRef = () => { restarts++; throw Error('failed to launch'); };
   const failed = await handler();
@@ -196,6 +208,18 @@ test('installer bypass is active before quitAndInstall and is cleared on failed 
   context.autoUpdater.quitAndInstall = () => { throw Error('installer unavailable'); };
   assert.equal((await handler()).ok, false);
   assert.equal(restarts, 3); assert.equal(app.listenerCount('will-quit'), 0);
+  assert.equal(app.listenerCount('before-quit'), 0);
+  // A busy renderer can delay will-quit well beyond the installer grace period.
+  context.autoUpdater.quitAndInstall = () => app.emit('before-quit');
+  assert.equal((await handler()).ok, true);
+  assert.equal(restarts, 3); assert.equal(context._installOnQuit, true);
+  assert.equal(native.listenerCount('before-quit-for-update'), 0);
+  app.emit('will-quit');
+  // Squirrel signals the handoff before the application sees before-quit.
+  context.installing = false;
+  context.autoUpdater.quitAndInstall = () => native.emit('before-quit-for-update');
+  assert.equal((await handler()).ok, true);
+  assert.equal(restarts, 3); assert.equal(app.listenerCount('before-quit'), 0);
 });
 
 for (const [platform, asset] of [['darwin', 'trayTemplate.png'], ['win32', 'tray.ico'], ['linux', 'tray.png']]) {
@@ -232,11 +256,11 @@ test('tray starts after the local Hub listens, including when the fallback windo
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
   const readyBlock = source.slice(source.indexOf('  app.whenReady().then'), source.indexOf('  app.on("window-all-closed"'));
   const listenBlock = source.slice(source.indexOf('  const onListening ='), source.indexOf('const gotTheLock')).trim().slice(0,-1);
-  for (const listening of [false,true]) for (const hasWindow of [false, true]) {
+  for (const listening of [false,true]) for (const hasWindow of [false, true]) for(const quitting of [false,true]) {
     const calls = [], app = new EventEmitter(), server = new EventEmitter();
     app.whenReady = () => ({ then: fn => fn() });
     const context = {
-      app, server, process: { platform: 'darwin' }, isDev: true,
+      app, server, process: { platform: 'darwin' }, isDev: true, selfDebug: undefined,
       require: id => { assert.equal(id,'./media-permissions.cjs'); return require('../electron/media-permissions.cjs'); },
       HUB_PORT: 7878, systemPreferences: {}, electronSession: {defaultSession: {setPermissionRequestHandler() {},setPermissionCheckHandler() {}}},
       Menu: { buildFromTemplate: () => [], setApplicationMenu() {} },
@@ -251,10 +275,13 @@ test('tray starts after the local Hub listens, including when the fallback windo
     vm.runInNewContext(readyBlock, context);
     assert.deepEqual(calls, ['starting-server'], 'tray must not expose links before imports and server startup complete');
     server.listening = listening;
+    context._shuttingDown = listening && quitting;
     vm.runInNewContext(listenBlock, context);
     if (!listening) assert.deepEqual(calls, ['starting-server']);
+    context._shuttingDown = quitting;
     server.emit('listening');
-    assert.deepEqual(calls, hasWindow ? ['starting-server', 'tray'] : ['starting-server', 'tray', 'window']);
+    if (quitting) assert.deepEqual(calls,['starting-server'],'a late listening event must not reopen a quitting desktop');
+    else assert.deepEqual(calls, hasWindow ? ['starting-server', 'tray'] : ['starting-server', 'tray', 'window']);
   }
 });
 
@@ -330,12 +357,16 @@ test('desktop readiness survives in-page and child-frame navigation but resets o
   const block = source.slice(source.indexOf('function trackWindow(win)'), source.indexOf('function resolveWebRoot()'));
   const win = new EventEmitter(); win.webContents = new EventEmitter();
   const ready = new WeakSet([win.webContents]);
-  const context = { background: { trackWindow() {} }, desktopReady: ready, windowZOrder: [] };
+  const context = { background: { trackWindow() {} }, desktopReady: ready, windowZOrder: [], mainWindow: win, updaterReady: true };
   vm.runInNewContext(block + '; globalThis.track = trackWindow;', context); context.track(win);
   win.webContents.emit('did-start-navigation', {}, 'http://127.0.0.1:7878/abcdef/', true, true);
   assert.equal(ready.has(win.webContents), true, 'pushState/popstate keeps the renderer and its listeners');
   win.webContents.emit('did-start-navigation', {}, 'http://127.0.0.1:7878/frame', false, false);
   assert.equal(ready.has(win.webContents), true, 'child-frame loading does not replace the desktop renderer');
+  const detached = new EventEmitter(); detached.webContents = new EventEmitter(); context.track(detached);
+  detached.webContents.emit('did-start-navigation', {}, 'http://127.0.0.1:7878/', false, true);
+  assert.equal(context.updaterReady, true, 'only a new main window document resets the update subscription');
   win.webContents.emit('did-start-navigation', {}, 'http://127.0.0.1:7878/', false, true);
   assert.equal(ready.has(win.webContents), false, 'a fresh page must register its desktop listeners again');
+  assert.equal(context.updaterReady, false);
 });

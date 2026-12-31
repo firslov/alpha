@@ -274,6 +274,15 @@ test(
       assert.deepEqual(await fresh("project_work_link", { ...base, work: "recover", attempt: pending.attempt }), { taskId: recovered.taskId });
       assert.equal((await fresh("conversation_send", pending.send)).taskId, recovered.taskId);
       assert.equal(sent, 2);
+      const settle = async (work,attempt,taskId,decision='accepted') => {
+        tasks.deliver(taskId,'member',{summary:'checked',artifacts:[],unresolved:[]});
+        tasks.finish(taskId,'completed');
+        const review=await fresh('project_work_review',{work,step:'a',attempt,taskId,decision,reason:'fixture checked',
+          ...(decision==='blocked'?{block:{resumeWhen:'Fixture available'}}:
+            {checks:[{criterion:1,outcome:'met',evidence:'Confirmed host receipt '+taskId}]})});
+        assert.equal(review.decision,decision);
+      };
+      await settle('recover',pending.attempt,recovered.taskId);
       await fresh("project_work_plan", {
         work: "compact", goal: "Only the recipient needs to see this text", steps: [
           { id: "a", member: "member", output: "output.md", criteria: "verified" },
@@ -293,6 +302,7 @@ test(
       assert.match(tasks.get(receipt.taskId).message, /Only the recipient needs to see this text/);
       assert.deepEqual(await fresh("project_work_dispatch", sendByRef), receipt);
       assert.equal(sent, 3);
+      await settle('compact',brief.attempt,receipt.taskId);
       await fresh("project_work_plan", {
         work: "one-call", goal: "One dispatch attempt", steps: [
           { id: "a", member: "member", output: "a.md", criteria: "verified" },
@@ -307,9 +317,12 @@ test(
       const duplicate = await fresh("project_work_dispatch", oneCall);
       assert.equal(duplicate.taskId, oneReceipt.taskId);
       assert.equal(sent, 4);
+      await settle('one-call',oneReceipt.attempt,oneReceipt.taskId,'blocked');
       // Real registered kernel tool (not a direct call to the validator). The
       // host never sees a malformed structured delivery, including on restart.
       await fresh('project_work_plan',{work:'wire',goal:'wire check',steps:[{id:'a',member:'member',output:'fixture observation',criteria:[{initialState:'ready',action:'observe',expected:'report'}]}]});
+      const previous=await fresh('project_work_status',{work:'one-call',view:'handoff'});
+      assert.equal(previous.state,'superseded');assert.equal(previous.closure.successor,'wire');
       const {taskId:wire}=await fresh('project_work_dispatch',{work:'wire',step:'a'});
       const recipient=await open('member'),pack=summary=>({id:wire,summary,artifacts:[],unresolved:[]});
       await assert.rejects(recipient('conversation_deliver',pack('plain')),/尚未提交.*JSON/);

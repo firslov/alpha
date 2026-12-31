@@ -4,12 +4,19 @@ const assert=require('node:assert/strict');
  for(const engine of [chromium,webkit]){
   const b=await engine.launch();
   try{
-   for(const mode of ['system','dark','light','blue']){
+   for(const mode of ['system','dark','light','blue','legacy']){
     const dark=mode==='light'||mode==='blue';
     const color=dark?'#272824':'#f4f2ec';
     const p=await b.newPage({viewport:{width:320,height:680},serviceWorkers:'block',colorScheme:dark?'dark':'light'});
     p.setDefaultTimeout(4000);
     await p.addInitScript(m=>localStorage.setItem('ashub-mobile-theme',m),mode);
+    if(mode==='legacy') await p.addInitScript(()=>{
+      const match=window.matchMedia.bind(window);
+      window.matchMedia=query=>{
+        const mq=match(query);
+        return { get matches(){return mq.matches}, addListener:fn=>mq.addEventListener('change',fn) };
+      };
+    });
     const gate=Promise.withResolvers();
     await p.route('**/*',async r=>{
      const f=new URL(r.request().url()).pathname.slice(8);
@@ -26,9 +33,18 @@ const assert=require('node:assert/strict');
     gate.resolve();await Promise.all([boot,p.waitForLoadState()]);
     await check(color);
     assert.equal(await p.locator('#auth-theme,#theme,#selection-theme').count(),0);
+    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'320px page must not overflow');
     await p.emulateMedia({colorScheme:dark?'light':'dark'});const expected=dark?'#f4f2ec':'#272824';await check(expected);
     await p.evaluate(()=>{document.querySelector('meta[name=theme-color]').content='#000';window.dispatchEvent(new Event('pageshow'))});
     await check(expected);
+    if(mode==='legacy'||mode==='system') {
+      await p.evaluate(()=>{session='aaaaaa';menu(false)});
+      assert(await p.evaluate(()=>document.querySelector('#sidebar').inert));
+      await p.setViewportSize({width:844,height:390});
+      await p.waitForFunction(()=>!document.querySelector('#sidebar').inert);
+      await p.setViewportSize({width:320,height:680});
+      await p.waitForFunction(()=>document.querySelector('#sidebar').inert);
+    }
     console.log(engine.name(),mode,'OK');await p.close();
    }
   }finally{await b.close()}

@@ -38,9 +38,11 @@ test('migrated publisher retains identity, disabled restart stays offline, late 
  assert.equal(socketCount,2,'enabled sharing reconnects on a fresh application instance');assert.equal(saved,beforeRestart,'restart does not enroll or replace identity');
  first.sharing.disable();await first.sharing.close();first.controller.abort();assert.equal(JSON.parse(saved).deviceId,'same-id');assert.equal(JSON.parse(saved).deviceToken,'same-token');
  let second=activate();assert.equal(socketCount,2);assert.equal(second.sharing.status().enabled,false);
- t.mock.method(remoteTransport,'fetch',async(_url,options)=>{body=JSON.parse(options.body);return new Promise(r=>release=r);});
+ let enrollment;
+ t.mock.method(remoteTransport,'fetch',async(_url,options)=>{body=JSON.parse(options.body);enrollment=options.signal;return new Promise(r=>release=r);});
  const configuring=second.sharing.configure({username:'owner',password:'not-persisted',deviceName:'Renamed'},'new-grant');const rejected=assert.rejects(configuring,/取消/);
  assert.equal(body.deviceId,'same-id');assert.equal(body.deviceToken,'same-token');second.controller.abort();release(Response.json({protocol:1,deviceId:'same-id',deviceToken:'rotated',username:'owner'}));await rejected;await second.sharing.close();assert.equal(JSON.parse(saved).enabled,false);assert.equal(JSON.parse(saved).deviceToken,'same-token');assert.equal(socketCount,2);assert(closed>0);
+ assert(enrollment.aborted,'closing the plugin must abort the enrollment transport even if it replies late');
 });
 
 test('directory grants change without enrollment; preserve identity, reject stale approvals and recover persisted scope',async t=>{

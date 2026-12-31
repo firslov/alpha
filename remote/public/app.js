@@ -1,6 +1,6 @@
 /* The remote UI has no kernel or secrets: all effects are delegated to the local Hub. */
 const { toolActivityKey, usageMetrics } = globalThis.AsHubConversationPresentation;
-const { toolDisplayName, thinkingPreview, renderThinkingContent, activityTimestamp, renderActivityTime, diagnosticState, turnLifecycle, activityState } = globalThis.AsHubConversationPresentation;
+const { toolDisplayName, thinkingPreview, renderThinkingContent, activityTimestamp, renderActivityTime, diagnosticState, childLaunch, turnLifecycle, activityState } = globalThis.AsHubConversationPresentation;
 const $ = id => document.getElementById(id);
 const base = new URL('./', location.href);
 let user = '', device = '', session = '', devices = [], sessions = [], source, generation = 0, poll, authMode = 'login';
@@ -90,7 +90,14 @@ const memoryStorage = new Map(), inFlightSends = new Map(), pendingChecks = new 
 const storage = {
   get(k) { if (memoryStorage.has(k)) return memoryStorage.get(k); try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { memoryStorage.set(k, String(v)); try { localStorage.setItem(k, v); } catch {} },
-  remove(k) { memoryStorage.set(k, null); try { localStorage.removeItem(k); } catch {} }
+  remove(k) {
+    memoryStorage.set(k, null);
+    try {
+      localStorage.removeItem(k);
+      // Keep tombstones on storage failure, but let later cross-tab sends surface.
+      if (/:pending(?::draft|:images)?$/.test(k)) memoryStorage.delete(k);
+    } catch {}
+  }
 };
 const key = suffix => `ashub-mobile:${user}:${device}:${session}:${suffix}`;
 // Navigation stores IDs only. All labels and access come from fresh authorized catalogs.
@@ -145,8 +152,12 @@ const workflowIcon = confirm => `<svg width="16" height="16" viewBox="0 0 16 16"
 function showProgress(projectId, indicator=false) {
   const project=groups.find(p=>p.id===projectId), catalog=progressSources(project), did=device;
   if(!onlineDevice())return;
-  const {confirmation}=workflowCounts(catalog);
-  const sources=indicator?catalog.filter(s=>{const n=workflowCounts([s]);return confirmation?n.confirmation:n.running}):catalog;
+  const selected = list => {
+    if (!indicator) return list;
+    const {confirmation}=workflowCounts(list);
+    return list.filter(s=>{const n=workflowCounts([s]);return confirmation?n.confirmation:n.running});
+  };
+  const sources=selected(catalog);
   const auth=authGeneration, view=generation;
   const restore=()=>{
     if(auth!==authGeneration || view!==generation || did!==device)return;
@@ -161,18 +172,40 @@ function showProgress(projectId, indicator=false) {
   };
   if(sources.length===1)return open(sources[0]);
   if(sources.length) {
-    const titles=new Map(sessions.map(s=>[s.instanceId,s.title||'协调对话']));
-    const label=e=>titles.get(e.sessionId)||'协调对话', counts=new Map(), resourceCounts=new Map();
-    for(const e of sources){const title=label(e),key=JSON.stringify([title,e.resourceId]);counts.set(title,(counts.get(title)||0)+1);resourceCounts.set(key,(resourceCounts.get(key)||0)+1);}
-    const choices=el('div','','workflow-coordinators');
-    for(const e of sources){
-      const title=label(e), ref=resourceCounts.get(JSON.stringify([title,e.resourceId]))>1?`${e.pluginId}/${e.resourceId}`:e.resourceId;
-      choices.append(button(counts.get(title)>1?`${title} · ${ref}`:title,()=>open(e)));
-    }
-    modal('选择协调对话',[el('p','按协调对话查看已共享的工作流。','workflow-chooser-note'),choices],restore,project.name);
-    // Don't leave stale coordinator names or buttons visible after revocation.
+    const choices=el('div','','workflow-coordinators'), entries=new Map();
     const identity=s=>JSON.stringify([s.pluginId,s.resourceId,s.sessionId]);
-    progressBinding=()=>{const live=progressSources(groups.find(p=>p.id===projectId)); return device===did && onlineDevice() && sources.every(s=>live.some(v=>identity(v)===identity(s)));};
+    modal('选择协调对话',[el('p','按协调对话查看已共享的工作流和历史记录。','workflow-chooser-note'),choices],restore,project.name);
+    // Keep shared targets in place during a tap, but include newly eligible owners.
+    progressBinding=()=>{
+      if(device!==did || !onlineDevice())return false;
+      const current=progressSources(groups.find(p=>p.id===projectId));
+      const live=new Map(current.map(s=>[identity(s),s]));
+      for(const key of entries.keys())if(!live.has(key))return false;
+      for(const e of selected(current)){
+        const key=identity(e);
+        if(entries.has(key))continue;
+        const choice=button('',()=>open(e)), label=el('span'), badge=el('span','','workflow-record-status');
+        choice.append(label,badge); choices.append(choice); entries.set(key,{label,badge});
+      }
+      const titles=new Map(sessions.map(s=>[s.instanceId,s.title||'协调对话']));
+      const counts=new Map(), resourceCounts=new Map();
+      for(const key of entries.keys()){
+        const e=live.get(key), title=titles.get(e.sessionId), ref=JSON.stringify([title,e.resourceId]);
+        counts.set(title,(counts.get(title)||0)+1);resourceCounts.set(ref,(resourceCounts.get(ref)||0)+1);
+      }
+      for(const [key,{label,badge}] of entries){
+        const e=live.get(key), title=titles.get(e.sessionId);
+        const ref=resourceCounts.get(JSON.stringify([title,e.resourceId]))>1?`${e.pluginId}/${e.resourceId}`:e.resourceId;
+        const name=counts.get(title)>1?`${title} · ${ref}`:title;
+        if(label.textContent!==name)label.textContent=name;
+        const n=workflowCounts([e]);
+        badge.hidden=!n.confirmation&&!n.running;
+        badge.dataset.tone=n.confirmation?'attention':'active';
+        badge.textContent=n.confirmation?'需在桌面确认':n.running?'进行中':'';
+      }
+      return true;
+    };
+    syncProgressBinding();
   }
 }
 function sortProjectMembers(project, members) {
@@ -208,7 +241,9 @@ function notice(message = '', source) {
 }
 async function api(route, body, method = body === undefined ? 'GET' : 'POST', signal = AbortSignal.timeout(30000)) {
   const authEpoch = authGeneration;
-  const r = await fetch(new URL('api/' + route, base), { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: 'no-store' });
+  const headers = { 'Content-Type': 'application/json' };
+  if (user) headers['X-Alpha-Account'] = user;
+  const r = await fetch(new URL('api/' + route, base), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: 'no-store' });
   if (r.ok) return r.json();
   // Gateway errors can arrive as HTML. Keep the HTTP status for recovery.
   const result = await r.json().catch(() => null);
@@ -256,7 +291,7 @@ function auth(mode) { authMode = mode; $('recover-field').hidden = mode !== 'rec
 $('auth-mode').onclick = () => auth(authMode === 'login' ? 'register' : 'login'); $('recover-mode').onclick = () => auth('recover');
 $('login-form').onsubmit = async e => {
   e.preventDefault(); if (authSubmitting) return;
-  const mode = authMode; authSubmitting = true;
+  const mode = authMode; authSubmitting = true; bootPending = false; ++bootRead;
   for (const id of ['auth-submit', 'auth-mode', 'recover-mode']) $(id).disabled = true;
   $('auth-error').textContent = '';
   try {
@@ -277,7 +312,10 @@ function closeSource({retainWait = false} = {}) {
   renderConnectionStatus();
 }
 function signOut() {
-  archiveHistory?.close(); queueEditRecoveries.clear(); unboundShareDevices.clear();
+  bootPending = false;
+  archiveHistory?.close(); unboundShareDevices.clear();
+  if (user) queueCacheAccount = user;
+  clearTimeout(queueTimer); queuedMessages = [];
   composerMedia?.cancel(); saveDraft(); pendingChecks.clear(); authGeneration++; generation++; globalThis.AsHubFilePreview?.close(); menu(false); closeSource(); clearInterval(poll); poll = null;
   user = ''; device = ''; session = ''; devices = []; sessions = []; groups = []; capabilities = {}; capabilitiesDevice = ''; catalogRequest++; taskView++; images = []; sending = false; pendingSend = null;
   resetPluginEntries(); renderPluginEntries();
@@ -290,7 +328,10 @@ function signOut() {
   $('workspace').hidden = true; $('auth').hidden = false; $('modal').close();
 }
 async function start(name) {
-  signOut(); user = name; $('auth').hidden = true; $('workspace').hidden = false; syncWorkspaceView();
+  signOut();
+  // Keep one bounded cache through reauthentication, never across account switches.
+  if (queueCacheAccount !== name) { queueChanges.clear(); queueEditRecoveries.clear(); }
+  user = name; $('auth').hidden = true; $('workspace').hidden = false; syncWorkspaceView();
   const epoch = authGeneration;
   const refresh = async () => { try { await refreshDevices({automatic: true}); } catch (e) { if (user && epoch === authGeneration) notice(e.message); } };
   // Recovery must stay active even if the first request fails.
@@ -344,8 +385,12 @@ function dismissMenu() {
   menu(false);
   $('menu').focus({preventScroll:true});
 }
+function listenMedia(query, listener) {
+  if (query.addEventListener) query.addEventListener('change', listener);
+  else query.addListener?.(listener);
+}
 const mobileLayout = matchMedia('(max-width:760px)');
-mobileLayout.addEventListener?.('change', () => {
+listenMedia(mobileLayout, () => {
   const focused = document.activeElement;
   const inSidebar = $('sidebar').contains(focused);
   menu(false);
@@ -380,7 +425,7 @@ function updateAppGestures() {
   const value = 'width=device-width, initial-scale=1, viewport-fit=cover' + (inPwa() ? ', maximum-scale=1, user-scalable=no' : '');
   if (viewport && viewport.content !== value) viewport.setAttribute('content', value);
 }
-appDisplay.addEventListener?.('change', updateAppGestures); updateAppGestures();
+listenMedia(appDisplay, updateAppGestures); updateAppGestures();
 for (const name of ['gesturestart', 'gesturechange']) document.addEventListener(name, event => {
   if (inPwa()) event.preventDefault();
 }, {passive:false});
@@ -653,12 +698,8 @@ function renderNavigation(directories, index) {
     if (opened) {
       const body = el('div', undefined, 'nav-members');
       if (sources.length) {
-        const plans=button('工作流',()=>{if(did===device)return showProgress(project.id);},'nav-project-tasks nav-progress'); plans.disabled=!onlineDevice();
+        const plans=button('工作流',()=>{if(did===device)return showProgress(project.id);},'nav-progress'); plans.disabled=!onlineDevice();
         plans.dataset.navKey='progress:'+id;body.append(plans);
-      }
-      if (project && capabilities.tasks) {
-        const tasks = button('协作任务', () => { if (did === device) return showTasks(project); }, 'nav-project-tasks');
-        tasks.dataset.navKey = 'tasks:' + id; body.append(tasks);
       }
       body.append(...members.map(s => sessionRow(index, s, project, false, false, hint(s))));
       if (!members.length) {
@@ -842,7 +883,7 @@ function renderSessions() {
   const focused = document.activeElement?.dataset?.navKey;
   // Polling may finish between pointer-down and pointer-up. Keep the existing
   // targets (and native touch scrolling) when their rendered state is unchanged.
-  const signature = JSON.stringify([authGeneration, user, device, sessionListDevice, session, query, sessions, groups, workflowStatusKnown, onlineDevice(), !!capabilities.tasks, !!capabilities.pluginResources, navigation, pluginEntries]);
+  const signature = JSON.stringify([authGeneration, user, device, sessionListDevice, session, query, sessions, groups, workflowStatusKnown, onlineDevice(), !!capabilities.pluginResources, navigation, pluginEntries]);
   if (list._navigationSignature === signature && list.children.length) return;
   const directories = catalogDirectories();
   let nodes;
@@ -995,67 +1036,8 @@ $('session-search-close').onkeydown = $('session-search-toggle').onkeydown = $('
 // Close explicitly so pointer/touch actions below search do not move on blur.
 }
 syncSessionSearch();
-const taskStatusLabels = { queued: '排队中', running: '进行中', completed: '已完成', failed: '未完成', cancelled: '已停止', interrupted: '已中断' };
-// Older hosts can return specialized tasks whose input must never be rendered.
-const ordinaryTask = row => row && typeof row === 'object' && !('taskProfile' in row);
-const taskEnded = state => ['completed','failed','cancelled','interrupted'].includes(state);
-async function showTasks(project, history=false) {
-  const g = generation, did = device;
-  modal(project.name + ' · 协作任务', [el('p', '正在读取…')]); const ticket = taskView;
-  const valid = () => g === generation && ticket === taskView && $('modal').open;
-  try {
-    const result = await rpc('project-tasks', { projectId: project.id }, did); if (!valid()) return;
-    const tasks = result.filter(ordinaryTask);
-    const title = id => sessions.find(s => s.instanceId === id)?.title || '对话';
-    const draw=ended=>{
-      const rows=tasks.filter(t=>taskEnded(t.state)===ended), n=tasks.filter(t=>taskEnded(t.state)).length;
-      const toolbar=el('div',undefined,'task-list-tools');
-      if(ended||n)toolbar.append(button(ended?'返回当前任务':`已结束的任务（${n}）`,()=>draw(!ended),'text-button'));
-      toolbar.append(button('刷新',()=>showTasks(project,ended),'text-button'));
-      modal(project.name+(ended?' · 已结束的任务':' · 协作任务'),[toolbar,...rows.map(task=>{
-        const b=button('',()=>showTask(project,task,ended),'choice task-choice');
-        b.append(el('span',`${title(task.sourceId)} → ${title(task.recipientId)}`,'task-route'),
-          el('strong',task.message||'协作任务'),el('small',task.state==='completed'?'执行已结束':taskStatusLabels[task.state]||task.state));return b;
-      }),...(!rows.length?[el('p',ended?'暂无已结束的共享任务':'暂无进行中的共享任务')]:[])]);
-    };
-    draw(history);
-  } catch (e) { if (valid()) modal('无法读取协作任务', [el('p', e.message), button('重试', () => showTasks(project,history))]); }
-}
-async function showTask(project, task, history=false) {
-  if (!ordinaryTask(task)) return;
-  const g = generation, did = device;
-  const article = el('article', undefined, 'message reply task-output'), error = el('p', '', 'task-error');
-  const more = el('button', '继续读取', 'choice'); more.type = 'button'; more.onclick = load;
-  let offset = 0, text = '';
-  modal('协作结果', [button('返回任务列表', () => showTasks(project,history), 'text-button'),
-    el('p', task.message), error, article, more]); const ticket = taskView;
-  const valid = () => g === generation && ticket === taskView && $('modal').open;
-  async function load() {
-    if (!valid() || more.disabled) return;
-    more.disabled = true;
-    try {
-      const page = await rpc('project-tasks', { projectId: project.id, taskId: task.id, offset }, did);
-      if (!valid()) return;
-      if (!ordinaryTask(page)) throw Error('任务结果不可用，请返回任务列表刷新。');
-      text += page.text; offset = page.nextOffset; error.textContent = page.error || '';
-      const summary = page.delivery?.summary, presentation = globalThis.AsHubConversationPresentation;
-      const prefix = page.hasMore ? undefined : presentation.deliveryPreamble?.(text, summary);
-      if (prefix !== undefined && presentation.renderDelivery?.(article, summary, 'zh', true)) {
-        if (prefix) article.prepend(el('p', prefix));
-      } else renderMarkdown(article, text || '暂时没有输出', task.recipientId, did);
-      // The current end of a running task is not the end of its eventual output.
-      more.hidden = !page.hasMore && page.terminal !== false;
-      more.textContent = page.hasMore ? '继续读取' : '刷新进度';
-    } catch (e) {
-      if (!valid()) return;
-      error.textContent = e.message; more.hidden = false; more.textContent = '重试读取';
-    } finally { more.disabled = false; }
-  }
-  await load();
-}
 function resetSession() {
   archiveHistory?.close();
-  composerMedia?.cancel();
   // Preserve the old draft before invalidating delayed sends, dialogs and stream callbacks.
   composerMedia?.cancel(); fullHistory = false; clearFrameQueue(); saveDraft(); closeSource(); generation++; globalThis.AsHubFilePreview?.close(); taskView++; session = ''; queuedMessages = []; images = []; sending = false; pendingSend = null;
   resetMessages(); renderAttachments(); notice();
@@ -1080,11 +1062,28 @@ function storeImages(k, value) {
   // Persist small upload references from withdrawn messages, not large image data.
   storage.set(k + ':images', JSON.stringify(value.filter(x => x.id)));
 }
+function settleDraftImages(ids) {
+  const k = key('draft'), slot = k + ':images';
+  imageDrafts.set(k, images);
+  if (!ids.length) return;
+  // A receipt owns only the sent references. Another tab may already have
+  // withdrawn a different message into the same persisted draft.
+  memoryStorage.set(slot, JSON.stringify(images.filter(img => img.id)));
+  try {
+    const saved = JSON.parse(localStorage.getItem(slot) || '[]');
+    const keep = saved.filter(img => !ids.includes(img?.id));
+    if (keep.length !== saved.length) localStorage.setItem(slot, JSON.stringify(keep));
+  } catch { /* The local draft still reflects the confirmed send. */ }
+}
 const draftSelections = new Map();
 function saveDraft() {
   if (!user || !device || !session) return;
   const k = key('draft'), query = $('query');
-  storage.set(k, query.value); storeImages(k, images);
+  // A passive save (hide, navigation, receipt) must not overwrite a newer
+  // draft from another tab. A local edit still takes ownership.
+  if (memoryStorage.get(k) !== query.value) storage.set(k, query.value);
+  // Passive saves must not publish this tab's stale attachment list.
+  imageDrafts.set(k, images);
   const { value, selectionStart: start, selectionEnd: end, selectionDirection: direction } = query;
   if (value && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && end <= value.length) {
     draftSelections.set(k, { value, start, end, direction });
@@ -1093,6 +1092,7 @@ function saveDraft() {
 function restoreDraft() {
   const k = key('draft'), query = $('query'), saved = draftSelections.get(k);
   query.value = storage.get(k) || '';
+  memoryStorage.set(k, query.value);
   // Identical text in two sessions need not reset the textarea's selection.
   // A background rewrite, on the other hand, invalidates even in-bounds offsets.
   if (saved && saved.value === query.value) {
@@ -1135,8 +1135,9 @@ function renderLegacyQueue() {
 }
 // Keep editor nodes alive while SSE status updates and queue refreshes arrive.
 const queueChanges = new Map(), queueEditRecoveries = new Map();
-const QUEUE_EDIT_LIMIT = 1000000, QUEUE_RECOVERY_LIMIT = 8;
-const queueEditOwner = () => JSON.stringify([authGeneration, user, device, session]);
+let queueCacheAccount = '';
+const QUEUE_EDIT_LIMIT = 1000000;
+const queueEditOwner = () => JSON.stringify([user, device, session]);
 const queueIcons = {
   edit: '<path d="m13 4 3 3M4 16l3-.6L17 5a2.1 2.1 0 0 0-3-3L3.6 13z"/>',
   withdraw: '<path d="m6 6 8 8M14 6l-8 8"/>',
@@ -1218,7 +1219,9 @@ function renderQueue(transferFocus = false) {
     row._item = item;
     const label = row.querySelector('.queue-label'); label.textContent = item.query || '图片消息'; label.title = item.query || '图片消息';
     row.querySelector('.queue-status').textContent = (item.delivery === 'steer' ? '等待接入' : '排队中') + (item.images?.length ? ` · ${item.images.length} 张图片` : '');
-    for (const control of row.querySelectorAll('.queue-action')) control.disabled = !streamReady || state.busy || (control.dataset.action === 'promote' && (item.delivery === 'steer' || !!state.editor));
+    for (const control of row.querySelectorAll('.queue-action')) control.disabled = !streamReady || state.busy ||
+      (control.dataset.action === 'withdraw' && !!state.editor) ||
+      (control.dataset.action === 'promote' && (item.delivery === 'steer' || !!state.editor));
     row.classList.toggle('queue-editing', !!state.editor);
     if (state.editor && state.editor.parentElement !== row) row.append(state.editor);
     if (state.editor?.conflict) state.editor.review(item);
@@ -1247,6 +1250,11 @@ function renderQueue(transferFocus = false) {
 function editQueue(item) {
   const state = queueState(item.id); if (state.busy) return;
   if (state.editor) { state.editor.querySelector('textarea').focus(); return; }
+  // Bound retained drafts at admission, never by throwing away someone's edits.
+  if (queueEditRecoveries.size + [...queueChanges.values()].filter(s => s.editor).length >= 16) {
+    notice('待处理的排队改稿较多，请先保存、取消编辑或恢复已有改稿');
+    return;
+  }
   const form = el('form', undefined, 'queue-editor'), input = el('textarea');
   input.value = state.originalQuery = item.query || ''; input.rows = 3; input.maxLength = QUEUE_EDIT_LIMIT; input.setAttribute('aria-label', '编辑排队消息');
   const actions = el('div', undefined, 'queue-editor-actions');
@@ -1280,7 +1288,7 @@ async function changeQueue(item, action, query, revision = item.revision || 0) {
   const state = queueState(item.id); if (state.busy || !streamReady) return false;
   const owner = key('queue-actions'), sid = session, did = device;
   const active = () => key('queue-actions') === owner;
-  const payload = action === 'withdraw' ? {session:sid,id:item.id} : {session:sid,id:item.id,action,query,revision};
+  const payload = action === 'withdraw' ? {session:sid,id:item.id,revision} : {session:sid,id:item.id,action,query,revision};
   const fingerprint = JSON.stringify(payload);
   if (state.request?.fingerprint !== fingerprint) state.request = {fingerprint,requestId:crypto.randomUUID()};
   state.busy = true; state.error = ''; ++queueRevision; renderQueue();
@@ -1307,12 +1315,12 @@ async function changeQueue(item, action, query, revision = item.revision || 0) {
   }
 }
 function scheduleQueue() {
-  const g = generation, rev = ++queueRevision, owner = queueEditOwner(); clearTimeout(queueTimer);
+  const g = generation, epoch = authGeneration, rev = ++queueRevision, owner = queueEditOwner(); clearTimeout(queueTimer);
   if (!session || !capabilities.queue || !streamReady) return;
   queueTimer = setTimeout(async () => {
     try {
       const list = await rpc('queue', { session });
-      if (g === generation && rev === queueRevision && owner === queueEditOwner() && streamReady) {
+      if (g === generation && epoch === authGeneration && rev === queueRevision && owner === queueEditOwner() && streamReady) {
         // Failed, malformed and superseded reads are not evidence of departure.
         if (!Array.isArray(list) || list.some(item => typeof item?.id !== 'string' || !item.id)) return;
         const prefix = key('queue-actions') + ':', ids = new Set(list.map(item => item.id));
@@ -1328,7 +1336,7 @@ function scheduleQueue() {
             const recoveryId = JSON.stringify([owner, id]);
             queueEditRecoveries.delete(recoveryId);
             queueEditRecoveries.set(recoveryId, {owner, text:text.slice(0, QUEUE_EDIT_LIMIT)});
-            if (queueEditRecoveries.size > QUEUE_RECOVERY_LIMIT) queueEditRecoveries.delete(queueEditRecoveries.keys().next().value);
+            // The editor reserved its recovery slot before accepting any input.
             transferFocus ||= state.editor.contains(document.activeElement);
           }
           queueChanges.delete(k);
@@ -1351,7 +1359,7 @@ async function withdrawMessage(item) {
   withdrawing.add(pendingKey); controls();
   try {
     // Same request ID makes retries safe if the connection drops after removal.
-    const message = await rpc('queue-withdraw', { session: sid, id: item.id, requestId: entry.requestId }, did);
+    const message = await rpc('queue-withdraw', { session: sid, id: item.id, revision: entry.revision ?? 0, requestId: entry.requestId }, did);
     if (user !== owner) return;
     const active = isActive();
     const text = active ? $('query').value : (storage.get(draftKey) || '');
@@ -1389,7 +1397,7 @@ function receiveConversationHistory(metadata) {
   pagedHistory = true; fullHistory = false;
   const messages = $('messages');
   messages.querySelector('.history-window')?.remove();
-  if (conversationHistory && typeof metadata.boundary === 'string' && metadata.boundary && conversationHistory.boundary === metadata.boundary) {
+  if (conversationHistory && !conversationHistory.staleDetail && typeof metadata.boundary === 'string' && metadata.boundary && conversationHistory.boundary === metadata.boundary) {
     conversationHistory.resume(metadata);
   } else {
     conversationHistory?.dispose();
@@ -1475,8 +1483,12 @@ function resolvePermission(requestId, outcome) {
 }
 const responseWatermarks = new Map();
 const pendingDiagnostics = [];
+// Failed turns may have no saved assistant row. Keep their replay-only
+// nodes in stream order until the next saved query supplies a boundary.
+const replayTail = [];
 function resetMessages({ preserveHistory = false } = {}) {
   responseWatermarks.clear();
+  replayTail.length = 0;
   pendingDiagnostics.length = 0;
   // Each replay chooses its own protocol from the frames it receives.
   pagedHistory = false;
@@ -1493,10 +1505,10 @@ function resetMessages({ preserveHistory = false } = {}) {
   if (batchingFrames) batchNear = followingBottom;
   if (modelPicker) { modelPicker = null; taskView++; $('modal').close(); }
   clearTimeout(renderTimer); renderTimer = null; reply = null; turnQuestion = ''; liveSegment = false; details = null; todo = null;
-  permissions.clear(); permissionRecords.clear(); phases.clear(); toolSteps.clear(); agentSteps.clear(); diagnosticOwners.clear(); subagentLaunchOwners.clear(); turnOutcome = ''; modelInfo = {}; modelRevision++; usage = null; streamPaused = false;
+  permissions.clear(); permissionRecords.clear(); phases.clear(); toolSteps.clear(); agentSteps.clear(); diagnosticOwners.clear(); subagentLaunchOwners.clear(); turnOutcome = ''; modelInfo = {}; modelRevision++; streamPaused = false;
   globalThis.AsHubConversationPresentation.resetCompactions($('messages'));
-  clearQuota();
-  $('usage').textContent = ''; $('messages').replaceChildren(); setActivity(false);
+  clearQuota(); renderUsage(null);
+  $('messages').replaceChildren(); setActivity(false);
 }
 function phaseLabel(phase) {
   // Async collaborators can still need approval after the main reply ends.
@@ -1606,6 +1618,18 @@ function sealDetails() {
 function settlePhases(outcome = '') {
   for (const phase of phases) { phase.done = true; if (outcome || !phase.outcome) phase.outcome = outcome; phaseLabel(phase); }
   details = null;
+}
+// Paged history replaces saved queries with hidden boundaries. They must
+// retire the same turn state as visible queries, without creating a bubble.
+function beginQuery(p) {
+  finishReply();
+  turnQuestion = !p.command && !p.steering && !p.previewOnly && typeof p.query === 'string' ? p.query : '';
+  sealDetails();
+  if (p.command === true) return;
+  liveSegment = false;
+  if (p.steering === true) return;
+  settlePhases(turnOutcome);
+  phases.clear(); toolSteps.clear(); turnOutcome = ''; todo = null;
 }
 function setActivity(value) {
   activity = value; requestPhase = ''; replayRequestPhase = null; responseStreaming = false;
@@ -1828,7 +1852,11 @@ function chunk(text, delivery) {
   requestPhase = ''; replayRequestPhase = null; responseStreaming = true;
   if (!details?.replyAnchor || details.replyAnchor !== reply?.el) sealDetails();
   refreshProgress();
-  if (!reply) { reply = { el: el('article', undefined, 'message reply'), text: '' }; $('messages').append(reply.el); }
+  if (!reply) {
+    reply = { el: el('article', undefined, 'message reply'), text: '' };
+    $('messages').append(reply.el);
+    if (conversationHistory && !streamReady) replayTail.push(reply.el);
+  }
   reply.delivery = !reply.text && delivery === true;
   reply.text += text;
   if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; renderReply(); }, 100);
@@ -1992,15 +2020,15 @@ function dispatchHint(name, raw) {
   if (prior) parts.push(`已有决定 ${prior}`);
   return parts.join(' · ');
 }
-function diagnosticCall(phase, name, payload, forLaunch, materializing) {
+function diagnosticCall(phase, name, payload, forLaunch, materializing, rowKey) {
   const child = !forLaunch && name.startsWith('subagent:');
   const started = name === 'agent:tool-started' || name === 'subagent:started';
   const completed = name === 'agent:tool-completed' || name === 'subagent:done';
   const output = name === 'agent:tool-output' || name === 'agent:tool-output-chunk';
   const id = child ? payload.subagentId : payload.toolCallId;
   // Do not guess which concurrent call an unlabelled completion belongs to.
-  const key = typeof id === 'string' && id ? `${child ? 'agent' : 'tool'}:${id}`
-    : output ? 'unassigned-output' : Symbol(name);
+  const key = rowKey ?? (typeof id === 'string' && id ? `${child ? 'agent' : 'tool'}:${id}`
+    : output ? 'unassigned-output' : Symbol(name));
   phase.callRows ||= new Map();
   let call = phase.callRows.get(key);
   if (!call) {
@@ -2026,7 +2054,7 @@ function diagnosticCall(phase, name, payload, forLaunch, materializing) {
     else call.output.append(document.createTextNode(chunk));
   } else call.events.push({ name, payload });
   const info = call.start || call.result || payload;
-  call.title.textContent = child ? String(info.task || info.title || '协作任务')
+  call.title.textContent = child ? String(info.task || info.title || '子任务')
     : toolDisplayName(info, 'zh');
   const commandDescription = (info.name || info.toolName) === 'bash' && typeof info.rawInput?.description === 'string'
     ? info.rawInput.description.trim() : '';
@@ -2087,33 +2115,31 @@ function renderDiagnosticCall(call) {
 
 function flushDiagnostics(phase, refresh = true) {
   if (!phase.pending.length) return;
-  for (const item of phase.pending.splice(0)) diagnostic(item.name, item.payload, phase, item.forLaunch);
+  for (const item of phase.pending.splice(0)) diagnostic(item.name, item.payload, phase, item.forLaunch, item.rowKey);
   if (refresh) refreshDiagnosticDigest(phase);
 }
-function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
+function diagnostic(name, payload, targetPhase = null, forLaunch = null, rowKey) {
   const materializing = !!targetPhase;
   const summaryEvent = name === 'agent:thinking-chunk' || name === 'agent:thinking';
   const outputEvent = name === 'agent:tool-output' || name === 'agent:tool-output-chunk';
   const toolId = typeof payload.toolCallId === 'string' ? payload.toolCallId : '';
   const toolOwner = forLaunch || toolSteps.get(toolId) || diagnosticOwners.get('tool:'+toolId);
   const childFinished = name === 'subagent:done';
-  const agentOwner = payload.subagentId && (agentSteps.get(payload.subagentId) || diagnosticOwners.get('agent:'+payload.subagentId));
-  if (!materializing && !forLaunch && childFinished) {
-    // A recent-history replay can omit the child's start. Its completion
-    // cannot claim the current phase or another launch with the same tool ID.
-    if (payload.subagentId && !agentOwner) return;
-    if (payload.cancelled === true && toolId) {
-      const launch = subagentLaunchOwners.get(payload.subagentId);
-      const owner = payload.subagentId ? (launch?.toolId === toolId ? launch.phase : null) : toolOwner;
-      if (owner) diagnostic(name, payload, null, owner);
-      if (!payload.subagentId) return;
-    }
+  const agentId = !forLaunch && payload.subagentId;
+  let run;
+  if (!materializing && agentId && (name === 'subagent:started' || childFinished)) {
+    run = childLaunch(subagentLaunchOwners, agentId, name, toolId);
+    if (!run) return; // Duplicate start or a completion outside the visible history.
+  }
+  if (!materializing && !forLaunch && childFinished && payload.cancelled === true && toolId) {
+    const owner = agentId ? run.launch : toolOwner;
+    if (owner) diagnostic(name, payload, null, owner);
+    if (!agentId) return;
   }
   const toolFinished = forLaunch || name === 'agent:tool-completed';
   const childId = toolId.includes('-tool-') ? toolId.slice(0, toolId.lastIndexOf('-tool-')) : '';
   const child = childId ? (agentSteps.get(childId) || diagnosticOwners.get('agent:'+childId)) : null;
-  const linked = targetPhase || (childFinished && !forLaunch && agentOwner)
-    || ((toolFinished || outputEvent) && toolOwner) || child;
+  const linked = targetPhase || run?.phase || ((toolFinished || outputEvent) && toolOwner) || child;
   // A late result belongs to its original phase, not the current reply summary.
   if (!materializing && !linked && details?.replyAnchor && (!summaryEvent || details.replyAnchor !== reply?.el)) sealDetails();
   if (!details && !linked) {
@@ -2121,7 +2147,12 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
     const replyAnchor = summaryEvent && reply?.el?.parentNode === $('messages') ? reply.el : null;
     box.append(summary, body);
     if (replyAnchor) $('messages').insertBefore(box, replyAnchor); else $('messages').append(box);
-    if (conversationHistory && !streamReady && !replyAnchor) pendingDiagnostics.push(box);
+    if (conversationHistory && !streamReady) {
+      if (!replyAnchor) pendingDiagnostics.push(box);
+      const index = replayTail.indexOf(replyAnchor);
+      if (index < 0) replayTail.push(box);
+      else replayTail.splice(index, 0, box);
+    }
     details = { box, summary, body, replyAnchor, done: !activity, outcome: turnOutcome, pending: [], sealed: false, tools: new Map(), agents: new Set() }; phases.add(details); box._recordPhase = details; phaseLabel(details);
     const created = details;
     box.ontoggle = () => {
@@ -2136,19 +2167,31 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   // queued details later must not restart tools or overwrite current progress.
   if (!materializing) {
     if (!forLaunch && toolId && (name === 'agent:tool-started' || toolFinished || outputEvent)) diagnosticOwners.set('tool:'+toolId,phase);
-    if (!forLaunch && typeof payload.subagentId === 'string' && payload.subagentId && (name === 'subagent:started' || childFinished)) diagnosticOwners.set('agent:'+payload.subagentId,phase);
     if (activityEventTime && (!phase.lastWorkAt || activityEventTime.iso > phase.lastWorkAt.iso)) phase.lastWorkAt = activityEventTime;
-    if (name === 'agent:tool-started' && toolId) { phase.tools.set(toolId, payload); toolSteps.set(toolId, phase); }
+    if (name === 'agent:tool-started' && toolId) {
+      phase.tools.set(toolId, payload); toolSteps.set(toolId, phase);
+      // A background child can start even after its batch tool has returned.
+      if (payload.name === 'spawn_agent' && (payload.batchLaunch === true || Array.isArray(payload.rawInput?.tasks)))
+        (phase.batchLaunches ??= new Set()).add(toolId);
+      else phase.batchLaunches?.delete(toolId);
+    }
     if (toolFinished && toolId) {
       phase.tools.delete(toolId);
       if (toolSteps.get(toolId) === phase) toolSteps.delete(toolId);
     }
-    if (name === 'subagent:started' && payload.subagentId) {
-      phase.agents.add(payload.subagentId); agentSteps.set(payload.subagentId, phase);
-      if (toolOwner) subagentLaunchOwners.set(payload.subagentId, { toolId, phase: toolOwner });
-    }
-    if (childFinished && !forLaunch && payload.subagentId) {
-      phase.agents.delete(payload.subagentId); agentSteps.delete(payload.subagentId); subagentLaunchOwners.delete(payload.subagentId);
+    if (run) {
+      if (!childFinished) {
+        run.phase = phase;
+        run.launch = toolOwner?.batchLaunches?.has(toolId) ? null : toolOwner;
+        // Keep the row identity even if both events are buffered until expansion.
+        if (diagnosticOwners.has('agent:'+agentId)) run.rowKey = Symbol(agentId);
+        diagnosticOwners.set('agent:'+agentId, phase);
+        phase.agents.add(run.rowKey ?? agentId);
+      } else phase.agents.delete(run.rowKey ?? agentId);
+      rowKey = run.rowKey;
+      const latest = subagentLaunchOwners.get(agentId)?.at(-1);
+      if (latest) agentSteps.set(agentId, latest.phase);
+      else agentSteps.delete(agentId);
     }
     if (phase === details && ['agent:tool-started', 'agent:thinking', 'agent:thinking-chunk', 'subagent:started'].includes(name)) { requestPhase = ''; replayRequestPhase = null; responseStreaming = false; }
     phaseLabel(phase); refreshProgress();
@@ -2157,7 +2200,7 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   // live event that observes open=true, even if ontoggle has not run yet.
   if (!materializing && phase.box.open) flushDiagnostics(phase);
   if (!materializing && !phase.box.open) {
-    phase.pending.push({ name, payload, forLaunch });
+    phase.pending.push({ name, payload, forLaunch, rowKey });
     return;
   }
   if (name === 'agent:thinking-chunk' || name === 'agent:thinking') {
@@ -2177,7 +2220,7 @@ function diagnostic(name, payload, targetPhase = null, forLaunch = null) {
   // Late parallel results do not end the model's current thinking segment.
   if (name === 'agent:tool-started' || name === 'subagent:started') phase.thinking = null;
   if (outputEvent || ['agent:tool-started', 'agent:tool-completed', 'subagent:started', 'subagent:done'].includes(name)) {
-    diagnosticCall(phase, name, payload, forLaunch, materializing);
+    diagnosticCall(phase, name, payload, forLaunch, materializing, rowKey);
     return;
   }
   // Batch bookkeeping and unknown extension events remain inspectable without
@@ -2188,7 +2231,10 @@ function renderTodo(payload, owner) {
   if (owner && todo?.dataset.planOwner !== owner) todo = null;
   recordsDirty = true;
   const items = (Array.isArray(payload.todos) ? payload.todos : []).filter(t => t && typeof t.title === 'string');
-  if (!items.length) { todo?.remove(); todo = null; return; }
+  if (!items.length) {
+    if (todo?.dataset.planOwner) conversationHistory?.detachPlan(todo);
+    todo?.remove(); todo = null; return;
+  }
   if (!todo) {
     // Match the desktop's content boundary: subsequent activity belongs below
     // the new plan. Later task updates keep both the plan and activity in place.
@@ -2301,15 +2347,56 @@ $('codex-quota').onclick = () => {
 };
 document.addEventListener('visibilitychange',()=>{ if (!document.hidden && quotaView) void readQuota(quotaView); });
 
+let usagePanel = null;
 function renderUsage(p) {
   usage = p;
-  const metrics = usageMetrics(p, modelInfo.contextWindow);
-  const bits = [`${(metrics.total / 1000).toFixed(1)}k tokens`];
-  if (!metrics.cacheReported) bits.push('缓存未提供');
-  else if (metrics.hasCache) bits.push(`缓存 ${metrics.cachePercent}%`);
-  if (metrics.contextPercent !== null) bits.push(`上下文 ${metrics.contextEstimated ? '≈' : ''}${metrics.contextPercent}%`);
-  $('usage').textContent = bits.join(' · ');
+  const chip = $('usage');
+  if (!p) {
+    if (usagePanel?.isConnected && $('modal').open) $('modal').close();
+    usagePanel = null;
+    chip.textContent = ''; chip.setAttribute('aria-label','');
+    delete chip.dataset.compact; delete chip.dataset.level;
+    chip.style.setProperty('--used','');
+    return;
+  }
+  const m = usageMetrics(p, modelInfo.contextWindow), pct = m.contextPercent;
+  const level = pct === null ? 'unknown' : pct >= 90 ? 'hot' : pct >= 75 ? 'warn' : 'normal';
+  const approx = m.contextEstimated ? '≈' : '';
+  const bits = [`${(m.total / 1000).toFixed(1)}k tokens`];
+  if (!m.cacheReported) bits.push('缓存未提供');
+  else if (m.hasCache) bits.push(`缓存 ${m.cachePercent}%`);
+  if (pct !== null) bits.push(`上下文 ${approx}${pct}%`);
+  const summary = bits.join(' · ');
+  chip.dataset.level = level;
+  chip.dataset.compact = pct === null ? bits[0] : `上下文 ${approx}${pct}%`;
+  chip.style.setProperty('--used', `${Math.min(pct ?? 0,100)}%`);
+  chip.setAttribute('aria-label', `${summary}，查看用量详情`);
+  chip.replaceChildren(el('span',summary,'usage-summary'));
+  if (!usagePanel?.isConnected || !$('modal').open) return;
+  const num = n => n.toLocaleString('zh-CN');
+  const rows = [];
+  function row(label, value, percent, detail, tone = 'normal') {
+    const line = el('div',label);
+    line.append(el('strong',value));
+    if (percent == null) { rows.push(line); return; }
+    const section = el('section'), bar = el('div',undefined,'quota-meter'), fill = el('i');
+    section.dataset.level = tone;
+    fill.style.width = `${Math.min(percent,100)}%`;
+    bar.append(fill); section.append(line,bar,el('small',detail)); rows.push(section);
+  }
+  if (pct !== null) row('上下文',`${approx}${pct}%`,pct,`${approx}${num(m.contextTokens)} / ${num(modelInfo.contextWindow)} tokens`,level);
+  else row('上下文',m.contextTokens === null ? '未提供' : `${approx}${num(m.contextTokens)} tokens`);
+  if (!m.cacheReported) row('缓存命中率','未提供');
+  else if (m.hasCache) row('缓存命中率',`${m.cachePercent}%`,m.cachePercent,`命中 ${num(m.cacheHit)} · 未命中 ${num(m.cacheMiss)}`);
+  row('输入',num(m.input)); row('输出',num(m.output)); row('总计',`${num(m.total)} tokens`);
+  usagePanel.replaceChildren(...rows);
 }
+$('usage').onclick = () => {
+  if (!usage) return;
+  usagePanel = el('div',undefined,'quota-panel usage-panel');
+  modal('用量详情',[usagePanel],()=>{ if (usage) $('usage').focus(); });
+  renderUsage(usage);
+};
 function renderImage(target, img, g, sid, did) {
   const mimeAllowed = /^image\/(png|jpeg|jpg|gif|webp)$/i;
   const inline = !img?.id && mimeAllowed.test(img?.mimeType) && typeof img.data === 'string'
@@ -2373,6 +2460,7 @@ function frame(data) {
     renderConnectionStatus(); return;
   }
   if (name === 'hub:replay-done') {
+    replayTail.length = 0;
     pendingDiagnostics.length = 0;
     // A compaction rebuild can close the rendered turn while it is still
     // running. Older servers omit activity; keep the reconstructed state then.
@@ -2392,25 +2480,20 @@ function frame(data) {
     scheduleQueue(); refreshProgress(true); controls(); return;
   }
   if (name === 'hub:compaction-gap') {
-    if (p.query) todo = null;
-    // An unbound reply still ends the group. Never lend it to the next reply.
-    sealDetails();
-    if (p.replyId) conversationHistory?.attachDiagnostics(p.replyId, pendingDiagnostics);
+    if (p.query) beginQuery(p);
+    else sealDetails(); // Even an unbound reply ends the diagnostic group.
+    const anchorId = p.query ? p.userId : p.replyId;
+    if (anchorId) conversationHistory?.attachDiagnostics(anchorId, p.query ? replayTail : pendingDiagnostics);
+    replayTail.length = 0;
     pendingDiagnostics.length = 0;
   } else if (name === 'agent:query' || name === 'agent:response-chunk' || name === 'agent:response-segment' || lifecycle || name === 'hub:branch-switched') {
+    if (name === 'agent:query') replayTail.length = 0;
     pendingDiagnostics.length = 0;
   }
   if (name === 'agent:query') {
     if (streamReady) scheduleQueue();
-    finishReply();
-    // Bind only ordinary queries. Commands and steering make attribution ambiguous.
-    turnQuestion = !p.command && !p.steering && typeof p.query === 'string' ? p.query : '';
-    // Desktop slash commands are visible stream boundaries, not new model
-    // turns. Keep pending tools, the plan and live-segment deduplication.
-    if (p.command === true) sealDetails();
-    else if (p.steering === true) { sealDetails(); liveSegment = false; }
-    else { settlePhases(turnOutcome); phases.clear(); toolSteps.clear(); turnOutcome = ''; todo = null; liveSegment = false; details = null; }
-    const article = el('article', p.query || '', 'message user'); $('messages').append(article);
+    beginQuery(p);
+    const article = el('article', (p.query || '') + (p.previewOnly ? '…' : ''), 'message user'); $('messages').append(article);
     for (const img of p.images || []) renderImage(article, img, generation, session, device);
   } else if (name === 'agent:response-chunk') { chunk(globalThis.AsHubConversationPresentation.responseText(p), p.delivery); liveSegment = true; }
   else if (name === 'agent:response-segment') { if (order === 'new' || !liveSegment) chunk(p.text || '', p.delivery); liveSegment = false; }
@@ -2441,7 +2524,12 @@ function frame(data) {
     if (name === 'agent:cancelled') { for (const card of permissions.values()) card.remove(); permissions.clear(); }
     setActivity(false); refreshProgress(true);
   }
-  else if (name === 'agent:error') { finishReply(); turnOutcome = lifecycle.outcome; setActivity(false); const e = el('p', '回复中断：' + (p.message || p.error || '请在电脑端检查'), 'message interruption'); $('messages').append(e); }
+  else if (name === 'agent:error') {
+    finishReply(); turnOutcome = lifecycle.outcome; setActivity(false);
+    const e = el('p', '回复中断：' + (p.message || p.error || '请在电脑端检查'), 'message interruption');
+    $('messages').append(e);
+    if (conversationHistory && !streamReady) replayTail.push(e);
+  }
   else if (name === 'agent:tool-started') { finishReply(); liveSegment = false; diagnostic(name, p); }
   else if (name === 'agent:queued' || name === 'agent:queued-done' || name === 'agent:queue-updated') { if (streamReady) scheduleQueue(); if (name === 'agent:queued' && !capabilities.queue) notice('消息已进入本地队列'); }
   else if (name === 'permission:request' && p.pending !== false && p.expiresAt > Date.now()) {
@@ -2467,6 +2555,8 @@ function frame(data) {
     const sameConversation = () => account === authGeneration && did === device && sid === session;
     const actions = choices.map(([label, outcome]) => button(label, async () => {
       if (g !== generation || !card.isConnected || pendingDecisions.has(key)) return;
+      // Timers can be suspended while a phone is in the background.
+      if (p.expiresAt <= Date.now()) return expire();
       pendingDecisions.add(key); card.refreshDecision();
       try {
         let ack;
@@ -2485,14 +2575,15 @@ function frame(data) {
     card.refreshDecision = () => { for (const action of actions) action.disabled = pendingDecisions.has(key); };
     card.append(...actions); card.refreshDecision();
     permissions.set(p.requestId, card); $('messages').append(card);
-    setTimeout(() => {
+    function expire() {
       if (g !== generation || permissions.get(p.requestId) !== card) return;
       if (card.isConnected) {
         card.replaceChildren(el('span', '此审批已到期'));
         permissionRecords.set(p.requestId, card);
       }
       permissions.delete(p.requestId); refreshProgress(true);
-    }, Math.max(0, p.expiresAt - Date.now()));
+    }
+    setTimeout(expire, Math.max(0, p.expiresAt - Date.now()));
   } else if (name === 'permission:resolved') resolvePermission(p.requestId, p.outcome);
   else if (name === 'permission:request-cleanup') { for (const card of permissions.values()) card.remove(); permissions.clear(); }
   else if (name === 'session:title') $('chat-title').textContent = p.title || '新对话';
@@ -2508,7 +2599,7 @@ function frame(data) {
     const ts = presentation.activityTimestamp(data.meta)?.iso;
     const insert = node => {
       root.append(node);
-      if (conversationHistory && !streamReady) pendingDiagnostics.push(node);
+      if (conversationHistory && !streamReady) { pendingDiagnostics.push(node); replayTail.push(node); }
     };
     if (name === 'hub:compaction-marker') presentation.appendCompaction(root, root, p, 'zh', p.compactedAt ?? ts, insert);
     else if (!presentation.applyCompactionNotice(root, root, p.message, 'zh', ts, insert)) {
@@ -2587,7 +2678,7 @@ async function openSession(id, fromSidebar = false) {
   restoreDraft(); rememberSession(id); syncChatTitle(); notice(); menu(false); resetMessages(); connectStream();
   if (fromSidebar && mobileLayout.matches) $('menu').focus({preventScroll:true});
   renderSessions();
-  const pending = storage.get(key('pending')); if (pending) { sending = true; controls(); void checkPending(pending, generation, key('pending')); }
+  const pending = storage.get(key('pending')); if (pending) void checkPending(pending, generation, key('pending'));
 }
 async function waitRequest(requestId, target = device, signal) {
   for (let n = 0; n < 30; n++) {
@@ -2613,13 +2704,30 @@ function newerPending(key, id) {
   } catch { return null; }
 }
 async function checkPending(id, g, pendingKey) {
+  // Foreground recovery can discover a send from another tab after replay.
+  if (!sending) { sending = true; controls(); }
   const did = device, transfer = inFlightSends.get(pendingKey), check = {};
   pendingChecks.set(pendingKey, check);
+  let settledHere = false;
+  const poll = () => {
+    if (g !== generation || pendingChecks.get(pendingKey) !== check) return;
+    const current = storage.get(pendingKey);
+    // Another tab can settle or replace a restored request. Follow the
+    // persisted ID unless a local send already owns the next check.
+    if (current === id || (current && !memoryStorage.has(pendingKey))) {
+      void checkPending(current, g, pendingKey);
+    } else if (!current) {
+      pendingChecks.delete(pendingKey);
+      sending = false;
+      if (noticeSource === 'send') notice();
+      controls();
+    }
+  };
   try {
     const r = await rpc('request-status', { requestId: id }, did); if (g !== generation || storage.get(pendingKey) !== id) return;
     if (newerPending(pendingKey, id)) {
       // Another tab owns the persisted request. Release only this tab's memory.
-      for (const suffix of ['', ':draft', ':images']) memoryStorage.set(pendingKey + suffix, null);
+      for (const suffix of ['', ':draft', ':images']) memoryStorage.delete(pendingKey + suffix);
       pendingChecks.delete(pendingKey);
       sending = false;
       if (pendingSend?.id === id) pendingSend = null;
@@ -2635,33 +2743,53 @@ async function checkPending(id, g, pendingKey) {
     // have raced upload/authorization, even if the submit response arrived first.
     if (r.state === 'missing' && (transfer?.id === id || inFlightSends.get(pendingKey)?.id === id)) {
       sendNotice('正在确认发送，请稍候');
-      setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 2500);
+      setTimeout(poll, 2500);
     } else if (r.state === 'missing' || r.state === 'unknown') {
+      settledHere = true;
       sendNotice(r.error || '上次发送结果未确认，请先查看对话，再决定是否重发', {terminal: true});
-      if (!$('query').value) $('query').value = storage.get(pendingKey + ':draft') || '';
+      if (!$('query').value) {
+        const restored = storage.get(pendingKey + ':draft') || '';
+        $('query').value = restored;
+        // Restoring an unconfirmed send is not a new edit in this tab.
+        if (newerPending(key('draft'), restored)) memoryStorage.set(key('draft'), restored);
+      }
       saveDraft(); pendingSend = null; storage.remove(pendingKey); storage.remove(pendingKey + ':draft');
     } else if (r.state === 'done') {
       const sent = pendingImageSends.get(pendingKey);
       let refs = []; try { refs = JSON.parse(storage.get(pendingKey + ':images') || '[]'); } catch {}
+      if (!Array.isArray(refs)) refs = [];
       images = images.filter(img => sent?.id === id ? !sent.images.includes(img) : !refs.includes(img.id));
-      renderAttachments(); storeImages(key('draft'), images); pendingImageSends.delete(pendingKey);
+      renderAttachments(); settleDraftImages(refs); pendingImageSends.delete(pendingKey);
       storage.remove(pendingKey + ':images');
       if (pendingSend?.id === id && pendingSend.key === pendingKey) pendingSend = null;
       if ($('query').value === storage.get(pendingKey + ':draft')) {
         const draftKey = key('draft');
         const otherDraft = newerPending(draftKey, $('query').value);
         $('query').value = '';
-        if (otherDraft) memoryStorage.delete(draftKey);
+        if (otherDraft) memoryStorage.set(draftKey, '');
         else saveDraft();
       }
       storage.remove(pendingKey); storage.remove(pendingKey + ':draft');
       if (noticeSource === 'send') notice();
     } else {
       sendNotice('消息已交给电脑处理');
-      setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 2500);
+      setTimeout(poll, 2500);
     }
-  } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { sendNotice('无法确认发送状态，恢复连接后再检查'); setTimeout(() => { if (g === generation && storage.get(pendingKey) === id) void checkPending(id, g, pendingKey); }, 15000); } }
-  finally { if (pendingChecks.get(pendingKey) === check && !storage.get(pendingKey)) pendingChecks.delete(pendingKey); if (g === generation && !newerPending(pendingKey, id)) { sending = !!storage.get(pendingKey); if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); } controls(); } }
+  } catch (e) { if (g === generation && storage.get(pendingKey) === id && pendingChecks.get(pendingKey) === check) { sendNotice('无法确认发送状态，恢复连接后再检查'); setTimeout(poll, 15000); } }
+  finally {
+    const current = storage.get(pendingKey);
+    if (pendingChecks.get(pendingKey) === check && !current) {
+      // A remote removal has no local tombstone or terminal receipt.
+      pendingChecks.delete(pendingKey);
+      if (g === generation && !settledHere && noticeSource === 'send') notice();
+    }
+    if (g === generation && current && current !== id) poll();
+    else if (g === generation && !newerPending(pendingKey, id)) {
+      sending = !!current;
+      if (!sending) { pendingImageSends.delete(pendingKey); storage.remove(pendingKey + ':images'); }
+      controls();
+    }
+  }
 }
 // Only task-specific RPCs. Never send a command to the model or retry a mutation.
 let taskListBinding, liveTaskList;
@@ -2737,7 +2865,9 @@ function renderAttachments() {
     remove.onclick = () => {
       if (g !== generation || !remove.isConnected || images[i] !== img) return;
       const hadFocus = document.activeElement === remove;
-      images.splice(i, 1); renderAttachments(); saveDraft();
+      images.splice(i, 1);
+      if (img.id) storeImages(key('draft'), images);
+      renderAttachments(); saveDraft();
       if (hadFocus) {
         const next = host.children[Math.min(i, images.length - 1)]?.querySelector('.draft-image-remove');
         (next || $('query')).focus({preventScroll:true});
@@ -2793,7 +2923,6 @@ $('image-input').onchange = async e => {
     const totalSize = draft.reduce((size, image) => size + (image.data?.length || 0), data.length);
     if (totalSize > 5 * 1024 * 1024) { warn('图片总大小超过限制'); continue; }
     draft.push({ data, mimeType: f.type, name: f.name });
-    storeImages(draftKey, draft);
     if (active()) renderAttachments();
   }
 };
@@ -2851,13 +2980,15 @@ function updateModelInfo(p) {
   if (p.name === 'web-renderer') return;
   const changed = (p.model && p.model !== modelInfo.model) || (p.provider && p.provider !== modelInfo.provider);
   if (changed) modelInfo = {model: p.model || modelInfo.model, provider: p.provider || modelInfo.provider};
-  const reasoningChanged = p.model || p.provider || typeof p.thinkingLevel === 'string' || typeof p.thinkingSupported === 'boolean' || Array.isArray(p.thinkingLevels);
+  if (Array.isArray(p.thinkingLevels) && typeof p.codexFast !== 'boolean') delete modelInfo.codexFast;
+  const reasoningChanged = p.model || p.provider || typeof p.codexFast === 'boolean' || typeof p.thinkingLevel === 'string' || typeof p.thinkingSupported === 'boolean' || Array.isArray(p.thinkingLevels);
   if (reasoningChanged) modelRevision++;
   modelInfo = { ...modelInfo, ...p };
   syncQuota();
-  $('model').textContent = modelInfo.model || '模型';
+  const fast = modelInfo.codexFast === true;
+  $('model').textContent = (fast ? '⚡︎ ' : '') + (modelInfo.model || '模型');
   const depth = modelInfo.thinkingSupported && modelInfo.thinkingLevel ? '思考 · ' + thinkingLabel(modelInfo.thinkingLevel) : '';
-  $('model').title = [modelInfo.provider, modelInfo.model, depth].filter(Boolean).join(' · ');
+  $('model').title = [modelInfo.provider, modelInfo.model, depth, fast && 'Fast · 优先通道'].filter(Boolean).join(' · ');
   if (usage) renderUsage(usage);
   if (reasoningChanged) modelPicker?.sync();
   else modelPicker?.render();
@@ -2866,7 +2997,8 @@ function applyThinking(data) {
   if (!data || typeof data.model !== 'string' || typeof data.provider !== 'string' || typeof data.level !== 'string'
     || !Array.isArray(data.levels) || !data.levels.every(v => typeof v === 'string')) throw Error('无法读取思考选项，请重试');
   updateModelInfo({model:data.model, provider:data.provider, thinkingLevel:data.level, thinkingLevels:data.levels,
-    thinkingSupported:data.supported === true, thinkingDefault:data.defaultLevel});
+    thinkingSupported:data.supported === true, thinkingDefault:data.defaultLevel,
+    codexFast:typeof data.codexFast === 'boolean' ? data.codexFast : undefined});
 }
 $('model').onclick = async () => {
   const g = generation, sid = session, did = device;
@@ -2899,6 +3031,13 @@ $('model').onclick = async () => {
       if (!capabilities.thinking) { thinking.append(el('p', '此电脑暂不支持远程调整思考深度，请更新桌面端后刷新', 'picker-note')); return; }
       if (failed) { thinking.append(button('重新读取思考选项', () => load(), 'text-button')); return; }
       if (loading) return;
+      if (canFast()) {
+        const enabled = modelInfo.codexFast;
+        const fast = button('Fast', () => save({codexFast:!enabled}), 'model-fast');
+        fast.append(el('small', '优先处理，消耗更多额度'), el('span', enabled ? '已开启' : '已关闭'));
+        fast.setAttribute('aria-pressed', String(enabled)); fast.disabled = busy || !editable();
+        thinking.append(fast);
+      }
       if (!choices().length) { thinking.append(el('p', '此模型未提供可调整的思考深度', 'picker-note')); return; }
       const levels = el('div', undefined, 'thinking-options'); levels.setAttribute('role', 'group'); levels.setAttribute('aria-label', '思考深度');
       for (const level of choices()) {
@@ -2921,12 +3060,19 @@ $('model').onclick = async () => {
         if (current() && seq === readSeq && revision === modelRevision) { failed = true; error.textContent = e.message; }
       } finally { if (current() && seq === readSeq) { loading = false; render(); } }
     }
-    async function save(level) {
-      if (!current() || busy || loading || !editable() || !choices().includes(level)) return;
+    function canFast() {
+      return capabilities.codexFast === true && modelInfo.provider === 'codex' && typeof modelInfo.codexFast === 'boolean';
+    }
+    async function save(selection) {
+      if (!current() || busy || loading || !editable()) return;
+      if (typeof selection === 'string') {
+        if (!choices().includes(selection)) return;
+        selection = {level:selection};
+      } else if (!canFast() || selection.codexFast === modelInfo.codexFast) return;
       const identity = {model:modelInfo.model,provider:modelInfo.provider}, revision = modelRevision;
       busy = true; ++readSeq; error.textContent = ''; render();
       try {
-        const data = await rpc('set-thinking', {session:sid,...identity,level}, did);
+        const data = await rpc('set-thinking', {session:sid,...identity,...selection}, did);
         if (current() && revision === modelRevision) applyThinking(data);
       } catch (e) { if (current() && revision === modelRevision) error.textContent = e.message; }
       finally { if (current()) { busy = false; render(); } }
@@ -3010,8 +3156,22 @@ async function openAccount(event) {
 }
 $('account').onclick = openAccount;
 if ($('device-manage')) $('device-manage').onclick = openAccount;
+let bootPending = true, bootRead = 0;
+async function restoreLogin() {
+  if (!bootPending || user || authSubmitting) return;
+  const epoch = authGeneration, seq = ++bootRead;
+  try {
+    const {username} = await api('me');
+    if (epoch !== authGeneration || seq !== bootRead || authSubmitting || !username) return;
+    bootPending = false;
+    await start(username);
+  } catch (e) {
+    if (epoch === authGeneration && seq === bootRead && e.status === 401) bootPending = false;
+  }
+}
 function resumeRemoteView() {
-  if (!user || viewHidden()) return;
+  if (viewHidden()) return;
+  if (!user) return restoreLogin();
   const epoch = authGeneration, g = generation;
   if (session && !source && onlineDevice() && syncPhase !== 'limited') {
     if (!ownsSyncWait(syncWait)) beginSync('reconnecting');
@@ -3026,10 +3186,10 @@ document.addEventListener('visibilitychange', () => { if (viewHidden()) { saveDr
 window.addEventListener('pagehide', () => { pageSuspended = true; archiveHistory?.close(); saveDraft(); closeSource(); });
 window.addEventListener('pageshow', e => { const resume = pageSuspended || e.persisted; pageSuspended = false; if (resume) resumeRemoteView(); });
 window.addEventListener('online', resumeRemoteView);
-const bootEpoch = authGeneration;
-void api('me').then(r => { if (bootEpoch === authGeneration) return start(r.username); }).catch(() => {});
+void restoreLogin();
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register(new URL('sw.js', base)).catch(() => {});
 
 var composerMedia = globalThis.AsHubComposerMedia?.mount({container:document.querySelector('.composer-tools > div'),input:$('query'),form:$('composer'),
  owner:()=>session?device+':'+session+':'+generation+':'+authGeneration:'',enabled:()=>!!capabilities.composerInputs&&streamReady&&onlineDevice()&&!sending&&!pendingSend,
- request:(target,action,args)=>rpc('composer-input',{...args,session:target.split(':')[1],action},target.split(':')[0])});
+ request:(target,action,args,signal)=>rpc('composer-input',{...args,session:target.split(':')[1],action},target.split(':')[0],
+   signal && AbortSignal.any ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : undefined)});

@@ -113,6 +113,19 @@ app.whenReady().then(async () => {
     assert.ok(await js(`!${welcome} && !${streamEmpty}`));
     await js(`sessionStorage.removeItem('ash.open-tabs')`);
   }
+  // Browser navigation can activate a saved tab before the startup inventory resolves.
+  await js(`sessionStorage.setItem('ash.open-tabs', '${JSON.stringify([id, empty])}')`);
+  hold = '/sessions';
+  await win.loadURL(base);
+  await wait('!!window.__ash && !!customElements.get("session-view")');
+  await js(`history.replaceState({sessionId:'${id}'}, '', '/${id}/'); history.pushState({}, '', '/'); history.back()`);
+  await wait(`window.__ash.activeSessionId.value === '${id}'`);
+  await js(`window.__ash.closeTab('${id}')`);
+  release('');
+  await wait(`import('/js/session-manager.js').then(m => m.startupReady.peek())`);
+  assert.deepEqual(await js(`window.__ash.openTabs.peek()`), [empty], 'late startup inventory must not reopen a closed tab');
+  assert.equal(await js(`window.__ash.sessions.has('${id}')`),false);
+  console.log('PASS startup: back and close before inventory keeps only the unaffected saved tab');
   await win.loadURL(base + `/${empty}/`);
   await wait(`!${loader} && !${welcome} && !!${streamEmpty}`);
   await js(`sessionStorage.removeItem('ash.open-tabs')`);
@@ -153,6 +166,32 @@ app.whenReady().then(async () => {
   assert.equal(await js(`${view}.innerText.split('saved answer').length - 1`), 1);
   assert.ok(await js(`!${streamEmpty} && ${view}.loadingEl.hidden`));
   console.log('PASS startup: empty root, delayed tab and URL restore, empty replay, failed inventory, connection retry, slow reconnect');
+
+  // Closing a tab keeps its live session accessible through Back. Archiving it does not.
+  await js(`window.__ash.openTab('${empty}')`);
+  await wait(`!!${streamEmpty}`);
+  const back = () => js(`new Promise(resolve => {
+    window.addEventListener('popstate', () => requestAnimationFrame(() => resolve(true)), { once: true });
+    history.back();
+  })`);
+  const state = () => js(`({active: window.__ash.activeSessionId.peek(), path: location.pathname,
+    tabs: window.__ash.openTabs.peek(), view: window.__ash.sessions.has('${empty}')})`);
+  const neighbor = { active: id, path: `/${id}/`, tabs: [id], view: false };
+  await js(`window.__ash.closeTab('${empty}')`);
+  assert.deepEqual(await state(), neighbor);
+  await back();
+  await wait(`!!${streamEmpty}`);
+  assert.deepEqual(await state(), {active: empty, path: `/${empty}/`, tabs: [id, empty], view: true});
+  const archive = `document.querySelector('#sessions [data-session-id="${empty}"] .session-archive-btn')`;
+  await wait(`!!${archive}`);
+  await js(`${archive}.click(); ${archive}.click()`);
+  await wait(`!${archive} && window.__ash.activeSessionId.peek() === '${id}'`);
+  assert.ok((await (await fetch(base + '/api/sessions/archived')).json()).some(row => row.id === empty));
+  assert.deepEqual(await state(), neighbor);
+  await back();
+  await wait(`location.pathname === '/${id}/' || window.__ash.sessions.has('${empty}')`);
+  assert.deepEqual(await state(), neighbor, 'Back must not recreate an archived tab');
+  console.log('PASS startup: Back reopens live but not archived tabs');
 }).catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
   win?.destroy();
   await hub?.shutdown();

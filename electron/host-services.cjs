@@ -35,14 +35,15 @@ function secretStores(profile, storage, platform = process.platform) {
 function desktopServices({ app, safeStorage, net, session, BrowserWindow, nativeTheme, shell },
   { port, browser, revealPluginResource }) {
   const windows = new Map();
+  const resolveProxy = url => session.defaultSession?.resolveProxy?.(url);
   let tsReady;
   return {
     ...secretStores(app.getPath('userData'), safeStorage),
     // The first ESM TypeScript loader starts a worker that can race Chromium
     // initialization. Only hosts with a real TS plugin need this grace period.
     beforeTypeScript: () => tsReady ??= new Promise(resolve => setTimeout(resolve, 200)),
-    transport: nodeFetch => createDesktopFetch(net.fetch.bind(net), nodeFetch),
-    resolveProxy: url => session.defaultSession?.resolveProxy?.(url),
+    transport: nodeFetch => createDesktopFetch(net.fetch.bind(net), nodeFetch, process.env, resolveProxy),
+    resolveProxy,
     revealPluginResource, browser,
     async openBackendWorkspace(id, label) {
       if (!/^[a-f0-9]{32}$/.test(id)) throw Error('Invalid backend');

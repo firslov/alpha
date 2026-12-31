@@ -118,7 +118,7 @@ export class FeatureRegistry {
         const current = await this.request('/api/extensions', { cache: 'no-store' });
         if (!current.ok) throw Error(`HTTP ${current.status}`);
         this.apply(await current.json());
-      } catch (error) { failure ||= error; break; }
+      } catch (error) { if (!this.refreshAfterWrite) failure ||= error; }
     } while (this.refreshAfterWrite);
     this.refreshAfterWrite = false;
     this.busy = false;

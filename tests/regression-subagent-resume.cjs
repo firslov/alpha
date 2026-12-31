@@ -197,6 +197,23 @@ test('native background jobs, read-only roles, alias and parent-only tools', {ti
   for(const name of ['desktop_fixture','subagent_custom','spawn_agent','jobs','workflow_debug','workflow_python']) assert(!toolNames().includes(name));
 });
 
+test('worker previews implicit text reads and retains explicit ranges and the kernel size guard', async t=>{
+  const bridge=await newBridge(t), spawn=nativeTool(bridge);
+  const file=path.join(home,'preview.txt');
+  fs.writeFileSync(file,Array.from({length:200},(_,i)=>`row_${i+1}`).join('\n'));
+  try {
+    for(const args of [{path:file},{path:file,offset:161,limit:40},{path:file}]) {
+      reply=body=>body.messages.some(m=>m.role==='tool')?defaultReply():{tool_calls:[{index:0,id:'read_preview',type:'function',function:{name:'read_file',arguments:JSON.stringify(args)}}]};
+      const result=await spawn.execute({agent:'worker',task:'Read fixture'});
+      assert(!result.isError,result.content);
+      const text=requests.at(-1).body.messages.find(m=>m.role==='tool')?.content;
+      if(args.offset) {assert.match(text,/row_161/);assert.match(text,/row_200/);fs.writeFileSync(file,'x'.repeat(2100000));}
+      else if(fs.statSync(file).size>210000) assert.match(text,/too large to read in full/);
+      else {assert.match(text,/row_160/);assert.match(text,/offset=161/);assert.doesNotMatch(text,/row_161/);}
+    }
+  } finally {reply=defaultReply;}
+});
+
 async function slash(bridge, name, args='') {
   const receipt=Promise.withResolvers();
   const off=bridge.onEvent(e=>{ if(['ui:info','ui:error'].includes(e.name)) receipt.resolve(e.payload.message); });

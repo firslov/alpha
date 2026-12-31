@@ -31,6 +31,44 @@ function fixture(t){
 }
 
 
+test('a transient SQLite writer at first receipt does not repeat a completed inference',async t=>{
+ const {DatabaseSync}=await import('node:sqlite');
+ const f=fixture(t),q=f.add('user','我的职业是一名大学教师');
+ const writer=new DatabaseSync(path.join(f.target.cwd,'memory.sqlite'));
+ t.after(()=>writer.close());
+ f.a.store.db.exec('PRAGMA busy_timeout=0');
+ f.answer(()=>{
+  writer.exec('BEGIN IMMEDIATE');
+  setImmediate(()=>writer.exec('ROLLBACK'));
+  return {memories:[item(q.id,q.text)]};
+ });
+ await f.a.learning.tick();
+ await new Promise(resolve=>setImmediate(resolve));
+ await f.a.learning.tick();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(f.calls(),1,'retry only the receipt, not the paid inference');
+ assert.equal(f.a.store.state('scan:a').cursor,q.id);
+ assert.equal(f.a.store.activeMemories().length,1);
+});
+
+test('stopping between a busy receipt and its local retry discards the result',async t=>{
+ const f=fixture(t),q=f.add('user','我的职业是一名大学教师');
+ f.answer(()=>({memories:[item(q.id,q.text)]}));
+ const write=f.a.store.setState.bind(f.a.store);
+ let attempts=0;
+ f.a.store.setState=(k,v)=>{
+  if(k==='learning-result:a'&&v&&++attempts===1){
+   queueMicrotask(()=>f.a.learning.cancel());
+   throw Object.assign(Error('database is locked'),{code:'ERR_SQLITE_ERROR',errcode:5});
+  }
+  return write(k,v);
+ };
+ await f.a.learning.tick();
+ assert.equal(attempts,1);assert.equal(f.calls(),1);
+ assert(!f.a.store.state('learning-result:a'));assert.equal(f.a.store.activeMemories().length,0);
+ assert.notEqual(f.a.store.state('scan:a').cursor,q.id);
+});
+
 function failCheckpoint(f,id) {
  const write=f.a.store.setState.bind(f.a.store);
  f.a.store.setState=(key,value)=>{

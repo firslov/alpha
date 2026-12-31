@@ -56,8 +56,19 @@ test('queue frame and lazy-source counts are bounded independently', async () =>
   const second = new Response(), batches = new SseWriter(second,{maxReplaySources:1}); second.backpressure=true;
   const first = batches.replay(['a','b']), rejected=batches.replay(['c']);
   assert.equal(await first,false);assert.equal(await rejected,false);assert.equal(batches.closed,true);
+  const socket=new Response(), nested=new SseWriter(socket,{maxReplaySources:1});socket.backpressure=true;
+  let inner, released=false;
+  const outer=nested.replay({[Symbol.iterator](){
+    inner=nested.replay(['inner']);
+    return {next:()=>({done:true}),return:()=>{released=true;return {done:true};}};
+  }});
+  assert.equal(nested.pendingFrames,0);assert.equal(nested.closed,true);assert.equal(released,true);
+  assert.deepEqual(await Promise.all([inner,outer]),[false,false]);
 });
 test('large lazy history records use bounded, Unicode-safe socket writes', async () => {
+  const small = new Response(), limited = new SseWriter(small,{maxQueuedBytes:4});
+  assert.equal(limited.write('中文🙂'),true);assert.equal(await limited.flush(),true);
+  assert.deepEqual(small.chunks,['中','文','🙂']);limited.close();
   const res = new Response(), writer = new SseWriter(res,{batchWrites:1});
   const frame = 'x'.repeat(16383)+'😀'+'中'.repeat(40000)+'\n\n';
   assert.equal(await writer.replay([frame]),true);
@@ -73,6 +84,30 @@ test('close, finish and error settle barriers and release iterator and drain lis
     assert.equal(res.listenerCount('drain'),0);assert.equal(res.listenerCount('finish'),0);
     assert.equal(writer.pendingFrames,0);res.emit('error',new Error('late socket error'));
   }
+});
+test('a replay source closing the response cannot strand a promise or write a late frame', async () => {
+  for (const phase of ['open','read','done','value']) {
+    const res=new Response(), writer=new SseWriter(res);
+    let reads=0;
+    const replay=writer.replay({
+      [Symbol.iterator]() { if (phase==='open') res.end(); return this; },
+      next() {
+        if (phase==='read') res.end();
+        return {get done(){ if (phase==='done') res.end(); return false; },
+          get value(){ reads++; if (phase==='value') res.end(); return 'late'; }};
+      },
+    });
+    assert.equal(writer.pendingFrames,0);
+    assert.equal(await replay,false);
+    assert.deepEqual(res.chunks,[]);
+    assert.equal(reads,phase==='value'?1:0);
+  }
+  const res=new Response(), writer=new SseWriter(res);
+  let releases=0;
+  function* source() { try { res.end(); yield 'late'; } finally { releases++; } }
+  assert.equal(await writer.replay(source()),false);
+  assert.equal(releases,1);
+  assert.deepEqual(res.chunks,[]);
 });
 test('drain deadline closes an indefinitely stalled connection', async () => {
   const res=new Response(),writer=new SseWriter(res,{drainTimeoutMs:10});res.backpressure=true;
@@ -97,6 +132,23 @@ test('a single oversized live record streams safely on fast and slow sockets', a
     assert.equal(await writer.flush(),true);
     assert.equal(Buffer.concat(res.chunks.map(chunk=>Buffer.from(chunk))).toString(),text);
     writer.close();
+  }
+});
+
+test('unread survives a stalled reconnect until missed history is actually written', async () => {
+  const {openSseMulti} = env().load('src/hub.ts','export {openSseMulti};');
+  for (const sub of ['abc123:0:1','abc123:all','abc123:0:2']) {
+    const changes = [], session = {id:'abc123',hasUnread:true,sseClients:new Set(),replay:['id: 2\ndata: {}\n\n'],_onHostChange:v=>changes.push(v)};
+    const attach = async close => {
+      const res=new Response();res.writeHead=()=>{};res.backpressure=true;
+      const opening=openSseMulti(Object.assign(new EventEmitter(),{headers:{}}),res,new Map([[session.id,session]]),sub,'');
+      await tick();assert.equal(res.chunks.length,1);assert(session.sseClients.has(res));
+      if (close) res.destroy();else res.drain();
+      await opening;res.destroy();assert.equal(session.sseClients.size,0);
+    };
+    await attach(true);assert.equal(session.hasUnread,true,sub);assert.deepEqual(changes,[]);
+    await attach(false);const noMiss = sub.endsWith(':0:2');
+    assert.equal(session.hasUnread,noMiss);assert.deepEqual(changes,noMiss?[]:['read']);
   }
 });
 

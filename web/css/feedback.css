@@ -18,30 +18,17 @@
 /* ══ Permission approval card ═══════════════════════════════════════ */
 .permission-card {
   margin: var(--space-2) 0;
-  border: 0;
-  border-left: 2px solid var(--accent-dim);
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  transition: border-color var(--dur-quick) var(--ease-out-expo),
-              box-shadow var(--dur-quick) var(--ease-out-expo),
-              opacity var(--dur-medium) var(--ease-out-expo);
+  --decision-color: var(--amber);
+  border: var(--hairline-w) solid var(--warning-border);
+  border-left: var(--chrome-anchor-w) solid var(--decision-color);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: var(--chrome-elev-shadow);
+  padding-block: 4px;
 }
-.permission-card:hover {
-  border-color: var(--border-mid);
-  border-left-color: var(--accent-dim);
-  box-shadow: none;
-}
-
-/* State spine colors (slim 2px, replacing the heavy 4px bar) */
-.permission-card.countdown-urgent { border-left-color: var(--error); }
-.permission-card.countdown-urgent:hover { border-left-color: var(--error); }
-.permission-card.allowed { border-left-color: var(--success); }
-.permission-card.allowed:hover { border-left-color: var(--success); }
-.permission-card.blocked { border-left-color: var(--error); }
-.permission-card.blocked:hover { border-left-color: var(--error); }
-.permission-card.timeout { border-left-color: var(--border-mid); }
-.permission-card.timeout:hover { border-left-color: var(--border-mid); }
+.permission-card.countdown-urgent, .permission-card.blocked { --decision-color: var(--error); }
+.permission-card.allowed { --decision-color: var(--success); }
+.permission-card.timeout { --decision-color: var(--text-faint); }
 
 /* Decided = quiet audit trail */
 .permission-card.decided { opacity: 1; }
@@ -52,22 +39,14 @@
   padding: var(--space-2) var(--space-3);
   font-weight: 500;
 }
-.permission-icon { color: var(--accent-dim); }
-.permission-card.countdown-urgent:not(.decided) .permission-icon { color:var(--error); }
+.permission-card .permission-icon {
+  display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px;
+  color: var(--decision-color); background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.permission-card .permission-label { font: 600 var(--fs-code)/1.4 var(--font-sans); overflow-wrap: anywhere; }
 .permission-card .approval-debug dl { margin:4px 0; row-gap:4px; grid-template-columns:minmax(5em,auto) minmax(0,1fr); }
 .approval-debug details { font-size:var(--fs-sm); color:var(--text-dim); overflow-wrap:anywhere; }
 .approval-debug summary { cursor:pointer; }
-
-/* Operation kind is quiet metadata, without another enclosing badge. */
-.permission-kind-badge {
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  color: var(--text-mid);
-}
 
 .permission-body {
   padding: 0 var(--space-3) var(--space-2);
@@ -118,9 +97,8 @@
 .permission-actions-left,
 .permission-actions-right { gap: var(--space-2); }
 
-/* Buttons → p-btn language: 26px hairline ghost, tinted semantic states */
 .permission-btn {
-  height: 26px;
+  height: auto; min-height: 29px;
   padding: 0 var(--space-3);
   gap: var(--space-2);
   border: 1px solid var(--border-mid);
@@ -140,17 +118,12 @@
   color: var(--error);
 }
 .permission-card .permission-btn.approve {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent-dim) 32%, transparent);
-  color: var(--accent-dim);
+  background: var(--accent); border-color: transparent; color: var(--on-accent);
+  box-shadow: inset 0 1px rgb(255 255 255 / 22%);
 }
-.permission-card .permission-btn.approve:hover {
-  background: color-mix(in srgb, var(--accent-dim) 15%, transparent);
-  border-color: var(--accent-dim);
-  color: var(--accent-dim);
-}
+.permission-card .permission-btn.approve:hover:not(:disabled) { background: var(--accent-hover); }
 .permission-btn.approve-all {
-  background: transparent;
+  background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
 }
@@ -165,15 +138,6 @@
 }
 .permission-btn:disabled { opacity: 0.4; }
 
-/* 30s countdown ring — finer stroke (CSS beats the SVG stroke-width
-   presentation attribute), urgent state recolors the ring too. */
-.perm-ring circle { stroke-width: 1.25; }
-.perm-ring-fill {
-  stroke: var(--warning);
-  transition: stroke var(--dur-medium) var(--ease-out-expo),
-              stroke-dashoffset 0.9s linear;
-}
-.permission-card.countdown-urgent .perm-ring-fill { stroke: var(--error); }
 .perm-count-text { font-weight: 500; color: var(--text-dim); }
 .permission-card.countdown-urgent .perm-count-text { color: var(--error); }
 
@@ -191,10 +155,16 @@
   to   { opacity: 1; transform: translateY(0); }
 }
 
-/* Theme overrides — must match the [data-theme] specificity of live.css */
-[data-theme="dark"] .permission-card { background: transparent; }
-[data-theme="dark"] .permission-btn.approve { background: var(--accent-soft); }
-[data-theme="dark"] .permission-btn.approve-all { background: transparent; }
+/* Keep long commands readable without changing the diff clipping threshold. */
+.permission-card .permission-desc { color: var(--text-mid); font-size: var(--fs-caption); }
+.permission-card .permission-path {
+  padding: 8px 10px; background: var(--surface-code); border-radius: 8px;
+  border: var(--hairline-w) solid var(--border-light); font: 12px/1.55 var(--font-mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text);
+}
+.permission-card .permission-btn { border-radius: 8px; font-weight: 550; }
+.permission-card .permission-actions { flex-wrap: wrap; }
+.permission-card .permission-actions-right { min-width: 0; justify-content: flex-end; }
 
 /* ══ Todo progress card ═════════════════════════════════════════════ */
 .todo-block {
@@ -555,4 +525,3 @@
   font-size: var(--fs-sm);
   color: var(--text-dim);
 }
-.queued-hint { border-left-color: var(--cyan); }

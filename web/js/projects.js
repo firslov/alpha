@@ -1,37 +1,36 @@
 import { networkPolicy, saveNetworkPolicy, loadNetworkPolicy } from "./network-settings.js";
 import { thinkingLabel } from "./thinking-control.js";
 import { displayModel } from "./reasoning.js";
-import { routingPreferences, saveRouting, taskTypes, recommendRoute, priceKey, readPrices } from './project-routing.js';
+import { pickerSnapshot, discoverModels, modelRetryKey } from './model-catalog.js';
+import { routingPreferences, saveRouting, taskTypes, recommendRoute } from './project-routing.js';
 import { toast } from "./toast.js";
 import { projectSessionStatus } from "./project-status.js";
-import { mountGraph } from './project-graph.js';
 import { allSessions, setSessions } from "./store.js";
 import { activeSessionId, spaEnabled, switchTo, closeTab, openTabs, sessions, setSessionKind } from "./session-manager.js";
 import { effect, signal } from "../vendor/signals-core.js";
-import { lang, t } from "./i18n.js";
-import { features } from "./extensions/feature-state.js";
+import { t } from "./i18n.js";
+import { icon } from './icons.js';
 import { cachedQuotaWindows } from "./extensions/codex-quota.js";
-import { projectWorkflowCounts, selectProjectProgress } from "./extensions/project-progress.js";
+import { features } from './extensions/feature-state.js';
+import { openResourceDialog } from './extensions/resource-dialog.js';
+import { selectProjectProgress, projectWorkflow, isLegacyContinuation } from './extensions/project-progress.js';
+
+let progressSource;
 
 const root = document.getElementById("projects");
 export const sidebarProjects = signal([]);
 let groups = sidebarProjects.peek(), visible = false, loading = false, error = "", generation = 0;
-let dialog = null, progressSelection, activeProgress = null;
+let dialog = null;
 let workspaces = {}, pollTimer = null, polling = false, groupPolling = false, workspacePolling = false, statusGeneration = 0;
 let statusReadSeq = 0, groupReadSeq = 0, workspaceReadSeq = 0;
-let refreshRead, pollRead, sessionsRead, loaded = false, workflowStatusKnown = false;
+let refreshRead, pollRead, sessionsRead, loaded = false, activitiesCurrent = false;
 const initialRouteSession = globalThis.location?.pathname.match(/^\/([0-9a-f]{4,32})\/?$/)?.[1];
 let defaultOpen, temporaryOpen, viewRevision = 0, revealRevision = 0, focusRevision = 0;
 let appliedGroupPoll = 0;
-const projectPinIcon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>';
-const projectCaretIcon = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>';
-const projectMoreIcon = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/></svg>';
-const workflowIcon = shape => `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`;
-const workflowIcons = {
-  running: workflowIcon('<rect x="1.6" y="2.1" width="5.1" height="4.5" rx="1.35"/><path d="M4.1 6.8v2.1a2.6 2.6 0 0 0 2.6 2.6h2"/><rect x="9.1" y="9.3" width="5.1" height="4.5" rx="1.35"/>'),
-  confirmation: workflowIcon('<rect x="3.25" y="3.25" width="9.5" height="9.5" rx="1.25" transform="rotate(45 8 8)"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>'),
-};
-const projectDirectoryIcon = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M2 4h4l1.5 2H14v6H2z"/></svg>';
+const projectPinIcon = icon('pin', {size: 'mic'});
+const projectCaretIcon = icon('chevron-right', {size: 'mic'});
+const projectMoreIcon = icon('more');
+const projectDirectoryIcon = icon('folder', {size: 'mic'});
 const expansionKey = "ash.project-expanded";
 const otherExpansionKey = "ash.project-others-expanded";
 const readIds = key => {
@@ -68,19 +67,16 @@ function acceptGroups(next, currentRequest, compareContent = false) {
   // Request order breaks ties and handles unversioned or different-epoch reads.
   if (order < 0 || (order === 0 && !currentRequest)) return false;
   const same = compareContent && sameSnapshot(next, groups);
-  const changed = !same || !loaded || !workflowStatusKnown;
+  const changed = !same || !loaded || !activitiesCurrent;
   // Advance the accepted snapshot and its version even when the rows are equal.
   publishGroups(next, !same);
   return changed ? 'changed' : 'unchanged';
 }
 function publishGroups(next, notify = true) {
-  workflowStatusKnown = true;
+  activitiesCurrent = true;
   groups = next;
   loaded = true;
   if (notify) sidebarProjects.value = next;
-  syncProjectProgress();
-  syncUsage?.(true);
-  graphView?.draw();
 }
 // A host invalidation retires all sidebar reads together, but a slow read
 // must time out independently of the other reads in its generation.
@@ -89,10 +85,32 @@ let sidebarReads = newSidebarReads();
 function sidebarReadSignal() {
   return AbortSignal.any([sidebarReads.controller.signal, AbortSignal.timeout(10000)]);
 }
-async function request(body) {
-  const res = await fetch("/api/projects", body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store", signal: sidebarReadSignal() });
-  if (!res.ok) throw new Error(body ? t("projects.saveFailed") : t("projects.loadFailed"));
-  const result = await res.json();
+// A slow write must not be cancelled by a sidebar refresh. Bound the body read
+// too: a timeout is not proof that the host rolled the change back.
+const unconfirmedWrite = () => Object.assign(new Error(t('projects.writeUnconfirmed')), { unconfirmed: true });
+async function projectWrite(send) {
+  const signal = AbortSignal.timeout(120000);
+  try { return await send(signal); }
+  catch (error) {
+    if (!signal.aborted) throw error;
+    throw unconfirmedWrite();
+  }
+}
+function request(body, { editor = false } = {}) {
+  return body ? projectWrite(signal => projectSnapshot(body, signal, editor)) : projectSnapshot(null, sidebarReadSignal());
+}
+async function projectSnapshot(body, signal, editor = false) {
+  let res, result;
+  try {
+    res = await fetch("/api/projects", body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal } : { cache: "no-store", signal });
+    if (!res.ok) throw new Error(body ? t("projects.saveFailed") : t("projects.loadFailed"));
+    result = await res.json();
+  } catch (error) {
+    // Replaying an old draft after a lost receipt could overwrite a later edit.
+    if (editor && (!res || res.ok || res.status >= 500)) throw unconfirmedWrite();
+    throw error;
+  }
+  if (editor && !Array.isArray(result) && (body.action === 'create' || !Array.isArray(result?.projects))) throw unconfirmedWrite();
   const stamp = /^([^:]+):(\d+)$/.exec(res.headers?.get('X-asHub-Project-Version') ?? '');
   if (stamp) projectVersions.set(Array.isArray(result) ? result : result.projects, { epoch: stamp[1], revision: Number(stamp[2]) });
   if (body) document.dispatchEvent(new CustomEvent("ash:sessions-changed"));
@@ -109,7 +127,7 @@ function readProjects({ background = false, followReplacement = true } = {}) {
   }).catch(e => {
     if (host !== sidebarReads) throw e;
     if (!current() || groups !== before) return groups;
-    workflowStatusKnown = false; // Keep navigation/history, not stale live counts.
+    activitiesCurrent = false; // Keep navigation/history, not stale live counts.
     if (!loaded) error = e.message;
     throw e;
   }).finally(() => {
@@ -187,11 +205,14 @@ function projectMenu(invoke) {
     ev.preventDefault(); ev.stopPropagation();
     panel.hidePopover(); trigger.focus({ preventScroll: true });
   });
-  const item = (name, cls, action) => {
-    const btn = button(name, () => {
+  const item = (symbol, cls, action) => {
+    const btn = button('', () => {
       if (panel.matches(":popover-open")) { panel.hidePopover(); trigger.focus({ preventScroll: true }); }
       return action(invoke());
     }, cls);
+    btn.innerHTML = icon(symbol);
+    const label = el('span');
+    btn.append(label);
     panel.append(btn);
     return btn;
   };
@@ -230,6 +251,16 @@ function toggleOthers(id) {
   try { localStorage.setItem(otherExpansionKey, JSON.stringify([...expandedOthers])); } catch {}
   render();
 }
+let workflowDialog;
+function showWorkflows(project) {
+  if (!progressSource || workflowDialog) return;
+  const {feature, resourceId} = progressSource;
+  workflowDialog = openResourceDialog(feature, resourceId, `${t('projects.workflows')} · ${project.name}`, () => {
+    workflowDialog = undefined;
+    void loadSidebarProjects().catch(() => {});
+  }, { projectId:project.id, keyedView:true, initialView:'quick-current-0' });
+  workflowDialog.classList.add('project-flow-dialog');
+}
 function buildGroup(p) {
   const block = el("section", "project-group"), heading = el("div", "project-heading");
   const toggle = button("", () => toggleProject(p.id), "project-toggle");
@@ -237,22 +268,16 @@ function buildGroup(p) {
   const caret = el("span", "project-caret"), name = el("span", "project-name"), count = el("span", "project-count"), summary = el("span", "project-summary");
   caret.innerHTML = projectCaretIcon;
   summary.setAttribute("aria-hidden", "true");
-  const labels = el('span', 'project-labels');
-  labels.append(name, count);
-  toggle.append(caret, labels, summary);
-  const view = { block, heading, toggle, name, count, summary, p, members: new Map() };
-  view.menu = projectMenu(() => view.p);
-  view.menu.panel.className += " project-group-actions";
-  view.newChat = view.menu.item("", "project-new-chat", newProjectChat);
-  view.history = view.menu.item("", "project-history", taskHistory);
-  view.usage = view.menu.item('', 'project-usage', openProjectUsage);
-  view.workflows = view.menu.item('', 'project-workflows', ({ id }) => openProjectProgress(id, view.menu.trigger));
-  view.graph = view.menu.item('', 'project-graph', openProjectGraph);
-  view.manage = view.menu.item("", "project-manage", edit);
-  view.workflows.setAttribute('aria-haspopup', 'dialog');
-  view.progress = button('', () => openProjectProgress(view.p.id, view.progress), 'project-sidebar-progress');
-  view.progress.setAttribute('aria-haspopup', 'dialog');
-  heading.append(toggle, view.progress, view.menu.trigger, view.menu.panel); block.append(heading);
+  const labels = el('div', 'project-labels'), flow = button('', () => showWorkflows(view.p), 'project-workflow-icon');
+  flow.setAttribute('aria-haspopup', 'dialog');
+  flow.hidden = true;
+  toggle.append(caret, name);
+  labels.append(toggle, flow, count, summary);
+  const view = { block, toggle, name, count, flow, summary, p, members: new Map() };
+  view.manage = button('', () => edit(view.p), 'project-more');
+  view.manage.innerHTML = projectMoreIcon;
+  view.manage.setAttribute('aria-haspopup', 'dialog');
+  heading.append(labels, view.manage); block.append(heading);
   view.details = el("div", "project-details");
   view.path = el("div", "project-directory");
   view.path.innerHTML = projectDirectoryIcon;
@@ -293,13 +318,15 @@ function buildMember(view, s) {
   link.append(dot, name, marker);
   const member = { row, link, dot, name, marker, s };
   const menu = member.menu = projectMenu(() => member.s);
-  menu.panel.className += " project-chat-actions";
+  menu.panel.className += " project-chat-actions p-popover";
+  const summary = el('div', 'p-popover-head');
   member.location = el("small", "project-chat-location");
   member.directory = el("small", "project-chat-directory");
   member.statusText = el("small", "project-chat-status");
-  menu.panel.append(member.location, member.directory, member.statusText);
-  member.rename = menu.item("", "project-chat-action", renameProjectChat);
-  member.pin = menu.item("", "project-chat-action project-chat-pin", async current => {
+  summary.append(member.location, member.statusText, member.directory);
+  menu.panel.append(summary);
+  member.rename = menu.item('edit', 'project-chat-action', renameProjectChat);
+  member.pin = menu.item('pin', 'project-chat-action project-chat-pin', async current => {
     const id = current.instanceId;
     if (pinSaving.has(id)) return;
     pinSaving.add(id); setDisabled(member.pin, true);
@@ -310,10 +337,11 @@ function buildMember(view, s) {
     } catch (e) { toast(t("projects.saveFailed"), { type: "error", detail: String(e) }); }
     finally { pinSaving.delete(id); setDisabled(member.pin, false); render(); }
   });
-  member.proxy = menu.item("", "project-chat-action project-chat-proxy", current => void changeProxy(current.instanceId));
+  member.proxy = menu.item('proxy', 'project-chat-action project-chat-proxy', current => void changeProxy(current.instanceId));
   member.proxy.addEventListener("contextmenu", e => { e.preventDefault(); void changeProxy(member.s.instanceId, true); });
-  member.inherit = menu.item("", "project-chat-action", current => void changeProxy(current.instanceId, true));
-  member.remove = menu.item("", "project-chat-delete", current => void deleteProjectChat(current, view.p));
+  member.inherit = menu.item('restore', 'project-chat-action', current => void changeProxy(current.instanceId, true));
+  menu.panel.append(el('hr', 'p-popover-sep'));
+  member.remove = menu.item('trash', 'project-chat-delete', current => void deleteProjectChat(current, view.p));
   row.append(link, menu.trigger, menu.panel);
   return member;
 }
@@ -335,13 +363,13 @@ function updateMember(v, s, primaryCwd, pinned, policy, active, shared) {
   setHidden(v.directory, !external); setText(v.directory, external ? t("projects.otherDirectory") + " · " + (s.cwd.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) || s.cwd) : "");
   setTitle(v.directory, external ? s.cwd : "");
   setText(v.statusText, labels.join(" · ")); setHidden(v.statusText, !labels.length); setClass(v.statusText, "project-chat-status " + status);
-  setText(v.rename, t("network.rename")); setText(v.pin, t(pinned ? "unpin" : "pin"));
+  setText(v.rename.lastChild, t("network.rename")); setText(v.pin.lastChild, t(pinned ? "unpin" : "pin"));
   setAttr(v.pin, "aria-pressed", String(pinned)); setDisabled(v.pin, pinSaving.has(s.instanceId));
-  setText(v.proxy, t(vpn ? "network.on" : "network.off")); setTitle(v.proxy, t("network.tabHint"));
+  setText(v.proxy.lastChild, t(vpn ? "network.on" : "network.off")); setTitle(v.proxy, t("network.tabHint"));
   setAttr(v.proxy, "aria-pressed", String(!!vpn)); setDisabled(v.proxy, worker || !policy || networkSaving.has(s.instanceId));
-  setText(v.inherit, t("network.inherit")); setDisabled(v.inherit, worker || !policy || networkSaving.has(s.instanceId));
+  setText(v.inherit.lastChild, t("network.reset")); setDisabled(v.inherit, worker || !policy || networkSaving.has(s.instanceId));
   setHidden(v.proxy, worker); setHidden(v.inherit, worker);
-  setText(v.remove, t("projects.removeChat"));
+  setText(v.remove.lastChild, t("projects.removeChat"));
 }
 function firstCrossing(nodes, y, end = nodes.length) {
   let lo = 0, hi = end;
@@ -366,15 +394,35 @@ function visibleAnchor() {
   }
   return { node, top: node.getBoundingClientRect().top };
 }
-function renderOtherSummary(v, n, counts, summary, current, expanded) {
+function emptyActivity() {
+  return { attention: 0, failed: 0, running: 0, queued: 0, unread: 0 };
+}
+function countActivity(activity, s, status) {
+  if (status === "approval" || status === "failed") ++activity.attention;
+  if (status === "failed") ++activity.failed;
+  if (status === "running") ++activity.running;
+  // Queue and unread can coexist with an active turn. Count conversations, not turns.
+  if (s.queuedCount > 0) ++activity.queued;
+  if (s.hasUnread) ++activity.unread;
+}
+function describeActivity({ attention, running, queued, unread }) {
+  const counts = {
+    attention: attention ? t("projects.attentionCount", { n: attention }) : "",
+    running: running ? t("projects.runningCount", { n: running }) : "",
+    queued: queued ? t("projects.queuedChats", { n: queued }) : "",
+    unread: unread ? t("projects.unreadCount", { n: unread }) : "",
+  };
+  return { counts, summary: Object.values(counts).filter(Boolean).join(" · ") };
+}
+function renderOtherSummary(v, n, activity, current, expanded) {
+  const { counts, summary } = describeActivity(activity);
   const label = t("projects.otherChats");
   setText(v.otherLabel, label);
   setText(v.otherCount, String(n));
   setAttr(v.otherToggle, "aria-expanded", String(expanded));
   setClass(v.otherToggle, "project-other-toggle" + (current ? " contains-current" : ""));
-  const state = `${t("projects.overallStatus")} · ${summary || t("projects.quiet")}`;
   setHidden(v.otherStatus, expanded || !summary);
-  const detail = [state, current ? t("projects.currentInOthers") : ""].filter(Boolean).join(" · ");
+  const detail = [summary || t("projects.quiet"), current ? t("projects.currentInOthers") : ""].filter(Boolean).join(" · ");
   setAttr(v.otherToggle, "aria-label", `${label} · ${n} · ${detail}`);
   setTitle(v.otherToggle, detail);
   for (const [key, node] of v.otherMetrics) {
@@ -418,57 +466,33 @@ function render() {
     setAttr(v.toggle, "aria-expanded", String(open));
     setText(v.name, p.name); setTitle(v.name, p.name); setText(v.count, String(members.length));
     setAttr(v.toggle, "aria-current", active && p.sessionIds.includes(active) ? "true" : "false");
-    let attention = 0, failed = 0, unread = 0, running = 0, queued = 0;
+    const total = emptyActivity(), others = open && pins.size ? emptyActivity() : null;
     for (const { s } of members) {
       const status = projectSessionStatus(s);
-      if (status === "approval" || status === "failed") ++attention;
-      if (status === "failed") ++failed;
-      if (status === "running") ++running;
-      // Queue and unread can coexist with an active turn. Count conversations, not turns.
-      if (s.queuedCount > 0) ++queued;
-      if (s.hasUnread) ++unread;
+      countActivity(total, s, status);
+      if (others && !pins.has(s.instanceId)) countActivity(others, s, status);
     }
-    const counts = {
-      attention: attention ? t("projects.attentionCount", { n: attention }) : "",
-      running: running ? t("projects.runningCount", { n: running }) : "",
-      queued: queued ? t("projects.queuedChats", { n: queued }) : "",
-      unread: unread ? t("projects.unreadCount", { n: unread }) : "",
-    };
-    const summary = Object.values(counts).filter(Boolean).join(" · ");
+    const { failed, attention, running, unread } = total;
+    const { summary } = describeActivity(total);
     setClass(v.summary, "project-summary " + (failed ? "failed" : attention ? "attention" : running ? "running" : unread ? "unread" : "queued"));
     setHidden(v.summary, !summary); setText(v.summary, failed ? "×" : attention ? "!" : ""); setTitle(v.summary, summary);
-    setAttr(v.toggle, "aria-label", [p.name, members.length, summary].filter(s => s !== "").join(" · "));
-    const { running: workflowRunning, confirmation, rejected } = projectWorkflowCounts(p, workflowStatusKnown ? progressSelection : null);
-    const signal = confirmation ? 'confirmation' : workflowRunning ? 'running' : '';
-    const menuVisible = open || !!progressSelection;
-    if (!menuVisible && v.menu.panel.matches(":popover-open")) v.menu.panel.hidePopover();
-    setHidden(v.details, !open); setHidden(v.menu.trigger, !menuVisible);
-    setClass(v.heading, progressSelection ? 'project-heading has-workflows' : 'project-heading');
-    setText(v.graph, t('projects.graph'));
-    setText(v.usage, t('projects.usage'));
-    setHidden(v.workflows, !progressSelection);
-    const workflowNote = !workflowStatusKnown ? t('projects.workflowUnsynced') :
-      rejected ? t('projects.workflowRejected', { n: rejected }) : '';
-    setText(v.workflows, [t('projects.collaborationProgress'), workflowNote].filter(Boolean).join(' · '));
-    setMenuLabel(v.menu, t('projects.actions') + ': ' + p.name);
-    setText(v.newChat, t('projects.newChat'));
-    setText(v.history, t('projects.tasks')); setText(v.manage, t('projects.manage'));
-    if ((focus === v.progress && !signal) || (!menuVisible && (focus === v.menu.trigger || v.menu.panel.contains(focus))) ||
-        (focus === v.workflows && !progressSelection)) {
-      focusFallback = menuVisible ? v.menu.trigger : v.toggle;
-    }
-    setHidden(v.progress, !signal);
-    if (v.workflowSignal !== signal) {
-      v.workflowSignal = signal;
-      v.progress.innerHTML = workflowIcons[signal] ?? '';
-      setAttr(v.progress, 'data-state', signal);
-    }
-    const countsLabel = [confirmation && t('projects.workflowConfirmationCount', { n: confirmation }),
-      workflowRunning && t('projects.workflowRunningCount', { n: workflowRunning })].filter(Boolean).join(t('projects.workflowCountSeparator'));
-    const progressLabel = `${p.name} · ${t('projects.collaborationProgress')}${countsLabel ? t('projects.workflowCountSeparator') + countsLabel : ''}`;
-    setAttr(v.progress, 'aria-label', progressLabel); setTitle(v.progress, progressLabel);
+    const flow = activitiesCurrent && projectWorkflow(p, progressSource);
+    const flowTitle = flow ? flow.map(h => [t(`projects.flow.${h.state}`), h.label].filter(Boolean).join('\n')).join('\n') : '';
+    if (flow && !v.flow.firstChild) v.flow.innerHTML = icon('workflow', { size: 'mic' });
+    setClass(v.flow, flow ? `project-workflow-icon ${flow[0].state}` : 'project-workflow-icon');
+    setHidden(v.flow, !flow); setTitle(v.flow, flow ? `${t('projects.workflows')} · ${p.name}\n${flowTitle}` : '');
+    setAttr(v.flow, 'aria-label', v.flow.title);
+    if (!flow && focus === v.flow) focusFallback = v.toggle;
+    setAttr(v.toggle, "aria-label", [p.name, members.length, summary, flowTitle].filter(s => s !== "").join(" · "));
+    setHidden(v.details, !open); setHidden(v.manage, !open);
+    const manageLabel = `${t('projects.manage')}: ${p.name}`;
+    setAttr(v.manage, 'aria-label', manageLabel); setTitle(v.manage, manageLabel);
+    if (!open && focus === v.manage) focusFallback = v.toggle;
     const memberIds = new Set(members.map(({ s }) => s.instanceId));
-    for (const [id, row] of v.members) if (!memberIds.has(id)) { row.row.remove(); v.members.delete(id); }
+    for (const [id, row] of v.members) if (!memberIds.has(id)) {
+      if (focus && row.row.contains(focus)) focusFallback = open && v.otherList.contains(focus) ? v.otherToggle : v.toggle;
+      row.row.remove(); v.members.delete(id);
+    }
     if (!open) { v.details.remove(); continue; }
     if (v.details.parentNode !== v.block) v.block.append(v.details);
     const branch = p.cwd && workspaces[p.cwd]?.branch;
@@ -476,7 +500,7 @@ function render() {
     setText(v.pathLabel, [directory, branch].filter(Boolean).join(" · "));
     setTitle(v.path, [p.cwd, branch].filter(Boolean).join(" · "));
     setHidden(v.path, !p.cwd);
-    const activities = (workflowStatusKnown ? p.activities ?? [] : []).filter(a => a?.progress === undefined).map(a => a?.label).filter(Boolean);
+    const activities = (activitiesCurrent ? p.activities ?? [] : []).filter(a => a?.progress === undefined && !isLegacyContinuation(a)).map(a => a?.label).filter(Boolean);
     const activityText = activities.join(" · "); setText(v.activity, activityText); setTitle(v.activity, activities.join("\n"));
     setClass(v.activity, "project-activity"); setHidden(v.activity, !activityText);
     setHidden(v.empty, !!members.length); setText(v.empty, t("projects.add"));
@@ -501,15 +525,23 @@ function render() {
       }
       setHidden(v.otherList, !expanded);
       const activeRow = v.members.get(active)?.row;
-      renderOtherSummary(v, otherRows.length, counts, summary, !expanded && activeRow?.parentNode === v.otherList, expanded);
+      renderOtherSummary(v, otherRows.length, others, !expanded && activeRow?.parentNode === v.otherList, expanded);
       arrange(v.list, [...pinnedRows, v.otherToggle, v.otherList]);
     } else {
-      if (focus === v.otherToggle) focusFallback = v.members.get(active)?.link || v.toggle;
+      if (focus === v.otherToggle || focusFallback === v.otherToggle) focusFallback = v.members.get(active)?.link || v.toggle;
       arrange(v.list, [...pinnedRows, ...otherRows]);
     }
   }
   const projectIds = new Set(groups.map(p => p.id));
-  for (const id of groupViews.keys()) if (!projectIds.has(id)) { groupViews.get(id).block.remove(); groupViews.delete(id); revealedOthers.delete(id); }
+  for (const [id, { block }] of groupViews) if (!projectIds.has(id)) {
+    if (focus && block.contains(focus)) {
+      // Keep the same slot (after the notice), or the preceding heading at the end.
+      const slot = Array.from(root.children).indexOf(block) - 1;
+      const target = groups[Math.min(slot, groups.length - 1)];
+      focusFallback = target ? groupViews.get(target.id).toggle : document.getElementById('project-create');
+    }
+    block.remove(); groupViews.delete(id); revealedOthers.delete(id);
+  }
   arrange(root, next, note.nextSibling);
   if (focusFallback) focusFallback.focus({ preventScroll: true });
   else if (focus?.isConnected && document.activeElement !== focus && !focus.closest("[hidden]")) focus.focus({ preventScroll: true });
@@ -563,7 +595,7 @@ function renameProjectChat(session) {
     if (busy || !input.value.trim()) return;
     busy = true; input.disabled = save.disabled = view.close.disabled = true; error.textContent = '';
     try {
-      await projectApi('/' + session.instanceId + '/title', { title: input.value.trim() });
+      await projectWrite(signal => projectApi('/' + session.instanceId + '/title', { title: input.value.trim() }, signal));
       ++statusGeneration;
       setSessions(allSessions.value.map(s => s.instanceId === session.instanceId ? { ...s, title: input.value.trim() } : s));
       document.dispatchEvent(new Event('sse:title')); view.node.close();
@@ -575,33 +607,32 @@ function renameProjectChat(session) {
   view.content.append(field, error, save); input.focus(); input.select();
 }
 async function projectApi(route, body, signal, method = 'POST') {
-  const res = await fetch(route, body ? { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal } : { cache: "no-store", signal });
+  const creating = route === '/api/projects/session';
+  let res, data;
+  try {
+    res = await fetch(route, body ? { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal } : { cache: "no-store", signal });
+    data = await res.json();
+  } catch (error) {
+    // Even a failed setup may have created a member. Without the response we
+    // can't distinguish a rejection from a retained session; never resubmit.
+    if (creating) throw unconfirmedWrite();
+    if (!res || res.ok) throw error;
+    signal?.throwIfAborted();
+  }
+  const instanceId = typeof data?.instanceId === 'string' && /^[0-9a-f]{4,32}$/i.test(data.instanceId) ? data.instanceId : undefined;
+  if (creating && !instanceId && (res.ok || res.status >= 500 || data?.instanceId != null || typeof data?.error !== 'string' || !data.error.trim())) {
+    throw unconfirmedWrite();
+  }
   if (!res.ok) {
-    let message = t("projects.loadFailed"), instanceId, kind;
-    try {
-      const data = await res.json(); message = data.error || message;
-      if (data.workspace) message += "\n" + data.workspace.root;
-      if (typeof data.instanceId === 'string' && /^[0-9a-f]{4,32}$/i.test(data.instanceId)) {
-        instanceId = data.instanceId;
-        if (typeof data.kind === 'string') kind = data.kind;
-      }
-    } catch {}
+    let message = data?.error || t("projects.loadFailed");
+    if (data?.workspace) message += "\n" + data.workspace.root;
+    const kind = instanceId && typeof data.kind === 'string' ? data.kind : undefined;
     throw Object.assign(new Error(message), { instanceId, kind, status: res.status });
   }
-  return res.json();
+  return data;
 }
-let graphView;
-function openProjectGraph({ id }) {
-  const view = projectDialog(t('projects.graph'));
-  if (!view) return;
-  graphView = mountGraph(view, () => groups.find(p => p.id === id),
-    (resource, signal) => projectApi(`/api/projects/${encodeURIComponent(id)}/${resource}`, null, signal), el, button);
-  view.node.addEventListener('close', () => { graphView = null; }, { once: true });
-}
-
 async function pollStatus(options) {
   if (!visible || document.hidden) return;
-  graphView?.poll();
   // Plugins and other clients can change project membership without a local
   // management action. Refresh that snapshot too, without flashing a loader or
   // letting a slow request hold up conversation status updates.
@@ -620,7 +651,7 @@ async function pollStatus(options) {
       return groups;
     }).catch(e => {
       if (host.replacement) return host.replacement;
-      if (read === groupReadSeq && seq === generation && before === groups && workflowStatusKnown) { workflowStatusKnown = false; render(); }
+      if (read === groupReadSeq && seq === generation && before === groups && activitiesCurrent) { activitiesCurrent = false; render(); }
       throw e;
     }).finally(() => {
       if (pollRead === pending) pollRead = null;
@@ -639,11 +670,10 @@ async function pollStatus(options) {
   }
   if (polling && !options?.force) return;
   polling = true;
-  const seq = statusGeneration, read = ++statusReadSeq;
+  const seq = statusGeneration, read = ++statusReadSeq, inventory = allSessions.peek();
   const pending = projectApi('/sessions', undefined, sidebarReadSignal()).then(sessions => {
-    // Compare the live store, not the previous response: a local edit may
-    // have landed while this request was in flight.
-    if (visible && seq === statusGeneration && read === statusReadSeq && !sameSnapshot(sessions, allSessions.peek())) {
+    // A sidebar refresh can publish a new inventory without a host invalidation.
+    if (visible && seq === statusGeneration && read === statusReadSeq && inventory === allSessions.peek() && !sameSnapshot(sessions, inventory)) {
       setSessions(sessions);
       document.dispatchEvent(new CustomEvent('ash:project-sessions-refreshed', { detail: sessions }));
     }
@@ -653,464 +683,27 @@ async function pollStatus(options) {
   });
   return sessionsRead = pending;
 }
-function projectDialog(title, { opener = document.activeElement, progress = false, fallback, restoreFocus = () => true } = {}) {
+function projectDialog(title) {
+  const opener = document.activeElement;
   if (dialog) return null;
   const node = el('dialog', 'project-dialog');
   dialog = node;
   const content = el('div', 'project-form');
   const head = el('div', 'project-dialog-head');
-  const heading = el('h2', '', title); heading.id = progress ? 'project-progress-title' : 'project-action-title';
+  const heading = el('h2', '', title); heading.id = 'project-action-title';
   node.setAttribute('aria-labelledby', heading.id);
-  const close = button('×', () => node.close(), 'project-manage'); close.setAttribute('aria-label', t(progress ? 'close' : 'projects.cancel'));
-  let projectName;
-  if (progress) {
-    node.classList.add('project-progress-dialog');
-    const titles = el('div', 'project-progress-heading');
-    projectName = el('p', 'project-progress-project'); projectName.id = 'project-progress-project';
-    node.setAttribute('aria-describedby', projectName.id);
-    titles.append(heading, projectName); head.append(titles, close);
-  } else head.append(heading, close);
+  const close = button('×', () => node.close(), 'project-manage'); close.setAttribute('aria-label', t('projects.cancel'));
+  head.append(heading, close);
   content.append(head); node.append(content);
   node.addEventListener('keydown', ev => ev.stopPropagation());
   node.addEventListener('close', () => {
     node.remove();
     if (dialog === node) dialog = null;
-    if (!restoreFocus()) return;
-    if (progress) {
-      const target = [opener, fallback?.(), document.getElementById('project-create')]
-        .find(el => el?.isConnected && !el.disabled && el.getClientRects().length);
-      target?.focus({ preventScroll: true });
-    } else if (opener?.isConnected) opener.focus();
+    if (opener?.isConnected) opener.focus();
     else document.getElementById('project-create')?.focus();
   });
   document.body.append(node); node.showModal(); close.focus();
-  return { node, content, close, heading, projectName };
-}
-const usageKinds = ['main', 'subagent', 'workflow'];
-const usageFields = ['input', 'output', 'cached'];
-const usageText = key => t('projects.usage.' + key);
-let syncUsage;
-
-const usageCount = n => Number.isSafeInteger(n) && n >= 0;
-
-function validUsage(row) {
-  return usageCount(row?.input) && usageCount(row.output) &&
-    (row.cached === null || (usageCount(row.cached) && row.cached <= row.input));
-}
-
-// Optional hints never override an exact count or invalidate otherwise usable data.
-function cacheFloor({ input, cached, cachedMin }) {
-  return cached ?? (usageCount(cachedMin) && cachedMin <= input ? cachedMin : null);
-}
-
-function usageMembers(data, id, ids) {
-  if (data?.projectId !== id || !Array.isArray(data.members)) throw new Error('Invalid usage project');
-  const members = new Map();
-  for (const m of data.members) {
-    if (!ids.has(m.id) || members.has(m.id) || typeof m.partial !== 'boolean') throw new Error('Invalid usage member');
-    for (const kind of usageKinds) {
-      const record = m[kind];
-      if (record !== null && !validUsage(record)) throw new Error('Invalid token count');
-    }
-    members.set(m.id, m);
-  }
-  return [...ids].map(id => members.get(id) ?? { id, partial: true, main: null, subagent: null, workflow: null });
-}
-
-function usageSum(records) {
-  const rows = records.filter(Boolean);
-  if (!rows.length) return null;
-  const sum = key => {
-    const n = rows.reduce((n, row) => n + (row[key] ?? NaN), 0);
-    return usageCount(n) ? n : null;
-  };
-  const total = { input: sum('input'), output: sum('output'), cached: sum('cached') };
-  for (const key of ['reasoning','cacheWrite']) {
-    const exact = sum(key);
-    if (exact !== null) total[key] = exact;
-    else {
-      const min = rows.reduce((n,r) => n + (r[key] ?? r[key+'Min'] ?? 0), 0);
-      if (usageCount(min) && min > 0) total[key+'Min'] = min;
-    }
-  }
-  if (total.cached === null) {
-    const known = rows.map(cacheFloor).filter(usageCount);
-    const min = known.reduce((a, b) => a + b, 0);
-    if (known.length && usageCount(min)) total.cachedMin = min;
-  }
-  return total;
-}
-
-const usageNumber = n => Number.isSafeInteger(n) ? n.toLocaleString() : usageText('unknown');
-
-function usageTokens(row) {
-  return row.input === null || row.output === null ? null : row.input + row.output;
-}
-
-function usageTotal(record) {
-  return usageText('total') + ': ' + usageNumber(usageTokens(record));
-}
-
-function cacheDisplay(record, rate = false) {
-  const n = cacheFloor(record);
-  if (n === null || (rate && !record.input)) return usageText('unknown');
-  const partial = record.cached === null;
-  if (partial && n === 0) return usageText('partialCache');
-  let value = usageNumber(n);
-  if (rate) {
-    // Floor in integer basis points so rounding never overstates a lower bound.
-    const percent = partial ? Number(10000n * BigInt(n) / BigInt(record.input)) / 100 : 100 * n / record.input;
-    if (n > 0 && percent < 0.01) return partial ? '>0%' : '<0.01%';
-    if (!partial && n < record.input && percent > 99.99) return '>99.99%';
-    value = percent.toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%';
-  }
-  return partial ? t('projects.usage.atLeast', { value }) : value;
-}
-
-function usageRow(label, record) {
-  const row = el('div', 'usage-row');
-  const caption = el('span');
-  if (label) caption.append(label);
-  const hit = `${usageText('hitRate')}: ${cacheDisplay(record, true)}`;
-  caption.append(label ? el('small', '', hit) : hit);
-  row.append(caption);
-  for (const key of usageFields) {
-    const cell = el('span');
-    const value = key === 'cached' ? cacheDisplay(record) : usageNumber(record[key]);
-    cell.append(el('small', '', usageText(key)), document.createTextNode(value));
-    if (key === 'output' || key === 'cached') {
-      const detail = key === 'output' ? 'reasoning' : 'cacheWrite';
-      const count = record[detail] ?? record[detail+'Min'];
-      if (usageCount(count) && count > 0 && count <= record[key === 'output' ? 'output' : 'input']) {
-        const n = record[detail] == null ? t('projects.usage.atLeast', { value: usageNumber(count) }) : usageNumber(count);
-        cell.append(el('small', '', `${usageText(detail)} ${n}`));
-      }
-    }
-    row.append(cell);
-  }
-  return row;
-}
-
-function modelPrices(container, { provider, model, input, cached, output }) {
-  const key = priceKey(provider, model);
-  const saved = readPrices(provider, model);
-  const fields = el('div', 'usage-prices');
-  const estimate = el('strong');
-  const inputs = ['uncached', 'cached', 'output'].map((name, index) => {
-    const label = el('label', '', usageText(name));
-    const field = el('input');
-    field.type = 'number'; field.min = '0'; field.step = 'any'; field.placeholder = '—';
-    field.value = saved[index];
-    label.append(field); fields.append(label);
-    return field;
-  });
-  function calculate() {
-    const [regular, hit, generated] = inputs.map(field => field.validity.valid ? field.valueAsNumber : NaN);
-    const usd = cached == null || cached > input ? NaN : ((input - cached) * regular + cached * hit + output * generated) / 1e6;
-    estimate.textContent = usageText('estimate') + ': ' + (Number.isFinite(usd)
-      ? '$' + usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 10 }) : usageText('unknown'));
-  }
-  const warning = el('p', 'usage-note');
-  warning.setAttribute('role', 'alert');
-  warning.hidden = true;
-  fields.addEventListener('input', () => {
-    calculate();
-    if (inputs.some(field => !field.validity.valid)) {
-      warning.hidden = false;
-      warning.textContent = usageText('pricesUnsaved');
-      return;
-    }
-    try {
-      localStorage.setItem(key, JSON.stringify(inputs.map(field => field.value.startsWith('-') && field.valueAsNumber === 0 ? '0' : field.value)));
-      warning.hidden = true;
-      warning.textContent = '';
-    } catch {
-      warning.hidden = false;
-      warning.textContent = usageText('pricesUnsaved');
-    }
-  });
-  calculate();
-  const settings = el('details', 'usage-settings');
-  settings.append(el('summary', '', usageText('configure')), el('p', 'usage-note', usageText('prices')), fields, warning);
-  container.append(estimate, settings);
-}
-
-function quotaCaption(provider, model) {
-  return usageText('subscription') + ' · ' + (cachedQuotaWindows(provider, model) || usageText('notFetched'));
-}
-
-function usageFold(title, render, count) {
-  const fold = el('details', 'usage-fold');
-  const summary = el('summary', '', title);
-  if (count != null) summary.append(el('span', 'usage-count', usageNumber(count)));
-  fold.append(summary);
-  fold.addEventListener('toggle', () => {
-    if (fold.open && !summary.nextElementSibling) fold.append(render());
-  });
-  return fold;
-}
-
-function usageItem(list, name, record, render) {
-  if (!record || list.length <= 5) return render(false);
-  const fold = usageFold('', () => render(true));
-  fold.classList.add('usage-item');
-  const line = el('span', 'usage-item-line');
-  const title = el('span');
-  title.append(typeof name === 'function' ? name() : name);
-  line.append(title, el('span', 'usage-count', usageTotal(record)));
-  fold.firstChild.replaceChildren(line);
-  return fold;
-}
-
-function usageModels(models) {
-  const section = el('section', 'usage-section usage-models');
-  for (const row of models) {
-    const { provider, model } = row;
-    const attributed = provider?.trim() && model?.trim();
-    const name = attributed ? `${provider.trim()} · ${model.trim()}` : usageText('unattributed');
-    section.append(usageItem(models, name, row, folded => {
-      const card = el('div', 'usage-model');
-      if (!folded) card.append(el('strong', '', name));
-      card.append(usageRow(null, row));
-      if (!attributed) card.append(el('p', 'usage-note', usageText('noEstimate')));
-      else if (['codex','antigravity'].includes(provider.trim().toLowerCase())) {
-        const key = provider.trim().toLowerCase();
-        const note = el('p', 'usage-note usage-quota', quotaCaption(key, model.trim()));
-        note.dataset.provider = key;
-        note.dataset.model = model.trim();
-        card.append(note);
-      }
-      else modelPrices(card, row);
-      return card;
-    }));
-  }
-  return section;
-}
-
-function usageMemberTitle(name, id) {
-  return name ? `${name} · ${id}` : id;
-}
-
-const usageReasons = ['unavailable', 'compacted', 'invalid', 'estimated', 'unreported', 'pending', 'ledger'];
-
-function usageMembersList(members, memberText) {
-  const list = el('div', 'usage-section usage-members');
-  for (const member of members) {
-    const { id, partial, reasons } = member;
-    const total = usageSum(usageKinds.map(kind => member[kind]));
-    const title = () => memberText(id);
-    list.append(usageItem(members, title, total, folded => {
-      const card = el('div', 'usage-member');
-      if (!folded) {
-        const heading = el('strong');
-        heading.append(title());
-        card.append(heading);
-      }
-      if (partial) {
-        const notes = [usageText(total ? 'partial' : 'unavailable')];
-        if (Array.isArray(reasons)) {
-          for (const key of usageReasons) if (reasons.includes(key)) notes.push(usageText('reason.' + key));
-        }
-        card.append(el('span', 'usage-warning', notes.join(' · ')));
-      } else if (!total) card.append(el('p', 'usage-note', usageText('noUsage')));
-      if (total) card.append(usageRow(folded ? null : usageTotal(total), total));
-      return card;
-    }));
-  }
-  return list;
-}
-
-function usageOverview(name, total, rows, partial) {
-  const panel = el('section', 'usage-overview');
-  const heading = el('h3', '', name);
-  if (partial) heading.append(el('span', 'usage-warning', usageText('partial')));
-  panel.append(heading);
-  if (!total) {
-    panel.append(el('p', 'usage-note', usageText(partial ? 'unavailable' : 'none')));
-    return panel;
-  }
-  const amount = usageTokens(total);
-  const metrics = el('div', 'usage-metrics');
-  for (const [key, value] of [
-    ['total', usageNumber(amount)], ['hitRate', cacheDisplay(total, true)],
-  ]) {
-    const metric = el('div', '', usageText(key));
-    metric.append(el('strong', '', value));
-    metric.title = key === 'total' ? `${usageText('input')}: ${usageNumber(total.input)} · ${usageText('output')}: ${usageNumber(total.output)}` : `${usageText('cached')}: ${cacheDisplay(total)}`;
-    metrics.append(metric);
-  }
-  const bar = el('div', 'usage-source-bar');
-  bar.setAttribute('aria-hidden', 'true');
-  const legend = el('div', 'usage-legend');
-  usageKinds.forEach((kind, i) => {
-    const row = rows[i];
-    if (!row) return;
-    const n = usageTokens(row);
-    const share = usageCount(amount) && amount && usageCount(n) ? n / amount : null;
-    const segment = el('span', `usage-${kind}`);
-    segment.style.width = `${(share ?? 0) * 100}%`;
-    bar.append(segment);
-    const item = el('span', `usage-${kind}`, usageText(kind));
-    const ratio = share == null ? '—' : share.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 });
-    item.title = [usageTotal(row), `${usageText('input')}: ${usageNumber(row.input)}`,
-      `${usageText('output')}: ${usageNumber(row.output)}`, `${usageText('cached')}: ${cacheDisplay(row)}`].join('\n');
-    item.append(el('b', '', ratio));
-    legend.append(item);
-  });
-  panel.append(metrics, bar, legend, el('p', 'usage-note', usageText('scope')));
-  return panel;
-}
-
-async function openProjectUsage({ id, sessionIds }) {
-  const view = projectDialog(t('projects.usage'));
-  if (!view) return;
-  view.node.classList.add('project-usage-dialog');
-  const ids = new Set(sessionIds);
-  const controller = new AbortController();
-  const body = el('div', 'usage-body');
-  body.setAttribute('aria-live', 'polite');
-  view.content.append(body);
-  let members, models, projectName, failed = false;
-  const bindings = new Map();
-  let names = new Map();
-  function memberText(id) {
-    const node = document.createTextNode(usageMemberTitle(names.get(id), id));
-    bindings.set(id, node);
-    return node;
-  }
-  const stopNames = effect(() => {
-    names = new Map(allSessions.value.filter(s => ids.has(s.instanceId)).map(s => [s.instanceId, s.title]));
-    for (const [key, node] of bindings) setText(node, usageMemberTitle(names.get(key), key));
-  });
-  document.addEventListener('codex-quota-change', () => {
-    for (const note of body.querySelectorAll('.usage-quota')) setText(note, quotaCaption(note.dataset.provider, note.dataset.model));
-  }, { signal: controller.signal });
-  function draw(snapshotOnly = false) {
-    if (!view.node.open) return;
-    const project = groups.find(p => p.id === id);
-    if (!project || project.sessionIds.length !== ids.size || project.sessionIds.some(key => !ids.has(key))) {
-      view.node.close(); return;
-    }
-    if (snapshotOnly === true && projectName === project.name) return;
-    projectName = project.name;
-    setText(view.heading, t('projects.usage'));
-    setAttr(view.close, 'aria-label', t('close'));
-    body.replaceChildren();
-    if (!members) {
-      body.append(el('p', '', failed ? usageText('error') : t('loading'))); return;
-    }
-    const totals = usageKinds.map(kind => usageSum(members.map(m => m[kind])));
-    bindings.clear();
-    const total = usageSum(totals);
-    body.append(usageOverview(project.name, total, totals, members.some(m => m.partial)));
-    if (members.length) body.append(usageFold(usageText('members'), () => usageMembersList(members, memberText), members.length));
-    if (models?.length) body.append(usageFold(usageText('models'), () => usageModels(models), models.length));
-  }
-  syncUsage = draw;
-  document.addEventListener('langchange', draw, { signal: controller.signal });
-  view.node.addEventListener('close', () => {
-    controller.abort();
-    stopNames();
-    if (syncUsage === draw) syncUsage = null;
-  }, { once: true });
-  draw();
-  try {
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
-    const data = await projectApi(`/api/projects/${encodeURIComponent(id)}/usage`, null, signal);
-    members = usageMembers(data, id, ids);
-    if (Array.isArray(data.models) && data.models.every(row => row &&
-      [row.provider, row.model].every(value => value === null || typeof value === 'string') &&
-      validUsage(row))) models = data.models;
-  } catch { failed = true; }
-  draw();
-}
-
-function syncProjectProgress() {
-  if (!activeProgress?.view.node.open) return;
-  const { view, projectId, pluginId } = activeProgress;
-  const project = groups.find(p => p.id === projectId);
-  if (!project || progressSelection?.feature.pluginId !== pluginId || progressSelection.resourceId !== activeProgress.resourceId) {
-    view.node.close(); return;
-  }
-  setText(view.heading, t('projects.collaborationProgress'));
-  setText(view.projectName, project.name);
-  setAttr(view.close, 'aria-label', t('close'));
-}
-function openProjectProgress(projectId, trigger) {
-  if (!progressSelection || trigger.hidden || !groups.some(p => p.id === projectId)) return;
-  const { feature: selectedFeature, resourceId } = progressSelection;
-  let navigating = false;
-  const view = projectDialog(t('projects.collaborationProgress'), {
-    opener: trigger, progress: true, restoreFocus: () => !navigating,
-    fallback: () => {
-      const project = groupViews.get(projectId);
-      return project?.menu.trigger.hidden ? project.toggle : project?.menu.trigger;
-    },
-  });
-  if (!view) return;
-  const binding = activeProgress = { view, projectId, pluginId: selectedFeature.pluginId, resourceId };
-  syncProjectProgress();
-  const body = el('div', 'project-progress-content extension-resource-host');
-  view.content.append(body);
-  let dispose;
-  view.node.addEventListener('close', () => {
-    dispose?.();
-    if (activeProgress === binding) activeProgress = null;
-  }, { once: true });
-  const current = () => activeProgress === binding && view.node.open;
-  void import('./extensions/resource-view.js').then(({ mountResource }) => {
-    if (!current()) return;
-    dispose = mountResource(body, selectedFeature, resourceId, {
-      projectId, keyedView: true,
-      openConversation(id, approvalRequestId) {
-        if (!current()) return;
-        if (approvalRequestId && !groups.find(p => p.id === projectId)?.sessionIds.includes(id)) {
-          view.node.close(); toast(t('projects.workflowRequestUnavailable')); return;
-        }
-        navigating = Boolean(approvalRequestId);
-        view.node.close();
-        if (approvalRequestId) {
-          // Keep this explicitly scoped navigation in the current document so
-          // the precise request can be located without storing it in the URL.
-          switchTo(id);
-          revealWorkflowRequest(projectId, selectedFeature.pluginId, resourceId, id, approvalRequestId);
-        } else if (spaEnabled()) void switchTo(id);
-        else window.location.href = '/' + encodeURIComponent(id) + '/';
-      },
-    });
-  }).catch(() => { if (current()) body.textContent = t('projects.loadFailed'); });
-}
-let pendingWorkflowRequest;
-function revealWorkflowRequest(projectId, pluginId, resourceId, id, requestId) {
-  pendingWorkflowRequest?.();
-  const deadline = Date.now() + 4000;
-  let timer, unsubscribe = () => {};
-  const stop = () => {
-    clearTimeout(timer); unsubscribe();
-    document.removeEventListener('pointerdown', stop, true);
-    document.removeEventListener('keydown', stop, true);
-    if (pendingWorkflowRequest === stop) pendingWorkflowRequest = null;
-  };
-  pendingWorkflowRequest = stop;
-  unsubscribe = activeSessionId.subscribe(active => { if (active !== id) stop(); });
-  document.addEventListener('pointerdown', stop, true);
-  document.addEventListener('keydown', stop, true);
-  const check = () => {
-    if (pendingWorkflowRequest !== stop || activeSessionId.peek() !== id || dialog?.open ||
-        progressSelection?.feature.pluginId !== pluginId || progressSelection?.resourceId !== resourceId ||
-        !groups.find(p => p.id === projectId)?.sessionIds.includes(id)) { stop(); return; }
-    const cards = sessions.get(id)?.querySelectorAll('.permission-card[data-request-id]') ?? [];
-    const card = [...cards].find(node => node.dataset.sessionId === id && node.dataset.requestId === requestId && node.getClientRects().length);
-    if (card && !card.classList.contains('decided')) {
-      stop();
-      card.tabIndex = -1;
-      card.scrollIntoView({ block: 'nearest' });
-      card.focus({ preventScroll: true });
-    } else if (card || Date.now() >= deadline) {
-      stop(); toast(t('projects.workflowRequestUnavailable'));
-    } else timer = setTimeout(check, 75);
-  };
-  timer = setTimeout(check, 0);
+  return { node, content, close };
 }
 function deleteProjectChat(session, project) {
   const view = projectDialog(t('projects.removeChat')); if (!view) return;
@@ -1131,21 +724,24 @@ function deleteProjectChat(session, project) {
   const detach = async () => {
     // Archiving may already have succeeded before a connection failure. Retry
     // only the membership update, and accept an already-removed project/member.
-    const current = await projectApi('/api/projects');
+    const current = await projectApi('/api/projects', null, AbortSignal.timeout(10000));
     if (current.some(p => p.id === project.id && p.sessionIds.includes(session.instanceId)))
       await request({ action: 'members', id: project.id, remove: [session.instanceId] });
   };
   const confirm = button(t(labels.keep), async () => {
-    if (busy) return;
+    if (confirm.disabled) return;
     busy = true; confirm.disabled = view.close.disabled = true; inputs.forEach(n => n.disabled = true); error.textContent = '';
+    let unconfirmed = false;
     try {
       if (mode === 'keep') await detach();
       else if (mode === 'archive') {
-        if (!archived) { await projectApi('/api/sessions/archive', { id: session.instanceId }); archived = true; }
+        if (!archived) { await projectWrite(signal => projectApi('/api/sessions/archive', { id: session.instanceId }, signal)); archived = true; }
         await detach();
       } else {
-        const response = await fetch(`/${session.instanceId}/`, { method: 'DELETE' });
-        if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+        await projectWrite(async signal => {
+          const response = await fetch(`/${session.instanceId}/`, { method: 'DELETE', signal });
+          if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+        });
       }
       ++statusGeneration;
       if (mode === 'keep') setSessions(allSessions.value.map(s => s.instanceId === session.instanceId && s.projectId === project.id ? { ...s, projectId: null, projectExternal: false } : s));
@@ -1159,119 +755,17 @@ function deleteProjectChat(session, project) {
         else sessions.get(session.instanceId)?.remove();
       }
       await refresh();
-    } catch (e) { error.textContent = e.message; }
-    finally { busy = false; confirm.disabled = view.close.disabled = false; inputs.forEach(n => n.disabled = archived); }
+    } catch (e) { error.textContent = e.message; unconfirmed = !!e.unconfirmed; }
+    finally {
+      busy = view.close.disabled = false;
+      confirm.disabled = unconfirmed;
+      inputs.forEach(n => n.disabled = archived || unconfirmed);
+    }
   }, 'project-button primary project-chat-confirm');
   view.node.addEventListener('cancel', ev => { if (busy) ev.preventDefault(); });
   view.content.append(choices, error, confirm);
 }
 
-function taskHistoryLabel(key, fallback) {
-  const label = t(key);
-  return label === key ? fallback : label;
-}
-
-function taskDelivery(delivery) {
-  const section = el('section', 'project-task-delivery');
-  const report = el('div', 'project-task-result');
-  section.append(
-    el('strong', '', t('projects.delivery')),
-    el('div', 'project-note', t('projects.deliveryCount', { count: delivery.unresolved.length })),
-    globalThis.AsHubConversationPresentation?.renderDelivery?.(report, delivery.summary, lang.value, true)
-      ? report : el('pre', 'project-task-result', delivery.summary),
-  );
-  if (delivery.artifacts.length) {
-    const list = el('ul');
-    for (const { label, path } of delivery.artifacts) {
-      const item = el('li', '', label + ': ');
-      const status = el('span'); status.setAttribute('role', 'status');
-      const copy = button(t('projects.copyPath'), async () => {
-        copy.disabled = true; status.textContent = '';
-        try {
-          await navigator.clipboard.writeText(path);
-          status.textContent = t('copied');
-        } catch {
-          status.textContent = t('projects.copyFailed');
-        } finally { copy.disabled = false; }
-      });
-      item.append(el('code', '', path), ' ', copy, ' ', status);
-      list.append(item);
-    }
-    section.append(el('strong', '', t('projects.deliveryReferences')), list);
-  } else section.append(el('p', 'project-note', t('projects.deliveryEmpty')));
-  if (delivery.unresolved.length) {
-    const list = el('ul');
-    for (const issue of delivery.unresolved) list.append(el('li', '', issue));
-    section.append(el('strong', '', t('projects.deliveryUnresolved')), list);
-  }
-  return section;
-}
-
-function taskHistory(project) {
-  const view = projectDialog(t('projects.tasks')); if (!view) return;
-  const list = el('div', 'project-task-list');
-  let generation = 0;
-  const base = '/api/projects/tasks?projectId=' + encodeURIComponent(project.id);
-  const load = async () => {
-    const seq = ++generation; list.replaceChildren(el('p', 'project-note', t('projects.loading')));
-    try {
-      const tasks = await projectApi(base);
-      if (!view.node.open || seq !== generation) return;
-      list.replaceChildren();
-      if (!tasks.length) list.append(el('p', 'project-note', t('projects.noTasks')));
-      for (const task of tasks) {
-        const card = el('details', 'project-task');
-        const caption = state => t('projects.task.' + state) + ' · ' + task.message;
-        const title = el('summary', '', caption(task.state));
-        const names = chats();
-        const name = id => names.find(s => s.instanceId === id)?.title || id;
-        const route = el('p', 'project-note', name(task.sourceId) + ' → ' + name(task.recipientId));
-        const result = el('pre', 'project-task-result'), error = el('p', 'project-error'); error.setAttribute('role', 'alert');
-        const recipient = el('a', 'project-history', t('projects.openChat')); recipient.href = '/' + task.recipientId + '/';
-        const download = el('a', 'project-history', taskHistoryLabel('projects.downloadTranscript', 'Download task transcript'));
-        download.href = base + '&taskId=' + encodeURIComponent(task.id) + '&download=1';
-        download.hidden = task.totalChars === 0;
-        let delivery = task.delivery && taskDelivery(task.delivery);
-        let deliveredText = task.delivery?.summary;
-        let transcript = '';
-        let offset = 0, loading = false, loaded = false;
-        const more = button(t('projects.moreResult'), async () => {
-          if (loading) return; loading = true; more.disabled = true; error.textContent = '';
-          try {
-            const page = await projectApi(base + '&taskId=' + encodeURIComponent(task.id) + '&offset=' + offset);
-            if (!view.node.open || seq !== generation) return;
-            if (page.id !== undefined && page.id !== task.id) throw new Error(t('projects.loadFailed'));
-            // Legacy pages without an ID or a recognized state can still supply transcript text.
-            if (page.id === task.id && ['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'].includes(page.state)) {
-              setText(title, caption(page.state));
-            }
-            // Absent on older hosts; explicit null withdraws the previous report.
-            if (page.id === task.id && page.delivery !== undefined) {
-              const next = page.delivery && taskDelivery(page.delivery);
-              delivery?.remove();
-              if (next) card.insertBefore(next, result);
-              delivery = next;
-              deliveredText = page.delivery?.summary;
-            }
-            transcript += page.text; offset = page.nextOffset; loaded = true;
-            error.textContent = page.error || '';
-            more.hidden = !page.hasMore;
-            download.hidden = !transcript && !page.hasMore;
-            const prefix = page.hasMore ? undefined : globalThis.AsHubConversationPresentation?.deliveryPreamble?.(transcript, deliveredText);
-            result.textContent = (prefix ?? transcript) || (!delivery && !page.hasMore ? t('projects.noResult') : '');
-            result.hidden = !result.textContent;
-          } catch (e) { error.textContent = e.message; }
-          finally { loading = false; more.disabled = false; }
-        });
-        card.addEventListener('toggle', () => { if (card.open && !loaded) more.click(); });
-        card.append(title, route);
-        if (delivery) card.append(delivery);
-        card.append(result, error, more, recipient, download); list.append(card);
-      }
-    } catch (e) { if (view.node.open && seq === generation) list.replaceChildren(el('p', 'project-error', e.message)); }
-  };
-  view.content.append(button(t('projects.refresh'), load), list); void load();
-}
 function newProjectChat(project) {
   if (!project.cwd) { edit(project); return; }
   const projectRoot = project.cwd;
@@ -1293,7 +787,8 @@ function newProjectChat(project) {
   const vpnField = el('div', 'project-field'); vpnField.append(el('span', '', t('network.title')));
   const vpnChoices = el('div', 'project-choices'); vpnField.append(vpnChoices);
   let selectedModel = null, thinking = 'default', proxyEnabled = null;
-  let catalog = [], catalogLoaded = false, catalogLoading = false;
+  let catalog = [], catalogLoaded = false, catalogLoading = false, catalogFailed = false;
+  let unavailable = [], missingSelection = false;
   const tr = (cn, en) => document.documentElement.lang.startsWith('zh') ? cn : en;
   const prefs = routingPreferences(project.id);
   const routing = el('div', 'project-field');
@@ -1333,9 +828,9 @@ function newProjectChat(project) {
       return true;
     }
   };
-  const changePreferences = () => {
+  const changePreferences = (event) => {
     prefs.mode = mode.value;
-    if (catalogLoaded) prefs.provider = allowed.value;
+    if (catalogLoaded && event.currentTarget === allowed) prefs.provider = allowed.value;
     storageNote.textContent = saveRouting(project.id, prefs.mode, prefs.provider) ? '' : tr('偏好未保存', 'Preferences not saved');
     updateRoute();
   };
@@ -1358,8 +853,12 @@ function newProjectChat(project) {
       const b = container.children[i];
       setText(b, label);
       b.ariaPressed = String(selected === value); b.disabled = disabled;
-      if (!disabled && focused === b.dataset.choice && document.activeElement !== b) b.focus();
     });
+    if (!disabled && focused != null) {
+      const buttons = Array.from(container.children);
+      const next = buttons.find(b => b.dataset.choice === focused) ?? buttons.find(b => b.ariaPressed === 'true');
+      if (next && document.activeElement !== next) next.focus();
+    }
   };
   const chooseLevel = () => {
     const choices = ['default', ...(selectedModel?.thinkingLevels || [])];
@@ -1372,7 +871,8 @@ function newProjectChat(project) {
   const chooseModel = model => {
     if (busy || createdId) return;
     explicitChoice = true;
-    selectedModel = model; thinking = 'default';
+    if (!model || model.provider !== selectedModel?.provider || model.id !== selectedModel.id) thinking = 'default';
+    selectedModel = model; missingSelection = false;
     syncOptions(); updateRoute();
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus();
   };
@@ -1393,28 +893,73 @@ function newProjectChat(project) {
       b.append(el('span', '', displayModel(model.id, model.provider)), el('small', '', model.provider)); b.ariaPressed = String(selectedModel === model);
       appendChoice(b, `model:${JSON.stringify([model.provider, model.id])}`);
     }
+    for (const provider of unavailable) {
+      const ids = (provider.cachedModelIds ?? []).filter(id => `${id} ${provider.name} ${displayModel(id, provider.name)}`.toLowerCase().includes(query));
+      const retry = button(`${provider.name} · ${t(modelRetryKey(provider.unavailableCode))}`, () => loadModels(true), 'project-model-retry');
+      retry.disabled = catalogLoading;
+      appendChoice(retry, `retry:${provider.name}`);
+      for (const id of ids) {
+        const b = el('button', 'project-model-option', displayModel(id, provider.name));
+        b.type = 'button'; b.disabled = true;
+        b.append(el('small', '', t('model.unavailable')));
+        modelOptions.append(b);
+      }
+    }
     if (catalogLoading) modelOptions.append(el('p', 'project-note', t('projects.loading')));
-    else if (!catalogLoaded) appendChoice(button(t('projects.retry'), loadModels, 'project-history'), 'retry');
+    else if (!catalogLoaded || catalogFailed) appendChoice(button(t('projects.retry'), () => loadModels(true), 'project-model-retry'), 'retry');
     if (focused !== undefined) (nextFocus || modelSearch).focus();
   };
-  const loadModels = async () => {
-    if (catalogLoading) return;
-    catalogLoading = true;
-    if (!updateRoute()) { syncOptions(); drawModels(); }
-    try {
-      const data = await projectApi('/api/models', null, AbortSignal.timeout(15000)); if (!view.node.open) return;
-      if (!Array.isArray(data?.providers)) throw new Error('Invalid model catalog');
-      catalog = data.providers.flatMap(p => p.models.map(m => ({ ...m, provider: p.name,
-        thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels.filter(v => typeof v === 'string' && v.trim()) : []
-      }))).filter(m => typeof m.provider === 'string' && m.provider.trim() && typeof m.id === 'string' && m.id.trim());
-      for (const provider of new Set(catalog.map(m => m.provider))) allowed.add(new Option(provider, provider));
-      allowed.value = prefs.provider;
-      if (allowed.selectedIndex < 0) allowed.value = '';
-      catalogLoaded = true;
-    } catch {} finally {
-      catalogLoading = false;
-      if (view.node.open && !updateRoute()) { syncOptions(); drawModels(); }
+  const redraw = () => { if (!updateRoute()) { syncOptions(); drawModels(); } };
+  const applyCatalog = data => {
+    if (!Array.isArray(data?.providers)) throw new Error('Invalid model catalog');
+    catalog = data.providers.filter(p => !p.unavailable).flatMap(p => p.models.map(m => ({ ...m, provider: p.name,
+      thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels.filter(v => typeof v === 'string' && v.trim()) : []
+    }))).filter(m => typeof m.provider === 'string' && m.provider.trim() && typeof m.id === 'string' && m.id.trim());
+    unavailable = data.providers.filter(p => p.unavailable);
+    allowed.options.length = 1;
+    for (const provider of new Set(catalog.map(m => m.provider))) allowed.add(new Option(provider, provider));
+    allowed.value = prefs.provider;
+    if (allowed.selectedIndex < 0) allowed.value = '';
+    if (explicitChoice && selectedModel) {
+      const current = catalog.find(m => m.provider === selectedModel.provider && m.id === selectedModel.id);
+      missingSelection = !current;
+      if (current) {
+        selectedModel = current;
+        if (!current.thinkingLevels.includes(thinking)) thinking = 'default';
+      }
     }
+    catalogLoaded = true;
+  };
+  let modelRead = 0;
+  const loadModels = async (retry = false) => {
+    const read = ++modelRead, current = () => view.node.open && read === modelRead;
+    catalogLoading = true; catalogFailed = false; redraw();
+    try {
+      if (!retry) {
+        const snapshot = await pickerSnapshot(AbortSignal.timeout(45000));
+        if (!current()) return;
+        applyCatalog(snapshot);
+        if (!(snapshot.localModelsRefreshAt <= Date.now())) return;
+        redraw();
+      }
+      const fresh = await discoverModels(retry);
+      if (current()) {
+        applyCatalog(fresh);
+        // A retry here can recover before the ordinary picker's negative cache expires.
+        document.dispatchEvent(new CustomEvent('ash:project-model-catalog', { detail: fresh }));
+      }
+    } catch { if (current()) catalogFailed = true; } finally {
+      if (current()) { catalogLoading = false; redraw(); }
+    }
+  };
+  const reloadModels = () => {
+    if (!view.node.open) return;
+    // Configuration invalidation is not a transient discovery failure. Keep
+    // explicit intent, but never submit it until revalidated by a new snapshot.
+    catalog = []; unavailable = []; catalogLoaded = false;
+    allowed.options.length = 1;
+    missingSelection = explicitChoice && !!selectedModel;
+    void loadModels();
   };
   modelSearch.addEventListener('input', drawModels);
   modelList.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); modelList.hidden = true; modelToggle.ariaExpanded = 'false'; modelToggle.focus(); } });
@@ -1429,10 +974,11 @@ function newProjectChat(project) {
   candidate.hidden = true;
   isolated.addEventListener('change', () => syncOptions());
   const error = el('p', 'project-error'); error.setAttribute('role', 'alert');
-  let busy = false, createdId = '';
-  const creationBlocked = () => !explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading;
+  let busy = false, createdId = '', unconfirmed = false;
+  const creationBlocked = () => unconfirmed || missingSelection || (!explicitChoice && mode.value === 'auto' && !!prefs.provider && catalogLoading);
   const syncOptions = () => {
-    modelToggle.textContent = selectedModel ? displayModel(selectedModel.id, selectedModel.provider) + ' · ' + selectedModel.provider : t('projects.defaultModel');
+    modelToggle.textContent = selectedModel ? displayModel(selectedModel.id, selectedModel.provider) + ' · ' + selectedModel.provider +
+      (missingSelection ? ' · ' + t('model.unavailable') : '') : t('projects.defaultModel');
     create.disabled = busy || (!createdId && creationBlocked());
     mode.disabled = task.disabled = busy || !!createdId;
     allowed.disabled = mode.disabled || !catalogLoaded;
@@ -1461,12 +1007,14 @@ function newProjectChat(project) {
     view.close.disabled = title.disabled = modelToggle.disabled = true;
     modelList.hidden = true; modelToggle.ariaExpanded = 'false'; syncOptions();
     try {
-      const result = await projectApi('/api/projects/session', body);
+      const result = await projectWrite(signal => projectApi('/api/projects/session', body, signal));
       createdId = result.instanceId;
       // The first in-app view must know the backend before session lists refresh.
       if (typeof result.kind === 'string') setSessionKind(createdId, result.kind);
-      await loadNetworkPolicy(); await refresh({ followReplacement: false }); await pollStatus(); openCreated();
+      void loadNetworkPolicy(); // A settings refresh must not trap an already-created chat.
+      await refresh({ followReplacement: false }); await pollStatus(); openCreated();
     } catch (e) {
+      if (e.unconfirmed) unconfirmed = true;
       if (!createdId && e.instanceId) {
         createdId = e.instanceId;
         // Recovery can open the new view before /sessions lists it as well.
@@ -1486,7 +1034,9 @@ function newProjectChat(project) {
     }
   }, 'project-button primary');
   document.addEventListener('codex-quota-change', updateRoute);
+  document.addEventListener('ash:models-changed', reloadModels);
   view.node.addEventListener('close', () => {
+    document.removeEventListener('ash:models-changed', reloadModels);
     document.removeEventListener('codex-quota-change', updateRoute);
   }, { once: true });
   view.node.addEventListener('cancel', ev => { if (busy) ev.preventDefault(); });
@@ -1497,7 +1047,7 @@ export function createProject() { edit(null); }
 
 // No role editor: only existing project instructions and grants can be reviewed
 // here. A revocation is immediate, independent of unsaved membership changes.
-function savedRoles(projectId, container, canChange, setBusy) {
+function savedRoles(projectId, container, canChange, setBusy, fallback) {
   const url = `/api/projects/${encodeURIComponent(projectId)}/roles`;
   const list = el('details', 'project-roles');
   const current = () => container.closest('dialog')?.open && !container.hidden;
@@ -1521,26 +1071,26 @@ function savedRoles(projectId, container, canChange, setBusy) {
       if (role.tools.length) row.append(el('p', 'project-note', role.tools.join(' · ')));
       if (role.writePaths?.length) row.append(el('div', 'project-role-files', [role.writeRoot, ...role.writePaths].join('\n')));
       const actions = el('div', 'project-choices');
-      const confirm = (method, key) => {
+      const confirm = (method, key) => event => {
+        const opener = event.currentTarget, original = [...actions.children];
         const go = button(t(key), async () => {
           if (!current() || !canChange()) return;
           setBusy(true);
           try {
             const result = await projectApi(url, { projectId, revision, id: role.id }, AbortSignal.timeout(10000), method);
             render(result);
-            list.querySelector('summary')?.focus();
           } catch (error) { failed(error); }
           finally { setBusy(false); }
+          if (current()) (container.querySelector('summary') ?? fallback).focus();
         }, 'project-choice');
-        const cancel = button(t('projects.cancel'), reset, 'project-choice');
+        const cancel = button(t('projects.cancel'), () => {
+          actions.replaceChildren(...original); opener.focus();
+        }, 'project-choice');
         actions.replaceChildren(cancel, go); cancel.focus();
       };
-      function reset() {
-        actions.replaceChildren();
-        if (role.writePaths?.length) actions.append(button(t('projects.revokeWrite'), () => confirm('PATCH', 'projects.confirmRevokeWrite'), 'project-choice'));
-        actions.append(button(t('projects.deleteRole'), () => confirm('DELETE', 'projects.confirmDeleteRole'), 'project-choice'));
-      }
-      reset(); row.append(actions); list.append(row);
+      if (role.writePaths?.length) actions.append(button(t('projects.revokeWrite'), confirm('PATCH', 'projects.confirmRevokeWrite'), 'project-choice'));
+      actions.append(button(t('projects.deleteRole'), confirm('DELETE', 'projects.confirmDeleteRole'), 'project-choice'));
+      row.append(actions); list.append(row);
     }
     container.replaceChildren(list);
   }
@@ -1552,12 +1102,22 @@ function edit(project) {
   const opener = document.activeElement;
   dialog = el("dialog", "project-dialog");
   const currentDialog = dialog;
-  const form = el("form", "project-form");
+  const form = el("form", "project-form project-editor");
   const heading = el("h2", "", project ? t("projects.manage") : t("projects.new")); heading.id = "project-dialog-title";
   dialog.setAttribute("aria-labelledby", heading.id);
   const top = el("div", "project-dialog-head");
   const close = button("×", () => dialog.close(), "project-manage"); close.setAttribute("aria-label", t("projects.cancel"));
-  top.append(heading, close);
+  top.append(heading);
+  if (project) {
+    const workflows = button('', () => showWorkflows(project), 'project-workflow-icon');
+    workflows.hidden = !progressSource;
+    workflows.innerHTML = icon('workflow', {size:'mic'});
+    workflows.title = t('projects.workflows');
+    workflows.setAttribute('aria-label', workflows.title);
+    workflows.setAttribute('aria-haspopup', 'dialog');
+    top.append(workflows);
+  }
+  top.append(close);
   const nameLabel = el("label", "project-field", t("projects.name"));
   const name = el("input", "p-input"); name.required = true; name.maxLength = 80; name.value = project?.name || ""; name.autocomplete = "off";
   nameLabel.append(name);
@@ -1575,6 +1135,10 @@ function edit(project) {
     } catch (e) { if (currentDialog.open) status.textContent = e.message; }
     finally { picking = false; browse.disabled = cwd.disabled = save.disabled = busy; }
   });
+  const rootRow = el('div', 'project-root-row');
+  rootRow.append(directoryLabel, browse);
+  const section = el('div', 'project-section-head');
+  section.append(el('h3', '', t('projects.conversations')));
   const hint = el("p", "project-note", t("projects.hint"));
   const search = el("input", "p-input"); search.type = "search"; search.placeholder = t("projects.search"); search.setAttribute("aria-label", t("projects.search"));
   // Filtering members must not implicitly submit pending membership changes.
@@ -1582,29 +1146,53 @@ function edit(project) {
     if (ev.key === 'Enter' && !ev.isComposing) ev.preventDefault();
   });
   const picker = el("div", "project-picker");
-  const available = chats().filter(s => s.projectWorker !== true);
-  const initial = new Set(project?.sessionIds || []), selected = new Set(initial);
-  const checkRows = [];
-  for (const s of available) {
-    const row = el("label", "project-option");
-    const check = el("input"); check.type = "checkbox"; check.checked = selected.has(s.instanceId);
-    check.addEventListener("change", () => { if (check.checked) selected.add(s.instanceId); else selected.delete(s.instanceId); });
-    const body = el("span", "project-option-body");
-    body.append(el("span", "", s.title || t("untitled")));
-    const previous = groups.find(p => p.id !== project?.id && p.sessionIds.includes(s.instanceId));
-    body.append(el("small", "", previous ? t("projects.moveFrom", { name: previous.name }) : s.cwd || ""));
-    row.append(check, body); picker.append(row);
-    checkRows.push({ row, text: `${s.title || ""} ${s.cwd || ""}`.toLowerCase() });
-  }
-  const noMatches = el("p", "project-note", t("projects.noMatches")); noMatches.hidden = available.length > 0; picker.append(noMatches);
-  search.addEventListener("input", () => {
+  const checkRows = new Map();
+  const changes = () => [...checkRows.values()].filter(item => item.check.checked !== item.member);
+  const noMatches = el("p", "project-note", t("projects.noMatches")); picker.append(noMatches);
+  function filterRows() {
     const q = search.value.trim().toLowerCase();
-    for (const item of checkRows) item.row.hidden = !item.text.includes(q);
-    noMatches.hidden = checkRows.some(item => !item.row.hidden);
-  });
+    let matches = false;
+    for (const item of checkRows.values()) {
+      setHidden(item.row, !item.text.includes(q));
+      if (!item.row.hidden) matches = true;
+    }
+    setHidden(noMatches, matches);
+  }
+  search.addEventListener("input", filterRows);
+  // Follow accepted host snapshots without rebuilding focused controls or
+  // converting another window's changes into edits by this user.
+  function syncPicker() {
+    const projects = sidebarProjects.value;
+    const owners = new Map();
+    for (const p of projects) for (const id of p.sessionIds) owners.set(id, p);
+    const members = new Set((projects.find(p => p.id === project?.id) ?? project)?.sessionIds);
+    const stale = new Set(checkRows.keys());
+    for (const s of chats()) {
+      if (s.projectWorker === true) continue;
+      const id = s.instanceId, member = members.has(id), owner = owners.get(id);
+      stale.delete(id);
+      let item = checkRows.get(id);
+      if (!item) {
+        const row = el('label', 'project-option'), check = el('input'); check.type = 'checkbox'; check.checked = member;
+        const body = el('span', 'project-option-body'), title = el('span'), source = el('small');
+        body.append(title, source); row.append(check, body); picker.insertBefore(row, noMatches);
+        item = { id, row, check, title, source, member };
+        checkRows.set(id, item);
+      } else if (item.member !== member) {
+        if (item.check.checked === item.member) item.check.checked = member;
+        item.member = member;
+      }
+      setDisabled(item.check, busy);
+      setText(item.title, s.title || t('untitled'));
+      setText(item.source, owner && !member ? t('projects.moveFrom', { name: owner.name }) : s.cwd || '');
+      item.text = `${s.title || ''} ${s.cwd || ''}`.toLowerCase();
+    }
+    for (const id of stale) { checkRows.get(id).row.remove(); checkRows.delete(id); }
+    filterRows();
+  }
   const status = el("p", "project-error"); status.setAttribute("role", "alert");
   const footer = el("div", "project-footer");
-  let busy = false, deleting = false;
+  let busy = false, deleting = false, unconfirmed = false;
   const roles = el('div', 'project-saved-roles');
   function setBusy(value) {
     busy = value;
@@ -1621,24 +1209,23 @@ function edit(project) {
   const cancel = button(t("projects.cancel"), () => dialog.close());
   const initialName = name.value;
   const clearAddHint = () => { if (status.textContent === t('projects.saveBeforeAdding')) status.textContent = ''; };
-  const addConversation = project?.cwd ? button(t("projects.addNewConversation"), () => {
+  const addConversation = project?.cwd ? button(t("projects.newChat"), () => {
     if (busy || picking || deleting) return;
     // The shortcut closes this editor and opens a chat against the saved project.
-    if (name.value !== initialName || cwd.value !== initialRoot || selected.size !== initial.size ||
-        [...initial].some(id => !selected.has(id))) {
+    if (name.value !== initialName || cwd.value !== initialRoot || changes().length) {
       status.textContent = t('projects.saveBeforeAdding');
       status.scrollIntoView({ block: 'nearest' });
       return;
     }
     currentDialog.addEventListener("close", () => newProjectChat(project), { once: true });
     currentDialog.close();
-  }, "project-button project-add-conversation") : null;
+  }, "project-add-conversation") : null;
   const remove = project ? button(t("projects.delete"), () => {
     if (!deleting) {
       deleting = true; heading.textContent = t("projects.delete"); remove.textContent = t("projects.confirmDelete");
       clearAddHint();
       name.readOnly = true;
-      roles.hidden = hint.hidden = search.hidden = picker.hidden = save.hidden = directoryLabel.hidden = directoryHint.hidden = browse.hidden = true;
+      roles.hidden = section.hidden = hint.hidden = search.hidden = picker.hidden = save.hidden = rootRow.hidden = directoryHint.hidden = true;
       if (addConversation) addConversation.hidden = true;
       deleteOptions.hidden = false; keep.focus(); return;
     }
@@ -1650,7 +1237,7 @@ function edit(project) {
     if (busy || picking) return;
     setBusy(true); status.textContent = "";
     try {
-      const result = await request(body);
+      const result = await request(body, { editor: true });
       const sameHub = await applyProjectWrite(Array.isArray(result) ? result : result.projects);
       render(); currentDialog.close();
       if (!sameHub) return; // Deletion receipts apply only to sessions from their Hub.
@@ -1673,49 +1260,68 @@ function edit(project) {
     }
     catch (e) {
       status.textContent = e.message;
+      if (e.unconfirmed) unconfirmed = true;
       if (body.action === "delete" && body.deleteConversations) {
         ++statusGeneration; void pollStatus();
         document.dispatchEvent(new CustomEvent("ash:sessions-changed"));
       }
     }
-    finally { setBusy(false); }
+    finally {
+      if (unconfirmed) close.disabled = cancel.disabled = false;
+      else setBusy(false);
+    }
   }
   form.addEventListener("submit", ev => {
     ev.preventDefault();
     if (deleting) return; // Only the explicit confirmation button deletes a project.
     if (!name.value.trim()) { name.focus(); return; }
     if (!cwd.value.trim()) { cwd.focus(); return; }
-    const add = [...selected].filter(id => !initial.has(id));
-    const remove = [...initial].filter(id => !selected.has(id));
+    const add = [], remove = [];
+    for (const item of changes()) (item.check.checked ? add : remove).push(item.id);
+    // Omit untouched metadata so another window's changes survive this save.
     const rootChanged = cwd.value !== initialRoot;
-    // An edit always writes the name. Don't undo another window's rename when only changing members.
-    if (project && !rootChanged && name.value.trim() === initialName.trim()) {
+    const nameChanged = name.value.trim() !== initialName.trim();
+    if (project && !rootChanged && !nameChanged) {
       void persist({ action: 'members', id: project.id, add, remove });
       return;
     }
-    void persist({ action: project ? 'edit' : 'create', id: project?.id, name: name.value, add, remove,
+    void persist({ action: project ? 'edit' : 'create', id: project?.id, add, remove,
+      ...(!project || nameChanged ? { name: name.value } : {}),
       ...(!project || rootChanged ? { cwd: cwd.value } : {}) });
   });
-  form.append(top, nameLabel, directoryLabel, browse, directoryHint, hint, search, picker, roles, deleteOptions, status, footer); dialog.append(form);
-  if (project) savedRoles(project.id, roles, () => !busy && !picking && !deleting, setBusy);
   if (addConversation) {
-    form.insertBefore(addConversation, search);
+    section.append(addConversation);
     form.addEventListener('input', ev => { if (ev.target !== search) clearAddHint(); });
   }
+  const basics = el('div', 'p-group project-basics');
+  basics.append(nameLabel, rootRow, directoryHint);
+  const conversations = el('div', 'p-group project-conversations');
+  conversations.append(section, hint, search, picker);
+  form.append(top, basics, conversations, roles, deleteOptions, status, footer); dialog.append(form);
+  if (project) savedRoles(project.id, roles, () => !busy && !picking && !deleting, setBusy, cancel);
+  const stopPicker = effect(syncPicker);
+  currentDialog.addEventListener('close', stopPicker, { once: true });
   // Modal keyboard actions must not reach global shortcuts (Escape cancels a turn).
   dialog.addEventListener("keydown", ev => ev.stopPropagation());
-  dialog.addEventListener("cancel", ev => { if (busy) ev.preventDefault(); });
+  dialog.addEventListener("cancel", ev => { if (busy && !unconfirmed) ev.preventDefault(); });
   dialog.addEventListener("close", () => { currentDialog.remove(); dialog = null; if (opener?.isConnected) opener.focus(); else document.getElementById("project-create")?.focus(); });
   document.body.append(dialog); dialog.showModal(); name.focus();
 }
 if (root) {
-  effect(() => { allSessions.value; activeSessionId.value; networkPolicy.value; render(); });
-  features.subscribe(({ features: catalog }) => {
-    progressSelection = selectProjectProgress(catalog);
-    syncProjectProgress();
+  features.subscribe(snapshot => {
+    const source = !snapshot.error && selectProjectProgress(snapshot.features);
+    if (source?.feature?.pluginId === progressSource?.feature.pluginId && source?.resourceId === progressSource?.resourceId) return;
+    workflowDialog?.close();
+    progressSource = source || undefined;
+    const entry = dialog?.querySelector('.project-dialog-head .project-workflow-icon');
+    if (entry) {
+      if (!progressSource && document.activeElement === entry) entry.nextElementSibling?.focus();
+      setHidden(entry, !progressSource);
+    }
     render();
   });
-  document.addEventListener("langchange", () => { syncProjectProgress(); render(); });
+  effect(() => { allSessions.value; activeSessionId.value; networkPolicy.value; render(); });
+  document.addEventListener("langchange", render);
   window.addEventListener("focus", () => { if (visible && !dialog) void loadSidebarProjects().catch(() => {}); });
   document.addEventListener("focusin", () => { ++focusRevision; });
   // Both halves of the sidebar share /sessions. An old status poll must not

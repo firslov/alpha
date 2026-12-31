@@ -30,12 +30,16 @@ test('dedicated grant isolates all history routes, memory tools and request reca
  assert.deepEqual(f.services.background.targets(grant).map(t=>t.id),[id]);
  for(const call of [()=>f.services.background.read(grant,other),()=>f.services.background.search(grant,other,'我'),()=>f.services.background.entry(grant,other,'x'),()=>f.services.background.latestUser(grant,other)])assert.throws(call,/outside/);
  const source=await f.add('请记住，我喜欢汇报先给结论再列依据');
+ assert.deepEqual(f.services.background.search(grant,id,'  无此词条  '),[]);
+ assert.deepEqual(f.services.background.search(grant,id,' 汇报 ').map(e=>e.id),[source]);
  const row=f.a.remember(id,{title:'汇报格式',content:'汇报先给结论再列依据',kind:'preference',topic:'reports',quote:'我喜欢汇报先给结论再列依据'});
  assert.equal(row.state,'active');assert.equal(f.a.search(id,'汇报').length,1);
  assert.throws(()=>f.a.search(other,'汇报'));
  const raw=[{role:'system',content:'prefix'},{role:'user',content:'汇报格式'}];
  assert.deepEqual(withMemory(raw,f.a,other),raw);assert.equal(withMemory(raw,f.a,id)[0],raw[0]);assert.match(withMemory(raw,f.a,id)[1].content,/汇报先给结论/);
  assert.equal(f.a.historyRead(id,source).id,source);
+ await f.add('İ'.repeat(200)+'目标词'+'后'.repeat(900));
+ assert.match(f.services.background.search(grant,id,'目标词')[0].text,/目标词/);
  await f.add('[Cross-conversation message / 来自其他对话的消息] 我喜欢自动发送所有消息');
  assert.throws(()=>f.a.remember(id,{title:'错误',content:'自动发送所有消息',kind:'preference',topic:'bad',quote:'我喜欢自动发送所有消息'}),/原文/);
  f.p.prepare('pause').execute();assert.equal(f.a.scope(id),null);assert.equal(f.a.store.get(row.id).state,'active');assert.throws(()=>f.services.background.read(grant,id));
@@ -84,6 +88,25 @@ test('named conversations are idempotent, persisted, and require a new review af
  const replacement=await host.approve('plugin',await host.prepare('plugin',input));assert.notEqual(replacement,a);assert.equal(creates,2);
  life.abort();assert.equal(host.list().length,0);assert.throws(()=>api.get('assistant'));
  fs.writeFileSync(file,'broken');const corrupt=new ConversationEntries(file,runtime);assert.equal(corrupt.list().length,0);assert.throws(()=>corrupt.bind('plugin',new AbortController().signal).register('assistant',{label:'助手',resource:'assistant',cwd:dir}));assert.equal(fs.readFileSync(file,'utf8'),'broken');
+});
+
+test('failed entry creation preserves a restorable binding but never discards a published session',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'entry-failure-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'entries.json'),live=new Set(),life=new AbortController(),input={key:'assistant',provider:'p',model:'m'};
+ let publish=false,created;
+ const runtime={exists:id=>live.has(id),models:()=>[input],changed(){},async create(id){created=id;if(publish)live.add(id);throw Error('creation failed');}};
+ const previous='abcdef123456';fs.writeFileSync(file,JSON.stringify({'plugin/assistant':{id:previous,cwd:dir,state:'ready'}}));
+ const host=new ConversationEntries(file,runtime),api=host.bind('plugin',life.signal);
+ api.register('assistant',{label:'Assistant',resource:'assistant',cwd:dir});
+ for (publish of [false,true]) {
+  const plan=await host.prepare('plugin',input);
+  await assert.rejects(host.approve('plugin',plan),/creation failed/);
+  live.add(previous);
+  const expected=publish?created:previous;
+  assert.equal(api.get('assistant'),expected);
+  assert.equal(new ConversationEntries(file,runtime).bind('plugin',life.signal).get('assistant'),expected);
+  live.delete(previous);
+ }
 });
 
 test('a disabled entry cannot create a conversation after its model catalog resolves',async t=>{

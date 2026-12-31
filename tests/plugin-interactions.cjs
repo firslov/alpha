@@ -67,7 +67,14 @@ test('a temporarily unavailable optional resource does not hide another pluginâ€
         f.ui.bind('plugin',f.plugin.signal).register('progress-one',{...regular,remote:{conversationId(){if(!available)throw Error('fixture offline');return 'bbbb';},actions:[]}});
         f.ui.bind('next',f.plugin.signal).register('progress-two',{...regular,remote:{conversationId:()=>'aaaa',actions:[]}});
         assert.deepEqual(JSON.parse(JSON.stringify(f.ui.catalog())),[{pluginId:'next',resourceId:'progress-two',sessionId:'aaaa'}]);
-        available=true;assert.deepEqual(Array.from(f.ui.catalog(), e=>e.resourceId),['progress-one','progress-two']);
+        let reads=0;
+        f.ui.bind('third',f.plugin.signal).register('progress-three',{...regular,get remote(){
+            reads++;if(!available)throw Error('fixture descriptor unavailable');
+            return {conversationId:()=>'cccc',actions:[]};
+        }});
+        assert.deepEqual(Array.from(f.ui.catalog(), e=>e.resourceId),['progress-two']);
+        available=true;assert.deepEqual(Array.from(f.ui.catalog(), e=>e.resourceId),['progress-one','progress-two','progress-three']);
+        assert.equal(reads,2,'read each remote descriptor once per enumeration');
     } finally { f.messages.close(); }
 });
 test('confirmation is scoped to a resource, expires, and plugin disposal invalidates pending approval', async () => {
@@ -84,6 +91,22 @@ test('confirmation is scoped to a resource, expires, and plugin disposal invalid
     assert.equal(f.commits(), 0);
     f.messages.close();
 });
+test('completed confirmations release capacity without displacing live previews or replaying effects', async t => {
+    const f = fixture(); t.after(() => f.messages.close());
+    const input = { action: 'create', values: {} };
+    const ids = [];
+    for (let i = 0; i < 100; i++) ids.push((await f.call(input)).value.confirmation.id);
+    assert.equal((await f.call(input, 'other')).status, 409);
+    const receipt = { confirm: ids[50] };
+    assert.equal((await f.call(receipt)).status, 200);
+    assert.equal((await f.call(receipt)).status, 200);
+    assert.equal((await f.call(input, 'other')).status, 200);
+    assert.equal((await f.call(receipt)).status, 409);
+    assert.equal(f.commits(), 1);
+    assert.equal((await f.call({ confirm: ids[0] })).status, 200);
+    assert.equal(f.commits(), 2);
+});
+
 test('a failed commit revokes its new authorization and repeating confirmation does not rerun it', async () => {
     const f = fixture();
     let grant, attempts = 0;

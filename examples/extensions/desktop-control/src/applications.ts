@@ -48,7 +48,14 @@ async function readMetadata(plist: string, signal: AbortSignal) {
     // dictionary. Read just the scalar bundle keys when JSON cannot represent it.
     const CFBundleIdentifier = await plutil('-extract', 'CFBundleIdentifier', 'raw', '-expect', 'string', '-n');
     const CFBundleDisplayName = await plutil('-extract', 'CFBundleDisplayName', 'raw', '-expect', 'string', '-n').catch(() => undefined);
-    const CFBundlePackageType = await plutil('-extract', 'CFBundlePackageType', 'raw', '-n').catch(() => undefined);
+    // Raw data is base64 and can spell APPL. Distinguish an absent key
+    // from a present non-string before extracting the package type.
+    const type = await plutil('-type', 'CFBundlePackageType', '-n').catch(error => {
+      if (error.code === 1 && !error.killed && !error.signal) return undefined;
+      throw error;
+    });
+    const CFBundlePackageType = type === undefined ? undefined
+      : await plutil('-extract', 'CFBundlePackageType', 'raw', '-expect', 'string', '-n');
     return { CFBundleIdentifier, CFBundleDisplayName, CFBundlePackageType };
   }
 }
@@ -103,16 +110,19 @@ export async function installedApplications(signal: AbortSignal, roots = default
     for (const group of eligible) group.nested.push(...(await scan(group.folders[i]!)).bundles);
   }
   const selected = new Set<string>();
-  for (const key of ['bundles', 'nested'] as const) {
-    for (let i = 0; selected.size < maxBundles && groups.some(group => i < group[key].length); i++) {
-      for (const group of groups) {
-        const candidate = group[key][i];
-        if (candidate && selected.size < maxBundles) selected.add(candidate);
-      }
+  // Share the bounded metadata budget across depth as well as root. A full
+  // /Applications must not crowd out every app in System/Applications/Utilities.
+  const buckets = groups.flatMap(group => [group.bundles, group.nested]);
+  for (let i = 0; selected.size < maxBundles && buckets.some(list => i < list.length); i++) {
+    for (const list of buckets) {
+      if (list[i] && selected.size < maxBundles) selected.add(list[i]!);
     }
   }
-  const candidates = [...(roots === defaultRoots ? [systemFinder] : []), ...picked.slice(0, 64), ...groups.flatMap(group => [...group.bundles, ...group.nested]).filter(candidate => selected.has(candidate))];
-  const entries: Array<ApplicationChoice | undefined> = [];
+  // Read in round-robin order too, so a slow first root cannot consume the
+  // entire deadline. Apply user-copy precedence only when merging results.
+  const pinned = [...(roots === defaultRoots ? [systemFinder] : []), ...picked.slice(0, 64)];
+  const candidates = [...new Set([...pinned, ...selected])];
+  const entries = new Map<string, ApplicationChoice>();
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, async () => {
     while (!deadline.aborted && next < candidates.length) {
@@ -133,13 +143,16 @@ export async function installedApplications(signal: AbortSignal, roots = default
           if (!finder || value !== 'com.apple.finder' || !['FNDR','APPL'].includes(metadata.CFBundlePackageType)) continue;
         } else if (metadata.CFBundlePackageType !== undefined && metadata.CFBundlePackageType !== 'APPL') continue;
         const label = clean(metadata.CFBundleDisplayName) || clean(path.basename(bundle, path.extname(bundle))) || clean(metadata.CFBundleName) || value;
-        entries[index] = { value, label, detail: label === value ? undefined : value };
+        entries.set(candidate, { value, label, detail: label === value ? undefined : value });
       } catch { /* A broken, removed or inaccessible bundle is not an option. */ }
     }
   }));
   signal.throwIfAborted();
   const unique = new Map<string, ApplicationChoice>();
-  for (const app of entries) if (app && !unique.has(app.value)) unique.set(app.value, app);
+  for (const candidate of [...pinned, ...groups.flatMap(group => [...group.bundles, ...group.nested])]) {
+    const app = entries.get(candidate);
+    if (app && !unique.has(app.value)) unique.set(app.value, app);
+  }
   if (roots === defaultRoots || picked.length) await attachIcons([...unique.values()], deadline);
   signal.throwIfAborted();
   return [...unique.values()].sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));

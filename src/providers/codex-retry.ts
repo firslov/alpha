@@ -34,7 +34,8 @@ function policy() {
   const raw = (getSettings() as Record<string, any>)["codex-provider"] ?? {};
   const count = (value: unknown, fallback: number, max: number) =>
     typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max ? value : fallback;
-  return { maxRetries: count(raw.maxRetries, 4, 6), headersTimeoutRetries: count(raw.headersTimeoutRetries, 1, 1) };
+  return { maxRetries: count(raw.maxRetries, 4, 6), headersTimeoutRetries: count(raw.headersTimeoutRetries, 1, 1),
+    cacheInstructions: raw.cacheInstructions !== false };
 }
 
 function proxyError(error: unknown): error is ProxyError {
@@ -79,7 +80,7 @@ function delayFor(error: ProxyError, attempt: number, deadline: boolean): number
 export function guardCodexRetries(value: unknown, notify: (message: string) => void, {
   scopedEndpoint = false, sourceClient, runAttempt, admit,
 }: { scopedEndpoint?: boolean; sourceClient?: unknown; admit?: (options: Options, retry: boolean) => Promise<void>;
-  runAttempt?: (options: Options, codex: boolean, validate: () => void, open: () => Promise<AsyncIterable<unknown>>) => AsyncIterable<unknown> } = {}): void {
+  runAttempt?: (options: Options, codex: boolean, validate: () => void, open: (wireMessages?: unknown[], cachePreamble?: boolean) => Promise<AsyncIterable<unknown>>) => AsyncIterable<unknown> } = {}): void {
   if (!value || typeof value !== "object" || guarded.has(value)) return;
   const client = value as {
     config?: ClientConfiguration;
@@ -95,7 +96,7 @@ export function guardCodexRetries(value: unknown, notify: (message: string) => v
   const sourceConfig = { ...source?.config }, sourceModel = source?.model;
   const original = client.stream;
   client.stream = async function (options) {
-    const receiver = this, { maxRetries, headersTimeoutRetries } = policy();
+    const receiver = this, { maxRetries, headersTimeoutRetries, cacheInstructions } = policy();
     const requestConfig = { ...receiver.config };
     if (admit) await admit(options, false);
     let codexRequest = !!initialEndpoint || isManagedCodexEndpoint(receiver.config?.baseURL);
@@ -118,7 +119,15 @@ export function guardCodexRetries(value: unknown, notify: (message: string) => v
             throw new Error("Model request settings changed while queued. Send the message again.");
           }
         };
-        const open = () => original.call(receiver, options);
+        // Only the authenticated loopback sees this opt-in. Its proxy checks the
+        // actual upstream and relocates only the already translated instructions.
+        const open = (wireMessages?: unknown[], cachePreamble = false) => {
+          if (!isManagedCodexEndpoint(receiver.config?.baseURL)) return original.call(receiver, options);
+          // An explicit undefined masks any same-named requestBody default before
+          // JSON serialization, including for background and compaction calls.
+          return original.call(receiver, { ...options, ...(wireMessages && { messages: wireMessages }),
+            alpha_cache_instructions: cachePreamble && cacheInstructions ? true : undefined });
+        };
         let emitted = false;
         try {
           const stream = runAttempt ? runAttempt(options, codexRequest, validate, open) : (validate(), await open());

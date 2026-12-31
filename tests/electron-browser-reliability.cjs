@@ -74,6 +74,23 @@ app.whenReady().then(async () => {
       };
       return { release, seen, attempts: () => attempts };
     }
+    if (enabled('viewport')) {
+      const held = holdAX('Emulation.setDeviceMetricsOverride');
+      const original = global.setTimeout;
+      let expire;
+      global.setTimeout = (fn, ms, ...args) => {
+        if (ms === 20000) expire = fn;
+        return original(fn, ms, ...args);
+      };
+      try {
+        const opening = open();
+        await bounded(held.seen, 5000, 'viewport command did not start');
+        assert.equal(typeof expire,'function');expire();
+        await assert.rejects(bounded(opening, 1000, 'viewport remained pending'), /timed out/i);
+        assert(!service.status(id));
+      } finally { global.setTimeout = original; held.release(); }
+      console.log('PASS stalled viewport setup respects the open deadline and releases the page');
+    }
     if (enabled('ax')) {
       const first = holdAX();
       const opening = open();

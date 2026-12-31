@@ -6,7 +6,6 @@ import { appendAfterPending } from "./stream/tool-group.js";
 import { createUserBox } from "./actions.js";
 import { attachAutocomplete } from "./autocomplete.js";
 import { attachAtMentionAutocomplete } from "./at-mention.js";
-import { closeOtherPanels } from "./panel-manager.js";
 import { loadFeature, featureEnabled, features } from './extensions/feature-state.js';
 import { activeSession, sessions } from "./session-manager.js";
 import { toast } from "./toast.js";
@@ -15,8 +14,12 @@ import { effect } from "../vendor/signals-core.js";
 
 const form = document.getElementById("form");
 const input = document.getElementById("query");
-const shortcuts = document.querySelector("#composer-help [data-i18n='composer.shortcuts']");
-const keyboardHelp = document.querySelector('#composer-help .composer-keyboard');
+const help = document.getElementById('composer-help');
+const shortcuts = document.querySelector('#composer-help .composer-notice-text');
+const stopBtn = document.getElementById('composer-stop-btn');
+stopBtn?.addEventListener('click', () => {
+  if (!stopBtn.hidden && activeSession.peek()?.state?.isProcessing) cancelTurn();
+});
 const backendNotice = document.getElementById("backend-unavailable-notice");
 const canCompose = session => !!session && !session.projectWorker && !session.projectWorkerPending && !session.backendUnavailable;
 const sendBtn = document.getElementById("send-btn");
@@ -25,7 +28,8 @@ const imageStatus = document.createElement('span');
 imageStatus.id = 'composer-image-status';
 imageStatus.setAttribute('role', 'status');
 imageStatus.hidden = true;
-document.getElementById('composer-help')?.appendChild(imageStatus);
+help?.appendChild(imageStatus);
+const syncNotice = () => { if (help) help.hidden = imageStatus.hidden && (!shortcuts || shortcuts.hidden); };
 let deliveryMode = "steer";
 try { if (localStorage.getItem("ash.delivery-mode") === "queue") deliveryMode = "queue"; } catch {}
 deliveryButton?.addEventListener("click", () => {
@@ -33,7 +37,7 @@ deliveryButton?.addEventListener("click", () => {
   try { localStorage.setItem("ash.delivery-mode", deliveryMode); } catch {}
   updateSendBtn();
 });
-const mediaInput = globalThis.AsHubComposerMedia.mount({container:document.getElementById('composer-help'),input,form,
+const mediaInput = globalThis.AsHubComposerMedia.mount({container:document.getElementById('composer-media-slot'),input,form,
   owner:()=>activeSession.peek()?.id || '',
   enabled:()=>canCompose(activeSession.peek()) && !state.isSubmitting,
   request:async(sid,action,args,signal)=>{
@@ -84,6 +88,7 @@ const isExternalBackend = () => externalBackend(activeSession.peek()?.kind);
 
 // ── Send button (submit when idle, cancel while busy) ─────────────
 
+const selectionPending = session => !!(session?._modelSelectionPending || session?._thinkingPending || session?._thinkingCycleLoading);
 const updateSendBtn = () => {
   if (!sendBtn) return;
   const session = activeSession.peek();
@@ -97,7 +102,9 @@ const updateSendBtn = () => {
   if (imageStatus.textContent !== status) imageStatus.textContent = status;
   // Preparing a follow-up must never turn Send into Stop under the pointer.
   const cancel = busy && !hasText && !preparing;
-  sendBtn.hidden = !!session && !writable && !cancel;
+  syncNotice();
+  if (stopBtn) stopBtn.hidden = !(busy && writable && (hasText || preparing));
+  sendBtn.hidden = !!session && !writable && (!cancel || session.projectWorker || session.projectWorkerPending);
   // The button's author display style overrides the default [hidden] rule.
   sendBtn.style.display = sendBtn.hidden ? 'none' : '';
   sendBtn.classList.toggle("busy", cancel);
@@ -107,8 +114,9 @@ const updateSendBtn = () => {
     deliveryButton.title = t('delivery.' + deliveryMode + '.hint');
     deliveryButton.setAttribute('aria-label', deliveryButton.title);
   }
-  sendBtn.disabled = !!session?._backendSwitchPending || (!cancel && (preparing || !writable || !hasText));
-  const label = cancel ? 'interrupt' : preparing ? 'image.preparing' : 'send';
+  const saving = selectionPending(session);
+  sendBtn.disabled = !!session?._backendSwitchPending || (!cancel && (saving || preparing || !writable || !hasText));
+  const label = cancel ? 'interrupt' : saving ? 'submit.configPending' : preparing ? 'image.preparing' : 'send';
   sendBtn.setAttribute('data-i18n-title', label);
   sendBtn.title = t(label);
 };
@@ -126,6 +134,8 @@ document.addEventListener("langchange", updateSendBtn);
 // isProcessing flips outside the signal graph (state.js setBusy) — listen for
 // its explicit event so the button toggles between send and cancel.
 document.addEventListener("ash:busy-change", updateSendBtn);
+document.addEventListener("ash:thinking-changed", updateSendBtn);
+document.addEventListener('ash:model-pending', updateSendBtn);
 effect(() => {
   // Track session switch and busy flips (same pattern as sse.js).
   const s = activeSession.value;
@@ -139,7 +149,7 @@ effect(() => {
 
 const MAX_IMAGE_PX = 1200; // max width/height in pixels
 
-/** Compress image to max dimension, return base64 string. */
+/** Return base64 with the actual encoded type (canvas can fall back to PNG). */
 const compressImage = (file) => new Promise((resolve, reject) => {
   const img = new Image();
   const url = URL.createObjectURL(file);
@@ -149,7 +159,15 @@ const compressImage = (file) => new Promise((resolve, reject) => {
       reader.onload = () => {
         const dataUrl = reader.result;
         if (typeof dataUrl !== 'string') { reject(new Error('image read failed')); return; }
-        resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
+        const data = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        // A file's declared type can come from its extension, not its contents.
+        const header = data.length >= 16 ? atob(data.slice(0, 16)) : '';
+        const mimeType = header.startsWith('\x89PNG\r\n\x1a\n') ? 'image/png'
+          : header.startsWith('\xff\xd8\xff') ? 'image/jpeg'
+          : /^GIF8[79]a/.test(header) ? 'image/gif'
+          : header.startsWith('RIFF') && header.endsWith('WEBP') ? 'image/webp'
+          : blob.type || 'image/png';
+        resolve({ data, mimeType });
       };
       reader.onerror = () => reject(reader.error ?? new Error('image read failed'));
       reader.onabort = () => reject(new Error('image read aborted'));
@@ -160,11 +178,12 @@ const compressImage = (file) => new Promise((resolve, reject) => {
     URL.revokeObjectURL(url);
     try {
       const { width, height } = img;
-      if (width <= MAX_IMAGE_PX && height <= MAX_IMAGE_PX) { read(file); return; }
-      const scale = MAX_IMAGE_PX / Math.max(width, height);
+      const scale = Math.min(1, MAX_IMAGE_PX / Math.max(width, height));
+      // A file without a declared type must be encoded, not just labelled PNG.
+      if (scale === 1 && file.type) { read(file); return; }
       const canvas = document.createElement('canvas');
-      canvas.width = Math.round(width * scale);
-      canvas.height = Math.round(height * scale);
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('image canvas unavailable');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -189,9 +208,8 @@ const addImage = async (file, sid = currentSessionId()) => {
   try {
     // Keep selection order across concurrent jobs without adding fields to the payload.
     const order = nextImageOrder++;
-    const data = await compressImage(file);
+    const image = await compressImage(file);
     if (imageDrafts.get(sid) !== draft) return;
-    const image = { data, mimeType: file.type || "image/png" };
     imageOrder.set(image, order);
     const later = draft.findIndex(item => imageOrder.get(item) > order);
     const index = later < 0 ? draft.length : later;
@@ -424,6 +442,7 @@ effect(() => {
 });
 
 const restoreDraft = (sid, text) => {
+  if (!text) return; // Image-only messages have no text to merge into the current draft.
   const active = sid === currentSessionId();
   const draft = active ? { text: input?.value ?? "" } : (textDrafts.get(sid) ?? { text: "" });
   const restored = { text: draft.text ? text + "\n" + draft.text : text };
@@ -435,29 +454,32 @@ const restoreDraft = (sid, text) => {
   }
 };
 
-const withdrawing = new Set();
-const withdrawalRequests = new Map();
-document.addEventListener('ash:queue-edit', async event => {
-  const { sessionId: sid, queueId, button } = event.detail || {};
-  if (!sid || !queueId || withdrawing.has(queueId)) return;
-  const requestId = withdrawalRequests.get(queueId) || crypto.randomUUID(); withdrawalRequests.set(queueId, requestId);
-  const box = button?.closest('.agent-box'); if (box) box.dataset.withdrawing = 'true';
-  withdrawing.add(queueId); if (button) button.disabled = true;
-  try {
-    const response = await fetch('/' + sid + '/queue/withdraw', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: queueId, requestId }) });
-    if (!response.ok) {
-      if (response.status === 409) { withdrawalRequests.delete(queueId); if (box?.classList.contains('pending')) { const prev = box.previousElementSibling; box.remove(); if (prev?.classList.contains('turn-sep')) prev.remove(); } }
-      throw Error(t('queue.failed'));
-    }
-    const message = await response.json();
-    withdrawalRequests.delete(queueId);
-    if (box) { const prev = box.previousElementSibling; box.remove(); if (prev?.classList.contains('turn-sep')) prev.remove(); }
-    restoreDraft(sid, message.query || '');
-    const draft = imageDrafts.get(sid) ?? [];
-    draft.push(...(message.images || [])); imageDrafts.set(sid, draft);
-    if (sid === currentSessionId()) { attachedImages = draft; renderImagePreviews(); updateSendBtn(); input?.focus(); }
-  } catch (e) { toast(e.message || t('queue.failed'), { type: 'error' }); }
-  finally { withdrawing.delete(queueId); if (button) button.disabled = false; }
+// Never insert recovered text into a message the user might be sending.
+const queueDrafts = new Map();
+const recoverEdit = document.createElement('button');
+recoverEdit.type = 'button';
+recoverEdit.className = 'queue-recover-edit';
+recoverEdit.hidden = true;
+input?.before?.(recoverEdit);
+effect(() => showQueueDraft(activeSession.value?.id));
+function showQueueDraft(sid) {
+  const edits = queueDrafts.get(sid);
+  recoverEdit.hidden = !edits?.length;
+  recoverEdit.textContent = edits?.length ? `${t('queue.restored')} · ${edits.length}` : '';
+}
+recoverEdit.onclick = () => {
+  const sid = currentSessionId(), edits = queueDrafts.get(sid);
+  if (!edits?.length) return;
+  restoreDraft(sid, edits.shift());
+  if (!edits.length) queueDrafts.delete(sid);
+  showQueueDraft(sid);
+  input.focus();
+};
+document.addEventListener('ash:queue-draft', ({ detail: {sessionId, text} }) => {
+  const edits = queueDrafts.get(sessionId) ?? [];
+  edits.push(text);
+  queueDrafts.set(sessionId, edits);
+  showQueueDraft(currentSessionId());
 });
 
 // Transient chip in the composer confirming the new thinking level.
@@ -477,20 +499,23 @@ const showThinkingChip = (level) => {
 
 input?.addEventListener("keydown", async (ev) => {
   if (ev.key !== "Tab" || !ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
   const session = activeSession.peek();
   if (!session?.agentInfo?.thinkingSupported) return;
   ev.preventDefault();
-  if (session._thinkingPending || session._thinkingCycleLoading) return;
+  if (session.state?.isSubmitting || selectionPending(session)) return;
   try {
     session._thinkingCycleLoading = true;
+    updateSendBtn();
     if (!Array.isArray(session.agentInfo.thinkingLevels) && !(await loadThinking(session))) return;
     if (activeSession.peek() !== session) return;
     const levels = thinkingChoices(session.agentInfo);
     if (!levels.length) return;
     const next = levels[(levels.indexOf(session.agentInfo.thinkingLevel) + 1) % levels.length];
     if (await saveThinking(session, next) && activeSession.peek() === session) showThinkingChip(thinkingLabel(next));
-  } catch (err) { toast(t("model.thinking.failed"), { type: "error", detail: String(err?.message ?? err) }); }
-  finally { session._thinkingCycleLoading = false; }
+  } catch (err) {
+    if (activeSession.peek() === session) toast(t("model.thinking.failed"), { type: "error", detail: String(err?.message ?? err) });
+  } finally { session._thinkingCycleLoading = false; updateSendBtn(); }
 });
 
 effect(() => {
@@ -499,14 +524,18 @@ effect(() => {
   const pending = session?.projectWorkerPending;
   const antigravity = session?.kind === 'antigravity';
   const key = worker ? 'project.worker.placeholder' : pending ? 'project.worker.loading'
-    : antigravity ? 'ask.antigravity' : "ask.agent";
+    : antigravity ? 'ask.antigravity' : 'ask.agent.unified';
   input?.setAttribute('data-i18n-placeholder', key);
   if (input) input.placeholder = t(key);
   const hint = worker ? 'project.worker.description' : pending ? 'project.worker.loading'
-    : antigravity ? 'antigravity.model.hint' : 'composer.shortcuts';
-  shortcuts?.setAttribute('data-i18n', hint);
-  if (shortcuts) shortcuts.textContent = t(hint);
-  if (keyboardHelp) keyboardHelp.hidden = !!worker || !!pending;
+    : antigravity ? 'antigravity.model.hint' : '';
+  if (shortcuts) {
+    if (hint) shortcuts.setAttribute('data-i18n', hint);
+    else shortcuts.removeAttribute('data-i18n');
+    shortcuts.textContent = hint ? t(hint) : '';
+    shortcuts.hidden = !hint;
+  }
+  syncNotice();
 });
 
 const submitSlash = async (raw) => {
@@ -595,7 +624,6 @@ const promptAc = {
 };
 const atAc = attachAtMentionAutocomplete(input);
 
-const hasAcSelection = () => slashAc.hasSelection() || promptAc.hasSelection() || atAc.hasSelection();
 const acceptAc = () => {
   if (atAc.hasSelection()) { atAc.acceptCurrent(); return true; }
   if (promptAc.hasSelection()) { promptAc.acceptCurrent(); return true; }
@@ -610,13 +638,19 @@ const assertSubmitOk = async (res) => {
   throw new Error(detail || `HTTP ${res.status}`);
 };
 
-const doSubmit = async (query) => {
+const doSubmit = async (original, retry = false, retryImages = []) => {
+  const query = retry ? original : original.trim();
   const sv = activeSession.peek();
   if (!sv || !canCompose(sv) || sv._backendSwitchPending || decodingImages.has(sv.id)) return;
-  mediaInput.cancel();
-  if (!query && !attachedImages.length) return;
+  if (selectionPending(sv)) {
+    toast(t('submit.configPending'), { type: 'info' });
+    return;
+  }
+  // Never consume the current draft or mutate an error card's image references.
+  const draft = retry ? retryImages.slice() : attachedImages;
+  if (!query && !draft.length) return;
   const external = isExternalBackend();
-  const slash = !external && query.startsWith("/");
+  const slash = !retry && !external && query.startsWith("/");
   if (pendingSubmits.has(sv.id) || sv.state.isSubmitting || (external && sv.state.isProcessing)) {
     toast(t("submit.busy"), { type: "info" });
     return;
@@ -628,16 +662,19 @@ const doSubmit = async (query) => {
   }
   pendingSubmits.add(sv.id);
   sv.state.isSubmitting = true;
-  const hadImageFailure = failedImageDrafts.delete(attachedImages);
-  input.value = "";
-  input.style.height = "";
-  // Return from the Send button while the submit gesture still owns focus.
-  // A later response must not take focus back from another control.
-  input.focus({ preventScroll: true });
-  updateSendBtn();
-  slashAc.close();
-  promptAc.close();
-  atAc.close();
+  document.dispatchEvent(new CustomEvent('ash:busy-change'));
+  const hadImageFailure = failedImageDrafts.delete(draft);
+  if (!retry) {
+    mediaInput.cancel();
+    input.value = "";
+    input.style.height = "";
+    // Return focus while the submit gesture still owns it, never after the response.
+    input.focus({ preventScroll: true });
+    updateSendBtn();
+    slashAc.close();
+    promptAc.close();
+    atAc.close();
+  }
   let optimisticBox = null;
   let optimisticSep = null;
   if (!slash) {
@@ -649,18 +686,19 @@ const doSubmit = async (query) => {
       `<span class="turn-time">${new Date().toLocaleTimeString()}</span>` +
       `<span class="turn-line"></span>`;
     appendAfterPending(sv, optimisticSep);
-    optimisticBox = createUserBox(query, attachedImages.length > 0 ? attachedImages : null);
+    optimisticBox = createUserBox(query, draft.length > 0 ? draft : null);
     optimisticBox.classList.add("pending");
     optimisticBox.dataset.queueHeading = t("queue.heading");
     optimisticBox.dataset.queued = query;
+    // Correlation only, not an authorization or a replay key.
+    optimisticBox.dataset.submissionId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     appendAfterPending(sv, optimisticBox);
   }
   // The input stays enabled so keystrokes during slow submits aren't
   // swallowed; sv.state.isSubmitting above guards against double submits.
   const sid = sv.id;
   const delivery = sv.state.isProcessing ? deliveryMode : undefined;
-  const sentImages = attachedImages.slice();
-  const draft = attachedImages;
+  const sentImages = draft.slice();
   try {
     if (taskCommand) {
       const args = query.slice(6).trim();
@@ -690,10 +728,10 @@ const doSubmit = async (query) => {
       }
     } else if (slash) {
       await submitSlash(query);
-    } else if (sentImages.length > 0) {
+    } else {
       // Upload images first, then submit with server IDs.
       let imageRefs = sentImages;
-      try {
+      if (sentImages.length) try {
         const uploaded = await Promise.all(
           sentImages.map(async (img) => {
             if (img.id) return { id: img.id, mimeType: img.mimeType };
@@ -711,47 +749,50 @@ const doSubmit = async (query) => {
       } catch {
         // Fallback: use base64 directly if upload fails
       }
-      const body = JSON.stringify({ query, images: imageRefs, delivery });
       await assertSubmitOk(await fetch(`/${sid}/submit`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-      }));
-      for (const img of sentImages) { const i = draft.indexOf(img); if (i >= 0) draft.splice(i, 1); }
-      if (sid === currentSessionId()) { renderImagePreviews(); updateSendBtn(); }
-    } else {
-      await assertSubmitOk(await fetch(`/${sid}/submit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, delivery }),
+        headers: { "Content-Type": "application/json", "X-Alpha-Submission": optimisticBox.dataset.submissionId },
+        body: JSON.stringify({ query, images: imageRefs.length ? imageRefs : undefined, delivery }),
       }));
     }
   } catch (e) {
-    console.error("submit failed", e);
-    optimisticBox?.remove();
-    optimisticSep?.remove();
-    toast(t("submit.failed"), { type: "error", detail: String(e?.message || e) });
-    if (hadImageFailure) failedImageDrafts.add(draft);
-    restoreDraft(sid, query);
+    // SSE can confirm admission or consumption before the HTTP response is lost.
+    if (!optimisticBox?.dataset.queueId && !optimisticBox?.dataset.turn) {
+      console.error("submit failed", e);
+      optimisticBox?.remove();
+      optimisticSep?.remove();
+      toast(t("submit.failed"), { type: "error", detail: String(e?.message || e) });
+      if (hadImageFailure) failedImageDrafts.add(draft);
+      if (!retry) restoreDraft(sid, original);
+      return;
+    }
   } finally {
     pendingSubmits.delete(sid);
     sv.state.isSubmitting = false;
-    updateSendBtn();
+    document.dispatchEvent(new CustomEvent('ash:busy-change'));
+  }
+  if (!slash && sentImages.length) {
+    for (const img of sentImages) { const i = draft.indexOf(img); if (i >= 0) draft.splice(i, 1); }
+    if (sid === currentSessionId()) { renderImagePreviews(); updateSendBtn(); }
   }
 };
+
+document.addEventListener('ash:retry-query', event => {
+  const { session, query, images = [] } = event.detail;
+  if (session === activeSession.peek() && (query?.trim() || images.length)) return doSubmit(query ?? '', true, images);
+});
 
 form?.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const session = activeSession.peek();
   if (!canCompose(session) || decodingImages.has(session.id) || acceptAc()) return;
-  const query = input.value.trim();
-  await doSubmit(query);
+  await doSubmit(input.value);
 });
 
 const isMac = document.documentElement.dataset.platform === "darwin";
 
 const killRange = (start, end) => {
-  if (start === end) return;
+  if (start >= end) return;
   input.setSelectionRange(start, end);
   if (document.execCommand && document.execCommand("delete")) return;
   const v = input.value;
@@ -812,8 +853,7 @@ input?.addEventListener("keydown", (ev) => {
     // Shift+Enter = newline. Enter always submits directly,
     // bypassing autocomplete accept — Tab is for selecting items.
     ev.preventDefault();
-    const query = input.value.trim();
-    if (query || attachedImages.length) doSubmit(query);
+    if (input.value.trim() || attachedImages.length) doSubmit(input.value);
   } else if (ev.key === "ArrowUp" && (!input.value || queryHistory._index !== -1) && queryHistory.hasItems) {
     ev.preventDefault();
     const recalled = queryHistory.recallUp(input.value);

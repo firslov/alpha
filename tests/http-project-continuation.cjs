@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const {DatabaseSync}=require('node:sqlite');
 const path=require('node:path');
 const {setup,delay}=require('./project-continuation-fixture.cjs');
-test('installed project plugin: explicit consent -> worker receipt -> single idle wake -> stop', {timeout:35000},async()=>{
+test('installed project plugin: default enrollment -> worker receipt -> single idle wake -> stop', {timeout:35000},async()=>{
  const f=await setup();let db;
  try{
   const owner=(await f.api('/sessions',{cwd:f.e.dir,kind:'agent'})).value.instanceId;
@@ -11,44 +11,48 @@ test('installed project plugin: explicit consent -> worker receipt -> single idl
   const created=await f.api('/api/projects',{action:'create',name:'Synthetic project',cwd:f.e.dir,add:[owner,member]});assert.equal(created.status,200,JSON.stringify(created));const project=created.value[0].id;
   const task=f.collaboration.create(owner,member,'Synthetic task','task');f.collaboration.start(task.id);
   db=new DatabaseSync(path.join(f.e.dir,'hub-sessions','plugin-data',encodeURIComponent(f.feature.pluginId),'work.sqlite'));
-  const plan={spec:{goal:'Synthetic scope'},goal:'Synthetic scope',steps:[{id:'one',member,dependsOn:[],attempts:[{id:'attempt',taskId:task.id}]}]};
+  const plan={autoContinue:true,generation:require('node:crypto').randomUUID(),createdAt:Date.now(),spec:{goal:'Synthetic scope'},goal:'Synthetic scope',steps:[{id:'one',member,dependsOn:[],attempts:[{id:'attempt',taskId:task.id}]}]};
   db.prepare('INSERT INTO work VALUES(?,?,?,?)').run(project,owner,'workflow',JSON.stringify(plan));
   const emptyProject=(await f.api('/api/projects',{action:'create',name:'Empty project',cwd:f.e.dir})).value.find(p=>p.name==='Empty project').id;
   const progressBase=f.resource.replace(/continuation$/,'ashub-project-progress');
   const progress=progressBase+'?projectId='+project, emptyProgress=progressBase+'?projectId='+emptyProject;
-  assert.equal((await f.api(f.resource)).value.view.rows[0].status,'自动接续未开启');
+  assert.doesNotMatch(JSON.stringify((await f.api(f.resource)).value.view),/自动接续未开启|开启自动接续/);
   assert.equal((await f.api(progressBase)).value.view.rows[0].title,'workflow','old clients can use the unscoped route');
   const empty=(await f.api(emptyProgress)).value.view;
   assert.deepEqual(empty.rows,[]);assert.deepEqual(empty.actions,[]);assert.match(empty.note,/还没有协作计划/);
-  const view=(await f.api(progress)).value.view;assert.equal(view.rows[0].status,'成员正在执行');assert.match(view.rows[0].detail,/自动接续：未开启/);assert.equal(f.instances[0].messages.length,0);
-  const act=view.rows[0].actions[0];
+  const view=(await f.api(progress)).value.view;assert.equal(view.rows[0].status,'成员正在执行');assert.doesNotMatch(view.rows[0].detail,/自动接续：/);assert.equal(f.instances[0].messages.length,0);
+  assert.deepEqual(view.rows[0].actions.map(a=>a.id),['stop-work']);
+  const quick=progress+'&view=quick-current-0',item=(await f.api(quick)).value.view.rows[0];
+  assert.doesNotMatch(item.disclosure.detail,/自动接续|协调对话：/);
+  const act=item.actions[0];assert.equal(act.id,'clear-work');
   assert.notEqual((await f.api(emptyProgress,{action:act.id,values:act.values})).status,200);
-  const pending=await f.api(progress,{action:act.id,values:act.values});assert.equal(pending.status,200,JSON.stringify(pending));assert(pending.value.confirmation);
-  assert.equal((await f.api(progress)).value.view.rows[0].status,'成员正在执行');
+  const pending=await f.api(quick,{action:act.id,values:act.values});assert(pending.value.confirmation);
   assert.equal((await f.api(emptyProgress,{confirm:pending.value.confirmation.id})).status,409);
   assert.equal((await f.api(progressBase,{confirm:pending.value.confirmation.id})).status,409);
-  // A stop must invalidate a preview even before the first grant exists.
-  assert.equal((await f.api('/'+owner+'/cancel',{})).status,200);
-  assert.equal((await f.api(progress,{confirm:pending.value.confirmation.id})).status,409);
-  const fresh=await f.api(progress,{action:act.id,values:act.values});
-  const confirm=await f.api(progress,{confirm:fresh.value.confirmation.id});assert.equal(confirm.status,200,JSON.stringify(confirm));
-  assert.deepEqual(confirm.value.view.rows.map(row=>row.title),['workflow']);
+  for(let i=0;i<45&&(await f.api(f.resource)).value.view.rows[0].status!=='等待成员交付';i++)await delay(60);
   const hints=async()=>(await f.api('/api/projects')).value.find(p=>p.id===project).activities;
-  assert.equal((await hints()).find(h=>!h.progress)?.state,'waiting');
+  assert.equal((await hints()).length,1,'only the workflow icon hint, no legacy text');
+  assert.equal((await hints())[0].state,'running');
+  assert.equal((await f.api(f.resource)).value.view.rows[0].status,'等待成员交付');
   const board=(await hints()).find(h=>h.progress);assert.equal(board.pluginId,f.feature.pluginId);assert.deepEqual(board.progress,{resourceId:'ashub-project-progress',running:1,confirmation:0});
   f.collaboration.finish(task.id,'completed');
   for(let i=0;i<90&&!f.instances[0].messages.length;i++)await delay(200);
   assert.equal(f.instances[0].messages.length,1);assert.match(f.instances[0].messages[0].content,/project_work_status/);
   await f.api(f.resource);await delay(1200);assert.equal(f.instances[0].messages.length,1);
-  for(let i=0;i<45&&(await hints()).find(h=>!h.progress)?.state!=='running';i++)await delay(60);
-  assert.equal((await hints()).find(h=>!h.progress)?.state,'running');
+  // The icon covers queued and running work. Wait for the scheduler's own
+  // receipt projection before asserting that the coordinator is running.
+  const phase=async()=>(await f.api(f.resource)).value.view.rows[0].status;
+  for(let i=0;i<45&&(await phase())!=='正在协调处理';i++)await delay(60);
+  assert.equal(await phase(),'正在协调处理');
+  assert.equal((await hints())[0]?.state,'running');
   assert.equal((await f.api('/'+owner+'/cancel',{})).status,200);f.instances[0].finish?.();
   const stopped=await f.api(f.resource);assert.equal(stopped.value.view.rows[0].status,'已暂停');
   // Passive reads do not run the scheduler. Its directory projection catches up
   // on the normal poll; the view above must already reflect the revoked grant.
-  for(let i=0;i<45&&(await hints()).find(h=>!h.progress)?.state!=='paused';i++)await delay(60);
-  assert.equal((await hints()).find(h=>!h.progress)?.state,'paused');
-  await f.api('/api/extensions/'+f.feature.id+'/enabled',{enabled:false});assert.equal((await f.api('/api/projects')).value[0].activities,undefined);
+  for(let i=0;i<45&&(await hints())[0]?.state!=='paused';i++)await delay(60);
+  assert.equal((await hints())[0]?.state,'paused');
+  assert.equal((await f.api('/api/extensions/'+f.feature.id+'/enabled',{enabled:false})).status,409);
+  assert.equal((await hints())[0]?.state,'paused','a stale panel toggle cannot hide the paused workflow');
  }finally{f.instances.forEach(b=>b.finish?.());db?.close();await f.hub.shutdown();}
 });
 
@@ -61,13 +65,13 @@ test('desktop confirmation clears only the selected active plan and its automati
   const project=await create('First',[owner,member]),second=await create('Second',[other]);
   const task=f.collaboration.create(owner,member,'Fixture','Fixture');f.collaboration.start(task.id);
   db=new DatabaseSync(path.join(f.e.dir,'hub-sessions','plugin-data',encodeURIComponent(f.feature.pluginId),'work.sqlite'));
-  const plan={goal:'Same name, independent ledger',spec:{goal:'Fixture'},steps:[{id:'one',member,dependsOn:[],attempts:[{id:'attempt',taskId:task.id}]}]};
+  const plan={autoContinue:true,generation:require('node:crypto').randomUUID(),createdAt:Date.now(),goal:'Same name, independent ledger',spec:{goal:'Fixture'},steps:[{id:'one',member,dependsOn:[],attempts:[{id:'attempt',taskId:task.id}]}]};
   const add=db.prepare('INSERT INTO work VALUES(?,?,?,?)');add.run(project,owner,'same',JSON.stringify(plan));add.run(second,other,'same',JSON.stringify({...plan,steps:[]}));
   const base=f.resource.replace(/continuation$/,'ashub-project-progress'),scope=base+'?projectId='+project,otherScope=base+'?projectId='+second;
-  const row=(await f.api(scope)).value.view.rows[0],enable=row.actions.find(a=>a.id==='enable');
-  const request=await f.api(scope,{action:enable.id,values:enable.values});assert(request.value.confirmation);
-  const enabled=await f.api(scope,{confirm:request.value.confirmation.id});assert.equal(enabled.status,200);
-  const v=enabled.value.view,selection=v.selection,body={action:selection.action,values:{...selection.values,keys:[v.rows[0].selectionKey]}};
+  const tracked=()=>db.prepare('SELECT count(*) AS n FROM continuation').get().n;
+  for(let i=0;i<50&&!tracked();i++)await delay(60);
+  assert.equal(tracked(),1);
+  const v=(await f.api(scope)).value.view,selection=v.selection,body={action:selection.action,values:{...selection.values,keys:[v.rows[0].selectionKey]}};
   assert.equal((await f.api(otherScope,body)).status,409);assert.equal((await f.api(base,body)).status,409);
   const remove=await f.api(scope,body);assert.equal(remove.status,200);const confirmation=remove.value.confirmation.id;
   assert.equal((await f.api(otherScope,{confirm:confirmation})).status,409);
@@ -140,7 +144,7 @@ test('project workflow reads preserve the requested list even when only the othe
  }finally{db?.close();await f.hub.shutdown();}
 });
 
-test('project policy confirmation and workflow stop are exact desktop actions', {timeout:20000},async()=>{
+test('desktop rejects obsolete switches and stops only the exact workflow', {timeout:20000},async()=>{
  const f=await setup();let db;
  try{
   const owner=(await f.api('/sessions',{cwd:f.e.dir,kind:'agent'})).value.instanceId;
@@ -148,22 +152,9 @@ test('project policy confirmation and workflow stop are exact desktop actions', 
   const {value:[{id:project}]}=await f.api('/api/projects',{action:'create',name:'Synthetic project policy',cwd:f.e.dir,add:[owner,member]});
   const route=f.resource.replace(/continuation$/,'ashub-project-progress'),progress=route+'?projectId='+project;
   const view=async()=>(await f.api(progress)).value.view;
-  assert((await view()).actions.some(a=>a.id==='policy-setup'));
-  const setupView=(await f.api(progress,{action:'policy-setup',values:{}})).value.view;
-  assert(setupView.form.fields[0].options.some(o=>o.value===owner));
-  const english=await fetch(f.base+progress+'&view=current-0',{method:'POST',headers:{Origin:f.base,'Content-Type':'application/json','X-Ashub-Locale':'en'},
-   body:JSON.stringify({action:'policy-confirm',values:{owner}})});
-  assert.equal(english.status,200);
-  const preview=(await english.json()).confirmation.preview;
-  assert.equal(preview.title,'Enable project auto-continue');
-  assert.deepEqual(preview.fields.map(f=>f.label),['Project','Target conversation','Exact message','Scope','Permissions that do not change']);
-  assert.match(preview.fields.find(f=>f.label==='Exact message').value,/\{\{work\}\}.*project_work_status/);
-  const pending=await f.api(progress,{action:'policy-confirm',values:{owner}});
-  assert.equal(pending.status,200,JSON.stringify(pending));const token=pending.value.confirmation.id;
-  assert(!(await view()).actions.some(a=>a.id==='policy-off'));
-  assert.equal((await f.api(route,{confirm:token})).status,409);
-  assert.equal((await f.api(progress,{confirm:token})).status,200);
-  assert((await view()).actions.some(a=>a.id==='policy-off'));
+  assert(!(await view()).actions.some(a=>a.id.startsWith('policy-')));
+  for(const action of ['policy-setup','policy-confirm','policy-off','enable','pause'])
+   assert.equal((await f.api(progress,{action,values:{owner}})).status,409);
   const access=f.instances[0].opts.conversationAccess,key='selected-work-attempt',message='Synthetic member work';
   const remote=(await f.api(route+'?remoteSession='+owner,{action:'policy-off',values:{}}));assert.equal(remote.status,409);
   const receipt=await access.send(member,message,undefined,key);
@@ -172,17 +163,24 @@ test('project policy confirmation and workflow stop are exact desktop actions', 
    steps:[{id:'one',member,dependsOn:[],attempts:[{id:'selected-attempt',taskId:receipt.taskId,requestKey:key}]}]};
   db.prepare('INSERT INTO work VALUES(?,?,?,?)').run(project,owner,'workflow-to-stop',JSON.stringify(plan));
   const bridge=f.instances[1];let cancelled=0;bridge.cancel=()=>{cancelled++;bridge.finish();};
+  const quick=progress+'&view=quick-current-0';
+  const compact=(await f.api(quick)).value.view;
+  assert.equal(compact.viewKey,'quick-current-0');assert.equal(compact.selection,undefined);
+  const clear=compact.rows.find(row=>row.title==='workflow-to-stop').actions.find(a=>a.id==='clear-work');
+  const draft=(await f.api(quick,{action:clear.id,values:clear.values})).value.confirmation;
+  assert.equal(draft.preview.fields[0].value,'workflow-to-stop');assert.equal(cancelled,0);
   const current=(await view()).rows[0];assert.equal(current.primaryAction,'stop-work');
   const a=current.actions.find(a=>a.id==='stop-work'),stopped=await f.api(progress,{action:a.id,values:a.values});
   assert.equal(stopped.status,200,JSON.stringify(stopped));assert.equal(cancelled,1);
   assert.equal(stopped.value.view.rows[0].status,'已停止');
+  assert.equal((await f.api(quick,{confirm:draft.id})).status,409);assert.equal(cancelled,1);
   assert.equal((await f.api(progress,{action:a.id,values:a.values})).status,409);assert.equal(cancelled,1);
   assert.equal(f.instances[0].messages.length,0,'stopping a member is not a coordinator turn');
   assert.equal(JSON.parse(db.prepare('SELECT data FROM work WHERE name=?').get('workflow-to-stop').data).steps[0].attempts[0].taskId,receipt.taskId);
   const currentTab=(await view()).actions.find(a=>a.id==='page-current');
   const currentPage=(await f.api(progress,{action:currentTab.id,values:currentTab.values})).value.view;
-  const off=currentPage.actions.find(a=>a.id==='policy-off');assert(off,'workflow stop leaves project policy enabled');
-  assert.equal((await f.api(progress,{action:off.id,values:off.values})).status,200);
+  assert(!currentPage.actions.some(a=>a.id.startsWith('policy-')));
+  assert.deepEqual(currentPage.rows,[]);
  }finally{f.instances.forEach(b=>b.finish?.());db?.close();await f.hub.shutdown();}
 });
 
@@ -199,13 +197,12 @@ test('project progress waits for admission and links the original host receipt w
   const data=db.prepare('SELECT data FROM work WHERE project=? AND owner=? AND name=?');
   const stored=()=>JSON.parse(data.get(project,owner,'workflow').data).steps[0].attempts[0];
   const requestKey='exact-original-attempt',message='派发边界的隔离测试';
-  const plan={spec:{goal:'Check exact receipt'},goal:'Check exact receipt',steps:[{id:'one',member,dependsOn:[],
+  const plan={autoContinue:true,generation:require('node:crypto').randomUUID(),createdAt:Date.now(),spec:{goal:'Check exact receipt'},goal:'Check exact receipt',steps:[{id:'one',member,dependsOn:[],
    attempts:[{id:requestKey,requestKey,message,dispatchPhase:'prepared'}]}]};
   db.prepare('INSERT INTO work VALUES(?,?,?,?)').run(project,owner,'workflow',JSON.stringify(plan));
-  const {actions:[a],status}=await row();assert.equal(status,'简报已准备，待派发');
-  const pending=await f.api(progress,{action:a.id,values:a.values});assert(pending.value.confirmation);
-  assert.equal((await f.api(progress,{confirm:pending.value.confirmation.id})).status,200);
-  assert.match((await row()).detail,/自动接续：已开启/);assert.equal(stored().taskId,undefined);
+  const {actions,status}=await row();assert.equal(status,'简报已准备，待派发');
+  assert.deepEqual(actions.map(a=>a.id),['stop-work']);
+  assert.doesNotMatch((await row()).detail,/自动接续：/);assert.equal(stored().taskId,undefined);
   const bridge=f.instances[1],submit=bridge.submit,snapshot=bridge.snapshot,access=f.instances[0].opts.conversationAccess;
   // Hold the recipient context lock until the panel checks the pending send.
   bridge.snapshot=async options=>{
@@ -217,14 +214,14 @@ test('project progress waits for admission and links the original host receipt w
   bridge.submit=q=>{duringSubmit=stored();return submit(q);};
   sending=access.send(member,message,undefined,requestKey);
   void sending.catch(()=>{});
-  const flight=await row();assert.equal(flight.status,'正在派发');assert.match(flight.detail,/自动接续：已开启/);
+  const flight=await row();assert.equal(flight.status,'正在派发');assert.doesNotMatch(flight.detail,/自动接续：/);
   assert.equal(access.dispatchReceipt({requestKey}),null);assert.equal(stored().taskId,undefined);
   // The host notifies its subscribers from task start, before the foreground
   // tool can read the receipt or persist a link. No work tool runs afterwards.
   release.resolve();await locked;
   const sent=await sending;
   assert.equal(duringSubmit.taskId,sent.taskId);assert.equal(duringSubmit.message,undefined);
-  assert.equal((await row()).status,'成员正在执行');assert.match((await row()).detail,/自动接续：已开启/);
+  assert.equal((await row()).status,'成员正在执行');assert.doesNotMatch((await row()).detail,/自动接续：/);
   // Use a real dispatched task and route the permission through the session bus,
   // installed broker, SQLite plan, HTTP resource and sidebar catalog together.
   const signal=(name,payload)=>bridge.emit('event',{name,payload});
@@ -235,11 +232,10 @@ test('project progress waits for admission and links the original host receipt w
   assert.deepEqual(await summary(),{resourceId:'ashub-project-progress',running:0,confirmation:1,approvalSessions:[{sessionId:member,count:1}]});
   assert.equal(f.instances[0].messages.length,0);signal('permission:resolved',{requestId,outcome:'denied'});
   assert.equal((await row()).approvalRequestId,undefined);
-  const pause=(await row()).actions[0];assert.equal(pause.id,'pause');
-  const paused=await f.api(progress,{action:pause.id,values:pause.values});assert.equal(paused.status,200);
-  assert.equal(paused.value.view.rows[0].status,'成员正在执行');assert.match(paused.value.view.rows[0].detail,/自动接续：已暂停/);
+  assert.equal((await f.api('/'+owner+'/cancel',{})).status,200);
+  assert.equal((await row()).status,'成员正在执行');
   bridge.finish();await delay(10);
-  const complete=await row();assert.equal(complete.status,'待协调验收');assert.match(complete.detail,/自动接续：已暂停/);
+  const complete=await row();assert.equal(complete.status,'待协调验收');assert.doesNotMatch(complete.detail,/自动接续：/);
   assert.equal(f.instances[0].messages.length,0);assert.equal(bridge.messages.length,1);
  }finally{
   release.resolve();await Promise.allSettled([locked,sending]);

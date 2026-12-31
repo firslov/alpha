@@ -6,14 +6,18 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const { env, root } = require('./harness.cjs');
 const { zip, plugin } = require('./plugin-zip-fixture.cjs');
-function fixture(run = async () => {}) {
+function fixture(run = async () => {}, runtimes) {
   const e = env({ globals: { setTimeout, clearTimeout } });
   const manifest = e.load('src/extensions/manifest.ts'), catalog = e.load('src/plugins.ts');
   const { PluginInstaller } = e.load('src/plugin-installer.ts');
   const file = path.join(e.dir, 'settings.json'); fs.writeFileSync(file, '{}');
-  return { e, file, manifest, catalog, installer: new PluginInstaller(file, run, 'darwin') };
+  return { e, file, manifest, catalog, installer: new PluginInstaller(file, run, 'darwin', undefined, undefined, undefined, runtimes) };
 }
 const manifest = { schemaVersion: 2, id: 'sample-plugin', entries: { session: 'index.mjs' } };
+test('dependency ids must be strings, not coercible values', () => {
+  const {manifest:api}=fixture();
+  for(const id of [undefined,null,['foo'],true]) assert.throws(()=>api.parsePluginManifest({...manifest,dependencies:[{id,minVersion:'1.0.0'}]},manifest.id),/Invalid plugin dependencies/);
+});
 test('conversation-scoped sessions require a host capability and validated entry keys', () => {
   const { manifest: api } = fixture();
   const scoped = { ...manifest, entries: { session: 'index.mjs', application: 'app.mjs' }, sessionScope: { conversationEntries: ['assistant'] } };
@@ -266,6 +270,7 @@ test('manifest and UI schemas reject unsupported fields, executable UI, unsafe p
   const bad = [
     { ...manifest, unknownRequirement: true }, { ...manifest, entries: { frontend: 'evil.mjs' } },
     { ...manifest, entries: { session: '../escape.mjs' } }, { ...manifest, requires: { sandbox: true } },
+    { ...manifest, entries: { session: 'aux .mjs' } },
     { ...manifest, defaults: { sample: {} } }, { ...manifest, configNamespaces: ['providers'] },
     { ...uiManifest, configSchema: { sample: { type: 'object', $ref: 'remote-schema' } } },
     { ...uiManifest, configSchema: { sample: { type: 'object', properties: { limit: { type: 'integer', enum: ['bad'] } } } } },
@@ -284,11 +289,15 @@ test('manifest and UI schemas reject unsupported fields, executable UI, unsafe p
   assert(!fs.existsSync(path.join(f.e.dir, 'extensions'))); await f.installer.close();
 });
 test('dependencies use package IDs, enforce enabled/version/compatibility, and reject cycles transitively', async () => {
-  const f = fixture();
+  const f = fixture(undefined, {probeGit:async()=>({kind:'git',ok:true,path:'/fixture/git',version:'2.51.0',detail:'Git ready'})});
   installed(f, 'custom-directory', { schemaVersion: 1, id: 'dependency-plugin' }, '1.2.0');
   const dependent = { ...manifest, dependencies: [{ id: 'dependency-plugin', minVersion: '1.1.0' }] };
-  const preview = await f.installer.preview(archive(dependent, { 'release/index.mjs': 'export default () => {}' })); assert(preview.canInstall);
-  const dependency = f.catalog.pluginCatalog(f.file)[0]; f.catalog.setPluginEnabled(f.file, dependency.id, false);
+  const withGit = { ...dependent, runtimes: [{kind:'git',version:'>=2.50'}] };
+  const preview = await f.installer.preview(archive(withGit, { 'release/index.mjs': 'export default () => {}' })); assert(preview.canInstall);
+  const dependency = f.catalog.pluginCatalog(f.file)[0];
+  const refresh = f.installer.previewStatus(preview.token);
+  f.catalog.setPluginEnabled(f.file, dependency.id, false);
+  assert.equal((await refresh).canInstall, false, 'dependency disabled during runtime probe');
   assert.equal((await f.installer.previewStatus(preview.token)).canInstall, false); assert.throws(() => f.installer.confirm(preview.token), /prerequisites/);
   f.catalog.setPluginEnabled(f.file, dependency.id, true); installed(f, 'sample-plugin', dependent);
   assert(f.catalog.pluginCatalog(f.file).filter(p=>!p.bundled).every(entry => entry.compatibility.compatible));
@@ -298,7 +307,7 @@ test('dependencies use package IDs, enforce enabled/version/compatibility, and r
   await f.installer.close();
 });
 test('a damaged manual app in a custom folder blocks a duplicate ZIP installation', async () => {
-  const f=fixture(), m={schemaVersion:1,id:'ashub-project-management'};
+  const f=fixture(), m={schemaVersion:1,id:'ashub-personal-assistant'};
   const dir=installed(f,'my-team-tools',m);
   fs.writeFileSync(path.join(dir,'package.json'),'{');
   const bundle=archive(m,{'release/index.mjs':'export default()=>{}'});
@@ -309,7 +318,7 @@ test('a damaged manual app in a custom folder blocks a duplicate ZIP installatio
   } finally { await f.installer.close(); }
 });
 test('a mismatched package name cannot redirect an app upgrade to a second directory', async () => {
-  const f=fixture(), m={schemaVersion:1,id:'ashub-project-management'};
+  const f=fixture(), m={schemaVersion:1,id:'ashub-personal-assistant'};
   const dir=installed(f,'team-tools',m);
   fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({name:'wrong-name',version:'1.0.0'}));
   const bundle=archive(m,{'release/index.mjs':'export default()=>{}'});
@@ -318,7 +327,17 @@ test('a mismatched package name cannot redirect an app upgrade to a second direc
     assert(!fs.existsSync(path.join(f.e.dir,'extensions',m.id)));
   } finally {await f.installer.close();}
 });
-for (const id of ['ashub-project-management','ashub-image-display']) test(`replacing and uninstalling ${id} preserves its choices across discovery and explicit restore`,async()=>{
+for (const id of ['ashub-project-management','ashub-image-display','ashub-browser-automation','ashub-scheduled-tasks','ashub-voice-input']) test(`${id} ships with alpha and cannot be replaced or removed by the installer`,async()=>{
+  const f=fixture();
+  try {
+    const managed=f.catalog.pluginCatalog(f.file,f.catalog.pluginHost(true)).find(p=>p.manifest?.id===id);
+    assert(managed.appManaged && managed.enabled);
+    await assert.rejects(f.installer.preview(archive({schemaVersion:1,id},{'release/index.mjs':'export default()=>{}'})),/built into alpha/i);
+    assert.throws(()=>f.installer.uninstall(managed.id),/built into alpha/i);
+    assert(!fs.existsSync(path.join(f.e.dir,'extensions',id)));
+  } finally {await f.installer.close();}
+});
+for (const id of ['ashub-personal-assistant','ashub-multi-machine']) test(`replacing and uninstalling ${id} preserves its choices across discovery and explicit restore`,async()=>{
   const f=fixture();
   const bundled=f.catalog.pluginCatalog(f.file).find(app=>app.manifest?.id===id);
   const data=path.join(f.e.dir,'hub-sessions','plugin-data',bundled.id,'evidence.json');
@@ -372,7 +391,7 @@ test('unsupported hosts exclude the bundled desktop plugin without looking for i
 
 test('new bundled extensions are disabled by default and restore only on supported platforms', async () => {
   const f = fixture();
-  const portable = ['ashub-scheduled-tasks', 'ashub-voice-input'];
+  const portable = ['ashub-multi-machine', 'ashub-personal-assistant'];
   const desktop = 'ashub-desktop-control';
   const newIds = [...portable, desktop];
   const { PluginInstaller } = f.e.load('src/plugin-installer.ts');
@@ -414,7 +433,10 @@ test('existing local copies of newly bundled plugins retain their identity and p
   const localRoots = localManifests.map(m => installed(f, `local-${m.id}`, m, '1.2.3'));
   try {
     const initial = f.catalog.pluginCatalog(f.file, { platform: 'darwin' });
-    const originals = localRoots.map(root => initial.find(entry => entry.packageRoot === root));
+    const originals = localManifests.map(m => initial.find(entry => entry.manifest?.id === m.id));
+    for (const [index, entry] of originals.entries()) {
+      if (index < 2) assert.notEqual(entry.id, f.catalog.bundledPluginId(entry.packageName));
+    }
     const settings = JSON.stringify({
       [f.catalog.PLUGIN_DISABLED]: [originals[1].id],
       'ashub.plugins.autoApprove': [originals[0].id, originals[2].id],
@@ -427,12 +449,27 @@ test('existing local copies of newly bundled plugins retain their identity and p
       assert.equal(copies.length, 1);
       const [entry] = copies;
       assert.equal(entry.id, originals[index].id);
-      assert.equal(entry.packageRoot, localRoots[index]);
-      assert.equal(entry.version, '1.2.3');
-      assert.equal(entry.enabled, index !== 1);
-      assert(entry.includedApp && !entry.bundled);
+      assert(entry.includedApp && entry.enabled);
+      if (index < 2) {
+        assert(entry.appManaged && entry.bundled && entry.packageRoot !== localRoots[index]);
+        assert.equal(entry.legacyDisabled,index===1);
+      } else {
+        assert.equal(entry.packageRoot, localRoots[index]);
+        assert.equal(entry.version, '1.2.3');
+        assert(!entry.bundled);
+      }
     }
     assert.equal(fs.readFileSync(f.file, 'utf8'), settings);
+    f.catalog.pinManagedPlugins(f.file);
+    for (const root of localRoots.slice(0,2)) fs.rmSync(root,{recursive:true});
+    const after=f.catalog.pluginCatalog(f.file);
+    for (const old of originals.slice(0,2)) assert(after.some(e=>e.id===old.id && e.appManaged && e.packageName===old.packageName));
+    // An unrelated ZIP at the old entry path must not be reported installed but invisible.
+    const id=path.basename(localRoots[0]);
+    const preview=await f.installer.preview(archive({schemaVersion:1,id},{'release/index.mjs':'export default()=>{}'}));
+    const job=await done(f.installer,f.installer.confirm(preview.token).id);
+    assert.equal(job.state,'failed');assert.match(job.error,/identify the installed extension/);
+    assert(!fs.existsSync(localRoots[0]));
   } finally { await f.installer.close(); }
 });
 test('desktop control ZIP cannot be installed on Windows or Linux', async () => {
@@ -462,7 +499,7 @@ test('desktop control ZIP cannot be installed on Windows or Linux', async () => 
   } finally { await f.installer.close(); }
 });
 test('offline reinstall clears stale activation and grant without overwriting other profile preferences',async()=>{
-  const f=fixture(), name='ashub-project-management';
+  const f=fixture(), name='ashub-personal-assistant';
   const original=f.catalog.pluginCatalog(f.file).find(p=>p.manifest?.id===name);
   fs.writeFileSync(f.file,JSON.stringify({
     [f.catalog.BUNDLED_REMOVED]:[name], [f.catalog.BUNDLED_ENABLED]:[original.id,'keep'],

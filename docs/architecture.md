@@ -70,12 +70,13 @@ Application extensions start once per Hub, not once per conversation. A successf
 
 `src/extensions/services.ts` defines the application service contract without
 runtime imports. Capability requirements describe compatibility; access still
-depends on the bound service's authorization and lifetime checks. The generic
-loader delegates legacy presentation adaptation to `installed-compatibility.ts`.
-Its sole existing exception preserves the retired browser ZIP shortcut behavior
-without rewriting user manifests. Remove that adapter once the oldest supported
-browser package no longer contains the old shortcut; new package UI belongs in
-the package manifest, not in additional host exceptions.
+depends on the bound service's authorization and lifetime checks. Project management,
+image display, the conversation browser, scheduled tasks and voice input use only alpha's bundled code. The plugin
+manager omits them, and their host approvals follow the all-conversations setting,
+not old ZIP grants. The browser also requires native page services. Actual downloaded
+files still need separate confirmation. Stateful built-ins retain their original IDs for
+project ledgers, schedules, message receipts and encrypted transcription settings.
+The toolbar still exposes the schedule and voice configuration panels.
 
 Factories must register cleanup before awaiting resource creation, honor the abort signal and return a cleanup function or an instance with `stop`. The registry serializes lifecycle changes, isolates activation failures, times out unresponsive activation/cleanup, and tears down dependents before dependencies. Failed replacement cleanup retains the affected dependency instances until restart, reflects persisted enable preferences, and leaves the catalog and unrelated plugins usable. Shutdown always proceeds with durable core cleanup even when optional cleanup fails. This is trusted Node code in the application process, not a security sandbox; synchronous blocking code or arbitrary native side effects cannot be isolated by a promise timeout.
 

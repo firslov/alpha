@@ -36,7 +36,9 @@ export function createHostSync({
   };
   const report = error => { try { onError(error); } catch {} };
   const json = async (path, gen) => {
-    const res = await request(path, { cache: "no-store", signal: controller.signal });
+    // A stuck header or body must not hold discovery or reconciliation while SSE stays healthy.
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+    const res = await request(path, { cache: "no-store", signal });
     if (!current(gen)) return null;
     if (LEGACY_STATUSES.has(res.status)) { fallback(); return null; }
     if (!res.ok) throw new Error(`Host synchronization: HTTP ${res.status}`);
@@ -105,7 +107,8 @@ export function createHostSync({
         || capabilities.events?.path !== "/api/host/events") throw new Error("Unsupported host synchronization capabilities");
       source = createEventSource("/api/host/events");
       const connection = source;
-      const active = () => current(gen) && connection === source;
+      // The same EventSource survives ordinary reconnects across read generations.
+      const active = () => running && connection === source;
       source.addEventListener("open", () => { if (active()) { cancelTimer(); schedule("connect"); } });
       source.addEventListener("snapshot", event => { if (active()) receive(event, true); });
       source.addEventListener("invalidation", event => { if (active()) receive(event); });
@@ -113,7 +116,14 @@ export function createHostSync({
         // EventSource retries ordinary disconnects. A CLOSED source (e.g.
         // auth/service failure) needs fresh capability discovery on retry.
         if (!active()) return;
-        if (connection.readyState === 2) { closeSource(); cancelTimer(); retry(gen); }
+        // Even a late 404 belongs to the previous connection. Retire its
+        // reads now, before the browser can reopen the same EventSource.
+        const closed = connection.readyState === 2;
+        ++generation; cancelTimer();
+        if (closed) closeSource();
+        controller.abort(); controller = new AbortController();
+        discovering = reading = pending = false; domains.clear(); observed = null;
+        if (closed) retry(generation);
       });
       schedule("connect");
     } catch (error) { if (current(gen) && !legacy) { report(error); retry(gen); } }

@@ -1,11 +1,12 @@
 import { artifactLink } from '../links.js';
+import { icon } from '../icons.js';
 import { copyWithFallback, mdToHtml, highlightWithin, renderMathIn, stripAnsi } from "../utils.js";
 import { append } from "./tool-group.js";
 import { maybeScroll } from "./scroll.js";
 import { lang, t } from "../i18n.js";
 
-const COPY_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>';
-const CHECK_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 6 5 9 10 2"/></svg>';
+const COPY_ICON_SVG = icon('copy', {size: 'mic'});
+const CHECK_ICON_SVG = icon('check', {size: 'mic'});
 
 // One delegated listener, even when replay replaces hundreds of replies.
 const copyHosts = new WeakSet();
@@ -172,16 +173,16 @@ export const addReplyCopyBtn = (el, text) => {
   actions.className = 'reply-actions';
   actions.setAttribute('role', 'group');
   actions.setAttribute('aria-label', lang.peek() === 'zh' ? '回复操作' : 'Reply actions');
-  const action = (name, zh, en, path) => {
+  const action = (name, zh, en) => {
     const button = document.createElement('button');
     button.className = `reply-${name}-btn`;
     button.type = 'button';
     button.title = lang.peek() === 'zh' ? zh : en;
     button.setAttribute('aria-label', button.title);
-    button.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${path}"/></svg>`;
+    button.innerHTML = icon(name, {size: 'mic'});
     return button;
   };
-  const quote = action('quote', '引用到草稿', 'Quote in draft', 'M4 12h6V5H4v7c0 4 1 6 5 7M14 12h6V5h-6v7c0 4 1 6 5 7');
+  const quote = action('quote', '引用到草稿', 'Quote in draft');
   quote.addEventListener('click', () => {
     const input = document.getElementById('query');
     if (!input || input.disabled || input.readOnly || !input.getClientRects().length || el.closest('[hidden]')) return;
@@ -192,7 +193,7 @@ export const addReplyCopyBtn = (el, text) => {
     input.focus();
     input.scrollTop = input.scrollHeight;
   });
-  const share = action('share', '分享长图', 'Share as image', 'M12 15V3m-4 4 4-4 4 4M5 11H4v9h16v-9h-1');
+  const share = action('share', '分享长图', 'Share as image');
   share.addEventListener('click', async () => {
     const reply = el.matches('.agent-reply') ? el : el.parentElement?.querySelector('.agent-reply');
     if (!reply || share.disabled) return;
@@ -212,39 +213,67 @@ export const addReplyCopyBtn = (el, text) => {
 
 const HIGHLIGHT_DEBOUNCE_MS = 100; // re-highlight at most 10×/second during streaming
 
-// Freeze only blank-line delimited blocks whose raw boundaries agree with
-// marked. References, HTML, math and ambiguous continuations need full parsing.
-function independentBlock(part) {
-  if (/^```[\w+-]*\n[^`\r]*\n```$/.test(part)) return 'PRE';
-  if (/[\r`~$<>\[\]\\]/.test(part)) return null;
-  if (part.startsWith('|') && part.split('\n').every(row => row.startsWith('|'))) return 'TABLE';
-  const heading = /^(#{1,6}) [^\n]+$/.exec(part);
-  if (heading) return 'H' + heading[1].length;
-  return /^(?:\*\*)?[\p{L}\p{N}][^\n]*$/u.test(part) ? 'P' : null;
-}
-
+// Freeze only top-level boundaries. Blank lines inside fenced code,
+// loose lists and quotes are content, not necessarily block separators.
+const blockTags = { paragraph: 'P', table: 'TABLE', code: 'PRE', blockquote: 'BLOCKQUOTE', hr: 'HR' };
 function renderParagraphTail(r) {
-  if (!globalThis.marked?.parse || !globalThis.DOMPurify?.sanitize) return false;
+  const parser = globalThis.marked;
+  if (!parser?.parse || !parser.lexer || !globalThis.DOMPurify?.sanitize) return false;
   const { offset = 0, count = 0 } = r._paragraphPrefix ?? {};
   const source = r.text.slice(offset);
-  const parts = source.split('\n\n');
-  if (!parts.at(-1)) parts.pop();
-  const kinds = parts.map(independentBlock);
-  if (!parts.length || kinds.includes(null)) return false;
+  if (!source || source.includes('\r')) return false;
+  const kinds = [];
+  let start = 0, nextOffset = offset, nextCount = count;
+  // Ordinary single-line tails need no second lexer pass.
+  const plain = /^(?:\*\*)?[\p{L}\p{N}][^\n]*\n?$/u.test(source);
+  const tokens = plain ? [{ type: 'paragraph', raw: source }] : parser.lexer(source);
+  for (const token of tokens) {
+    const { type, raw } = token;
+    if (!raw || !source.startsWith(raw, start)) return false;
+    const at = start;
+    start += raw.length;
+    if (type === 'space') continue;
+    const tag = type === 'list' ? (token.ordered ? 'OL' : 'UL') : type === 'heading' ? 'H' + token.depth : blockTags[type];
+    if (!tag) return false;
+    if (type === 'code') {
+      if (!/^```[\w+-]*\n[\s\S]*\n```\n*$/.test(raw)) return false;
+    } else {
+      // Global references, images, math and raw HTML keep the full path.
+      if (raw.includes('![')) return false;
+      const text = /[\[`]/.test(raw) ? raw.replace(/\[[^\[\]\n`\\<>$]+\]\([^\s()\[\]`\\<>$]+\)|`[^`\n]+`/g, 'x') : raw;
+      if (/[`~$<\[\]\\]/.test(text)) return false;
+    }
+    // A non-indented paragraph proves even a nested list or quote has
+    // ended. Do not commit on a number that may still grow into "2.".
+    if (type === 'paragraph' && at >= 2 && source.slice(at - 2, at) === '\n\n' &&
+        /^(?:\*\*)?[\p{L}\p{N}]/u.test(raw) && !/^\d{1,9}[.)]?$/.test(raw)) {
+      nextOffset = offset + at;
+      nextCount = count + kinds.length;
+    }
+    kinds.push(tag);
+  }
+  if (start !== source.length || !kinds.length) return false;
+  if (kinds.at(-1) === 'P' && source.endsWith('\n\n')) {
+    nextOffset = r.text.length;
+    nextCount = count + kinds.length;
+  }
   const tmp = document.createElement('div');
   tmp.innerHTML = mdToHtml(source);
   const blocks = Array.from(tmp.children);
-  if (blocks.length !== parts.length || blocks.some((b, i) => b.tagName !== kinds[i])) return false;
+  if (blocks.length !== kinds.length || blocks.some((b, i) => b.tagName !== kinds[i])) return false;
+  const tail = blocks.at(-1);
+  if (tail.tagName === 'BLOCKQUOTE' || (['UL', 'OL'].includes(tail.tagName) && tail.querySelector('ul,ol'))) return false;
   const current = r.current;
   let keep = count;
   while (keep - count < blocks.length && current.children[keep]?.isEqualNode(blocks[keep - count])) keep++;
   while (current.children.length > keep) current.lastElementChild.remove();
   current.append(...blocks.slice(keep - count));
   if (kinds.includes('PRE')) highlightWithin(current);
-  const open = !source.endsWith('\n\n');
   r._paragraphPrefix = {
-    offset: r.text.length - (open ? parts.at(-1).length : 0),
-    count: count + blocks.length - Number(open),
+    offset: nextOffset,
+    count: nextCount,
+    // Reconcile structured blocks and inline syntax against the whole reply.
+    verify: r._paragraphPrefix?.verify || kinds.some(kind => kind !== 'P') || /[\[`]/.test(source),
   };
   r._renderedBlockCount = count + blocks.length;
   r._renderedLen = r.text.length;
@@ -285,7 +314,10 @@ const _blockContentEqual = (live, fresh) => {
     // <code>, so the raw code text is the stable thing to compare.
     const liveCode = live.querySelector("code");
     const freshCode = fresh.querySelector("code");
-    return (liveCode?.textContent ?? "") === (freshCode?.textContent ?? "");
+    // Raw HTML <pre> can contain text outside (or instead of) <code>.
+    if (!liveCode || !freshCode || fresh.childNodes.length !== 1 || live.firstChild !== liveCode)
+      return live.isEqualNode(fresh);
+    return liveCode.textContent === freshCode.textContent;
   }
   // Most unchanged blocks already match the freshly parsed DOM. Compare
   // them without cloning or serializing; hydrated content still needs the
@@ -570,7 +602,7 @@ const finishReply = (session, cancelled, complete = false) => {
   if (!r?.current) return;
   // Guaranteed final parse — bypass throttle to render complete text
   r._lastParseTime = 0;
-  const settled = r._paragraphPrefix && r.text === r._lastParsedText;
+  const settled = r._paragraphPrefix && !r._paragraphPrefix.verify && r.text === r._lastParsedText;
   r._paragraphPrefix = null;
   r._flushDelay = undefined;
   r._lastParsedText = "";

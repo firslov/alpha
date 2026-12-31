@@ -8,6 +8,7 @@
 //   error        "Download failed"              → [Retry] [Dismiss]
 
 import { t } from "./i18n.js";
+import { icon as glyph } from './icons.js';
 
 let state = "idle"; // idle | available | downloading | downloaded | error
 let version = "";
@@ -51,8 +52,11 @@ const ensureCard = () => {
 
 const dismiss = () => {
   if (!el) return;
+  if (state === "downloaded" || state === "available" || state === "error") window.electronAPI?.dismissDownloadedUpdate?.(version);
   const closing = el;
   el = null;
+  closing.inert = true;
+  for (const button of closing.querySelectorAll('button')) button.disabled = true;
   closing.classList.add("update-card-exit");
   setTimeout(() => closing.remove(), 200);
   state = "idle";
@@ -60,7 +64,6 @@ const dismiss = () => {
 
 const render = () => {
   const card = ensureCard();
-  card.classList.remove("update-card-exit");
   card.hidden = false;
 
   // Fast path: already showing the downloading card — update only the
@@ -129,7 +132,7 @@ const render = () => {
         // Ad-hoc signed builds can't auto-install (Squirrel's signature
         // check rejects any other build's CDHash) — guide the user to the
         // downloaded archive instead of a button that silently no-ops.
-        detail = t("update.manual.hint");
+        detail = errorMsg || t("update.manual.hint");
         buttons = [
           [t("update.manual.open"), "primary", onOpenDownload],
           [t("update.later"), "ghost", dismiss],
@@ -157,13 +160,7 @@ const render = () => {
   const iconEl = document.createElement("span");
   iconEl.className = "update-card-icon";
   iconEl.setAttribute("aria-hidden", "true");
-  const paths = {
-    available: '<path d="M12 4v12m-4-4 4 4 4-4M5 20h14"/>',
-    download: '<path d="M12 3v12m-4-4 4 4 4-4M5 16v5h14v-5"/>',
-    check: '<path d="m5 12 4 4L19 6"/>',
-    error: '<path d="M12 7v6m0 4h.01"/><circle cx="12" cy="12" r="9"/>',
-  };
-  iconEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${paths[icon]}</svg>`;
+  iconEl.innerHTML = glyph(icon, {size: 'std'});
   const body = document.createElement("div");
   body.className = "update-card-body";
   const titleEl = document.createElement("div");
@@ -185,30 +182,37 @@ const render = () => {
   card.append(iconEl, body, btnRow);
 };
 
+let downloadRequest = 0;
 const onDownload = async () => {
   if (!window.electronAPI?.startUpdateDownload) return;
+  const request = ++downloadRequest;
   progress = { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 };
   state = "downloading";
   render();
+  let failure;
   try {
     const res = await window.electronAPI.startUpdateDownload();
-    if (res && res.ok === false) {
-      state = "error";
-      errorMsg = res.error || "";
-      render();
-    }
+    if (res?.ok !== false) return;
+    failure = res.error || "";
   } catch (err) {
-    state = "error";
-    errorMsg = String(err?.message ?? err ?? "");
-    render();
+    failure = String(err?.message ?? err ?? "");
   }
+  // An update-error event can allow dismiss or retry before the IPC returns.
+  if (state !== "downloading" || request !== downloadRequest) return;
+  state = "error";
+  errorMsg = failure;
+  render();
 };
 
 const onRestart = async () => {
   const api = window.electronAPI;
   if (!api?.quitAndInstall) return;
+  const card = el, requested = version;
+  const current = () => card === el && state === "downloaded" && requested === version;
   try {
     const res = await api.quitAndInstall();
+    if (!current()) return;
+    if (res?.ok && res.manual) return dismiss();
     // quitAndInstall() initiates the quit immediately, so a successful
     // call normally never resolves — but if it does return with an error
     // (e.g. no pending download), surface it instead of doing nothing.
@@ -218,6 +222,7 @@ const onRestart = async () => {
       render();
     }
   } catch (err) {
+    if (!current()) return;
     errorMsg = String(err?.message ?? err ?? "");
     state = "downloaded";
     render();
@@ -229,21 +234,21 @@ const onRestart = async () => {
 const onOpenDownload = async () => {
   const api = window.electronAPI;
   if (!api?.openUpdateDownload) return;
+  const card = el, requested = version;
+  const current = () => card === el && state === "downloaded" && requested === version;
+  let failure;
   try {
     const res = await api.openUpdateDownload();
-    if (res && res.ok) {
-      // File/folder opened — the card's job is done.
-      dismiss();
-    } else {
-      errorMsg = res?.error || "";
-      state = "error";
-      render();
-    }
+    if (!current()) return;
+    if (res?.ok) return dismiss();
+    failure = res?.error;
   } catch (err) {
-    errorMsg = String(err?.message ?? err ?? "");
-    state = "error";
-    render();
+    if (!current()) return;
+    failure = String(err?.message ?? err ?? "");
   }
+  // Opening failed, not the download. Keep the retry bound to the file.
+  errorMsg = failure || t("update.failed.hint");
+  render();
 };
 
 const bindEvents = () => {
@@ -276,8 +281,8 @@ const bindEvents = () => {
     render();
   });
 
-  api.onUpdateDownloaded((ver) => {
-    errorMsg = "";
+  api.onUpdateDownloaded((ver, installError) => {
+    errorMsg = installError || "";
     if (ver) version = String(ver);
     state = "downloaded";
     render();

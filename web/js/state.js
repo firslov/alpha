@@ -12,7 +12,6 @@ export const currentSessionId = () => activeSessionId.peek()
 export const homeDir = signal("");
 
 export const headerTopic = signal("");
-export const headerCwd = signal("");
 
 export const STATE_DEFAULTS = Object.freeze({
   isProcessing: false,
@@ -70,7 +69,6 @@ const sidKey = () => activeSessionId.peek() || "_global";
 export const queryHistory = {
   _items: [],
   _index: -1,
-  _savedInput: "",
 
   /** Switch to current session's history (call on session switch). */
   loadForSession() {
@@ -101,6 +99,7 @@ export const queryHistory = {
     this.reset();
   },
 
+  _savedInput: "",
   recallUp(currentInput) {
     if (!this._items.length) return null;
     if (this._index === -1) {
@@ -118,8 +117,9 @@ export const queryHistory = {
       this._index++;
       return this._items[this._index];
     }
+    const draft = this._savedInput;
     this.reset();
-    return this._savedInput;
+    return draft;
   },
 
   reset() {
@@ -145,14 +145,8 @@ export const agentInfo = new Proxy(/** @type {any} */ ({}), {
   },
 });
 
-const spinner = document.getElementById("spinner");
-
-// Background sessions update their own state; chrome reflects active only.
 export const setBusy = (session, b) => {
   if (session) session.state.isProcessing = b;
-  if (session === activeSessionView.peek()) {
-    if (spinner) spinner.hidden = !b;
-  }
   // isProcessing is a plain property, not a signal — notify listeners (e.g.
   // composer's send button) explicitly instead of relying on effects.
   document.dispatchEvent(new CustomEvent("ash:busy-change"));

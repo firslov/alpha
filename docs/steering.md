@@ -7,7 +7,9 @@ is remembered on that client. Idle submissions start a normal turn.
 Follow-ups join the same task at the next model-call boundary, after the current
 response and its tool batch finish. They do not cancel an in-flight request or
 repeat completed tools. Text and images are supported. Pending follow-ups can be
-withdrawn for editing; once consumed they cannot be withdrawn. Stop cancels the
+edited in place or withdrawn. Withdrawal leaves the composer draft untouched;
+unsaved desktop edits can be recovered explicitly in their original conversation.
+Once consumed, follow-ups cannot be withdrawn. Stop cancels the
 active task and drops its unconsumed follow-ups. During model preparation,
 follow-ups fall back to the normal queue. Internal collaboration submissions
 continue to use the normal queue by default.

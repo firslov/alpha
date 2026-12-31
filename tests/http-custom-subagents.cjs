@@ -64,6 +64,11 @@ test('custom roles stay project-local, survive restart, and guard stale writes',
     assert.match(id, /^[a-f0-9-]+$/);
     assert.deepEqual(saved, { projectId: a, revision: saved.revision, profiles: [{ ...profile, id }] });
     assert.equal(bridges.get(session).customSubagents().profiles[0].name, profile.name);
+    // The run tool accepts either a normalized name or an exact role ID.
+    for (const name of [id, id.toUpperCase()]) {
+      await assert.rejects(save(session, { ...profile, name }, async () => true), /already exists|conflict/i);
+    }
+    assert.deepEqual(await api(first), saved, 'a new name must not shadow a saved ID');
     assert.equal(bridges.get(other).customSubagents().profiles.length, 0);
     assert(!JSON.stringify(await api('/api/projects')).includes(profile.systemPrompt));
     const body = { projectId: a, revision: saved.revision, id };
@@ -86,7 +91,7 @@ test('custom roles stay project-local, survive restart, and guard stale writes',
     await hub.shutdown();
     await start();
     assert.deepEqual(await api(first), saved);
-    await api(`/${teammate}/export`);
+    await api(`/${teammate}/autocomplete`);
     assert.equal(bridges.get(teammate).customSubagents().profiles[0].name, profile.name);
     const deleted = await api(first, body, 200, 'DELETE');
     assert.deepEqual(deleted.profiles, []);
@@ -99,7 +104,11 @@ test('custom roles stay project-local, survive restart, and guard stale writes',
 test('generated roles reject overrides and preserve legacy limits without overwriting corrupt data', () => {
   const e = env();
   const dir = path.join(e.dir, 'roles');
-  const store = new (e.load('src/custom-subagents.ts').CustomSubagentStore)(dir);
+  const {CustomSubagentStore,prepareCustomWriteGrant}=e.load('src/custom-subagents.ts');
+  const store = new CustomSubagentStore(dir);
+  fs.mkdirSync(dir,{recursive:true});
+  assert.throws(()=>prepareCustomWriteGrant(['NUL .txt'],e.dir,dir), /exact project-relative/);
+  assert.deepEqual([...prepareCustomWriteGrant(['NUL notes.txt'],e.dir,dir).paths],['NUL notes.txt']);
   const profile = { name: 'Reviewer', systemPrompt: 'Check terms.', tools: [] };
   const prepare = draft => store.prepareGenerated('project A', draft);
   const pending = prepare(profile);

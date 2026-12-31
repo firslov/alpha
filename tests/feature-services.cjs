@@ -89,10 +89,25 @@ test('balance HTTP compatibility, provider endpoints and independent cache expir
   now = 60_001; await first.query('deepseek'); assert.equal(calls.length, 3);
   assert.equal((await invoke(first, 'getBalance', {}, '/api/balance?provider=openrouter')).json().balance_infos[0].total_balance, '16.88');
   assert.equal(calls.at(-1).url, 'https://router.invalid/api/v1/credits');
+  for (const provider of ['deepseek', 'openrouter']) {
+    const before = calls.length;
+    await invoke(first, 'getBalance', {}, `/api/balance?provider=${provider}&refresh=1`);
+    assert.equal(calls.length, before + 1, `${provider}: bypass cached response`);
+    await first.query(provider);
+    assert.equal(calls.length, before + 1, 'regular reads still use the refreshed balance');
+  }
   assert.deepEqual(plain(await first.query('other')), { is_available: false });
+  const payloads = [{}, {data:{total_credits:12}}, {data:{total_usage:null,total_credits:12}}, {data:{total_credits:0,total_usage:0}}];
+  const retry = balance(e,{fetch:async()=>response(payloads.shift())});
+  for(let i=0;i<3;i++) assert.equal((await retry.query('openrouter')).is_available,false);
+  assert.equal((await retry.query('openrouter')).balance_infos[0].total_balance,'0.00');
+  const invalid=[null, {}, {is_available:true,balance_infos:[null]}, ...[' ', 'abc', 'Infinity', '0x10'].map(total_balance=>({is_available:true,balance_infos:[{total_balance}]}))];
+  payloads.push(...invalid, {is_available:true});
+  for(let i=0;i<invalid.length;i++) assert.equal((await retry.query('deepseek')).is_available,false);
+  assert.equal((await retry.query('deepseek')).is_available,true);
 });
 
-for (const failure of [false, true]) test(`balance invalidation rejects late old-account ${failure ? 'errors' : 'successes'}`, async () => {
+for (const [failure, refresh] of [[false,false],[true,false],[true,true]]) test(`balance invalidation rejects late old-account ${failure ? 'errors' : 'successes'}${refresh ? ' during manual refresh' : ''}`, async () => {
   const e = env(), ready = deferred(), gate = deferred(); let account = 'old', calls = 0;
   const service = balance(e, {
     resolveApiKey: () => ({ key: account }),
@@ -102,15 +117,58 @@ for (const failure of [false, true]) test(`balance invalidation rejects late old
       return response({ is_available: true, account: old ? 'old' : 'new' });
     },
   });
-  const old = service.query('deepseek'); await ready.promise;
+  const old = refresh ? invoke(service, 'getBalance', {}, '/api/balance?provider=deepseek&refresh=1').then(r => r.json()) : service.query('deepseek'); await ready.promise;
   account = 'new'; service.invalidate(); assert.equal((await service.query('deepseek')).account, 'new');
   gate.resolve(); assert.equal((await old).account, 'new'); assert.equal((await service.query('deepseek')).account, 'new');
   assert.equal(calls, 2); assert.equal(service.pendingCount, 0);
 });
 
+test('HTTP balance retries only once after an account change even if new credentials fail',async()=>{
+  const gate=deferred(),started=deferred();let calls=0;
+  const service=balance(env(),{fetch:async()=>{if(++calls===1){started.resolve();await gate.promise;}return response({},401);}});
+  const pending=invoke(service,'getBalance',{},'/api/balance?provider=deepseek&refresh=1');
+  await started.promise;service.invalidate();gate.resolve();
+  assert.equal((await pending).json().error,'HTTP 401');assert.equal(calls,2);
+});
+
+test('a delayed balance cannot overwrite a newer refresh for the same account', async () => {
+  const ready=deferred(), gate=deferred();let calls=0;
+  const service=balance(env(),{fetch:async()=>{
+    const credits=++calls;
+    if(credits===1){ready.resolve();await gate.promise;}
+    return response({data:{total_credits:credits,total_usage:0}});
+  }});
+  const old=service.query('openrouter');await ready.promise;
+  const latest=await service.query('openrouter',true);
+  gate.resolve();await old;
+  assert.equal(latest.balance_infos[0].total_balance,'2.00');
+  assert.deepEqual(await service.query('openrouter'),latest);assert.equal(calls,2);
+});
+
+test('a failed forced refresh supersedes an earlier in-flight balance without caching failures', async () => {
+  const gate = deferred(); let calls = 0;
+  const service = balance(env(), { fetch: async () => ++calls === 1 ? gate.promise : response({}, 401) });
+  const old = service.query('deepseek');
+  assert.equal((await service.query('deepseek', true)).error, 'HTTP 401');
+  gate.resolve(response({ is_available: true }));
+  assert.equal((await old).is_available, false);
+  assert.equal((await service.query('deepseek')).error, 'HTTP 401');
+  assert.equal(calls, 3);
+});
+
 test('balance failures retry and close cancels read-only queries while rejecting new requests', async () => {
   const e = env(); let calls = 0, credentials = 0;
   const service = balance(e, { resolveApiKey: () => { credentials++; return { key: credentials <= 2 ? '' : 'key' }; }, fetch: async () => { calls++; return response({}, 401); } });
+  let attempts = 0;
+  const rejected = balance(e, { fetch: async () => ++attempts === 1 ? response({is_available:true}) : response({},401) });
+  assert.equal((await rejected.query('deepseek')).is_available, true);
+  assert.equal((await rejected.query('deepseek', true)).is_available, false);
+  assert.equal((await rejected.query('deepseek')).is_available, false, 'must not resurrect rejected balance');
+  await rejected.close();
+  let failed=false;
+  const silent=balance(e,{fetch:async()=>{if(!failed){failed=true;throw '';}return response({is_available:true});}});
+  assert.equal((await silent.query('deepseek')).is_available,false);
+  assert.equal((await silent.query('deepseek')).is_available,true,'even errors without messages must retry');
   await service.query('deepseek'); await service.query('deepseek'); assert.equal(credentials, 2);
   await service.query('deepseek'); await service.query('deepseek'); assert.equal(calls, 2, 'HTTP failures must not be cached');
   const gate = deferred(), ready = deferred();
@@ -194,7 +252,7 @@ test('skill invalidation restarts an in-flight scan instead of restoring deleted
 test('skill install serializes target mutations and shutdown drains accepted work', async () => {
   const e = env(), ready = deferred(); let releaseVersion;
   const service = market(e, { execFile: (command, args, options, done) => {
-    if (args[0] === '--version') { releaseVersion = () => done(null, ''); ready.resolve(); return; }
+    if (args[0] === '--version') { releaseVersion = () => done(null, 'git version 2.50.1'); ready.resolve(); return; }
     if (args[0] === 'clone') skill(args.at(-1), 'installed');
     done(null, '');
   } });
@@ -210,6 +268,87 @@ test('skill install serializes target mutations and shutdown drains accepted wor
   assert.equal(finished, true); assert.equal(service.pendingCount, 0);
 });
 
+test('a full checkout without a skill is not published and can be retried', async () => {
+  const e = env(), dest = path.join(e.dir, 'skills/demo'); let valid = false;
+  const service = market(e, { resolveCommand: () => 'git', execFile(file, args, options, done) {
+    if (args[0] === 'clone') {
+      fs.mkdirSync(args.at(-1), { recursive: true });
+      if (valid) skill(path.join(args.at(-1), 'nested'));
+    }
+    done(null, 'git version 2.50.1');
+  } });
+  const install = () => invoke(service, 'installSkill', { id: 'github:owner/demo' });
+  assert.equal((await install()).statusCode, 500); assert(!fs.existsSync(dest));
+  valid = true; assert.equal((await install()).statusCode, 200);
+  assert(fs.existsSync(path.join(dest, 'nested/SKILL.md')));
+});
+
+test('skill install skips a broken Git and keeps the working executable for the whole checkout', async () => {
+  const e = env(), calls = [], name = process.platform === 'win32' ? 'git.exe' : 'git';
+  const [bad, good] = ['broken', 'working git'].map(dir => {
+    const file = path.join(e.dir, dir, name);
+    fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, '', { mode: 0o755 });
+    return fs.realpathSync(file);
+  });
+  e.context.process.env.PATH = [bad, good].map(file => path.dirname(file)).join(path.delimiter);
+  let failClone = false;
+  const service = market(e, { execFile(file, args, options, done) {
+    calls.push([file, args[0]]);
+    if (file === bad) return failClone ? done(null, 'not a Git version') : done(Error('cannot launch'));
+    if (args[0] === 'clone' && failClone) return done(Error('checkout failed'));
+    if (args[0] === 'clone') skill(path.join(args.at(-1), 'skills/demo'));
+    done(null, 'git version 2.50.1');
+  } });
+  const install = () => invoke(service, 'installSkill', { id: 'github:owner/repo/demo' });
+  const result = await install();
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(calls, [[bad, '--version'], [good, '--version'], [good, 'clone'], [good, '-C']]);
+  calls.length = 0; failClone = true;
+  assert.equal((await install()).statusCode, 500);
+  assert.deepEqual(calls, [[bad, '--version'], [good, '--version'], [good, 'clone']]);
+  assert.equal(fs.readFileSync(path.join(result.json().path, 'SKILL.md'), 'utf8'), 'fixture');
+  const dest = path.join(e.dir, 'skills/legacy'); skill(dest); fs.mkdirSync(path.join(dest, '.git'));
+  let origin = 'git@github.com:owner/legacy.git', retarget = false;
+  const legacy = market(e, {execFile(file, args, options, done) {
+    calls.push([file, args[0] === '--version' ? args[0] : args[2]]);
+    if (args[0] === '--version') return done(null, 'git version 2.50.1');
+    if (file === bad) return done(Error('cannot read this checkout'));
+    if (args[2] === 'for-each-ref') return done(null, '*origin refs/heads/release:refs/remotes/origin/release\n');
+    if (args[2] === 'pull') {
+      // Require the exact validated origin, not an alias that could be retargeted.
+      assert.deepEqual([...args.slice(3)], ['--ff-only', '--', 'git@github.com:owner/legacy.git', 'refs/heads/release:refs/remotes/origin/release']);
+      if (retarget) origin = 'git@github.com:other/legacy.git';
+    }
+    done(null, origin+'\n');
+  }});
+  const list = await invoke(legacy, 'listInstalledSkills', {}, '/api/skills/installed');
+  assert.equal(list.json().installed.find(item => item.name === 'legacy').sourceId, 'github:owner/legacy');
+  calls.length = 0;
+  assert.equal((await invoke(legacy,'installSkill',{id:'github:owner/legacy'})).statusCode, 200);
+  assert.deepEqual(calls.filter(([,command]) => command === 'pull'), [[good,'pull']]);
+  const redirected = market(e, {execFile(file, args, options, done) {
+    assert(!args.includes('pull'), 'a stale marker must not override the current origin');
+    done(null, args[0] === '--version' ? 'git version 2.50.1' : 'git@github.com:other/legacy.git');
+  }});
+  assert.equal((await invoke(redirected,'installSkill',{id:'github:owner/legacy'})).statusCode, 409);
+  const stale = await invoke(redirected, 'uninstallSkill', { name: 'legacy', path: dest, sourceId: 'github:owner/legacy' });
+  assert.equal(stale.statusCode, 409); assert(fs.existsSync(path.join(dest, 'SKILL.md')));
+  let pulls = 0;
+  const multiple = market(e, { execFile(file, args, options, done) {
+    if (args[0] === '--version') return done(null, 'git version 2.50.1');
+    if (args[2] === 'pull') pulls++;
+    const urls = ['git@github.com:other/legacy.git', 'git@github.com:owner/legacy.git'];
+    done(null, args.includes('--get') ? urls[1] : urls.join('\n') + '\n');
+  }});
+  assert.equal((await invoke(multiple,'installSkill',{id:'github:owner/legacy'})).statusCode, 409);
+  assert.equal(pulls, 0);
+  retarget = true; calls.length = 0;
+  fs.unlinkSync(path.join(dest,'.ashub-source.json'));
+  assert.equal((await invoke(legacy,'installSkill',{id:'github:owner/legacy'})).statusCode, 409);
+  assert.deepEqual(calls.filter(([,command]) => command === 'pull'), [[good,'pull']]);
+  assert(!fs.existsSync(path.join(dest,'.ashub-source.json')));
+});
+
 test('skill install distinguishes missing Git and never invokes the command runner', async () => {
   const e = env(); let commands = 0;
   const service = market(e, { resolveCommand: () => undefined, execFile: () => { commands++; throw Error('must not run'); } });
@@ -218,6 +357,28 @@ test('skill install distinguishes missing Git and never invokes the command runn
   const legacy = path.join(e.dir, 'skills/legacy'); skill(legacy); fs.mkdirSync(path.join(legacy, '.git'));
   const listed = await invoke(service, 'listInstalledSkills', {}, '/api/skills/installed');
   assert.equal(listed.statusCode, 200); assert(listed.json().installed.some(item => item.name === 'legacy'));
+});
+
+test('sparse install preserves a different skill created or switched during checkout', async () => {
+  for (const existing of [false, true]) {
+    const e = env(), dest = path.join(e.dir, 'skills/demo'), marker = path.join(dest, '.ashub-source.json');
+    if (existing) {
+      skill(dest, 'old');
+      fs.writeFileSync(marker, JSON.stringify({ url: 'https://github.com/owner/repo.git', subdir: 'skills/demo' }));
+    }
+    const other = JSON.stringify({ url: 'https://github.com/other/repo.git', subdir: 'skills/demo' });
+    const service = market(e, { resolveCommand: () => 'git', execFile(file, args, options, done) {
+      if (args[0] === 'clone') {
+        skill(path.join(args.at(-1), 'skills/demo'), 'staged');
+        skill(dest, 'unrelated'); fs.writeFileSync(marker, other);
+      }
+      done(null, args[0] === '--version' ? 'git version 2.50.1' : '');
+    } });
+    assert.equal((await invoke(service, 'installSkill', {id: 'github:owner/repo/demo'})).statusCode, 409);
+    assert.equal(fs.readFileSync(path.join(dest, 'SKILL.md'), 'utf8'), 'unrelated');
+    assert.equal(fs.readFileSync(marker, 'utf8'), other);
+    assert.deepEqual(fs.readdirSync(path.dirname(dest)), ['demo']);
+  }
 });
 
 test('sparse skill update rollback retains the old skill and releases the operation lock', async () => {
@@ -230,7 +391,7 @@ test('sparse skill update rollback retains the old skill and releases the operat
   fs.writeFileSync(path.join(dest, '.ashub-source.json'), JSON.stringify({ url: 'https://github.com/owner/repo.git', subdir: 'skills/demo' }));
   const service = market(e, { execFile: (command, args, options, done) => {
     if (args[0] === 'clone') skill(path.join(args.at(-1), 'skills/demo'), 'new');
-    assert(!args.includes('pull'), 'sparse installs must stage a new checkout'); done(null, '');
+    assert(!args.includes('pull'), 'sparse installs must stage a new checkout'); done(null, args[0] === '--version' ? 'git version 2.50.1' : '');
   } });
   assert.equal((await invoke(service, 'installSkill', { id: 'github:owner/repo/demo' })).statusCode, 500);
   assert.equal(fs.readFileSync(path.join(dest, 'SKILL.md'), 'utf8'), 'old');

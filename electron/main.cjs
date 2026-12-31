@@ -70,6 +70,16 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 
 const isDev = !app.isPackaged;
 const HUB_PORT = 7879;
+const selfDebug = isDev && process.argv.includes('--self-debug') && process.send && process.connected
+  ? require('./self-debug.cjs').createDebugHost({
+      origin: `http://127.0.0.1:${HUB_PORT}`, window: () => mainWindow,
+      shutdown: () => {
+        if (_shuttingDown || _installOnQuit || shutdownPromise) throw Error('Shutdown already in progress');
+        return prepareShutdown();
+      },
+      recover: () => { if (!_shuttingDown && shutdownPromise) restartHubRef?.(); },
+      quit: () => { shutdownHubRef = null; app.quit(); },
+    }) : undefined;
 const { createBackgroundController, isTrustedDesktopEvent } = require('./background.cjs');
 let background = null;
 let remoteStatusRef = () => ({});
@@ -175,11 +185,22 @@ function hasDownloadedUpdate() {
   } catch { return false; }
 }
 
-// If an update is found before the renderer's update card is subscribed,
-// buffer the version and deliver it once the page signals readiness
-// (updater.js's notifyUpdaterReady) or on did-finish-load fallback.
-let pendingUpdateVersion = null;
+// Keep an undismissed offer across renderer replacements. Delivery, unlike
+// availability, is scoped to the current document.
+let availableUpdateVersion = null;
+let downloadProgress = null;
+let downloading = false;
+let cancelNativeStaging;
+let forwardedDownloadError;
+let offerDelivered = false;
+function deliverUpdateOffer(contents) {
+  if (!availableUpdateVersion || offerDelivered) return;
+  contents.send('update-available', availableUpdateVersion);
+  offerDelivered = true;
+}
 let updaterReady = false;
+let stagedUpdateVersion = null;
+let pendingDownloadArgs = null;
 
 // MRU order so cross-window drag hit-tests pick the topmost window.
 const windowZOrder = [];
@@ -187,7 +208,13 @@ function trackWindow(win) {
   background?.trackWindow(win);
   win.webContents.on('did-start-navigation', (_event, _url, inPlace, isMainFrame) => {
     // Session switches use history.pushState and keep the existing IPC listeners.
-    if (isMainFrame && !inPlace) desktopReady.delete(win.webContents);
+    if (isMainFrame && !inPlace) {
+      desktopReady.delete(win.webContents);
+      if (win === mainWindow) {
+        updaterReady = false;
+        offerDelivered = false;
+      }
+    }
   });
   windowZOrder.unshift(win);
   win.on("focus", () => {
@@ -300,6 +327,8 @@ function createWindow() {
   });
 
   mainWindow.on("closed", () => {
+    updaterReady = false;
+    offerDelivered = false;
     mainWindow = null;
   });
 
@@ -307,11 +336,9 @@ function createWindow() {
 
   // Deliver an update-available found before this window existed or
   // before the page subscribed (fallback if updater-ready IPC never came).
-  mainWindow.webContents.on("did-finish-load", () => {
-    if (pendingUpdateVersion && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("update-available", pendingUpdateVersion);
-      pendingUpdateVersion = null;
-    }
+  const contents = mainWindow.webContents;
+  contents.on("did-finish-load", () => {
+    if (mainWindow?.webContents === contents && !mainWindow.isDestroyed()) deliverUpdateOffer(contents);
   });
 
   if (isDev) {
@@ -338,24 +365,17 @@ function setupAutoUpdater() {
 
   autoUpdater.on("update-available", (info) => {
     console.log("[updater] update available:", info.version);
-    if (updaterReady && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("update-available", info.version);
-    } else {
-      // Window missing or page not yet subscribed — buffer for delivery
-      // once the renderer signals updater-ready (or did-finish-load).
-      pendingUpdateVersion = info.version;
-    }
+    availableUpdateVersion = info.version;
+    offerDelivered = false;
+    if (updaterReady && mainWindow && !mainWindow.isDestroyed()) deliverUpdateOffer(mainWindow.webContents);
   });
 
   autoUpdater.on("download-progress", (progress) => {
+    const { percent, transferred, total, bytesPerSecond } = progress;
+    downloadProgress = { percent, transferred, total, bytesPerSecond };
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setProgressBar(progress.percent / 100);
-      mainWindow.webContents.send("update-download-progress", {
-        percent: progress.percent,
-        transferred: progress.transferred,
-        total: progress.total,
-        bytesPerSecond: progress.bytesPerSecond,
-      });
+      mainWindow.setProgressBar(percent / 100);
+      if (updaterReady) mainWindow.webContents.send("update-download-progress", downloadProgress);
     }
   });
 
@@ -365,17 +385,47 @@ function setupAutoUpdater() {
     // (shell.showItemInFolder needs a concrete path; the download cache
     // dir is stable per app but the file name carries the version).
     try { cachedUpdateFile = autoUpdater.downloadedUpdateHelper?.file || null; } catch { cachedUpdateFile = null; }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setProgressBar(-1);
-      mainWindow.webContents.send("update-downloaded", info.version);
-    }
+    stagedUpdateVersion = null;
+    pendingDownloadArgs = null;
+    const ready = () => {
+      downloadProgress = null;
+      stagedUpdateVersion = info.version;
+      if (availableUpdateVersion === info.version) availableUpdateVersion = null;
+      // A detached tab may keep the download alive without a main renderer.
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setProgressBar(-1);
+        if (updaterReady) return mainWindow.webContents.send("update-downloaded", info.version);
+      }
+      pendingDownloadArgs = [info.version];
+    };
+    // MacUpdater emits this before Squirrel has fetched the local archive.
+    // Don't offer to quit until Electron itself can start installation.
+    if (process.platform === 'darwin' && !isAdhocSigned) {
+      const native = require('electron').autoUpdater;
+      // ZIP transfer can settle before native verification. Squirrel's
+      // events carry no request ID, so keep this handoff exclusive.
+      const clear = () => {
+        native.removeListener('update-downloaded', staged);
+        native.removeListener('error', clear);
+        cancelNativeStaging = undefined;
+      };
+      const staged = () => { clear(); ready(); };
+      cancelNativeStaging = clear;
+      native.once('error', clear);
+      native.once('update-downloaded', staged);
+    } else ready();
   });
 
   autoUpdater.on("update-not-available", () => {
+    availableUpdateVersion = null;
     console.log("[updater] already up to date");
   });
 
   autoUpdater.on("error", (err) => {
+    // Squirrel and the download promise can forward the same failure.
+    if (err && err === forwardedDownloadError) return;
+    if (downloading) forwardedDownloadError = err;
+    downloadProgress = null;
     console.error("[updater] error:", err.message);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setProgressBar(-1);
@@ -418,6 +468,7 @@ function setupIPC() {
   ipcMain.on('desktop:ready', event => {
     if (!trustedDesktop(event)) return;
     desktopReady.add(event.sender);
+    if (event.sender === mainWindow?.webContents) selfDebug?.ready();
     const target = pendingPlugin.get(event.sender);
     if (target) { pendingPlugin.delete(event.sender); event.sender.send('desktop:reveal-plugin-resource', target); }
   });
@@ -434,9 +485,8 @@ function setupIPC() {
     return { cwd: result.filePaths[0] };
   });
 
-  let downloading = false;
   ipcMain.handle("check-for-update", async () => {
-    if (downloading) return { busy: true };
+    if (downloading || cancelNativeStaging) return { busy: true };
     try {
       if (isDev || !UPDATE_BASE_URL) return { updateAvailable: false };
       const result = await autoUpdater.checkForUpdates();
@@ -449,17 +499,33 @@ function setupIPC() {
   ipcMain.handle("start-update-download", async () => {
     try {
       if (!UPDATE_BASE_URL) return { ok: false, error: "No update feed configured" };
-      if (downloading) return { ok: true };
+      if (downloading || cancelNativeStaging) return { ok: true };
       downloading = true;
+      downloadProgress = { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 };
       try { await autoUpdater.downloadUpdate(); }
-      finally { downloading = false; }
+      catch (err) {
+        cancelNativeStaging?.();
+        // The initiating document may already be gone. Forward rejections
+        // even if the provider did not also emit its normal error event.
+        if (downloadProgress && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setProgressBar(-1);
+          if (updaterReady) mainWindow.webContents.send('update-error', err.message);
+        }
+        throw err;
+      } finally {
+        downloading = false;
+        if (!cancelNativeStaging) downloadProgress = null;
+        forwardedDownloadError = undefined;
+      }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err.message };
     }
   });
 
+  let installing = false;
   ipcMain.handle("quit-and-install", async () => {
+    if (installing) return { ok: false, error: 'Update installation already in progress' };
     // Without a downloaded update, electron-updater's quitAndInstall silently
     // returns false and never quits — the user gets no feedback, and a stale
     // _installOnQuit flag would make the next normal Cmd+Q skip the graceful
@@ -479,35 +545,36 @@ function setupIPC() {
       if (res.ok) return { ok: true, manual: true };
       return { ok: false, manual: true, error: res.error };
     }
+    installing = true;
     let quitStarted = false;
-    const onWillQuit = () => { quitStarted = true; };
+    const onQuitStarted = () => { quitStarted = true; };
+    const native = require('electron').autoUpdater;
     try {
       // Save before handing control to the native update installer.
       await prepareShutdown();
       _installOnQuit = true;
       console.log("[updater] quit-and-install requested");
-      // quitAndInstall is fire-and-forget: on success the app begins quitting
-      // (will-quit fires); on failure it returns silently — no quit, no throw.
-      // Detect the silent case via will-quit instead of trusting the call, so
-      // a failed install doesn't leave _installOnQuit stuck and skip the
-      // graceful shutdown on the next normal Cmd+Q.  The 250ms grace covers
-      // the native hand-off; on success the process is quitting anyway, so
-      // this continuation (and its reply) simply never matters.
-      app.once("will-quit", onWillQuit);
+      // Detect a silent failure by the start of shutdown, not the last window
+      // closing. Squirrel can emit before-quit only after the windows close.
+      native.once('before-quit-for-update', onQuitStarted);
+      app.once('before-quit', onQuitStarted);
       autoUpdater.quitAndInstall();
       await new Promise((resolve) => setTimeout(resolve, 250));
       if (!quitStarted) throw Error("Update installer did not start");
       return { ok: true };
     } catch (err) {
-      app.removeListener("will-quit", onWillQuit);
       console.error("[updater] quit-and-install failed:", err.message);
+      installing = false;
       _installOnQuit = false;
-      try { if (!quitStarted && shutdownPromise) restartHubRef?.(); }
+      try { if (!quitStarted && shutdownPromise) restartHubRef?.(err.message); }
       catch (restartError) {
         console.error("[updater] backend recovery failed:", restartError);
         return { ok: false, error: `${err.message}; Hub recovery failed. Please restart alpha.` };
       }
       return { ok: false, error: err.message };
+    } finally {
+      native.removeListener('before-quit-for-update', onQuitStarted);
+      app.removeListener('before-quit', onQuitStarted);
     }
   });
 
@@ -515,7 +582,17 @@ function setupIPC() {
   // archive in Finder, falling back to the releases page when no download
   // is cached.  Returns { ok, target } so the renderer can explain what
   // was opened.
-  async function openUpdateDownload() {
+  let openingDownload;
+  function openUpdateDownload() {
+    const version = stagedUpdateVersion;
+    if (openingDownload && openingDownload.version === version) return openingDownload.promise;
+    const promise = revealDownload().finally(() => {
+      if (openingDownload?.promise === promise) openingDownload = undefined;
+    });
+    openingDownload = { version, promise };
+    return promise;
+  }
+  async function revealDownload() {
     try {
       const file = cachedUpdateFile || autoUpdater.downloadedUpdateHelper?.file;
       if (file && fs.existsSync(file)) {
@@ -539,14 +616,28 @@ function setupIPC() {
   // manual-install flow instead of the (permanently broken) in-place one.
   ipcMain.handle("get-update-mode", () => ({ manual: isAdhocSigned }));
 
-  // Renderer signals that its update card listeners are registered; flush
-  // any update-available buffered during the startup race.
-  ipcMain.on("updater-ready", () => {
+  // A new document needs the live card, but a second ready in the same page
+  // must not undo Later or a successful handoff to the manual installer.
+  ipcMain.on("updater-dismissed", (event, version) => {
+    if (!trustedDesktop(event) || event.sender !== mainWindow?.webContents) return;
+    if (version === availableUpdateVersion) availableUpdateVersion = null;
+    if (version !== stagedUpdateVersion) return;
+    stagedUpdateVersion = null;
+    pendingDownloadArgs = null;
+  });
+  ipcMain.on("updater-ready", event => {
+    if (!trustedDesktop(event) || event.sender !== mainWindow?.webContents) return;
+    const resumeProgress = !updaterReady && downloadProgress;
+    const downloaded = pendingDownloadArgs ?? (!updaterReady && stagedUpdateVersion ? [stagedUpdateVersion] : null);
     updaterReady = true;
-    if (pendingUpdateVersion && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("update-available", pendingUpdateVersion);
-      pendingUpdateVersion = null;
-    }
+    pendingDownloadArgs = null;
+    if (downloaded && hasDownloadedUpdate()) {
+      event.sender.send("update-downloaded", ...downloaded);
+    } else if (downloaded) stagedUpdateVersion = null;
+    // The version indicator also needs the offer. The downloaded card
+    // ignores availability events, just as it does for a live re-check.
+    deliverUpdateOffer(event.sender);
+    if (resumeProgress) event.sender.send('update-download-progress', resumeProgress);
   });
 
   ipcMain.handle("open-session-window", (_event, sessionId, screenPos) => {
@@ -703,8 +794,21 @@ async function startServer() {
     const { prepareDesktopHub } = await import(pathToFileURL(path.join(distRoot, 'host-runtime.js')).href);
     const { desktopServices } = require('./host-services.cjs');
     const services = desktopServices(require('electron'), { port: HUB_PORT, browser: browserPages, revealPluginResource });
-    launch = await prepareDesktopHub({ webRoot, port: HUB_PORT }, services);
+    launch = await prepareDesktopHub({ webRoot, port: HUB_PORT, selfDebug,
+      confirmReplayRetry: async () => {
+        const zh = app.getLocale().startsWith('zh');
+        const stop = _shuttingDown ? (zh ? '仍然退出' : 'Quit Anyway') : (zh ? '中止更新' : 'Abort Update');
+        const { response } = await dialog.showMessageBox({ type: 'warning',
+          message: zh ? '部分对话回放尚未保存' : 'Some conversation history has not been saved',
+          detail: zh ? '请检查磁盘空间和写入权限后重试。放弃保存可能丢失最近的记录。'
+            : 'Check disk space and write permissions before retrying. Skipping this save may lose recent activity.',
+          buttons: [zh ? '重试保存' : 'Retry Save', stop], defaultId: 0, cancelId: 0,
+        });
+        return response !== 1;
+      },
+    }, services);
   } catch (err) {
+    if (selfDebug) return selfDebug.failed(err);
     console.error("[electron] failed to import dist modules:", err);
     dialog.showErrorBox(
       "Startup Error",
@@ -719,24 +823,30 @@ async function startServer() {
     const install = () => {
       const hub = launch();
       shutdownHubRef = hub.shutdown;
+      selfDebug?.bind(hub.resumeDebug);
       remoteStatusRef = hub.remoteStatus;
       remoteSettingsTargetRef = hub.remoteSettingsTarget;
       resolveArtifactRef = hub.resolveArtifact;
       return hub.server;
     };
     server = install();
-    restartHubRef = () => {
+    restartHubRef = (installError) => {
       server = install();
       shutdownPromise = null;
       _shuttingDown = false;
       server.on("error", err => dialog.showErrorBox("Server Error", String(err)));
       const reload = () => {
+        // Recovery replaces the renderer that received the failed IPC reply.
+        if (installError && stagedUpdateVersion) {
+          pendingDownloadArgs = [stagedUpdateVersion, installError];
+        }
         for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.reload();
       };
       if (server.listening) reload();
       else server.once("listening", reload);
     };
   } catch (err) {
+    if (selfDebug) return selfDebug.failed(err);
     console.error("[electron] failed to start hub:", err);
     dialog.showErrorBox(
       "Startup Error",
@@ -747,6 +857,7 @@ async function startServer() {
   }
 
   server.on("error", (err) => {
+    if (selfDebug) return selfDebug.failed(err);
     console.error("[electron] hub server error:", err);
     dialog.showErrorBox(
       "Server Error",
@@ -756,6 +867,7 @@ async function startServer() {
   });
 
   const onListening = () => {
+    if (_shuttingDown) return;
     hubReady = true;
     background.start();
     if (!mainWindow) createWindow();
@@ -774,6 +886,7 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
+    selfDebug?.attach(electronSession.defaultSession);
     require('./media-permissions.cjs').installMediaPermissions(electronSession.defaultSession, {origin:`http://127.0.0.1:${HUB_PORT}`,BrowserWindow,systemPreferences});
     // Custom menu omits Cmd+W so the renderer can intercept it for tab close.
     const isMac = process.platform === "darwin";
@@ -804,7 +917,8 @@ if (!gotTheLock) {
     });
     app.once('will-quit', () => background.dispose());
     setupIPC();
-    startServer();
+    if (selfDebug) void startServer().catch(error => selfDebug.failed(error));
+    else startServer();
 
     // Sync window background with system theme
     nativeTheme.on("updated", () => {
@@ -844,15 +958,23 @@ if (!gotTheLock) {
   });
 
   app.on("before-quit", (event) => {
+    selfDebug?.beforeQuit();
     if (mainWindow) mainWindow.removeAllListeners("closed");
-    if (_shuttingDown) return;
+    if (_shuttingDown) {
+      if (shutdownHubRef) event.preventDefault();
+      return;
+    }
     _shuttingDown = true;
     if (!shutdownHubRef) return;
     event.preventDefault();
     prepareShutdown()
-      .catch((err) => console.error("[electron] shutdown failed:", err))
+      .catch((err) => {
+        // A failed save is not a clean handoff to the updater's quit hook.
+        autoUpdater.autoInstallOnAppQuit = false;
+        console.error("[electron] shutdown failed:", err);
+      })
       // app.quit() (not app.exit) so the normal will-quit/quit flow runs —
       // electron-updater installs the pending update there.
-      .finally(() => app.quit());
+      .finally(() => { shutdownHubRef = null; app.quit(); });
   });
 }

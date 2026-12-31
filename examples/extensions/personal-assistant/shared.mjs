@@ -1,6 +1,6 @@
 import { retrieve } from './retrieval.mjs';
 import { themeCoversMemory, themeRecall } from './context.mjs';
-import { completeHistory, eligibleOriginal, exactOriginals, originalGuard } from './history-retrieval.mjs';
+import { completeHistory, currentHistorySource, eligibleOriginal, exactOriginals, originalGuard } from './history-retrieval.mjs';
 import { sensitiveHistory } from './forgotten-history.mjs';
 import { exactLookup, lookupCoverage, matchingKeys, memoryKeyText } from './precision.mjs';
 import { observedAt } from './memory-context.mjs';
@@ -64,15 +64,15 @@ export class Assistant {
       const result=exactOriginals(this,id,query,lookup,turn);
       return {...result,...lookupCoverage(lookup,result.items,row=>matchingKeys(lookup.keys,row.text))};
     }
-    return {items:this.similarHistory(id,query)};
+    return {items:this.similarHistory(id,query,turn)};
   }
-  similarHistory(id,query) {
+  similarHistory(id,query,turn) {
     const hits=this.evidenceSearch(id,query);
     const c=this.learning.config(),api=this.services.background;
     if(!this.dedicated)return hits;
-    const guard=originalGuard(this,id,c.grantId);
+    const guard=originalGuard(this,id,c.grantId),skip=currentHistorySource(api,c.grantId,id,turn);
     return hits.filter(hit=>{
-      if(hit.role!=='user'||sensitiveHistory.test(hit.text))return false;
+      if(hit.id===skip||hit.role!=='user'||sensitiveHistory.test(hit.text))return false;
       try{return eligibleOriginal(completeHistory(api,c.grantId,id,hit.id,guard.hasRules),guard);}
       catch{return false;}
     });

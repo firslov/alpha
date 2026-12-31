@@ -14,7 +14,7 @@ export interface ConversationConfiguration {
 }
 export type HostPlanOperation =
   | { type: 'project.create'; input: { name: string; cwd: string; members?: string[] } }
-  | { type: 'conversation.create'; input: ConversationConfiguration & { title: string; projectId?: string | null; cwd?: string; instructions?: string } }
+  | { type: 'conversation.create'; input: ConversationConfiguration & { title: string; projectId?: string | null; cwd?: string; instructions?: string; projectAccess?: import('./project-access.js').ProjectAccess } }
   | { type: 'conversation.update'; input: ConversationConfiguration & { id: string } }
   | { type: 'conversation.detach' | 'conversation.archive' | 'conversation.delete'; input: { id: string } };
 export interface HostPlan { idempotencyKey: string; operations: HostPlanOperation[] }

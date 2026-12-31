@@ -22,7 +22,7 @@ function fixture(t) {
   };
   const tasks = new Map(), guardedSends = new Map(),
     disposals = [];
-  const open = ({ verifyDispatch = true, local, python = false, packet = false, catalog = () => c, guarded = true, beforeGuard, afterGuard, beforeWait, assignment = true } = {}) => {
+  const open = ({ verifyDispatch = true, local, admission=false, python = false, packet = false, catalog = () => c, guarded = true, beforeGuard, afterGuard, beforeWait, assignment = true } = {}) => {
     const bus = new EventEmitter(),
       tools = new Map(), advisors = new Map(),
       cleanups = [];
@@ -35,7 +35,8 @@ function fixture(t) {
         ...(verifyDispatch ? ["ashub:collaboration:dispatch-receipt"] : []),
         ...(assignment ? ['ashub:collaboration:assignment'] : []),
         ...(guarded && verifyDispatch ? ['ashub:work:guard-dispatch','tool:execute','tool:conversation_send'] : []),
-        ...(local ? ["ashub:work:run-local"] : []),
+        ...(local ? ["ashub:work:run-local","ashub:work:reviewer","ashub:work:recheck","ashub:work:evidence"] : []),
+        ...(admission ? ['ashub:work:review-admission'] : []),
         ...(python ? ["ashub:work:python-local"] : []),
         ...(packet ? ['ashub:work:python-packet'] : []),
       ],
@@ -364,10 +365,20 @@ test('reviewed result: lookup checks live identity but never enumerates the cata
 
 test('reviewed result: concurrent nominations accept only one initial version and paging remains stable after insertion',async t=>{
   const f=fixture(t),key='gate',r=f.open(),make=(version,extra={})=>resultAttempt(f,'work-'+version,{key,version,evidence:'receipt.json#gate',...extra});
-  const a=await make('A',{replaces:null}),b=await make('B',{replaces:null});
+  const work='parallel';
+  await f.run('plan',{...f.spec,work,steps:f.spec.steps.map(({dependsOn,...s})=>s)});
+  const nominate=async(step,version)=>{
+    const {attempt,taskId}=await f.run('dispatch',{work,step});
+    Object.assign(f.tasks.get(taskId),{state:'completed',terminal:true,revision:3,receiptPersisted:true,deliverySubmitted:true,
+      delivery:{summary:'fixture',artifacts:[],unresolved:[]}});
+    return {work,step,attempt,taskId,decision:'accepted',reason:'verified',taskRevision:3,result:{key,version,evidence:'receipt.json#gate',replaces:null}};
+  };
+  const a=await nominate('a','A'),b=await nominate('b','B');
   const replies=await Promise.allSettled([f.run('review',a),r.run('review',b)]);
   assert.deepEqual(replies.map(x=>x.status).sort(),['fulfilled','rejected']);
-  const winner=replies[0].status==='fulfilled'?a:b;
+  const [winner,loser]=replies[0].status==='fulfilled'?[a,b]:[b,a];
+  assert.match(replies.find(x=>x.status==='rejected').reason.message,/版本已变化/);
+  const {result,...review}=loser;await f.run('review',review);
   for(let i=0;i<15;i++) await f.run('review',await make('run-'+i));
   const first=await f.run('result');assert.equal(first.results.length,12);assert(first.before>0);
   await f.run('review',await make('later'));
@@ -596,10 +607,17 @@ test('compact preparation survives reopen without pretending a send was attempte
 });
 
 test('uncertain batch reports remaining steps without sending them or repeating the unknown attempt', async t => {
-  const f=fixture(t), r=f.open({afterGuard:async()=>{throw Error('fixture lost send response');}}), work='uncertain';
+  const f=fixture(t), work='uncertain';
+  let db;
+  const r=f.open({afterGuard:async()=>{
+    db=new DatabaseSync(path.join(f.dir,'work.sqlite'));
+    db.exec('ALTER TABLE work RENAME TO temporarily_unreadable');
+    throw Error('fixture lost send response');
+  }});
   const steps=['a','b','c'].map(id=>({id,member:'worker',output:`local file ${id}`,criteria:'verified'}));
   await r.run('plan',{work,goal:'retain exact receipts',steps});
   const args={work,steps:steps.map(s=>s.id)}, receipt=await r.run('dispatch',args);
+  try { db.exec('ALTER TABLE temporarily_unreadable RENAME TO work'); } finally { db.close(); }
   assert.equal(receipt.results[0].state,'receipt_pending');
   assert.deepEqual(receipt.notAttempted,['b','c']);
   assert.equal(f.tasks.size,1);
@@ -744,6 +762,61 @@ test('rework resets consecutive confirmations across reopen; an unverified revie
   assert.equal(fresh.streak,1);assert.equal(fresh.completed,false);assert.equal(fresh.round,3);
   const final=await reopened.run('review',await iterativeDelivery(f,reopened,spec,3,{outcome:'met'}));
   assert.equal(final.streak,2);assert.equal(final.completed,true);assert.equal(f.guardedSends.size,4);
+});
+
+test('only a blocked project workflow is replaced, atomically at registration',async t=>{
+  const f=fixture(t),spec=iterativeSpec(f),prior={...spec,work:'old'};
+  const status=()=>f.run('status',{work:'old',view:'handoff'});
+  await f.run('plan',prior);
+  await assert.rejects(f.run('plan',spec),/已有当前工作流/);
+  const {checks,roundResult,...attempt}=await iterativeDelivery(f,f,prior,1,{outcome:'met'});
+  await assert.rejects(f.run('plan',spec),/已有当前工作流/);
+  await f.run('review',{...attempt,decision:'blocked',block:{resumeWhen:'Review a new plan'}});
+  await f.run('plan',prior);
+  const db=new DatabaseSync(path.join(f.dir,'work.sqlite'));t.after(()=>db.close());
+  db.exec(`CREATE TRIGGER reject_new BEFORE INSERT ON work BEGIN SELECT RAISE(ABORT,'failed insert'); END`);
+  await assert.rejects(f.run('plan',spec),/failed insert/);
+  assert.equal((await status()).state,'active');db.exec('DROP TRIGGER reject_new');
+  const other=f.open({catalog:()=>({...f.c,currentId:'worker'})});
+  const separate=f.open({catalog:()=>({...f.c,currentProjectId:'q',conversations:[{id:'reviewer',projectId:'q'}]})});
+  // An old receipt belonging to a detached coordinator is invisible on the project board.
+  const orphan=JSON.stringify({steps:[{id:'orphan',dependsOn:[],attempts:[{id:'unconfirmed'}]}]});
+  db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','detached','detached-plan',orphan);
+  await separate.run('plan',spec);
+  assert.equal((await status()).state,'active');
+  await other.run('plan',spec);
+  await assert.rejects(f.run('plan',spec),err=>{
+    assert.match(err.message,/已有当前工作流.*其他协调对话.*不要重复登记/);
+    assert(!err.message.includes('worker') && !err.message.includes(spec.work));
+    return true;
+  });
+  assert.deepEqual((await other.run('status',{})).works,[spec.work]);
+  assert.deepEqual((await f.run('status',{})).works,[]);
+  const old=await status();assert.equal(old.state,'superseded');assert.equal(old.closure.successor,spec.work);
+  assert.equal(old.closure.successorOwner,'worker');
+  assert.equal(db.prepare('SELECT data FROM work WHERE owner=?').get('detached').data,orphan);
+  assert.equal(old.steps[0].state,'blocked');assert.equal(old.steps[0].attempt,attempt.attempt);
+});
+
+test('a returning coordinator keeps the old receipts but cannot revive a second current workflow',async t=>{
+  const f=fixture(t), {work}=f.spec;
+  await f.run('plan',f.spec);
+  const prepared=await f.run('brief',{work,step:'a',compact:true});
+  const other=f.open({catalog:()=>({...f.c,currentId:'worker',conversations:f.c.conversations.filter(c=>c.id!=='lead')})});
+  const db=new DatabaseSync(path.join(f.dir,'work.sqlite'));t.after(()=>db.close());
+  db.exec(`CREATE TRIGGER deny_insert BEFORE INSERT ON work BEGIN SELECT RAISE(ABORT,'denied'); END`);
+  await assert.rejects(other.run('plan',{...f.spec,work:'other',steps:[{...f.spec.steps[0],member:'reviewer'}]}),/denied/);
+  assert.deepEqual((await f.run('status')).works,[work]);
+  db.exec('DROP TRIGGER deny_insert');
+  const next={...f.spec,work:'next',steps:[{...f.spec.steps[0],member:'reviewer'}]};
+  await other.run('plan',next);
+  const back=f.open();
+  assert.deepEqual((await back.run('status')).works,[]);
+  assert.deepEqual((await other.run('status')).works,['next']);
+  const old=await back.run('status',{work,view:'handoff'});
+  assert.equal(old.state,'superseded');assert.equal(old.steps[0].attempt,prepared.attempt);
+  await assert.rejects(back.run('dispatch',{work,step:'a',attempt:prepared.attempt}),/停止|接替/);
+  assert.equal(f.tasks.size,0);
 });
 
 test('live streak matches project and mobile panels before review without changing the ledger',async t=>{
@@ -948,6 +1021,11 @@ test('same-task correction and concurrent review do not advance a round twice af
     if(previous)await assert.rejects(p.run('review',previous),/轮次已变化/);
     const {attempt,taskId}=await p.run('dispatch',args),task=f.tasks.get(taskId);
     assert.equal((await member.deliver(taskId,JSON.stringify({checks:[]}))).exitCode,1);
+    if(round===1) {
+      const full=complete.replace('Matches fixture','𠀀'.repeat(2000-complete.length+'Matches fixture'.length));
+      assert.equal((await member.deliver(taskId,full+' ')).exitCode,1);
+      assert.equal((await member.deliver(taskId,full)).exitCode,0);
+    }
     assert.equal((await member.deliver(taskId,complete)).exitCode,0);
     const review={...args,attempt,taskId,decision:'accepted',reason:'Checked source and result independently',checks,roundResult,taskRevision:task.revision};
     await assert.rejects(p.run('review',review),/任务结束后/);
@@ -1087,6 +1165,603 @@ test('a pending iterative send is rejected at admission if a parallel step exhau
   assert.equal(f.guardedSends.size,0);
 });
 
+function localIteration(f, options={}, limits={}) {
+  const spec=iterativeSpec(f,limits), check=spec.steps[0];
+  delete check.member;
+  check.executor={kind:'subagent',agent:'reviewer',task:'Inspect fixture',...options};
+  return spec;
+}
+const localReport=(roundResult={outcome:'met'},check={})=>JSON.stringify({
+  checks:[{criterion:1,outcome:'met',observation:'Observed fixture',evidence:'fixture:5',...check}],roundResult,
+});
+const localAcceptance=(args,attempt,roundResult={outcome:'met'})=>({...args,attempt,decision:'accepted',
+  reason:'Verified the original fixture',checks:[{criterion:1,outcome:'met',evidence:'Compared fixture:5'}],roundResult});
+
+test('local reviewer plans validate options and the exact scoped UTF-8 approval text',async t=>{
+  const f=fixture(t), calls=[], signal=new AbortController().signal;
+  const local=async ({executor})=>{calls.push(executor);return {state:'completed',result:executor.parallel>1?Array(executor.parallel).fill('ok'):localReport()};};
+  const r=f.open({local,python:true}), spec=localIteration(f), [check]=spec.steps;
+  for(const patch of [{agent:'worker'},{model:' a'},{model:'-a'},{model:'x'.repeat(129)},{model:1},
+    {thinking:'a.b'},{thinking:'x'.repeat(33)},{thinking:null},{fast:0},{parallel:0},{parallel:5},{parallel:1.5},
+    {parallel:'2'},{context:'project'},{provider:'other'}]) await assert.rejects(r.run('plan',localIteration(f,patch)));
+  for(const executor of [{kind:'python',script:'test.py',roles:[]},{kind:'subagent',task:'No project access'}])
+    await assert.rejects(r.run('plan',{...spec,steps:[{...check,executor}]}),/reviewer/);
+  await assert.rejects(r.run('plan',{...spec,iteration:undefined}),/结构化/);
+  await assert.rejects(r.run('plan',{...spec,steps:[{...check,criteria:'text'}]}),/结构化/);
+  await assert.rejects(r.run('plan',{...spec,steps:[{...check,requiresWrite:true}]}),/requiresWrite/);
+  await assert.rejects(r.run('plan',{...spec,steps:[check,f.spec.steps[0]]}),/依赖/);
+  await assert.rejects(r.run('plan',{...spec,steps:[{...check,dependsOn:['peer']},{...check,id:'peer'}]}),/结构化本地/);
+  await r.run('plan',spec);
+  await r.run('run_local',{work:spec.work,step:check.id,round:1},signal);
+  const [{task,...sent}]=calls;
+  assert.deepEqual(sent,{kind:'subagent',agent:'reviewer'});
+  assert.match(task,/checks.*criterion.*observation.*evidence.*roundResult/);
+  assert.match(task,/progressKey/);
+  assert.match(task,/单项.*met.*整轮.*progress/);
+  assert.deepEqual(JSON.parse(task.split('\n').at(-1)),{goal:spec.goal,id:check.id,output:check.output,criteria:check.criteria,task:check.executor.task});
+  const room=4000-Buffer.byteLength(task)+Buffer.byteLength(check.executor.task);
+  const exact='核'.repeat(Math.floor(room/3))+'x'.repeat(room%3);
+  const options={model:'Model_1.v2:x/y+z-9',thinking:'high_1-2',fast:false,parallel:1};
+  const boundary=fixture(t),host=boundary.open({local});
+  const plan=task=>host.run('plan',{...localIteration(boundary,{task,context:'step',...options}),work:'boundary'});
+  await assert.rejects(plan(exact+'x'),/4000/);await plan(exact);host.close();
+  const reopened=boundary.open({local});
+  await reopened.run('run_local',{work:'boundary',step:check.id,round:1},signal);
+  assert.equal(Buffer.byteLength(calls[1].task),4000);
+  assert.deepEqual(calls[1],{...sent,...options,task:calls[1].task});
+  const plain={kind:'subagent',task:'Text only',model:'m'.repeat(128),thinking:'a'.repeat(32),fast:true,parallel:4};
+  const textHost=fixture(t).open({local});
+  await textHost.run('plan',{work:'plain',goal:'No project access',steps:[{...check,executor:plain,criteria:'text'}]});
+  await textHost.run('run_local',{work:'plain',step:check.id},signal);
+  assert.deepEqual(calls[2],plain);
+});
+
+test('a lost recovery window is resumable only by exact id; a live retry or user stop is not',async t=>{
+  for(const cancel of [false,true]) {
+    const f=fixture(t),spec=localIteration(f),controller=new AbortController(),binding='a'.repeat(64);
+    const base={work:spec.work,step:'check',round:1},started=Promise.withResolvers();
+    let calls=0;
+    const local=async({attemptId,review})=>{
+      if(++calls===1) {
+        started.resolve(attemptId);
+        return {state:'failed',binding,diagnostic:{code:'subagent_failed',failed:[1],causes:['transport_error']},usage:{requests:1,output:27}};
+      }
+      assert.equal(review.recoveryBinding,binding);
+      return {state:'completed',result:localReport(),binding,usage:{requests:2,output:70}};
+    };
+    const r=f.open({local});await r.run('plan',spec);
+    await assert.rejects(r.run('run_local',{...base,recoverOnce:true},controller.signal),/检查点/);
+    await r.run('checkpoint',{...base,stage:'research',path:'snapshot.txt',sha256:binding});
+    const first=r.run('run_local',{...base,recoverOnce:true},controller.signal);
+    const attempt=await started.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    const inspect=async rt=>(await rt.run('status',{work:base.work,view:'handoff'})).steps[0].execution;
+    assert.equal((await inspect(r)).state,'recovering');
+    const args={...base,resumeAttempt:attempt},signal=AbortSignal.timeout(5000);
+    await assert.rejects(r.run('run_local',args,signal),/补审条件/);
+    await assert.rejects(r.run('plan',{...spec,work:`new-${cancel}`}),/当前工作流/);
+    if(cancel)controller.abort();else r.close();
+    await assert.rejects(first,/transport_error/);
+    const reopened=f.open({local}),progress=await inspect(reopened);
+    await assert.rejects(reopened.run('run_local',{...args,resumeAttempt:'other'},signal),/补审条件/);
+    if(cancel){
+      assert.equal(progress.resumeAttempt,undefined);await assert.rejects(reopened.run('run_local',args,signal),/补审条件/);
+      assert.equal(calls,1);continue;
+    }
+    assert.equal(progress.resumeAttempt,attempt);assert.equal(progress.state,'recovery_pending');
+    const peers=await Promise.allSettled([reopened,f.open({local})].map(rt=>rt.run('run_local',args,signal)));
+    assert.equal(peers.filter(p=>p.status==='fulfilled').length,1);assert.equal(calls,2);
+    const after=await inspect(reopened);assert.equal(after.state,'review');assert.equal(after.remaining,1);
+    assert.equal(after.usage.requests,3);assert.equal(after.usage.output,97);
+    assert.equal((await reopened.run('status',base)).history.at(-1).recoveryOf,attempt);
+  }
+});
+
+test('a retry of an unstarted recovery must keep the original model and input binding',async t=>{
+  const f=fixture(t),spec=localIteration(f),binding='a'.repeat(64),signal=AbortSignal.timeout(5000);
+  const args={work:spec.work,step:'check',round:1},received=[];
+  const r=f.open({local:async({review})=>{
+    received.push(review.recoveryBinding);
+    if(received.length===1)return {state:'failed',binding,diagnostic:{code:'subagent_failed',failed:[1],causes:['iteration_limit']}};
+    if(received.length===2)return {state:'not_started',reason:'preflight'};
+    return {state:'completed',binding,result:localReport()};
+  }});
+  await r.run('plan',spec);await r.run('checkpoint',{...args,stage:'research',path:'snapshot.txt',sha256:binding});
+  await assert.rejects(r.run('run_local',{...args,recoverOnce:true},signal),/not_started/);
+  const [first,second]=(await r.run('status',args)).history;
+  const final=await r.run('run_local',{...args,previousAttempt:second.id},signal);
+  assert.deepEqual(received,[undefined,binding,binding]);assert.equal(final.recoveryOf,first.id);
+  const {execution}=(await r.run('status',{work:spec.work,view:'handoff'})).steps[0];
+  assert.equal(execution.recoveries,1);assert.equal(execution.remaining,0);
+});
+
+test('50 rounds preserve pinned stages, meter one recovery and settle once across interrupted replies and reopens',async t=>{
+  const f=fixture(t),spec=localIteration(f,{}, {maxRounds:50,confirmations:2}),{work}=spec;
+  const signal=new AbortController().signal,binding='a'.repeat(64),ids=new Set();
+  const faults=new Map([[8,'iteration_limit'],[17,'output_limit'],[23,'transport_error'],[36,'provider_unavailable']]);
+  let calls=0,round=1,outcome;
+  const local=async({attemptId,review})=>{
+    assert(!ids.has(attemptId));ids.add(attemptId);calls++;
+    assert.deepEqual(review.inputs.map(r=>r.stage),['research','simulation','verification']);
+    if(faults.has(round)&&!review.recoveryBinding)return {state:'failed',binding,diagnostic:{code:'subagent_failed',failed:[1],causes:[faults.get(round)]}};
+    if(faults.has(round))assert.equal(review.recoveryBinding,binding);
+    return {state:'completed',result:localReport(outcome),binding,usage:{requests:1,output:75}};
+  };
+  let r=f.open({local});await r.run('plan',spec);
+  for(;round<=50;round++) {
+    outcome=round<49?{outcome:'progress',progressKey:`fixture.${String.fromCharCode(65+(round%25))}.${Math.floor(round/25)}`}:{outcome:'met'};
+    const key={work,step:'check',round};
+    for(const stage of ['research','simulation','verification']) {
+      const pin={...key,stage,path:`${round}/${stage}.json`,sha256:binding};
+      assert.deepEqual(await r.run('checkpoint',pin),await r.run('checkpoint',pin));
+      if(round===1)await assert.rejects(r.run('checkpoint',{...pin,sha256:'b'.repeat(64)}),/覆盖/);
+    }
+    if(round%7===0){r.close();r=f.open({local});}
+    const h=await r.run('status',{work,view:'handoff'});assert.equal(h.round,round);assert.equal(h.steps[0].checkpoints.length,3);
+    const receipt=await r.run('run_local',{...key,recoverOnce:true},signal);
+    assert.equal(!!receipt.recoveryOf,faults.has(round));
+    if(faults.has(round)){r.close();r=f.open({local});}
+    assert.equal((await r.run('run_local',key,signal)).attempt,receipt.attempt);
+    const status=await r.run('status',key);assert.equal(status.totalAttempts,faults.has(round)?2:1);
+    assert.equal(status.step.checkpoints.length,3);
+    const accept=localAcceptance(key,receipt.attempt,outcome);
+    const settled=await r.run('review',accept);assert.equal(settled.completed,round===50);
+    if(round<50)await assert.rejects(r.run('review',accept),/轮次/);
+    else assert.deepEqual(await r.run('review',accept),settled);
+  }
+  const state=await r.run('status',{work});assert.equal(state.iteration.settledRounds,50);
+  assert.equal((await r.run('status',{work,step:'check',round:8})).step.checkpoints[0].path,'8/research.json');
+  assert.equal(calls,54);assert.equal(f.guardedSends.size,0);
+});
+
+test('single local reviewer settles once per round and preserves original receipts across restart',async t=>{
+  const f=fixture(t),spec=localIteration(f),{work}=spec,signal=new AbortController().signal;
+  f.c.conversations.length=1;
+  let calls=0;
+  const local=async()=>({state:'completed',result:localReport(),usage:{calls:++calls}});
+  const r=f.open({local}),base={work,step:'check',round:1};
+  await r.run('plan',spec);
+  await assert.rejects(r.run('run_local',{...base,round:undefined},signal),/轮次/);
+  const {attempt}=await r.run('run_local',base,signal), first=localAcceptance(base,attempt);
+  for(const patch of [{round:2},{attempt:'wrong'},{checks:[]},{taskRevision:1},{roundResult:undefined},
+    {decision:'revise'},{roundResult:{outcome:'progress',progressKey:'invented'}}])
+    await assert.rejects(r.run('review',{...first,...patch}));
+  assert.equal((await r.run('status',{work})).iteration.settledRounds,0);
+  const accepted=await r.run('review',first);
+  assert.equal(accepted.streak,1);assert.equal(accepted.round,2);assert.equal(accepted.completed,false);
+  assert.deepEqual(accepted.ready,[{step:'check',executor:'subagent'}]);r.close();
+  const reopened=f.open({local});
+  const archived=await reopened.run('status',base);
+  assert.equal(archived.round,1);assert.equal(archived.totalAttempts,1);
+  assert.equal(archived.history[0].localReceipt.result,localReport());
+  assert.deepEqual(archived.history[0].review.roundResult,first.roundResult);
+  assert.deepEqual(archived.history[0].review.checks,first.checks);
+  await assert.rejects(reopened.run('review',first),/轮次/);
+  await assert.rejects(reopened.run('run_local',base,signal),/轮次/);
+  const next={...base,round:2}, second=localAcceptance(next,(await reopened.run('run_local',next,signal)).attempt);
+  await assert.rejects(reopened.run('review',{...second,attempt}),/尝试编号/);
+  const end=await reopened.run('review',second);
+  assert.equal(end.completed,true);assert.equal(end.streak,2);assert.deepEqual(end.ready,[]);
+  assert.deepEqual(await f.open({local}).run('review',second),end);
+  const {iteration}=await reopened.run('status',{work});
+  assert.deepEqual(iteration.history.map(h=>h.verified),[first,second].map(({attempt})=>[{step:'check',attempt}]));
+  await assert.rejects(reopened.run('run_local',next,signal),/已结束/);
+  assert.equal(calls,2);assert.equal(f.guardedSends.size,0);
+});
+
+test('local reviewer requires every ordered raw report, not a majority or a partial progress result',async t=>{
+  const f=fixture(t),signal=new AbortController().signal, progress={outcome:'progress',progressKey:'case:A'};
+  const good=localReport(progress), parsed=JSON.parse(good);
+  const disputed=[good,localReport(progress,{outcome:'unmet',observation:'本区已核验，但前组有修正，本轮不达标'})];
+  const invalid=[good,[good],[good,good,good],[good,null],[good,parsed],[good,'not JSON'],[good,'{}'],
+    [good,JSON.stringify({checks:parsed.checks})],[good,JSON.stringify({...parsed,checks:[]})],
+    [good,localReport({outcome:'progress'})],[good,localReport(progress,{criterion:2})],
+    [good,localReport(progress,{evidence:''})],[good,localReport(progress,{outcome:'unverified',evidence:''})],
+    disputed,[good,localReport(progress,{observation:'x'.repeat(2000)})]];
+  for(const [i,value] of [[good],...invalid].entries()) {
+    const r=fixture(t).open({local:async()=>({state:'completed',result:value})});
+    const work=`invalid-${i}`,args={work,step:'check',round:1};
+    await r.run('plan',{...localIteration(f,{parallel:i===0?1:2}),work});
+    const {attempt}=await r.run('run_local',args,signal);
+    if (value===disputed) {
+      const detail=await r.run('status',args);
+      assert.deepEqual(detail.reviewIssues,[{slot:2,criterion:1,outcome:'unmet',roundOutcome:'progress'}]);
+      assert.deepEqual(detail.history[0].localReceipt.result,disputed);
+    }
+    for(const rr of [progress,{outcome:'stalled'},{outcome:'met'}])
+      await assert.rejects(r.run('review',localAcceptance(args,attempt,rr)),/结构化/);
+    assert.equal((await r.run('status',{work})).iteration.settledRounds,0);
+    await assert.rejects(r.run('run_local',{...args,previousAttempt:attempt},signal),/已确认未开始/);
+  }
+});
+
+test('a blocked reviewer can obtain independent missing evidence without replaying the batch or discarding findings',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,calls=[];
+  const progress={outcome:'progress',progressKey:'case:original'};
+  const original=[localReport(),localReport(progress,{outcome:'unverified',evidence:''})];
+  const local=async ({executor})=>{
+    calls.push(executor);
+    return {state:'completed',result:calls.length===1?original:localReport()};
+  };
+  const spec=localIteration(f,{parallel:2,model:'fixture',thinking:'low',fast:true});
+  const args={work:spec.work,step:'check',round:1};
+  const r=f.open({local});await r.run('plan',spec);
+  const {attempt}=await r.run('run_local',args,signal);
+  const supplement={attempt,resolution:'Additional source: fixture:8'};
+  await assert.rejects(r.run('run_local',{...args,supplement},signal),/补证/);
+  await r.run('review',{...args,attempt,decision:'blocked',reason:'Second report lacks evidence',block:{resumeWhen:'Additional source available'}});
+  assert.deepEqual((await r.run('status',args)).reviewIssues,[{slot:2,criterion:1,outcome:'unverified',roundOutcome:'progress'}]);
+  await assert.rejects(r.run('run_local',{...args,supplement:{...supplement,resolution:''}},signal),/resolution/);
+  await assert.rejects(r.run('run_local',{...args,supplement,previousAttempt:attempt},signal),/补证/);
+  assert.equal(calls.length,1);
+  const follow=await r.run('run_local',{...args,supplement},signal);
+  assert.equal(calls.length,2);assert.equal(calls[1].parallel,1);
+  assert.match(calls[1].task,/2\/2/);assert.match(calls[1].task,/fixture:8/);
+  for(const k of ['model','thinking','fast','agent'])assert.equal(calls[1][k],calls[0][k]);
+  await assert.rejects(r.run('run_local',{...args,supplement},signal),/补证/);
+  assert.equal(calls.length,2);r.close();
+  const reopened=f.open({local});
+  await assert.rejects(reopened.run('review',localAcceptance(args,follow.attempt)),/所有本地报告/);
+  const settled=await reopened.run('review',localAcceptance(args,follow.attempt,progress));
+  assert.equal(settled.streak,0);assert.equal(settled.round,2);
+  const {history}=await reopened.run('status',args);
+  assert.deepEqual(history[0].localReceipt.result,original);assert.equal(history[0].review.decision,'blocked');
+  assert.equal(history[1].supplement.attempt,attempt);assert.equal(history[1].localReceipt.result,localReport());
+});
+
+test('only failed reviewer slots can be filled; preserved progress prevents a clean vote after reopen',async t=>{
+  const f=fixture(t),signal=new AbortController().signal, progress={outcome:'progress',progressKey:'old.finding'};
+  const calls=[],partial=[null,localReport(progress),null,localReport()];
+  const local=async ({executor})=>{
+    calls.push(executor);
+    return calls.length===1 ? {state:'failed',diagnostic:{code:'subagent_failed',failed:[1,3]},partial} : {state:'completed',result:[localReport(),localReport()]};
+  };
+  const spec=localIteration(f,{parallel:4,model:'fixture',thinking:'low',fast:true});
+  const args={work:spec.work,step:'check',round:1}, r=f.open({local});await r.run('plan',spec);
+  await assert.rejects(r.run('run_local',args,signal),/failed/);
+  const attempt=(await r.run('status',args)).history[0].id;
+  await assert.rejects(r.run('review',localAcceptance(args,attempt)),/未确认完成/);
+  await r.run('review',{...args,attempt,decision:'blocked',reason:'reviewers missing',block:{resumeWhen:'provider recovers'}});
+  r.close();const reopened=f.open({local});
+  const follow=await reopened.run('run_local',{...args,supplement:{attempt,resolution:'same input, provider restored'}},signal);
+  assert.equal(calls.length,2);assert.equal(calls[1].parallel,2);assert.deepEqual(calls[1].reviewSlots,[1,3]);
+  assert.equal(calls[1].reviewTotal,4);assert.equal(calls[1].fast,true);
+  await assert.rejects(reopened.run('review',localAcceptance(args,follow.attempt)),/所有本地报告/);
+  const settled=await reopened.run('review',localAcceptance(args,follow.attempt,progress));assert.equal(settled.streak,0);
+  const {history}=await reopened.run('status',args);assert.deepEqual(history[0].localReceipt.partial,partial);
+  assert.deepEqual(history[1].localReceipt.result,[localReport(),partial[1],localReport(),partial[3]]);
+  // A rejected vote is not an empty slot, even if the correction lost its connection.
+  let launches=0;
+  const interrupted=fixture(t).open({local:async()=>{
+    launches++;
+    return {state:'failed',partial,corrections:[['a'.repeat(64)],[],[],[]],
+      diagnostic:{code:'subagent_failed',failed:[1,3],causes:['transport_error','iteration_limit']}};
+  }});
+  const key={...args,work:'rejected-partial'};
+  await interrupted.run('plan',{...spec,work:key.work});
+  await assert.rejects(interrupted.run('run_local',key,signal),/failed/);
+  const original=(await interrupted.run('status',key)).history[0].id;
+  await interrupted.run('review',{...key,attempt:original,decision:'revise',reason:'check rejected report'});
+  await assert.rejects(interrupted.run('run_local',{...key,supplement:{attempt:original,resolution:'same input'}},signal),/拒收.*重投/);
+  assert.equal(launches,1);
+});
+
+test('technical failure during a slot supplement keeps original votes across reopen',async t=>{
+  for (const mode of ['inspect','single','partial','rejected']) {
+    const f=fixture(t), signal=new AbortController().signal, calls=[];
+    const spec=localIteration(f,{parallel:3}), args={work:spec.work,step:'check',round:1};
+    if(mode==='inspect'){
+      args.step='inspect';spec.steps[0].dependsOn=['inspect'];
+      spec.steps.unshift({...spec.steps[0],id:'inspect',dependsOn:[],criteria:'Review three areas'});
+    }
+    const progress={outcome:'progress',progressKey:'prior.issue'}, original=mode==='inspect'?[null,'second','third']:[localReport(progress),null,mode==='partial'?null:localReport()];
+    const local=async ({executor})=>{
+      calls.push(executor.reviewSlots);
+      if(calls.length===1)return {state:'failed',diagnostic:{code:'subagent_failed',failed:mode==='inspect'?[1]:mode==='partial'?[2,3]:[2]},partial:original};
+      if(calls.length===2)return {state:'failed',diagnostic:{code:'subagent_failed',failed:[mode==='partial'?2:1],causes:['iteration_limit']},
+        ...(mode==='partial'?{partial:[localReport(),null]}:{}),...(mode==='rejected'?{corrections:[['a'.repeat(64)]]}:{})};
+      return {state:'completed',result:localReport()};
+    };
+    const r=f.open({local});await r.run('plan',spec);let supplement;
+    for(let i=0;i<2;i++){
+      await assert.rejects(r.run('run_local',{...args,...(supplement&&{supplement})},signal),/failed/);
+      const attempt=(await r.run('status',args)).history.at(-1).id;
+      await r.run('review',{...args,attempt,decision:'revise',reason:'missing slot'});
+      supplement={attempt,resolution:'same inputs'};
+    }
+    r.close();const reopened=f.open({local});
+    const run=reopened.run('run_local',{...args,supplement},signal);
+    if(mode==='rejected'){await assert.rejects(run,/拒收/);assert.equal(calls.length,2);continue;}
+    const done=await run;assert.deepEqual(calls[2],[mode==='inspect'?1:mode==='partial'?3:2]);
+    const history=(await reopened.run('status',args)).history;
+    assert.equal(history.length,3);assert.deepEqual(history[0].localReceipt.partial,original);
+    if(mode==='inspect'){
+      assert.deepEqual(history[2].localReceipt.result,[localReport(),'second','third']);
+      const accepted=await reopened.run('review',{...args,attempt:done.attempt,decision:'accepted',reason:'all three checked'});
+      assert.equal(accepted.ready[0].step,'check');continue;
+    }
+    assert.deepEqual(history[2].localReceipt.result,[original[0],localReport(),localReport()]);
+    await assert.rejects(reopened.run('review',localAcceptance(args,done.attempt)),/所有本地报告/);
+    assert.equal((await reopened.run('review',localAcceptance(args,done.attempt,progress))).streak,0);
+  }
+});
+
+test('multiple evidence gaps keep original slots and votes; no incomplete supplement settles',async t=>{
+  const f=fixture(t), signal=new AbortController().signal;
+  const gap=localReport({outcome:'stalled'},{outcome:'unverified',evidence:''});
+  const progress={outcome:'progress',progressKey:'verified.repair'};
+  const original=[gap,localReport(),gap,localReport()];
+  for(const [i,extra] of [[localReport(progress),localReport()], [localReport(),gap], [localReport()], [localReport(),localReport(),localReport()]].entries()) {
+    const calls=[], local=async ({executor})=>{
+      calls.push(executor);
+      return {state:'completed',result:calls.length===1?original:extra};
+    };
+    const isolated=fixture(t),args={work:`gaps-${i}`,step:'check',round:1},r=isolated.open({local});
+    await r.run('plan',{...localIteration(f,{parallel:4}),work:args.work});
+    const {attempt}=await r.run('run_local',args,signal);
+    await r.run('review',{...args,attempt,decision:'blocked',reason:'Missing sources',block:{resumeWhen:'Located sources'}});
+    r.close();const reopened=isolated.open({local});
+    const supplement={attempt,resolution:'fixture:8, fixture:10'};
+    await assert.rejects(reopened.run('run_local',{...args,supplement:{...supplement,slots:[2]}},signal),/补证/);
+    const follow=await reopened.run('run_local',{...args,supplement},signal);
+    assert.equal(calls.length,2);assert.deepEqual(calls[1].reviewSlots,[1,3]);
+    assert.equal(calls[1].reviewTotal,4);assert.equal(calls[1].parallel,2);
+    assert.match(calls[1].task,/1\/4.*3\/4/);
+    const {history,reviewIssues}=await reopened.run('status',args);
+    if(i===0) assert.equal(reviewIssues,undefined);
+    if(i===1) assert.deepEqual(reviewIssues,[{slot:3,criterion:1,outcome:'unverified',roundOutcome:'stalled'}]);
+    if(i>1) assert.deepEqual(reviewIssues,[{state:'count_mismatch',expected:2}]);
+    assert.deepEqual(history[0].localReceipt.result,original);
+    assert.deepEqual(history[1].supplement.evidenceSlots,[1,3]);
+    assert.deepEqual(history[1].localReceipt.result,extra);
+    if(i===0) {
+      await assert.rejects(reopened.run('review',localAcceptance(args,follow.attempt)),/所有本地报告/);
+      const settled=await reopened.run('review',localAcceptance(args,follow.attempt,progress));
+      assert.equal(settled.streak,0);assert.equal(settled.round,2);
+    } else {
+      await assert.rejects(reopened.run('review',localAcceptance(args,follow.attempt,{outcome:'stalled'})),/补证|报告数量/);
+      assert.equal((await reopened.run('status',{work:args.work})).iteration.settledRounds,0);
+    }
+    reopened.close();
+  }
+});
+
+test('a revised snapshot needs a new independent vote; the original rejection and round budget survive reopen',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,spec=localIteration(f,{parallel:2}),calls=[];
+  const args={work:spec.work,step:'check',round:1},progress={outcome:'progress',progressKey:'corrected.fixture'};
+  const source={stage:'source',path:'fixture.txt',sha256:'a'.repeat(64)},fixed={...source,sha256:'b'.repeat(64)};
+  const original=[localReport(),localReport(progress,{outcome:'unmet'})];
+  const local=async ({executor,review})=>{
+    calls.push({executor,inputs:review.inputs,revision:review.revision});
+    return {state:'completed',binding:calls.length===1?source.sha256:fixed.sha256,
+      result:calls.length===1?original:[localReport(),localReport(progress)]};
+  };
+  const r=f.open({local});await r.run('plan',spec);await r.run('checkpoint',{...args,...source});
+  const {attempt}=await r.run('run_local',args,signal);
+  const recheck={attempt,resolution:'Fixed the failing fixture',inputs:[fixed]};
+  const run=(value,extra={})=>r.run('run_local',{...args,recheck:value,...extra},signal);
+  await assert.rejects(run(recheck),/复验/);
+  await r.run('review',{...args,attempt,decision:'blocked',reason:'Observed mismatch',block:{resumeWhen:'Corrected fixture'}});
+  for(const inputs of [[],[source],[fixed,fixed],[{...fixed,path:'other.txt'}],[{...fixed,sha256:'bad'}]])
+    await assert.rejects(run({...recheck,inputs}));
+  await assert.rejects(run(recheck,{supplement:{attempt,resolution:'Not missing evidence'}}),/复验/);
+  await assert.rejects(run(recheck,{previousAttempt:attempt}),/复验/);
+  assert.equal(calls.length,1);
+  const follow=await run(recheck);
+  assert.equal(follow.state,'completed');assert.notEqual(follow.attempt,attempt);
+  assert.deepEqual(calls[1].inputs,[fixed]);assert.equal(calls[1].executor.parallel,2);
+  assert.equal(calls[1].executor.task,calls[0].executor.task);
+  assert.deepEqual(calls[1].revision,{resolution:recheck.resolution,failed:['2:1'],required:['source']});
+  await assert.rejects(run(recheck),/复验/);assert.equal(calls.length,2);r.close();
+  const reopened=f.open({local});
+  const handoff=await reopened.run('status',{work:args.work,view:'handoff'});
+  assert.deepEqual(handoff.steps[0].checkpoints,[fixed]);assert.equal(handoff.steps[0].execution.remaining,1);
+  await assert.rejects(reopened.run('review',localAcceptance(args,follow.attempt)),/复验/);
+  const settled=await reopened.run('review',localAcceptance(args,follow.attempt,progress));
+  assert.equal(settled.streak,0);assert.equal(settled.round,2);
+  const {history}=await reopened.run('status',args);
+  assert.deepEqual(history[0].localReceipt.result,original);assert.equal(history[0].review.decision,'blocked');
+  assert.deepEqual(history[1].recheck,recheck);assert.equal(history[1].localReceipt.binding,fixed.sha256);
+  assert.equal((await reopened.run('status',{work:args.work})).iteration.maxRounds,spec.iteration.maxRounds);
+});
+
+test('blocked revision can add evidence for slots 1,3,4 only; keep version, votes and last attempt across reopen',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,spec=localIteration(f,{parallel:4}),calls=[];
+  const args={work:spec.work,step:'check',round:1},progress={outcome:'progress',progressKey:'verified.repair'};
+  const pin=(stage,id)=>({stage,path:stage+'.txt',sha256:id.repeat(64)});
+  const inputs=[pin('before','a'),pin('after','b')],appendix=pin('context','c');
+  const gap=localReport(undefined,{outcome:'unverified',evidence:''}), pass=localReport();
+  const votes=[[pass,localReport(progress,{outcome:'unmet'}),pass,pass],[gap,pass,gap,gap],[pass,pass,localReport(progress)]];
+  const local=async({executor,review})=>{calls.push({executor,review});return {state:'completed',binding:'a'.repeat(64),result:votes[calls.length-1]};};
+  const r=f.open({local});await r.run('plan',spec);
+  const {attempt}=await r.run('run_local',args,signal);
+  await r.run('review',{...args,attempt,decision:'revise',reason:'Confirmed failure'});
+  const fix=await r.run('run_local',{...args,recheck:{attempt,resolution:'corrected',inputs}},signal);
+  await r.run('review',{...args,attempt:fix.attempt,decision:'blocked',reason:'Missing lines',block:{resumeWhen:'Located source'}});
+  r.close();const live=f.open({local});
+  const handoff=await live.run('status',{work:args.work,view:'handoff'});
+  assert.deepEqual(handoff.steps[0].execution.evidenceNeeded,{attempt:fix.attempt,gaps:[1,3,4].map(slot=>({slot,missing:[1]})),availableFiles:6,requiresApproval:true});
+  const add=inputs=>live.run('run_local',{...args,supplement:{attempt:fix.attempt,resolution:'missing lines',inputs}},signal);
+  for(const bad of [[],[inputs[0]],[{...appendix,path:'after.txt'}],[{...appendix,stage:'before'}],[{...appendix,sha256:'invalid'}]]) await assert.rejects(add(bad));
+  assert.equal(calls.length,2);
+  const extra=await add([appendix]);const {executor,review}=calls[2];
+  assert.deepEqual(executor.reviewSlots,[1,3,4]);assert.equal(executor.reviewTotal,4);
+  assert.deepEqual(review.inputs,[...inputs,appendix]);assert.deepEqual(review.revision.required,['before','after','context']);
+  assert.deepEqual(review.revision.failed,['1:1','3:1','4:1']);
+  const status=await live.run('status',args);assert.equal(status.step.execution.remaining,0);
+  assert.deepEqual(status.step.checkpoints,review.inputs);assert.deepEqual(status.history.map(a=>a.localReceipt.result),votes);
+  await assert.rejects(live.run('review',localAcceptance(args,extra.attempt)),/复验/);
+  const settled=await live.run('review',localAcceptance(args,extra.attempt,progress));
+  assert.equal(settled.streak,0);assert.equal(settled.round,2);assert.equal(calls.length,3);
+});
+
+test('mixed rejection and missing evidence require a new version and a full review',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,spec=localIteration(f,{parallel:2}),calls=[];
+  const args={work:spec.work,step:'check',round:1},source={stage:'src',path:'source.txt',sha256:'a'.repeat(64)};
+  const r=f.open({local:async({executor,review})=>{
+    calls.push({executor,review});return {state:'completed',binding:'b'.repeat(64),result:calls.length===1?
+      ['unmet','unverified'].map(outcome=>localReport(undefined,{outcome})):[localReport(),localReport()]};
+  }});await r.run('plan',spec);await r.run('checkpoint',{...args,...source});
+  const {attempt}=await r.run('run_local',args,signal);
+  await r.run('review',{...args,attempt,decision:'revise',reason:'Fix and complete'});
+  const run=input=>r.run('run_local',{...args,recheck:{attempt,resolution:'new version',inputs:[input]}},signal);
+  await assert.rejects(run(source));await run({...source,sha256:'c'.repeat(64)});
+  assert.deepEqual(calls[1].review.revision.failed,['1:1','2:1']);assert.equal(calls[1].executor.parallel,2);
+});
+
+test('an unpinned recheck cannot reuse the same after file by changing an appendix or revert the origin',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,spec=localIteration(f),args={work:spec.work,step:'check',round:1};
+  const pin=(stage,id)=>({stage,path:`${stage}.txt`,sha256:id.repeat(64)});
+  const before=pin('before','a'),after=pin('after','b'),appendix=pin('note','c');
+  const calls=[],r=f.open({local:async({review})=>{
+    calls.push(review.revision);return {state:'completed',binding:'f'.repeat(64),result:localReport({outcome:'stalled'},{outcome:'unmet'})};
+  }});
+  await r.run('plan',spec);
+  const reject=({attempt})=>r.run('review',{...args,attempt,decision:'revise',reason:'Still broken'}).then(()=>attempt);
+  let attempt=await reject(await r.run('run_local',args,signal));
+  const run=inputs=>r.run('run_local',{...args,recheck:{attempt,inputs,resolution:'Compare before and after'}},signal);
+  attempt=await reject(await run([before,after,appendix]));
+  await assert.rejects(run([before,after,pin('note','d')]),/复验/);
+  await assert.rejects(run([pin('before','f'),pin('after','d'),appendix]),/复验/);
+  attempt=await reject(await run([before,pin('after','d'),appendix]));
+  await assert.rejects(run([before,pin('after','e'),appendix]),/上限/);
+  assert.equal(calls.length,3);assert.deepEqual(calls[2].required,['before','after']);
+});
+
+test('supplement fails closed on unmet, ambiguous, invalid or still unverified reports',async t=>{
+  const f=fixture(t),signal=new AbortController().signal;
+  const gap=localReport({outcome:'stalled'},{outcome:'unverified',evidence:''});
+  for (const [i,reports] of [[gap,gap],[gap,localReport(undefined,{outcome:'unmet'})],[gap,'bad'],[gap,localReport()]].entries()) {
+    let calls=0;
+    const r=fixture(t).open({local:async()=>({state:'completed',result:++calls===1?reports:gap})});
+    const args={work:`gap-${i}`,step:'check',round:1};
+    await r.run('plan',{...localIteration(f,{parallel:2}),work:args.work});
+    const {attempt}=await r.run('run_local',args,signal);
+    await r.run('review',{...args,attempt,decision:'revise',reason:'Check gap'});
+    const follow=r.run('run_local',{...args,supplement:{attempt,resolution:'fixture:9'}},signal);
+    if(i<3) {await assert.rejects(follow,/补证/);assert.equal(calls,1);}
+    else await assert.rejects(r.run('review',localAcceptance(args,(await follow).attempt)),/补证/);
+    assert.equal((await r.run('status',{work:args.work})).iteration.settledRounds,0);
+    r.close();
+  }
+});
+
+test('parallel reviewer needs unanimous met or a matching progress key; conservative stop and limits survive reopen',async t=>{
+  const f=fixture(t),signal=new AbortController().signal,progress={outcome:'progress',progressKey:'case:B'},stalled={outcome:'stalled'};
+  const mixed=[localReport(),localReport(progress),localReport(stalled)];
+  for(const [work,maxRounds,reports,conclusion,state] of [
+    ['repeat',3,mixed,progress,'stalled'],['limit',1,mixed,progress,'limited'],
+    ['stop',3,mixed,stalled,'stalled'],['pass',1,Array(3).fill(localReport()),{outcome:'met'},'completed'],
+  ]) {
+    const r=f.open({local:async()=>({state:'completed',result:reports})});
+    await r.run('plan',{...localIteration(f,{parallel:3},{maxRounds,confirmations:1}),work});
+    const args={work,step:'check',round:1}, {attempt}=await r.run('run_local',args,signal);
+    const review=localAcceptance(args,attempt,conclusion);
+    if(reports===mixed) {
+      await assert.rejects(r.run('review',{...review,roundResult:{outcome:'met'}}),/所有本地报告/);
+      await assert.rejects(r.run('review',{...review,roundResult:{...progress,progressKey:'other'}}),/progressKey/);
+    }
+    let end=await r.run('review',review);r.close();
+    const reopened=f.open({local:async()=>({state:'completed',result:reports})});
+    assert.deepEqual((await reopened.run('status',args)).history[0].localReceipt.result,reports);
+    if(work==='repeat') {
+      assert.equal(end.round,2);assert.equal(end.streak,0);
+      const next={...args,round:2}, receipt=await reopened.run('run_local',next,signal);
+      end=await reopened.run('review',localAcceptance(next,receipt.attempt,progress));
+      assert.equal((await reopened.run('status',{work})).iteration.history[1].repeated,true);
+    }
+    assert.equal(end.iterationState,state);assert.equal(end.completed,state==='completed');
+    if(state==='limited') assert.deepEqual(end.limit,{kind:'rounds',used:1,max:1});
+    await assert.rejects(reopened.run('run_local',{...args,round:end.round},signal),/已结束|轮次上限/);
+  }
+});
+
+test('review admission serializes two preflights and never repeats an approval or drops a refusal',async t=>{
+  const f=fixture(t),spec=localIteration(f),signal=AbortSignal.timeout(5000);
+  const args={work:spec.work,step:'check',round:1};let approvals=0;
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const slow=f.open({admission:true,local:async({admit})=>{
+    entered.resolve();await release.promise;admit();approvals++;return {state:'completed',result:localReport()};
+  }});
+  const other=f.open({admission:true,local:async({admit})=>{
+    admit();assert.throws(admit);approvals++;return {state:'not_started',reason:'denied'};
+  }});
+  await slow.run('plan',spec);const pending=slow.run('run_local',args,signal);await entered.promise;
+  assert.equal((await other.run('status',args)).totalAttempts,0);
+  await assert.rejects(other.run('run_local',args,signal),/denied/);release.resolve();
+  await assert.rejects(pending,/预检期间状态变化/);
+  const {history}=await slow.run('status',args);assert.equal(history.length,1);assert.equal(history[0].localReceipt.reason,'denied');
+  await assert.rejects(slow.run('run_local',args,signal),/denied/);assert.equal(approvals,1);
+});
+
+test('admission does not refund refusals, cancellations or an existing exhausted legacy ledger',async t=>{
+  const f=fixture(t),spec=localIteration(f),signal=AbortSignal.timeout(5000);
+  const args={work:spec.work,step:'check',round:1};
+  for(const legacy of [false,true]){
+    const key={...args,work:args.work+(legacy?'-old':'-new')};let started=0;
+    const r=f.open({admission:!legacy,local:async({admit})=>{
+      if(!legacy)admit();started++;return {state:'not_started',reason:legacy?'preflight':started===1?'cancelled':'denied'};
+    }});
+    await r.run('plan',{...spec,work:key.work});let previousAttempt;
+    for(let i=1;i<=3;i++){
+      await assert.rejects(r.run('run_local',{...key,previousAttempt},signal),/not_started/);
+      const status=await r.run('status',key);assert.equal(status.totalAttempts,i);previousAttempt=status.step.attempt;
+    }
+    r.close();const current=f.open({admission:true,local:()=>assert.fail('cannot execute')});
+    await assert.rejects(current.run('run_local',{...key,previousAttempt},signal),/尝试次数/);
+    assert.equal((await current.run('status',{work:key.work,view:'handoff'})).state,'limited');assert.equal(started,3);current.close();
+  }
+});
+
+test('a readiness failure is not an attempt; once admitted an unknown result must stay charged',async t=>{
+  const f=fixture(t),spec=localIteration(f),signal=AbortSignal.timeout(5000);
+  const args={work:spec.work,step:'check',round:1};let late;
+  const first=f.open({admission:true,local:async({admit})=>{late=admit;return {state:'not_started',reason:'reader_unavailable'};}});
+  await first.run('plan',spec);await assert.rejects(first.run('run_local',args,signal),/reader_unavailable/);
+  assert.throws(late);first.close();
+  const next=f.open({admission:true,local:async({admit})=>{admit();throw Error('lost reply');}});
+  const view=await next.run('status',{work:args.work,view:'handoff'});assert.equal(view.steps[0].preflight.reason,'reader_unavailable');
+  const unknown=await next.run('run_local',args,signal);
+  assert.equal(unknown.state,'local_unconfirmed');assert(unknown.attempt);
+  const {step,history}=await next.run('status',args);assert.equal(step.preflight,undefined);
+  assert.equal(step.state,unknown.state);assert.equal(step.attempt,unknown.attempt);
+  assert.equal(history.length,1);assert.equal(history[0].localReceipt,undefined);
+  await assert.rejects(next.run('run_local',{...args,previousAttempt:history[0].id},signal),/未开始/);
+});
+
+test('local reviewer waits for member acceptance, isolates approval input and counts only explicit not_started retries',async t=>{
+  const f=fixture(t), spec=localIteration(f,{fast:true}),{work}=spec,signal=new AbortController().signal,calls=[];
+  spec.steps[0].dependsOn=['a'];spec.steps.unshift({...f.spec.steps[0],output:'private sibling output'});
+  const local=async({executor})=>{calls.push(executor);return calls.length===1?{state:'completed',result:localReport()}:{state:'not_started',reason:'denied'};};
+  const r=f.open({local});await r.run('plan',spec);
+  for(const round of [1,2]) {
+    const args={work,round,step:'check'},parent={work,round,step:'a'};
+    const receipt=await r.run('dispatch',parent);
+    Object.assign(f.tasks.get(receipt.taskId),{state:'completed',terminal:true});
+    await assert.rejects(r.run('run_local',args,signal),/前置步骤/);
+    await r.run('review',{...parent,...receipt,decision:'accepted',reason:'private check'});
+    if(round===1) {
+      const {attempt}=await r.run('run_local',args,signal);
+      assert.equal(calls[0].fast,true);assert.doesNotMatch(calls[0].task,/private|verified output/);
+      assert.equal((await r.run('review',localAcceptance(args,attempt))).streak,1);
+    } else {
+      let previousAttempt;
+      for(let i=1;i<=3;i++) {
+        await assert.rejects(r.run('run_local',{...args,previousAttempt},signal),/not_started/);
+        const {step,totalAttempts}=await r.run('status',args);
+        previousAttempt=step.attempt;assert.equal(totalAttempts,i);
+        await assert.rejects(r.run('review',localAcceptance(args,previousAttempt)),/未确认完成/);
+      }
+      r.close();const reopened=f.open({local});
+      const {iteration}=await reopened.run('status',{work});
+      assert.equal(iteration.streak,0);assert.equal(iteration.settledRounds,1);
+      assert.deepEqual(iteration.limit,{kind:'attempts',step:'check',used:3,max:3});
+      await assert.rejects(reopened.run('run_local',{...args,previousAttempt},signal),/尝试次数/);
+    }
+  }
+  assert.equal(calls.length,4);assert.equal(f.guardedSends.size,2);
+});
+
 test('step context survives reopening; only the compiled fields reach the local broker', async t => {
   const f=fixture(t), calls=[], local=async ({executor}) => {calls.push(executor); return {state:'completed',result:'secret prior result'};};
   const work='scoped', goal='Verify within scope', signal=new AbortController().signal;
@@ -1121,9 +1796,21 @@ test('Python packet is explicit, pinned and not available on legacy hosts or rol
   const schema=host=>JSON.stringify(host.tools.get('project_work_plan').input_schema);
   assert.doesNotMatch(schema(old),/"packet"/); assert.match(schema(r),/"packet"/);
   await assert.rejects(plan(old,executor),/packet/);
+  await assert.rejects(plan(r,{...executor,packet:{...pin,path:'数据.json'}}),/packet.*ASCII/);
+  for(const script of ['compute',' checks/test.py','checks/test.py '])
+    await assert.rejects(plan(r,{...executor,script}),/\.py/);
   for (const packet of [{...pin,path:'../data.json'},{...pin,path:'data.json '},{...pin,path:'data.py'},{...pin,sha256:pin.sha256.toUpperCase()}]) await assert.rejects(plan(r,{...executor,packet}),/packet/);
   await assert.rejects(plan(r,{...executor,roles:[{role:'model'}]}),/packet/);
+  const unpinned=roles=>({kind:'python',script:executor.script,roles});
+  for (const roles of [[{role:'editor'},{role:'editor'}],[{role:'review',alias:'edit'},{role:'edit'}],[{role:'中文角色'}]])
+    await assert.rejects(plan(r,unpinned(roles)),/alias/);
+  const editor={role:'中文角色',alias:'edit'};
+  await assert.rejects(plan(r,unpinned([{...editor,model:'bad model'}])),/model/);
+  for (const role of ['角色\u200b','\ud800','文'.repeat(86)])
+    await assert.rejects(plan(r,unpinned([{...editor,role}])),/role/);
+  await assert.rejects(plan(r,{...executor,input:'\ud800'}),/输入/);
   await assert.rejects(plan(r,{...executor,preset:'builtin'}));
+  await plan(fixture(t).open({python:true,local}),unpinned([{...editor,model:'provider/name:1@v2'},{role:'中文角色',alias:'review'}]));
   await plan(r,executor);
   const args={work,step:'a'},signal=new AbortController().signal;
   assert.equal((await old.run('status',args)).step.executorUnavailable,true);
@@ -1131,7 +1818,7 @@ test('Python packet is explicit, pinned and not available on legacy hosts or rol
   const done=await r.run('run_local',args,signal); assert.deepEqual(calls,[{...executor,input:''}]);
   assert.deepEqual(done.evidence,{result:'ok',packet:{...pin,bytes:90},modelCalls:0});
   assert.deepEqual((await r.run('status',args)).history[0].localReceipt,{state:'completed',...done.evidence});
-  const bad=f.open({python:true,packet:true,local:async()=>({state:'completed',result:'ok'})});
+  const bad=fixture(t).open({python:true,packet:true,local:async()=>({state:'completed',result:'ok'})});
   await bad.run('plan',{work:'unbound',goal:'pinned evidence',steps:[{id:'a',executor,output:'report',criteria:'ok'}]});
   const uncertain=await bad.run('run_local',{work:'unbound',step:'a'},signal); assert.equal(uncertain.state,'local_unconfirmed');
   await assert.rejects(bad.run('review',{work:'unbound',step:'a',attempt:uncertain.attempt,decision:'accepted',reason:'no pin'}),/未确认/);

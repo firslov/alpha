@@ -7,16 +7,14 @@ const source = { sessionId: 'leader', resourceId: 'progress-alpha-leader', plugi
 const group = { id: 'alpha', name: '隔离项目', sessionIds: ['leader','worker'], activities:[{sessionId:'leader',state:'waiting',label:'隔离计划 · 等待成员交付'}] };
 const current = { view: { refresh: false, actions: [{ id:'browse', label:'已结束（1）', values:{list:'ended'} }], rows:[{ title:'当前计划', actions:[] }] } };
 const ended = { view: { refresh:false, actions:[], rows:[{title:'已结束的计划', actions:[]}] } };
-const task = { id:'task-1', sourceId:'leader', recipientId:'worker', message:'整理证据', state:'completed' };
-const taskPage = text => ({ text, nextOffset:text.length, hasMore:false, terminal:true });
-let online, postCount, statuses, pending, rejectTask, heldTask, expired, account;
+let online, postCount, statuses, pending, expired, account;
 const types = { '.js':'text/javascript', '.css':'text/css', '.html':'text/html', '.woff2':'font/woff2', '.svg':'image/svg+xml' };
 const json = (res, data, status = 200) => { if (!res.destroyed && !res.writableEnded) { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(data)); } };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://fixture.invalid'), route = url.pathname.slice('/mobile/'.length);
   if (route === 'api/me') return json(res,{username:account});
   if (route === 'api/devices') {
-    if (expired) return json(res,{error:'夹具账号已过期'},401);
+    if (expired || req.headers['x-alpha-account']!==account) return json(res,{error:'夹具账号已过期'},401);
     if (account==='fixture-next') return json(res,[{id:'legacy',name:'另一账号的电脑',online:true}]);
     return json(res,[{id:'fresh',name:'新设备',online},{id:'legacy',name:'旧设备',online:true}]);
   }
@@ -27,12 +25,6 @@ const server = http.createServer(async (req, res) => {
     if (op==='project-groups') return json(res,[{...group,...(!legacy ? {progressSources:[source]} : {})}]);
     if (op==='sessions') return json(res,[{instanceId:'leader',title:'协调对话',projectId:'alpha'},{instanceId:'worker',title:'执行对话',projectId:'alpha'}]);
     if (op==='plugin-entries') return json(res,[]);
-    if (op==='project-tasks') {
-      if (!args.taskId) return json(res,[task]);
-      if (rejectTask) { rejectTask=false; return json(res,{error:'暂时无法读取任务'},503); }
-      if (!heldTask) { heldTask=res; return; }
-      return json(res,{state:'completed',terminal:true,text:'最新任务 '+ 'W'.repeat(500)});
-    }
     if (op==='plugin-resource') {
       if (args.receipt) return json(res,ended);
       if (!args.body) return json(res,current);
@@ -60,7 +52,7 @@ async function waitFor(predicate) {
   assert.fail('Timed out waiting for fixture request');
 }
 async function test(engine, base) {
-  online=true; postCount=0; statuses=[]; pending=null; rejectTask=false; heldTask=null; expired=false; account='fixture';
+  online=true; postCount=0; statuses=[]; pending=null; expired=false; account='fixture';
   const browser=await ({chromium,webkit})[engine].launch({headless:true});
   try {
     const width=engine==='webkit'?320:390;
@@ -68,7 +60,10 @@ async function test(engine, base) {
     page.setDefaultTimeout(6000);
     const errors=[]; page.on('pageerror',e=>errors.push(e.message));
     await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+    await page.route('**/api/me',route=>route.abort('internetdisconnected'),{times:1});
     await page.goto(base);
+    await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await page.waitForFunction(()=>user==='fixture' && device==='fresh');
     const project=page.locator('[data-group-id="alpha"]'), modal=page.getByRole('dialog');
     const progress=project.getByRole('button',{name:'工作流',exact:true});
     const tasks=project.getByRole('button',{name:'协作任务',exact:true});
@@ -111,31 +106,22 @@ async function test(engine, base) {
     await modal.getByRole('button',{name:'已结束（1）'}).tap(); await modal.getByText('已结束的计划',{exact:true}).waitFor();
     assert.equal(postCount,3); assert.equal(statuses.length,3);
     await page.locator('#modal-close').tap();
-    await tasks.tap(); await modal.getByRole('button',{name:'已结束的任务（1）'}).tap();
-    await modal.getByRole('button',{name:/整理证据/}).tap(); await waitFor(()=>heldTask);
-    await modal.getByRole('button',{name:'返回任务列表'}).tap(); await modal.getByRole('button',{name:/整理证据/}).waitFor();
-    json(heldTask,{state:'completed',terminal:true,text:'过期任务正文'});
-    rejectTask=true; await modal.getByRole('button',{name:/整理证据/}).tap();
-    await modal.getByText('暂时无法读取任务').waitFor();
-    await modal.getByRole('button',{name:'重试读取'}).tap(); await modal.getByText(/最新任务/).waitFor();
-    assert.equal(await page.getByText('过期任务正文',{exact:true}).count(),0);
-    assert(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth+1),'long task wraps at mobile width');
-    await page.locator('#modal-close').tap();
     await page.locator('#devices').selectOption('legacy');
     await page.waitForFunction(()=>groups[0]?.id==='alpha' && device==='legacy');
     if (await project.locator('.nav-group-toggle').getAttribute('aria-expanded')==='false') await project.locator('.nav-group-toggle').tap();
-    await tasks.waitFor(); assert.equal(await progress.count(),0,'old device continues to expose only tasks');
-    heldTask=null; await tasks.tap(); await modal.getByRole('button',{name:'已结束的任务（1）'}).tap();
-    await modal.getByRole('button',{name:/整理证据/}).tap(); await waitFor(()=>heldTask);
+    await project.locator('.session-button').first().waitFor();
+    assert.equal(await tasks.count(),0,'legacy task capability cannot restore the removed menu');
+    assert.equal(await progress.count(),0,'no workflow button without a progress source');
+    await page.locator('#sharing-help').tap(); await modal.waitFor();
     expired=true; await page.evaluate(()=>refreshDevices());
     await page.locator('#auth').waitFor(); await modal.waitFor({state:'hidden'});
-    json(heldTask,{state:'completed',terminal:true,text:'上一账号的迟到正文'});
-    assert.equal(await page.getByText('上一账号的迟到正文',{exact:true}).count(),0);
     expired=false; account='fixture-next'; await page.reload();
     await page.waitForFunction(()=>user==='fixture-next' && device==='legacy');
-    assert.equal(await page.getByText('上一账号的迟到正文',{exact:true}).count(),0);
+    account='fixture';await page.evaluate(()=>refreshDevices());
+    await page.locator('#auth').waitFor();
+    assert.equal(await page.evaluate(()=>user+device),'','a changed cookie must clear the previous workspace');
     assert.deepEqual(errors,[]);
-    console.log(`PASS ${engine} ${width}px: close/offline stop read-only browse polling; reconnect, task return/retry, long task, old-device navigation and expired-account isolation`);
+    console.log(`PASS ${engine} ${width}px: workflow polling, reconnect, legacy navigation without task menu and expired-account isolation`);
   } finally { await browser.close(); }
 }
 server.listen(0,'127.0.0.1',async()=>{

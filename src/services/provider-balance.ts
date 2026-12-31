@@ -17,6 +17,7 @@ export type ProviderBalance = Record<string, unknown>;
 /** One application's provider credentials, cache and in-flight requests. */
 export function createProviderBalanceService(dependencies: ProviderBalanceDependencies) {
   const cache = new Map<string, { data: ProviderBalance; ts: number }>();
+  const latestRequest = new Map<string, symbol>();
   const now = dependencies.now ?? (() => Date.now());
   const fetch: typeof globalThis.fetch = (...args) => (dependencies.fetch ?? globalThis.fetch)(...args);
   let generation = 0;
@@ -55,20 +56,21 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     cache.clear();
   }
 
-  async function fetchBalance(provider: string, signal: AbortSignal): Promise<ProviderBalance> {
-    // A credential change while a response is in flight invalidates both
-    // successful and failed responses from the previous account.
-    while (true) {
+  async function fetchBalance(provider: string, signal: AbortSignal, force: boolean): Promise<ProviderBalance> {
+    // query owns retries. Only supported providers need a cache entry.
+    if (provider === 'deepseek' || provider === 'openrouter') {
       if (signal.aborted) return unavailable(signal.reason);
       const currentGeneration = generation;
       const cached = cache.get(provider);
-      if (cached && now() - cached.ts < cacheTTL) return cached.data;
+      if (!force && cached && now() - cached.ts < cacheTTL) return cached.data;
+      cache.delete(provider);
+      const request = Symbol();
+      latestRequest.set(provider, request);
       let body: ProviderBalance;
       try {
-        if (provider === "deepseek" || provider === "openrouter") {
-          const apiKey = dependencies.resolveApiKey(provider).key ?? "";
-          if (!apiKey) body = { is_available: false, error: "no api key" };
-          else {
+        const apiKey = dependencies.resolveApiKey(provider).key ?? "";
+        if (!apiKey) body = { is_available: false, error: "no api key" };
+        else {
             const baseURL = dependencies.resolveProvider(provider)?.baseURL
               ?? (provider === "deepseek" ? "https://api.deepseek.com" : "https://openrouter.ai/api/v1");
             let balanceURL: string;
@@ -81,24 +83,44 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
               signal,
             }), signal);
             if (!response.ok) body = { is_available: false, error: `HTTP ${response.status}` };
-            else if (provider === "deepseek") body = await cancellable(() => response.json(), signal) as ProviderBalance;
-            else {
+            else if (provider === "deepseek") {
+              body = await cancellable(() => response.json(), signal) as ProviderBalance;
+              const rows = body?.balance_infos;
+              if (typeof body?.is_available !== 'boolean' || (rows !== undefined && !Array.isArray(rows))) {
+                throw Error('Invalid DeepSeek balance response');
+              }
+              for (const row of rows ?? []) {
+                const amount = row?.total_balance;
+                const decimal = typeof amount === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(amount.trim());
+                if (!Number.isFinite(decimal ? Number(amount) : amount) ||
+                    (row.currency != null && typeof row.currency !== 'string')) throw Error('Invalid DeepSeek balance row');
+              }
+            } else {
               const { data } = await cancellable(() => response.json(), signal) as { data?: { total_credits?: number; total_usage?: number } };
-              const remaining = (data?.total_credits ?? 0) - (data?.total_usage ?? 0);
+              const { total_credits: credits, total_usage: usage } = data ?? {};
+              if (typeof credits !== 'number' || typeof usage !== 'number' || !Number.isFinite(credits - usage)) {
+                throw Error('Invalid OpenRouter credits response');
+              }
+              const remaining = credits - usage;
               body = { is_available: true, balance_infos: [{ currency: "USD", total_balance: remaining.toFixed(2) }] };
             }
-          }
-        } else body = { is_available: false };
+        }
       } catch (error) {
         body = unavailable(error);
       }
       // Shutdown cancels read-only queries. Do not cache a late result or
       // follow generation invalidations into another network request.
+      const latest = latestRequest.get(provider) === request;
+      if (latest) latestRequest.delete(provider);
       if (signal.aborted) return unavailable(signal.reason);
-      if (currentGeneration !== generation) continue;
-      if (body?.is_available !== false || !body?.error) cache.set(provider, { data: body, ts: now() });
+      if (currentGeneration !== generation) return body;
+      // A newer request that already finished without a snapshot failed. Its
+      // failure must supersede a delayed success, even for the original waiter.
+      if (!latest) return cache.get(provider)?.data ?? (latestRequest.has(provider) ? body : unavailable('Balance refresh failed'));
+      if (!Object.hasOwn(body, 'error')) cache.set(provider, { data: body, ts: now() });
       return body;
     }
+    return { is_available: false };
   }
 
   // Single-flight and cache by credential generation, not the last active tab.
@@ -147,7 +169,7 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     return entry.task;
   }
 
-  async function query(provider: string, force = false, session?: string): Promise<ProviderBalance> {
+  async function query(provider: string, force = false, session?: string, version = { current: generation }): Promise<ProviderBalance> {
     if (closed) throw new Error("Provider balance service is closed");
     if (!provider) throw new Error("missing provider");
     ++pending;
@@ -156,15 +178,18 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
     const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(provider === 'antigravity' ? 18_000 : 10_000)]);
     try {
       while (true) {
+        version.current = generation;
         const currentGeneration = generation;
         const login = provider === 'codex' ? dependencies.codexLogin?.(session) : null;
         if (provider === 'codex' && !login) return { is_available: false, error:'login' };
         const body = login ? await readQuota(signal, force, login)
           : provider === 'antigravity' && dependencies.localQuota ? await readLocal(signal, force)
-          : await fetchBalance(provider, signal);
+          : await fetchBalance(provider, signal, force);
         // Cached results also cross an async boundary before reaching callers.
         if (signal.aborted) return unavailable(signal.reason);
-        if (currentGeneration !== generation) continue;
+        // Invalidation already dropped the previous account's cache. A new
+        // account result obtained during this request is fresh enough.
+        if (currentGeneration !== generation) { force = false; continue; }
         // Check each waiter separately, including cache hits. Another tab may
         // still need the first account after the initiating tab switches.
         if (login) {
@@ -190,12 +215,15 @@ export function createProviderBalanceService(dependencies: ProviderBalanceDepend
       return;
     }
     let body: ProviderBalance;
-    while (true) {
-      const currentGeneration = generation;
-      body = await query(provider, params.get('refresh') === '1', params.get('session') ?? undefined);
+    // Recheck the generation actually delivered by query, not the one before
+    // its internal retry: a 401 from the new account is not a stale result.
+    const version = { current: generation };
+    let refresh = params.get('refresh') === '1';
+    do {
+      body = await query(provider, refresh, params.get('session') ?? undefined, version);
       if (closed) { body = unavailable(lifecycle.signal.reason); break; }
-      if (currentGeneration === generation) break;
-    }
+      refresh = false;
+    } while (version.current !== generation);
     // A scoped device request only receives the active model's windows.
     if (provider === 'antigravity' && body.pools && params.has('model')) {
       const family = params.get('model')?.toLowerCase().match(/^(?:antigravity\/)?(gemini|claude|gpt)(?:-|$)/)?.[1];

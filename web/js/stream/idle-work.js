@@ -53,11 +53,11 @@ export function scheduleIdleWork(items, processFn, opts = {}) {
 
   const runBatch = (deadline) => {
     if (cancelled) return;
-    // Process items until time runs out or batch is complete.
-    const end = Math.min(index + batchSize, total);
+    // Timed-out callbacks have no idle budget. Advance just one slot to avoid starvation.
+    const timedOut = deadline?.didTimeout;
+    const end = Math.min(index + (timedOut ? 1 : batchSize), total);
     while (index < end) {
-      // If we have a deadline hint and are out of time, yield early.
-      if (deadline && deadline.timeRemaining && deadline.timeRemaining() <= 1) break;
+      if (!timedOut && deadline?.timeRemaining && deadline.timeRemaining() <= 1) break;
       const item = items[index];
       index++;
       // Skip DOM nodes that were detached after this batch was queued

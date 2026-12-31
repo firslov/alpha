@@ -65,11 +65,6 @@ async function initializeSession(
     try {
       if (existing && fs.existsSync(treePath)) {
         store = new SessionStore(treePath, historyOptions);
-      } else if (!existing) {
-        store = new SessionStore(treePath, {
-          create: { cwd, sessionId: id },
-          ...historyOptions,
-        });
       } else {
         store = new SessionStore(treePath, {
           create: { cwd, sessionId: id },
@@ -80,7 +75,7 @@ async function initializeSession(
       console.error(`[hub] failed to attach tree store for ${id}:`, err);
       throw err;
     }
-    initialMessages = existing && store ? store.buildMessages() : existing?.messages;
+    if (existing) initialMessages = store.buildMessages();
   }
 
   const compactionStrategy = isAgent
@@ -141,7 +136,6 @@ async function initializeSession(
     backendState: existing?.backendState,
     backendId: existing?.backendId ?? (existing ? (existing.backendState?.acpSessionId ? "acp" : isAgent ? "ash" : undefined) : bridge?.backendId),
     collaboration: opts.collaboration,
-    queuedQueries: [],
     pendingPermissions: new Map(),
     store,
     contextLock: Promise.resolve(),
@@ -182,10 +176,13 @@ async function initializeSession(
   if (isRestored) installLazySessionRestore(sessions, opts, session, treePath, compactionStrategy, adapters);
 
   try {
-  if (bridge) {
-    if (!isRestored) {
-      bridge.onEvent((e) => { try { routeEvent(session, e); } catch (err) { console.error("[hub] routeEvent error:", err); } });
+    if (bridge) {
+      bridge.onEvent((e) => {
+        if (session.bridge !== bridge) return;
+        try { routeEvent(session, e); } catch (err) { console.error("[hub] routeEvent error:", err); }
+      });
       bridge.onClose(() => {
+        if (session.bridge !== bridge) return;
         if (external && sessions.get(id) === session && !session._closing && !session._closed) {
           session.bridge = null as unknown as Bridge;
           installLazySessionRestore(sessions, opts, session, treePath, compactionStrategy, adapters);
@@ -194,27 +191,19 @@ async function initializeSession(
         try { rejectInit(new Error("backend closed during initialization")); session.collaboration?.stopSession(session.id); session._closed = true; stopIdleWatchdog(session); if (sessions.get(id) === session) sessions.delete(id); for (const r of session.sseClients) { try { r.end(); } catch {} } session.sseClients.clear(); releaseClosedReplay(session); } catch (err) { console.error("[hub] bridge onClose error:", err); }
       });
       bridge.onError((err) => {
+        if (session.bridge !== bridge) return;
         try { routeEvent(session, { name: "agent:error", payload: { message: String(err) } }); } catch (e) { console.error("[hub] bridge onError error:", e); }
       });
       if (store) {
-        session.capture = createCapture(bridge, () => session.store ?? null, {
-          onWarn: (msg) => console.error(`[hub] ${id}: ${msg}`),
-          onFlushResult: session._historyWriterLifecycle?.onCaptureResult,
-          shutdownSignal: session._historyWriterLifecycle?.shutdownSignal,
-        });
+        session.capture = createCapture(session, bridge);
       }
+      await Promise.race([bridge.ready(), cancellation]);
+      checkInitialization();
+      // Save the live ACP identity before a transport exit clears the bridge.
+      // Persisting metadata alone does not populate the in-memory restore input.
+      session.backendState = bridge.getRestoreState?.() ?? session.backendState;
+      syncAutoApprove(bridge);
     }
-    await Promise.race([bridge.ready(), cancellation]);
-    checkInitialization();
-    // Save the live ACP identity before a transport exit clears the bridge.
-    // Persisting metadata alone does not populate the in-memory restore input.
-    session.backendState = bridge.getRestoreState?.() ?? session.backendState;
-    syncAutoApprove(bridge);
-    if (existing && store && session.capture) {
-      const { entryIds } = store.buildBranchWithIds();
-      session.capture.resetTo(entryIds);
-    }
-  }
 
   checkInitialization();
   const commitRestore = existing && opts.beforeRestorePublication;

@@ -106,13 +106,40 @@ test('explicit approvals settle only once and expire, abort or close without app
  const c=new AbortController(),aborted=gate.request({title:'Abort',items:[]},c.signal);c.abort();assert.equal(await aborted,false);
  const closed=gate.request({title:'Close',items:[]});gate.cancel();assert.equal(await closed,false);
 });
-test('AshBridge auto-approve and session-wide decisions cannot approve future explicit operations',async()=>{
+test('legacy file approval and session-wide decisions cannot approve future explicit operations',async()=>{
  const e=env(),{ExplicitApprovals}=e.load('src/host-operations.ts'),{AshBridge}=e.load('src/bridges/ash.ts');
  const events=[],gate=new ExplicitApprovals((name,payload)=>events.push({name,...payload}));
  const b=Object.create(AshBridge.prototype);Object.assign(b,{explicitApprovals:gate,pendingPermissions:new Map(),permissionSessionApproved:new Set()});
  const first=gate.request({title:'Confirm',items:[]});b.setAutoApprove(true);assert.equal(events.length,1);
  b.decidePermission(events[0].requestId,'approved',true);assert.equal(await first,true);assert.equal(b.permissionSessionApproved.size,0);
- const second=gate.request({title:'Again',items:[]});assert.equal(events.at(-1).name,'permission:request');gate.cancel();assert.equal(await second,false);
+ const second=gate.request({title:'Again',items:[]});assert.equal(events.at(-1).name,'permission:request');
+ const id=events.at(-1).requestId, n=events.length;
+ b.setAutoApprove(true,'all');
+ const preview={title:'Workflow',manualOnly:true,items:[]};
+ let remembered=false;
+ assert(await gate.request(preview,undefined,undefined,()=>{remembered=true}));
+ assert(await gate.request(preview,undefined,{application:'fixture',remember(){remembered=true}}));
+ assert(await gate.requestCollaboration(preview,{active:()=>false,remember(){remembered=true}}));
+ assert.equal(await gate.request(preview,AbortSignal.abort()),false);
+ assert.equal(remembered,false);assert.equal(events.length,n);
+ assert(gate.decide(id,'denied'));assert.equal(await second,false,'must not settle an older card');
+ const download=gate.request({...preview,requireInteraction:true});assert.equal(events.at(-1).name,'permission:request');gate.cancel();assert.equal(await download,false);
+ b.setAutoApprove(false);const off=gate.request(preview);assert.equal(events.at(-1).name,'permission:request');gate.cancel();assert.equal(await off,false);
+});
+test('collaboration grants settle only eligible requests, including concurrent batches',async()=>{
+ const f=fixture(), events=[], gate=new f.ExplicitApprovals((name,payload)=>events.push({name,...payload}));
+ const preview={title:'Create',items:[]}; let saves=0;
+ const grant={active:()=>!!saves,remember:()=>{saves++}};
+ const ask=()=>gate.requestCollaboration(preview,grant);
+ const denied=ask();gate.decide(events.at(-1).requestId,'denied',true);assert.equal(await denied,false);
+ const once=ask();gate.decide(events.at(-1).requestId,'approved');assert(await once);assert.equal(saves,0);
+ const other=gate.request(preview), unrelated=events.at(-1).requestId;
+ const first=ask(),next=ask();assert.equal(events.at(-1).collaboration,true);
+ gate.decide(events.at(-1).requestId,'approved',true);assert(await first);assert(await next);assert.equal(saves,1);
+ const n=events.length;assert(await ask());assert.equal(events.length,n);
+ assert(gate.decide(unrelated,'denied'));assert.equal(await other,false);
+ const bad=gate.requestCollaboration(preview,{active:()=>false,remember(){throw Error('disk full')}});
+ gate.decide(events.at(-1).requestId,'approved',true);assert.equal(await bad,false);
 });
 test('desktop approval remembers only on an explicit live extended decision',async()=>{
  const f=fixture(),events=[],gate=new f.ExplicitApprovals((name,payload)=>events.push({name,...payload}),100);

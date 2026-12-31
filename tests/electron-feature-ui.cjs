@@ -14,8 +14,9 @@ const root = path.resolve(__dirname, '../web');
 const watchdog = setTimeout(() => app.exit(1), 40000);
 app.whenReady().then(async () => {
   let window, server;
-  let legacy = false, revision = '1', stored = { label: 'Fixture', limit: 4, enabled: true, choice: 'one', keep: { token: 'fixture-preserved' } };
+  let legacy = false, failRead = false, revision = '1', stored = { label: 'Fixture', limit: 4, enabled: true, choice: 'one', keep: { token: 'fixture-preserved' } };
   const writes = [];
+  let failSave = false;
   const builtins = ['quick-prompts', 'skills-marketplace', 'provider-balance'].map(id => ({ id, name: id, scope: id === 'mobile-access' ? 'application' : 'frontend', enabled: true, state: 'active' }));
   const declaration = { id: 'fixture-ui', name: 'Fixture UI', scope: 'frontend', enabled: true, state: 'active', pluginId: 'fixture-bound-id', configNamespaces: ['fixture-settings'], ui: { version: 1, panels: [{ id: 'overview', title: 'Project helper', components: [
     { type: 'text', text: '<img src=x onerror=alert(1)> is plain text' },
@@ -48,10 +49,12 @@ app.whenReady().then(async () => {
         writes.push({ type: 'feature', id, ...body }); json({ version: 1, features }); return;
       }
       if (url.pathname === '/api/plugins/config') {
+        if (req.method === 'GET' && failRead) { json({ error: 'fixture read unavailable' }, 503); return; }
         let input;
         if (req.method === 'PUT') { let raw = ''; for await (const part of req) raw += part; input = JSON.parse(raw); }
         assert.equal(input?.id || url.searchParams.get('id'), 'fixture-bound-id'); assert.equal(input?.namespace || url.searchParams.get('namespace'), 'fixture-settings');
         if (input) {
+          if (failSave) { assert.equal(input.config.limit, 8); json({ error: 'fixture save unavailable' }, 503); return; }
           writes.push({ type: 'config', ...input });
           if (input.revision !== revision) { json({ error: 'changed elsewhere' }, 409); return; }
           stored = input.config; revision = String(Number(revision) + 1);
@@ -128,10 +131,47 @@ app.whenReady().then(async () => {
     await run(`const number=document.querySelector('.extension-panel input[type="number"]');number.value='9';number.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.extension-panel .p-btn-primary').click();`);
     await wait(`document.querySelector('.extension-panel .plugins-message').textContent.includes('changed') || document.querySelector('.extension-panel .plugins-message').textContent.includes('修改')`, 'revision conflict');
     assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '9'); assert.equal(stored.limit, 7);
+    const beforeInvalid = writes.length;
+    await run(`const number=document.querySelector('.extension-panel input[type="number"]');number.value='';number.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.extension-panel .p-btn-primary').click();`);
+    assert.match(await js(`document.querySelector('.extension-panel .plugins-message').textContent`), /Invalid number field/, 'a previous conflict must not hide a new validation error');
+    assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '');
+    assert.equal(writes.length, beforeInvalid, 'invalid draft must not issue a PUT');
+    await run(`const number=document.querySelector('.extension-panel input[type="number"]');number.value='9';number.dispatchEvent(new Event('input',{bubbles:true}));`);
+    assert.match(await js(`document.querySelector('.extension-panel .plugins-message').textContent`), /changed|修改/, 'the revision conflict remains after correcting the draft');
+    await run(`document.querySelector('.extension-panel .plugin-config-actions .p-btn').click()`);
+    assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '9');
+    failRead = true;
+    await run(`document.querySelector('.extension-panel .plugin-config-actions .p-btn').click()`);
+    await wait(`!document.querySelector('.extension-panel .plugin-config-actions .p-btn').disabled`, 'failed reload settled');
+    assert.match(await js(`document.querySelector('.extension-panel .plugins-message').textContent`), /fixture read unavailable/);
+    assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '9');
+    const editAfterFailure = value => run(`const number=document.querySelector('.extension-panel input[type="number"]');
+      number.value='${value}';number.dispatchEvent(new Event('input',{bubbles:true}));
+      return document.querySelector('.extension-panel .plugins-message').textContent;`);
+    const afterRead = await editAfterFailure(8);
+    failRead = false;
+    failSave = true;
+    await run(`document.querySelector('.extension-panel .p-btn-primary').click()`);
+    await wait(`document.querySelector('.extension-panel .plugins-message').textContent.includes('fixture save unavailable')`, 'failed retry takes priority over conflict');
+    failSave = false;
+    const afterSave = await editAfterFailure(9);
+    const conflict = text => /changed|修改/.test(text);
+    assert.deepEqual({ read: conflict(afterRead), save: conflict(afterSave) }, { read: true, save: true },
+      `the conflict must survive a failed reload and save: ${afterRead} / ${afterSave}`);
+    assert.equal(stored.limit, 7);
     await run(`document.querySelector('.extension-panel .plugin-config-actions .p-btn').click()`);
     assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '9');
     await run(`document.querySelector('.extension-panel .plugin-config-actions .p-btn').click()`);
     await wait(`document.querySelector('.extension-panel input[type="number"]').value === '7'`, 'explicit reload');
+    await run(`const limit=document.querySelector('.extension-panel input[type="number"]');
+      const reload=document.querySelector('.extension-panel .plugin-config-actions .p-btn');
+      for (const value of ['8','9']) {
+        limit.value=value; limit.dispatchEvent(new Event('input',{bubbles:true})); reload.click();
+      }`);
+    await wait(`!document.querySelector('.extension-panel .plugin-config-actions .p-btn').disabled`, 'reload after further editing settled');
+    assert.equal(await js(`document.querySelector('.extension-panel input[type="number"]').value`), '9', 'an earlier reload confirmation must not discard a newer edit');
+    await run(`document.querySelector('.extension-panel .plugin-config-actions .p-btn').click()`);
+    await wait(`document.querySelector('.extension-panel input[type="number"]').value === '7'`, 'explicit reload of newer edit');
     await run(`document.querySelector('.extension-action').click()`);
     assert.equal(await js(`document.getElementById('query').value`), 'Please review this project');
     const draftFields = await js(`['First collision draft','Second collision draft','First cross panel draft','Second cross panel draft'].map(text=>{const label=[...document.querySelectorAll('.extension-panel label')].find(label=>label.textContent===text);return {id:label.htmlFor,value:document.getElementById(label.htmlFor).value}})`);

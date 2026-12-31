@@ -43,6 +43,12 @@
         const result = await load(controller.signal);
         if (controller.signal.aborted) throw new DOMException('Read cancelled', 'AbortError');
         return result;
+      } catch (error) {
+        // Only a view change is silent. Fetch can report AbortError for a
+        // deadline too, including while reading the response body.
+        if (parent.aborted) throw new DOMException('Read cancelled', 'AbortError');
+        if (controller.signal.aborted) throw new DOMException('Read timed out', 'TimeoutError');
+        throw error;
       } finally {
         clearTimeout(timer);
         parent.removeEventListener('abort', cancel);
@@ -186,6 +192,11 @@
     }
     const validRow = item => typeof item?.id === 'string' && item.id && ['user', 'assistant'].includes(item.role) && typeof item.text === 'string';
     const plans = new Map(), diagnostics = new Map();
+    function mountDiagnostics(article, nodes) {
+      // Pre-steer work belongs before the user's bubble, not inside it.
+      const anchor = article.classList.contains('history-user') ? article : article.querySelector('.conversation-history-text');
+      anchor.before(...nodes);
+    }
     function insert(messages, prepend = false) {
       const batch = document.createDocumentFragment();
       for (const item of messages) {
@@ -193,9 +204,16 @@
         ids.add(item.id);
         if (item.id === pinnedId) pinned.replaceChildren();
         const article = row(item);
-        const nodes = diagnostics.get(item.id);
-        if (nodes) article.querySelector('.conversation-history-text').before(...nodes);
+        // User rows can carry work completed before a steer. Keep its saved
+        // card alongside live diagnostics, not inside the user's bubble.
+        const activity = item.role === 'user' && article.querySelector(':scope > .history-activity');
+        if (activity) {
+          activity.dataset.beforeMessage = item.id;
+          batch.append(activity);
+        }
         batch.append(article);
+        const nodes = diagnostics.get(item.id);
+        if (nodes) mountDiagnostics(article, nodes);
         const plan = plans.get(item.id);
         if (plan) batch.append(plan);
       }
@@ -218,15 +236,22 @@
     visibility();
     return {
       root, boundary: token(metadata.boundary), pause: stop,
+      // Detail, attachment and activity controls retain their original cursors.
+      // After a conflict rebuild from the next snapshot, even on the same branch.
+      get staleDetail() { return staleDetail; },
       attachDiagnostics(id, nodes) {
         if (!nodes.length || !/^[a-f0-9]{8}$/.test(id)) return;
-        const article = rows.querySelector(`.history-assistant[data-history-id="${id}"]`);
+        const article = rows.querySelector(`.conversation-history-message[data-history-id="${id}"]`);
         if (!article && !before) return;
         const saved = diagnostics.get(id) ?? [];
         saved.push(...nodes);
         diagnostics.set(id, saved);
-        if (article) article.querySelector('.conversation-history-text').before(...nodes);
+        if (article) mountDiagnostics(article, nodes);
         else rows.before(...nodes);
+      },
+      detachPlan(plan) {
+        const id = plan.dataset.planOwner;
+        if (plans.get(id) === plan) plans.delete(id);
       },
       attachPlan(id, plan) {
         if (!/^[a-f0-9]{8}$/.test(id)) return false;
@@ -248,7 +273,7 @@
             const incoming = new Set(next.context.map(message => message?.id));
             const overlap = [...rows.children].some(node => incoming.has(node.dataset.historyId));
             if (!earlierLoaded || !overlap) {
-              for (const node of [...rows.children]) if (!incoming.has(node.dataset.historyId)) {
+              for (const node of [...rows.children]) if (!incoming.has(node.dataset.historyId ?? node.dataset.beforeMessage)) {
                 ids.delete(node.dataset.historyId); node.remove();
               }
               earlierLoaded = false;

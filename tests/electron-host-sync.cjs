@@ -80,15 +80,10 @@ app.whenReady().then(async () => {
     const pickerRetainedFocus = await js(`(async () => {
       const m = await import('/js/session-manager.js');
       const sse = await import('/js/sse.js');
-      const chip = document.createElement('button');
-      const wrap = document.createElement('div');
-      wrap.className = 'chat-wrap'; wrap.dataset.uiUsageModelShow = 'true';
-      // Leave room above the fixture chip, as the real composer does.
-      wrap.style.cssText = 'position:fixed;left:300px;bottom:80px';
-      document.body.append(wrap); wrap.append(chip);
+      const chip = document.querySelector('#form .composer-model-btn');
       const {signal} = await import('/vendor/signals-core.js');
       const backendAvailability = signal(undefined);
-      const target = {id:${JSON.stringify(b.instanceId)}, state:{}, agentInfo:{}, modelEl:chip, modelPickerEl:wrap,
+      const target = {id:${JSON.stringify(b.instanceId)}, state:{}, agentInfo:{},
         backendAvailability, get backendUnavailable() { return backendAvailability.value; }};
       m.sessions.set(target.id,target);
       sse.seedSessionInfo(target,{model:'fixture',provider:'deepseek'});
@@ -127,7 +122,7 @@ app.whenReady().then(async () => {
         if (!document.querySelector('.model-dropdown').hidden || document.activeElement !== input)
           throw Error('Late catalog reopened the model picker or stole composer focus');
       } finally { window.fetch = originalFetch; }
-      m.activeSessionId.value = ''; wrap.remove(); m.sessions.delete(target.id);
+      m.activeSessionId.value = ''; m.sessions.delete(target.id);
       return retained;
     })()`);
     assert.equal(pickerRetainedFocus,true,'late tab switch must not steal keyboard input from model search');
@@ -239,7 +234,7 @@ app.whenReady().then(async () => {
     })()`);
     // Preserve both a project management draft and the active conversation's
     // composer/tab state while another client changes membership.
-    await js(`(async()=>{const m=await import('/js/session-manager.js');window.removes=0;window.conversation={id:${JSON.stringify(a.instanceId)},remove(){window.removes++}};m.sessions.set(window.conversation.id,window.conversation);m.openTabs.value=[window.conversation.id];m.activeSessionId.value=window.conversation.id;document.getElementById('query').value='unsent conversation draft';const toggle=document.querySelector('.project-toggle');if(toggle.getAttribute('aria-expanded')==='false')toggle.click();document.querySelector('.project-heading .project-more').click();document.querySelector('.project-group .project-manage').click();window.draftDialog=document.querySelector('dialog');window.draftInput=window.draftDialog.querySelector('input');window.draftInput.value='unsaved project draft';})()`);
+    await js(`(async()=>{const m=await import('/js/session-manager.js');window.removes=0;window.conversation={id:${JSON.stringify(a.instanceId)},remove(){window.removes++}};m.sessions.set(window.conversation.id,window.conversation);m.openTabs.value=[window.conversation.id];m.activeSessionId.value=window.conversation.id;document.getElementById('query').value='unsent conversation draft';const toggle=document.querySelector('.project-toggle');if(toggle.getAttribute('aria-expanded')==='false')toggle.click();document.querySelector('.project-heading .project-more').click();window.draftDialog=document.querySelector('dialog');window.draftInput=window.draftDialog.querySelector('input');window.draftInput.value='unsaved project draft';})()`);
     delayNextSessions = true; await js(`document.dispatchEvent(new CustomEvent('ash:sessions-changed'))`);
     for (let i = 0; i < 200 && !held; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert(held, 'failed to hold an actual stale /sessions response');
@@ -312,7 +307,7 @@ app.whenReady().then(async () => {
     await jsSecond(`(async()=>{document.getElementById('page-loader')?.remove();await import('/js/sidebar.js');})()`);
     const projectSel = JSON.stringify(`[data-project-group="${updatedProject.id}"]`);
     await wait(`document.querySelector(${projectSel})?.textContent.includes(${JSON.stringify(from)})`,500,jsSecond);
-    await jsSecond(`(()=>{const group=document.querySelector(${projectSel}),toggle=group.querySelector('.project-toggle');if(toggle.getAttribute('aria-expanded')==='false')toggle.click();group.querySelector('.project-more').click();group.querySelector('.project-manage').click();const dialog=document.querySelector('dialog');dialog.querySelector('input').value=${JSON.stringify(to)};dialog.querySelector('.primary').click();})()`);
+    await jsSecond(`(()=>{const group=document.querySelector(${projectSel}),toggle=group.querySelector('.project-toggle');if(toggle.getAttribute('aria-expanded')==='false')toggle.click();group.querySelector('.project-heading .project-more').click();const dialog=document.querySelector('dialog');dialog.querySelector('input').value=${JSON.stringify(to)};dialog.querySelector('.primary').click();})()`);
     await wait(`!document.querySelector('dialog') && document.querySelector(${projectSel})?.textContent.includes(${JSON.stringify(to)})`,500,jsSecond);
     await wait(`document.querySelector('${option}')?.textContent.includes(${JSON.stringify(to)})`);
     assert.equal(await js(`document.activeElement.id`),'sidebar-find-input');

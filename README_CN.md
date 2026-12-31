@@ -7,9 +7,9 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.1.3 源码](https://github.com/firslov/alpha/tree/v0.1.3)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.3.0 源码](https://github.com/firslov/alpha/tree/v0.3.0)
 
-**0.1.3 更新**：Antigravity 按当前模型显示剩余额度。修复队列停止失效、协作消息投递异常后持续忙碌和回执损坏时远控请求重复执行的问题。[更新日志](CHANGELOG.md)
+**0.3.0 更新**：同一段工作中，能相互核对的历史步骤和实时记录合并显示。展开即可查看工具的原始参数和结果。长对话按需加载更早的消息，也可以在手机上跟进工作流。[更新日志](CHANGELOG.md)
 
 **额度查询**：在桌面端启用「余额查询」后，点击模型旁的 Codex 或 Google Antigravity 余量，查看剩余比例和重置时间。Codex 还会显示账号提供的 Credits。
 
@@ -50,7 +50,7 @@ npm start
 2. 先让智能体检查一个文件。你可以查看流式回复、展开工具调用、预览文件并处理审批请求。后续消息可以排队，也可以在当前轮次执行中补充指令。需要继续工作时，搜索并重新打开历史会话。
 3. 需要并行处理时，将多个会话加入同一项目，分配不同任务并核对各成员的交付结果。
 
-在单个会话内，主模型决定是否分工、角色与任务范围，以及何时并行或续跑。原生 `spawn_agent` 角色（`plan`、`explore`、`reviewer`、`research`、`worker`）沿用当前会话模型和支持的推理选项，不设独立子代理菜单。主模型可临时使用[自定义角色](docs/custom-subagents.md)；保存角色或预授权写入指定文件均须你明确要求并手动批准。
+在单个会话内，主模型决定是否分工、角色与任务范围，以及何时并行或续跑。原生 `spawn_agent` 角色（`plan`、`explore`、`reviewer`、`research`、`worker`）沿用当前会话模型，不设独立子代理菜单。新任务默认继承推理档位、使用标准速度，可单独指定模型支持的 `thinking`。如明确要求 Codex Fast，可在单个任务或并行数组的相应任务中设置 `thinking: "low", fast: true`。Fast 可能消耗更多额度，每批单独确认一次；续接保留原推理档位，恢复标准速度。主模型可临时使用[自定义角色](docs/custom-subagents.md)；保存角色或预授权写入指定文件均须你明确要求并手动批准。
 
 扩展可提供定时任务、语音输入、浏览器自动化和个人记忆等功能。实际可用性取决于安装情况、配置与系统权限。启用第三方代码前请阅读[插件安装指南](docs/plugin-installation.md)。
 

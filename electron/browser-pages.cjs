@@ -431,30 +431,35 @@ function createBrowserPages({
             }
             p.lastOpen = url.href;
             // Reopening the same URL refreshes its current state for recurring tasks.
+            // stop() only interrupts navigation, not an outstanding CDP command.
+            // Race each await separately so a late reply cannot start a new load.
+            const interrupted = Promise.withResolvers();
             const abort = () => {
+              interrupted.reject(active.reason ?? Error('Browser navigation timed out.'));
               if (!p.contents.isDestroyed()) p.contents.stop();
             };
+            const wait = operation => Promise.race([operation, interrupted.promise]);
             active.addEventListener('abort', abort, { once: true });
             const timeout = setTimeout(abort, 20000);
             try {
               // Chromium only initializes a renderer after its first navigation.
               // An unmounted view needs a layout viewport before site scripts run.
               if (p.viewport === 'initial') {
-                await p.contents.loadURL('about:blank');
+                await wait(p.contents.loadURL('about:blank'));
                 active.throwIfAborted();
                 if (p.viewport === 'initial') {
                   p.viewport = 'virtual';
-                  await p.command('Emulation.setDeviceMetricsOverride', {
+                  await wait(p.command('Emulation.setDeviceMetricsOverride', {
                     width: 480,
                     height: 640,
                     deviceScaleFactor: 0,
                     mobile: false,
                     dontSetVisibleSize: true,
-                  });
+                  }));
                   active.throwIfAborted();
                 }
               }
-              await p.contents.loadURL(url.href);
+              await wait(p.contents.loadURL(url.href));
               active.throwIfAborted();
               if (!p.hasLoadedPage) {
                 const history = p.contents.navigationHistory;

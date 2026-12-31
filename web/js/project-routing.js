@@ -40,20 +40,6 @@ function capability(model, target) {
   }
   return { thinking, distance };
 }
-export const priceKey = (provider, model) => 'project-usage.prices.v1:' + JSON.stringify([provider, model]);
-
-// Match nonnegative number inputs, retaining blank fields separately from explicit zeroes.
-const decimal = /^(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?$/;
-export function readPrices(provider, model) {
-  const row = read(priceKey(provider, model));
-  if (!Array.isArray(row) || row.length !== 3) return ['', '', ''];
-  return row.map(v => typeof v === 'string' && decimal.test(v) && Number.isFinite(Number(v)) ? v : '');
-}
-
-function price(model) {
-  const row = readPrices(model.provider, model.id);
-  return row.includes('') ? Infinity : +row[0] + +row[1] + +row[2];
-}
 
 export function recommendRoute({ title, task, catalog, mode, provider, quota = '' }) {
   const types = taskTypes();
@@ -69,20 +55,17 @@ export function recommendRoute({ title, task, catalog, mode, provider, quota = '
   const minimum = Math.min(...remaining);
   const candidates = rows.map(model => {
     const codex = model.provider.trim().toLowerCase() === 'codex';
-    return { model, ...capability(model, targets[type]), codex, low: codex && minimum <= 10, price: codex ? Infinity : price(model) };
+    return { model, ...capability(model, targets[type]), codex, low: codex && minimum <= 10 };
   });
   if (candidates.some(c => c.codex)) {
     reasons.push(text('Codex 剩余 ', 'Codex remaining ') + (quota || text('未知', 'unknown')));
     if (minimum <= 10) reasons.push(text('额度低，降低优先级', 'Low quota, deprioritized'));
   }
   const best = candidates.filter(c => !c.codex || minimum > 0).sort((a, b) =>
-    Number(a.low) - Number(b.low) || a.distance - b.distance || a.price - b.price)[0];
+    Number(a.low) - Number(b.low) || a.distance - b.distance)[0];
   if (!best) return result(text('额度已用尽', 'Quota exhausted'));
   const { model, thinking } = best;
   reasons.push(thinking === 'default' ? text('无匹配档位，使用默认', 'No matching level; using default') :
     text('最接近目标强度 ', 'Closest to target ') + targets[type]);
-  if (!best.codex) reasons.push(Number.isFinite(best.price)
-    ? text('本地三项单价合计 $', 'Sum of three local rates $') + best.price
-    : text('本地价格未知', 'Local price unknown'));
   return result(`${model.id} · ${model.provider} · ${thinking}`, { model, thinking });
 }

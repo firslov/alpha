@@ -12,8 +12,8 @@ interface WriterOptions {
   batchMilliseconds?: number;
   drainTimeoutMs?: number;
 }
-type Frame = { kind: 'frame'; text: string; offset: number; bytes: number };
-type Replay = { kind: 'replay'; source: Iterator<string>; current?: Frame; done(value: boolean): void };
+type Frame = { kind: 'frame'; text: string; offset: number };
+type Replay = { kind: 'replay'; source: Iterator<string>; reading?: boolean; current?: Frame; done(value: boolean): void };
 type Barrier = { kind: 'barrier'; done(value: boolean): void };
 type Item = Frame | Replay | Barrier;
 const writers = new WeakMap<ServerResponse, SseWriter>();
@@ -73,19 +73,27 @@ export class SseWriter {
       this.close(); return false;
     }
     this.queuedBytes += bytes;
-    this.queue.push({ kind: 'frame', text, offset: 0, bytes });
+    this.queue.push({ kind: 'frame', text, offset: 0 });
     this.pump();
     return !this.stopped;
   }
 
+  private canReplay(): boolean {
+    if (!this.available()) return false;
+    if (this.queue.length < this.limits.maxQueuedFrames && this.replaySources < this.limits.maxReplaySources) return true;
+    this.close(); return false;
+  }
+
   /** Synchronously reserves the source's FIFO position; resolves false on close. */
   replay(frames: Iterable<string>): Promise<boolean> {
-    if (!this.available()) return Promise.resolve(false);
-    if (this.queue.length >= this.limits.maxQueuedFrames || this.replaySources >= this.limits.maxReplaySources) {
-      this.close(); return Promise.resolve(false);
-    }
+    if (!this.canReplay()) return Promise.resolve(false);
     let source: Iterator<string>;
     try { source = frames[Symbol.iterator](); } catch { this.close(); return Promise.resolve(false); }
+    // Iterator hooks can synchronously close or fill the queue before admission.
+    if (!this.canReplay()) {
+      try { source.return?.(); } catch { /* Already disconnected. */ }
+      return Promise.resolve(false);
+    }
     return new Promise(resolve => {
       this.replaySources++;
       this.queue.push({ kind: 'replay', source, done: resolve });
@@ -125,7 +133,10 @@ export class SseWriter {
     this.response.removeListener('finish', this.onClose);
     for (const item of this.queue.splice(0)) {
       if (item.kind === 'replay') {
-        try { item.source.return?.(); } catch { /* No client remains to receive errors. */ }
+        // A generator cannot return while its next() is still executing.
+        const release = () => { try { item.source.return?.(); } catch { /* Already disconnected. */ } };
+        if (item.reading) void Promise.resolve().then(release);
+        else release();
         item.done(false);
       } else if (item.kind === 'barrier') item.done(false);
     }
@@ -153,25 +164,33 @@ export class SseWriter {
         let frame: Frame;
         if (item.kind === 'replay') {
           if (!item.current) {
+            item.reading = true;
             const next = item.source.next();
-            if (next.done) { this.queue.shift(); this.replaySources--; item.done(true); continue; }
-            if (typeof next.value !== 'string') throw new Error('Invalid SSE replay frame');
-            item.current = { kind: 'frame', text: next.value, offset: 0, bytes: 0 };
+            item.reading = false;
+            if (!this.available()) break;
+            // Iterator results can expose getters that close the response.
+            const done = next.done;
+            if (!this.available()) break;
+            if (done) { this.queue.shift(); this.replaySources--; item.done(true); continue; }
+            const text = next.value;
+            if (!this.available()) break;
+            if (typeof text !== 'string') throw new Error('Invalid SSE replay frame');
+            item.current = { kind: 'frame', text, offset: 0 };
           }
           frame = item.current;
         } else frame = item;
         // Bound Node's native buffer even when a history record contains a large
         // image/result. Keep valid UTF-16 pairs intact across individual writes.
-        const chunkUnits = Math.max(2, Math.min(16_384, Math.floor(this.limits.maxQueuedBytes / 3)));
+        const chunkUnits = Math.max(1, Math.min(16_384, Math.floor(this.limits.maxQueuedBytes / 3)));
         let end = Math.min(frame.text.length, frame.offset + chunkUnits);
         if (end < frame.text.length && end > frame.offset) {
           const left = frame.text.charCodeAt(end - 1), right = frame.text.charCodeAt(end);
-          if (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff) end--;
+          if (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff) end += chunkUnits === 1 ? 1 : -1;
         }
         const chunk = frame.text.slice(frame.offset, end), size = Buffer.byteLength(chunk);
         if (this.pendingBytes + (item.kind === 'replay' ? size : 0) > this.limits.maxQueuedBytes) { this.close(); break; }
         frame.offset = end;
-        if (item.kind === 'frame') { this.queuedBytes -= size; frame.bytes -= size; }
+        if (item.kind === 'frame') this.queuedBytes -= size;
         if (end === frame.text.length) {
           if (item.kind === 'replay') item.current = undefined;
           else this.queue.shift();

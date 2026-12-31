@@ -168,6 +168,28 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.querySelector('.plugin-toggle').getAttribute('aria-checked')`), 'false');
     await js(`document.getElementById('plugins-refresh').click()`);
     await wait(`document.querySelectorAll('.plugin-item').length === ${plugins.length} && !document.getElementById('plugins-refresh').disabled`);
+    // Hold the first parsed snapshot, not a network connection: Chromium may serialize identical GETs.
+    await js(`(async()=>{
+      const original=window.fetch, read=Promise.withResolvers(), release=Promise.withResolvers();
+      window.releaseInventory=release.resolve;
+      window.fetch=async (url,options)=>{
+        if(url!=='/api/plugins')return original(url,options);
+        window.fetch=original;
+        const response=await original(url,options), snapshot=await response.json();
+        read.resolve(); await release.promise;
+        return Response.json(snapshot);
+      };
+      document.getElementById('plugins-refresh').click(); await read.promise;
+    })()`);
+    plugins[1].enabled=true;
+    try {
+      await js(`document.dispatchEvent(new CustomEvent('ash:host-state-changed',{detail:{domains:['extensions']}}))`);
+      await wait(`document.getElementById('plugin-toggle-two')?.getAttribute('aria-checked')==='true'`);
+    } finally { await js(`window.releaseInventory();delete window.releaseInventory`); }
+    await wait(`!document.getElementById('plugins-refresh').disabled`);
+    assert.equal(await js(`document.getElementById('plugin-toggle-two').getAttribute('aria-checked')`),'true','late manual refresh cannot replace the newer host snapshot');
+    assert.equal(await js(`document.getElementById('plugins-message').textContent`),'');
+    plugins[1].enabled=false;
     delay = 200;
     await js(`document.getElementById('plugins-refresh').click(); document.getElementById('plugins-close').click(); document.getElementById('plugins-toggle').click()`);
     await wait(`document.querySelectorAll('.plugin-item').length === ${plugins.length}`);
@@ -235,9 +257,12 @@ app.whenReady().then(async () => {
     await edit('{bad'); await js(`document.querySelector('.plugin-config-save').click()`);
     await wait(`document.querySelector('.plugin-config-message').textContent.includes('JSON')`); assert.equal(configWrites, 0);
     await edit(JSON.stringify({ endpoint: 'https://example.invalid/search', limit: 12 }));
+    await js(`document.querySelector('.plugin-config-read').click()`);
+    assert.equal(await js(`document.querySelector('.plugin-config-confirm').hidden`), false);
     await js(`document.querySelector('.plugin-config-save').click()`);
     await wait(`!document.querySelector('.plugin-config-save').disabled && document.querySelector('.plugin-config-message').textContent.includes('已保存')`);
     assert.equal(configs.get('literature').config.limit, 12);
+    assert.equal(await js(`document.querySelector('.plugin-config-confirm').hidden`), true, 'saving resolves the pending draft confirmation');
     await edit('{"limit": 91}');
     await js(`document.querySelector('.plugin-advanced').open=false`);
     await wait(`!document.querySelector('.plugin-advanced').open`);
@@ -264,8 +289,19 @@ app.whenReady().then(async () => {
     assert(await js(`['plugin-toggle-one','plugin-approval-toggle-one'].every(id=>document.getElementById(id)?.disabled===false)`));
     for (const width of [1180, 390]) {
       win.setContentSize(width, 900);
-      await js(`document.querySelectorAll('.plugin-details').forEach(d => d.open=true)`);
+      await js(`document.documentElement.dataset.theme='${width === 1180 ? 'light' : 'dark'}';
+        document.querySelectorAll('.plugin-details').forEach(d => d.open=true)`);
       await new Promise(r => setTimeout(r, 80));
+      assert(await js(`(() => {
+        const refresh=document.getElementById('plugins-refresh'), hint=document.querySelector('.plugin-apply');
+        refresh.focus(); // Bring the toolbar back into view after editing the configuration.
+        const row=refresh.getBoundingClientRect(), box=hint.getBoundingClientRect();
+        hint.click();
+        return hint.textContent==='新会话生效' && hint.tabIndex<0 && !hint.matches('[role], [aria-expanded], [aria-controls]') &&
+          !document.getElementById('plugins-intro') && getComputedStyle(hint,'::after').content==='none' &&
+          box.height>0 && box.left>=row.right && box.top>=row.top && box.bottom<=row.bottom &&
+          hint.scrollWidth<=hint.clientWidth+1 && document.activeElement===refresh;
+      })()`), `new-session hint should be plain text beside refresh at ${width}px`);
       const bounds = await js(`(() => { const p=document.getElementById('plugins-overlay'), r=p.getBoundingClientRect(); return { left:r.left, right:r.right, width:innerWidth, overflow:p.scrollWidth-p.clientWidth, items:[...p.querySelectorAll('.plugin-item')].map(e=>e.scrollWidth-e.clientWidth) }; })()`);
       assert(bounds.right - bounds.left > 100);
       assert(bounds.left >= -1 && bounds.right <= bounds.width + 1, JSON.stringify(bounds));
@@ -279,7 +315,34 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.activeElement.id`), 'plugins-toggle');
     assert.equal(await js(`document.querySelectorAll('#plugins-toggle').length === 1 && !!document.querySelector('.toolbar #plugins-toggle') && !document.querySelector('#config-overlay #plugins-toggle')`), true);
     assert.equal(await js(`document.getElementById('plugins-toggle').getAttribute('aria-expanded')`), 'false');
-    await js(`import('/js/config-panel.js').then(() => document.getElementById('config-toggle').click())`);
+    await js(`(async()=>{
+      const {activeSessionId}=await import('/js/store.js');window.oldActiveId=activeSessionId.peek();activeSessionId.value='aaaaaa';
+      const original=window.fetch;window.restoreGrantTest=()=>{window.fetch=original;activeSessionId.value=window.oldActiveId};
+      window.approvalWrites=[];
+      window.fetch=(url,opts)=>{
+        if(url==='/api/settings/auto-approve') {
+          if(opts?.method==='PUT') window.approvalWrites.push(JSON.parse(opts.body));
+          return Promise.resolve(Response.json(window.approvalWrites.at(-1) || {autoApprove:true,scope:'files'}));
+        }
+        if(url!=='/aaaaaa/collaboration-grant')return original(url,opts);
+        window.grantMethod=opts.method;return Promise.resolve(Response.json({active:opts.method==='GET'}))};
+      await import('/js/config-panel.js');document.getElementById('config-toggle').click();
+    })()`);
+    await wait(`document.getElementById('config-revoke-collaboration')?.offsetWidth>0`);
+    await js(`document.getElementById('config-revoke-collaboration').click()`);
+    await wait(`window.grantMethod==='DELETE'&&document.getElementById('config-revoke-collaboration').hidden`);
+    await wait(`document.getElementById('config-auto-approve').checked && !document.querySelector('[data-i18n="permission.auto_approve.legacy"]').hidden`);
+    await js(`document.getElementById('config-auto-approve').click()`);
+    await wait(`approvalWrites.length===1 && !approvalWrites[0].autoApprove && !document.getElementById('config-auto-approve').disabled`);
+    assert(await js(`(() => {
+      const toggle=document.getElementById('config-auto-approve');toggle.click();
+      const field=toggle.closest('.config-field');
+      return !toggle.checked && approvalWrites.length===1 && field.querySelector('.armed') &&
+        field.scrollWidth<=field.clientWidth+1 && field.innerText.includes('工作流');
+    })()`), 'first click warns without granting; fits the narrow drawer');
+    await js(`document.getElementById('config-auto-approve').click()`);
+    await wait(`approvalWrites.length===2 && approvalWrites[1].scope==='all' && approvalWrites[1].autoApprove && document.getElementById('config-auto-approve').checked`);
+    await js(`window.restoreGrantTest()`);
     await wait(`!document.getElementById('config-overlay').hidden && !document.getElementById('config-save').disabled`);
     await js(`document.getElementById('plugins-toggle').click()`);
     await wait(`!document.getElementById('plugins-overlay').hidden && document.getElementById('config-overlay').hidden`);

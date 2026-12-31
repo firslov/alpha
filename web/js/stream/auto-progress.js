@@ -85,12 +85,15 @@ export function createTurnProgress() {
       return;
     }
     if (!line) {
-      line = document.createElement('div');
+      line = document.createElement('span');
       line.className = 'auto-progress';
       line.setAttribute('role', 'status');
       renderers.set(line, render);
     }
-    if (line.parentNode !== box) box.insertBefore(line, box.querySelector('.execution-activity-body'));
+    const head = box.querySelector('.execution-activity-head');
+    if (!head) { line.remove(); return; }
+    if (line.parentNode !== head) head.insertBefore(line, head.querySelector('.execution-activity-count'));
+    line.dataset.workflow = workflow ? 'true' : 'false';
     const zh = lang.value === 'zh', i = zh ? 0 : 1;
     const parts = [];
     if (workflow) {

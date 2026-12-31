@@ -3,11 +3,17 @@ const profile=fs.mkdtempSync(path.join(os.tmpdir(),'plugin-install-ui-'));app.se
 const watchdog=setTimeout(()=>app.exit(1),30000);
 app.whenReady().then(async()=>{
  let win,otherWin,server,confirms=0,lists=0,previews=0,polls=0,blocked=false,done=false,rejectConfirmation=false,previewData=null,previewListEmpty=0,holdDelete=false,rejectDelete=false,releaseDelete,deletes=0;
+ const recoveryReads=[],readFailures=[];
  try{
   server=http.createServer(async(req,res)=>{
    const u=new URL(req.url,'http://localhost');res.setHeader('Content-Type','application/json');
    if(u.pathname==='/api/plugins'){lists++;res.end(JSON.stringify({plugins:[]}));return;}
    if(u.pathname==='/api/plugins/install'){
+    const action=u.searchParams.get('action');
+    if(req.method==='GET'&&(action==='previews'||action==='preview')){
+     recoveryReads.push(u.searchParams.get(action==='previews'?'requestId':'id'));
+     if(readFailures[0]?.[0]===action){res.writeHead(readFailures.shift()[1]);res.end('Read unavailable');return;}
+    }
     if(req.method==='DELETE'){deletes++;if(rejectDelete){res.writeHead(500);res.end('Cancellation failed');return;}if(holdDelete)await new Promise(resolve=>{releaseDelete=resolve;});res.end('{}');return;}
     if(u.searchParams.get('action')==='previews'){if(previewListEmpty>0){previewListEmpty--;res.end('[]');}else res.end(JSON.stringify(previewData&&previewData.requestId===u.searchParams.get('requestId')?[{token:previewData.token,requestId:previewData.requestId,name:previewData.name,version:previewData.version}]:[]));return;}
     if(u.searchParams.get('action')==='preview'){
@@ -19,7 +25,8 @@ app.whenReady().then(async()=>{
     }
     if(req.method==='POST'){
      let body='';for await(const chunk of req)body+=chunk;
-     if(JSON.parse(body).environmentRevision!==previewData?.environmentRevision){res.writeHead(409);res.end('Installation preview changed');return;}
+     if(!previewData){res.writeHead(404);res.end('Preview expired');return;}
+     if(JSON.parse(body).environmentRevision!==previewData.environmentRevision){res.writeHead(409);res.end('Installation preview changed');return;}
      confirms++;if(rejectConfirmation){res.writeHead(400);res.end('Prerequisites changed');return;}res.end(JSON.stringify({id:'fixture',state:'running',step:'setup'}));return;
     }
     polls++;res.end(JSON.stringify({id:'fixture',name:'桌面控制',version:'0.3.3',state:done?'succeeded':'running',step:'setup',restartRequired:true}));return;
@@ -168,8 +175,67 @@ app.whenReady().then(async()=>{
   assert(await js(`!!document.querySelector('#plugin-install-preview .p-btn-primary')`));
   await js(`document.querySelector('#plugin-install-preview .p-btn').click()`);await wait(`document.getElementById('plugin-install-preview').hidden`);rejectConfirmation=false;
   await js(`(()=>{const original=window.fetch;window.fetch=async(...args)=>{const response=await original(...args);if(args[1]?.method==='POST'&&String(args[0]).includes('action=preview')){window.fetch=original;throw new TypeError('Failed to fetch');}return response;};})()`);
-  previewListEmpty=2;await upload();await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')`);
+  const writesBeforeLoss=[previews,confirms,deletes];
+  recoveryReads.length=0;readFailures.push(['previews',503],['preview',503]);
+  previewListEmpty=2;await upload();await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')||!!document.querySelector('.plugin-install-error')`);
+  const rid=previewData.requestId;
+  assert.deepEqual(recoveryReads,[rid,rid,rid,rid,'fixture',rid,'fixture'],'list/detail 503 must not end recovery of the original upload');
+  await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')`);
   assert.equal(await js(`sessionStorage.getItem('ashub.pluginInstallPreview')`),'fixture','lost preview response must recover the server token after a delayed plan listing');assert.equal(await js(`document.querySelector('.plugin-install-error')?.textContent||''`),'');
+  // Model a reload with only the upload ID persisted. Permanent failures stop;
+  // transient ones use the same bounded six lookups, never a new write.
+  const reloadPanel=async()=>{
+   const loaded=once(win.webContents,'did-finish-load');win.reload();await loaded;
+   await js(`document.getElementById('page-loader').remove();document.querySelector('.app').classList.add('sidebar-collapsed');import('/js/plugins-panel.js').then(()=>document.getElementById('plugins-toggle').click())`);
+  };
+  await js(`sessionStorage.removeItem('ashub.pluginInstallPreview');sessionStorage.setItem('ashub.pluginInstallUpload',${JSON.stringify(rid)})`);
+  const notices=[];
+  for(let pass=0;pass<2;pass++){
+   recoveryReads.length=0;previewListEmpty=6;await reloadPanel();
+   await wait(`!document.getElementById('plugins-install').disabled&&!document.querySelector('.plugin-install-status.is-working')`);
+   assert.deepEqual(recoveryReads,Array(6).fill(rid),'empty reload must keep its six-read budget');
+   assert.equal(await js(`sessionStorage.getItem('ashub.pluginInstallUpload')`),rid,'retain the ID for late previews');
+   notices.push(await js(`(()=>{const box=document.getElementById('plugin-install-preview');return [!box.hidden,!!box.querySelector('.plugin-install-error')?.textContent,!!box.querySelector('.p-btn'),!!box.querySelector('.p-btn-primary')];})()`));
+  }
+  assert.deepEqual(notices,Array(2).fill([true,true,true,false]),'empty reloads must show a dismissible notice without confirmation');
+  await js(`document.querySelector('#plugin-install-preview .p-btn').click()`);
+  await wait(`document.getElementById('plugin-install-preview').hidden&&!sessionStorage.getItem('ashub.pluginInstallUpload')`);
+  recoveryReads.length=0;await reloadPanel();
+  assert.deepEqual(recoveryReads,[],'explicit dismissal stops automatic lookups');
+  assert.deepEqual([previews-1,confirms,deletes],writesBeforeLoss,'empty reload and dismissal must not write');
+  for(const [status,count,recovered] of [[403,1,false],[503,6,false],[503,1,true],['parse',1,false],['network',1,true]]){
+   recoveryReads.length=0;
+   if(typeof status==='number')readFailures.push(...Array(count).fill(['previews',status]));
+   await js(`sessionStorage.removeItem('ashub.pluginInstallPreview');sessionStorage.setItem('ashub.pluginInstallUpload',${JSON.stringify(rid)})`);
+   const loaded=once(win.webContents,'did-finish-load');win.reload();await loaded;
+   if(typeof status==='string')await js(`(()=>{const original=window.fetch;window.fetch=async(...args)=>{
+    const response=await original(...args);
+    if(!String(args[0]).includes('action=previews&'))return response;
+    window.fetch=original;
+    if(${status==='network'})throw new TypeError('Failed to fetch');
+    return new Response('{');
+   };})()`);
+   await js(`document.getElementById('page-loader').remove();document.querySelector('.app').classList.add('sidebar-collapsed');import('/js/plugins-panel.js').then(()=>document.getElementById('plugins-toggle').click())`);
+   await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')||!!document.querySelector('.plugin-install-error')`);
+   assert.deepEqual(recoveryReads,[...Array(count).fill(rid),...(recovered?[rid,'fixture']:[])],`${status}: unexpected recovery GET sequence`);
+   await wait(recovered?`!!document.querySelector('#plugin-install-preview .p-btn-primary')`:status==='parse'?`!!document.querySelector('.plugin-install-error')?.textContent`:`document.querySelector('.plugin-install-error')?.textContent==='Read unavailable'`);
+   assert.deepEqual([previews-1,confirms,deletes],writesBeforeLoss,'only the original upload may write');
+  }
+  const confirmsBeforeRecheck=confirms;
+  const recheck=()=>js(`document.querySelectorAll('#plugin-install-preview .p-btn')[1].click()`);
+  await js(`(()=>{const original=window.fetch;window.fetch=(...args)=>{if(!String(args[0]).includes('action=preview&id='))return original(...args);window.fetch=original;return Promise.resolve(new Response('Try later',{status:503}));};})()`);
+  await recheck();await wait(`document.querySelector('.plugin-install-error')?.textContent==='Try later'`);
+  assert.equal(await js(`sessionStorage.getItem('ashub.pluginInstallPreview')`),'fixture','temporary failure must allow recheck');
+  previewData=null;await recheck();await wait(`document.querySelector('.plugin-install-error')?.textContent==='Preview expired'`);
+  assert.deepEqual(await js(`[sessionStorage.getItem('ashub.pluginInstallPreview'),!!document.querySelector('#plugin-install-preview .p-btn-primary'),document.getElementById('plugins-install').disabled]`),[null,false,false],'expired recheck clears token and confirmation and unlocks selection');
+  assert.equal(confirms,confirmsBeforeRecheck,'rechecks must never submit a confirmation');
+  await upload();await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')`);
+  previewData=null;const pollsBeforeExpiry=polls;
+  await js(`document.querySelector('#plugin-install-preview .p-btn-primary').click()`);
+  await wait(`document.querySelector('.plugin-install-error')?.textContent==='Preview expired'`);
+  assert.deepEqual(await js(`[sessionStorage.getItem('ashub.pluginInstallJob'),sessionStorage.getItem('ashub.pluginInstallPreview'),!!document.querySelector('#plugin-install-preview .p-btn-primary'),document.getElementById('plugins-install').disabled]`),[null,null,false,false],'expired confirmation clears job and preview and unlocks selection');
+  assert.equal(polls,pollsBeforeExpiry,'expired confirmation must not poll for a job');
+  await upload();await wait(`!!document.querySelector('#plugin-install-preview .p-btn-primary')`);
   previewData=null;const expiredLoad=once(win.webContents,'did-finish-load');win.reload();await expiredLoad;
   await js(`document.getElementById('page-loader').remove();document.querySelector('.app').classList.add('sidebar-collapsed');import('/js/plugins-panel.js').then(()=>document.getElementById('plugins-toggle').click())`);
   await wait(`document.querySelector('.plugin-install-error')?.textContent==='Preview expired'`);

@@ -32,8 +32,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: 76px;
-  padding: 18px 16px 18px 20px;
+  min-height: 56px;
+  padding: 10px 14px 10px 18px;
   border-bottom: 1px solid var(--border-light);
   background: transparent;
   flex-shrink: 0;
@@ -97,15 +97,15 @@
 .p-btn,
 .p-btn-primary,
 .p-btn-danger {
-  min-height: 36px;
-  padding: 8px 12px;
+  min-height: 29px;
+  padding: 4px 11px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
   font-family: var(--font-sans);
-  font-size: var(--fs-sm);
-  font-weight: 500;
+  font-size: var(--fs-nav);
+  font-weight: 550;
   line-height: 1.35;
   border-radius: var(--radius-sm);
   cursor: pointer;
@@ -132,8 +132,8 @@
 .p-btn-primary:hover:not(:disabled) { background: var(--text-dim); }
 
 .p-btn-danger {
-  background: var(--error-bg);
-  border: 1px solid var(--error-border);
+  background: rgba(var(--red-rgb), .09);
+  border: var(--hairline-w) solid rgba(var(--red-rgb), .24);
   color: var(--error);
 }
 .p-btn-danger:hover:not(:disabled) { background: var(--error); color: var(--on-error); }
@@ -141,12 +141,12 @@
 /* ── Inputs ───────────────────────────────────────────────────────── */
 .p-input,
 .p-select {
-  height: 38px;
+  height: 31px;
   min-width: 0;
   padding: 0 11px;
   box-sizing: border-box;
   font-family: var(--font-sans);
-  font-size: var(--fs-md);
+  font-size: var(--fs-code);
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border-mid);
@@ -169,13 +169,13 @@ textarea.p-input { padding: 10px 12px; line-height: 1.65; }
   align-items: center;
   padding: 3px;
   gap: 3px;
-  background: var(--bg2);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-md);
+  background: var(--chrome-well-bg);
+  box-shadow: var(--chrome-well-shadow);
+  border-radius: 9px;
 }
 .p-seg-item {
   appearance: none;
-  height: 30px;
+  height: 24px;
   padding: 0 var(--space-3);
   display: inline-flex;
   align-items: center;
@@ -196,22 +196,7 @@ textarea.p-input { padding: 10px 12px; line-height: 1.65; }
 .p-seg-item.active {
   background: var(--bg-elevated);
   color: var(--text);
-  box-shadow: var(--shadow-sm);
-}
-
-/* ── Badge (count / meta) — use sparingly ─────────────────────────── */
-.p-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 18px;
-  padding: 0 6px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  line-height: 1;
-  color: var(--text-mid);
-  background: var(--bg3);
-  border-radius: var(--radius-pill);
+  box-shadow: var(--chrome-elev-shadow);
 }
 
 /* ── Section label inside a panel body ────────────────────────────── */
@@ -263,13 +248,6 @@ textarea.p-input { padding: 10px 12px; line-height: 1.65; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.p-row-meta {
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--text-faint);
-  margin-left: auto;
-  flex-shrink: 0;
 }
 
 /* ── Card (discrete content blocks only, e.g. marketplace entries) ── */
@@ -359,7 +337,6 @@ kbd {
   from { opacity: 0; transform: translateX(8px); }
   to   { opacity: 1; transform: translateX(0); }
 }
-.p-anim-side  { animation: p-side-in var(--dur-quick) var(--ease-out-expo); }
 
 
 .p-drawer :is(.p-btn, .p-btn-primary, .p-btn-danger, .p-seg-item):focus-visible {
@@ -422,9 +399,8 @@ kbd {
 .resource-delete-one:is(:hover,:focus-visible) { color:var(--error); background:var(--error-bg); }
 .extension-resource-note,.extension-resource-detail { color:var(--text-dim); font-size:var(--fs-sm); line-height:1.7; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
 .extension-resource-note { padding-bottom:16px; border-bottom:1px solid var(--border-light); }
-.extension-resource-row { position:relative; padding:18px 0; border-bottom:1px solid var(--border-light); }
-.extension-resource-row:first-child { padding-top:0; }
-.extension-resource-row:last-child { border-bottom:0; padding-bottom:0; }
+.extension-resource-row { position:relative; padding:12px; border:var(--hairline-w) solid var(--border-light); border-radius:12px; background:var(--surface-inset); overflow-wrap:anywhere; }
+.extension-resource-row + .extension-resource-row { margin-top:10px; }
 .extension-resource-title { font-size:var(--fs-md); font-weight:600; line-height:1.5; margin:0 0 8px; overflow-wrap:anywhere; }
 .extension-resource-status { color:var(--text-mid); font-size:var(--fs-sm); line-height:1.6; margin:8px 0 0; overflow-wrap:anywhere; }
 .extension-resource-menu { margin-top:10px; font-size:var(--fs-sm); }
@@ -475,7 +451,7 @@ kbd {
 .extension-resource-inline-actions { margin-top:14px; }
 .extension-resource-inline-actions > button { flex:0 1 auto; }
 .extension-resource-qr { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin:12px 0 0; }
-.extension-resource-qr canvas { max-width:100%; height:auto; border:1px solid var(--border-light); border-radius:var(--radius-sm); image-rendering:pixelated; }
+.extension-resource-qr canvas { box-sizing:border-box; max-width:100%; height:auto; padding:6px; background:#fff; border:1px solid var(--border-light); border-radius:9px; image-rendering:pixelated; }
 .extension-resource-qr figcaption { color:var(--text-dim); font-size:var(--fs-sm); line-height:1.5; }
 .extension-resource-form .plugin-config-label { display:flex; flex-direction:column; gap:8px; min-width:0; font-size:var(--fs-sm); color:var(--text-dim); }
 .resource-choices { border:0; padding:0; margin:0; min-inline-size:0; display:grid; gap:8px; }

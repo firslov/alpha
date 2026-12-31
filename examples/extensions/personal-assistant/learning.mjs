@@ -290,9 +290,16 @@ export class Learning {
   cancelThemeOverview() { this.themeController.abort(); this.themeController = new AbortController(); }
   cancel() { this.cancelThemeOverview(); this.controller.abort(); this.controller = new AbortController(); }
   pause() {
-    const c = this.config(); this.cancel();
-    this.db.setState('learning', { ...c, enabled: false, grantId: null });
-    try { if (c.grantId && this.api) this.api.revoke(c.grantId); } catch (e) { this.error = '后台已暂停；宿主授权撤销未完成：' + String(e).slice(0,180); }
+    const {grantId,pendingRevoke,...settings} = this.config(); this.cancel();
+    const paused = {...settings,enabled:false,grantId:null}, id = grantId || pendingRevoke;
+    // Disable local reads before revoking. A busy host must not lose the only
+    // reference needed to retry, nor leave a usable grant in the active config.
+    this.db.setState('learning', id ? {...paused,pendingRevoke:id} : paused);
+    if (!id) return;
+    try { this.api.revoke(id); }
+    catch { this.error = '后台已暂停；宿主授权撤销未完成'; return; }
+    this.db.setState('learning', paused);
+    this.error = '';
   }
   start() { this.timer = setInterval(() => void this.tick(), 60000); this.timer.unref?.(); }
   stop() { this.stopped = true; clearInterval(this.timer); this.cancelThemeOverview(); this.controller.abort(); }
@@ -776,7 +783,7 @@ export class Learning {
         row=>[row.priorEvidence?.id,row.priorEvidence?.contextId].filter(Boolean))))];
       // Forget may finish while the model is in flight. Check and save under
       // one write transaction so another connection cannot restore its text.
-      this.db.transaction(()=>{
+      const saveReceipt=()=>this.db.transaction(()=>{
         const ignored=new Set(this.db.state('ignored:'+target.id)??[]);
         const guard=this.a.dedicated ? originalGuard(this.a,target.id,c.grantId) : null;
         value=scrubResult(value,guard);
@@ -786,6 +793,15 @@ export class Learning {
             !forbiddenResult(guard,row) && !guard?.matches(row.priorEvidence?.text??''));
         this.db.setState(resultKey,validReceipt?{fingerprint,scopeKey,modelRevision:c.executionModelPolicy.revision,modelTargetKey:c.executionModelPolicy.targetKey,sourceIds,value,existing,legacy,...(resume?{resume}:{})}:null);
       });
+      try { saveReceipt(); }
+      catch(error) {
+        // Yield once to a competing writer before giving up a paid result.
+        // Retry only the local transaction, never inference or a failed grant.
+        if(error?.code!=='ERR_SQLITE_ERROR' || error.errcode!==5)throw error; // SQLITE_BUSY
+        await new Promise(resolve=>setImmediate(resolve));
+        this.alive(c,signal);requireScope();
+        saveReceipt();
+      }
     }
     this.alive(c,signal);requireScope();
     this.applyResult(c,target,records,value,existing,legacy,legacyOnly,context);

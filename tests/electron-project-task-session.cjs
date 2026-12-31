@@ -49,7 +49,7 @@ app.whenReady().then(async () => {
     }
     const active=id=>`window.__ash?.activeSessionId.peek()===${JSON.stringify(id)} && window.__ash?.sessions.get(${JSON.stringify(id)})?.state.replaying===false`;
     const turn=code=>js(`(() => {const q=document.getElementById('query');${code}})()`);
-    const modelChip=()=>js(`(()=>{const chip=document.querySelector('session-view:not([hidden]) .usage-model-balance');return {label:chip.textContent,disabled:chip.disabled,hidden:chip.hidden}})()`);
+    const modelChip=()=>js(`(()=>{const chip=document.querySelector('#form .usage-model-balance');return {label:chip.querySelector('.cm-name').textContent,disabled:chip.disabled,hidden:chip.hidden}})()`);
     const antigravityChip={label:'Google Antigravity',disabled:true,hidden:false};
     const list=await api('/sessions');
     assert.match(list.find(s=>s.instanceId===worker).backendUnavailable,/read-only history/i);
@@ -83,7 +83,7 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.getElementById('query').disabled || document.getElementById('send-btn').hidden || document.getElementById('send-btn').disabled`),false);
     await wait(`document.querySelector('#project-create').getClientRects().length > 0`);
     const projectToggle=`document.querySelector('[data-project-id="${project.id}"]')`;
-    await wait(`${projectToggle}?.querySelector('.project-count')?.textContent==='2'`);
+    await wait(`${projectToggle}?.closest('.project-group')?.querySelector('.project-count')?.textContent==='2'`);
     await js(`if(${projectToggle}.getAttribute('aria-expanded')==='false') ${projectToggle}.click()`);
     const workerLink=`document.querySelector('.project-chat[href="/${worker}/"]')`;
     try {await wait(workerLink);} catch(error) {

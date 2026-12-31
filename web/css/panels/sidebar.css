@@ -50,18 +50,17 @@
 .session-list li a {
   flex: 1;
   min-width: 0;
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  box-sizing: border-box;
   overflow: hidden;
-  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-5);
+  padding: 4px 10px 4px 22px;
   color: var(--text-dim);
   text-decoration: none;
-  transition: color var(--dur-fast) var(--ease-out-expo),
-    padding-right var(--dur-fast) var(--ease-out-expo);
+  transition: color var(--dur-fast) var(--ease-out-expo);
 }
-/* Reserve room for the hover action cluster so title text never runs
-   underneath the buttons (replaces the old gradient backdrop). */
-.session-list li:hover a,
-.session-list li:focus-within a { padding-right: 5.5rem; }
 
 /* Item titles: sans fs-sm 500 — dim at rest, full on hover, accent-dim
    when current. */
@@ -78,56 +77,31 @@
 .session-list li:hover .session-title { color: var(--text); }
 .session-list li.current .session-title { color: var(--accent-dim); }
 
-/* Meta rows: sans fs-xs text-faint, tabular numerals for times. */
-.session-meta {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-3);
-  font-family: var(--font-sans);
-  font-size: var(--fs-xs);
-  line-height: 1.6;
-  color: var(--text-faint);
-}
-.session-meta { margin-top: 4px; }
-.session-cwd {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* Keep the title and time on one baseline. The directory lives in More. */
+.session-menu .session-cwd {
+  color: var(--text-dim);
+  font: var(--fs-xs)/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
 }
 .session-time {
-  flex-shrink: 0;
-  font-weight: 400;
-  font-size: var(--fs-xs);
+  margin-inline-start: auto;
+  flex: none;
+  max-width: 48%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: 400 var(--fs-xs)/1.4 var(--font-sans);
   color: var(--text-faint);
-  font-feature-settings: "tnum" 1;
   font-variant-numeric: tabular-nums;
 }
-/* The time sits where the action cluster appears — fade it out. */
-.session-list li:hover .session-time,
-.session-list li:focus-within .session-time {
-  opacity: 0;
-  transition: opacity var(--dur-fast);
-}
 
-/* Session items overlay a 3×2 action grid (cwd/archive/pin over
-   edit/close) instead of inline flow — rows are two lines tall. */
+/* In-flow actions replace the time without covering text or changing row height. */
 .session-actions {
-  position: absolute;
-  top: 50%;
-  right: var(--space-2);
-  transform: translateY(-50%);
-  display: grid;
-  grid-template-columns: repeat(3, 24px);
-  gap: 2px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--dur-fast) var(--ease-out-expo);
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-inline-end: 4px;
 }
-.session-list li:hover .session-actions,
-.session-list li:focus-within .session-actions,
-.session-list li:has(.session-pin-btn[aria-busy="true"]) .session-actions { opacity: 1; pointer-events: auto; }
 .session-actions > button {
   width: 24px;
   height: 24px;
@@ -284,14 +258,6 @@
   to   { opacity: 1; transform: translateX(0); }
 }
 
-/* ── Touch devices: keep hover-only actions tappable ──────────────── */
-@media (hover: none) {
-  .session-actions {
-    opacity: 0.5;
-    pointer-events: auto;
-  }
-}
-
 /* ════════════════════════════════════════════════════════════════════
    Round 2 — depth polish
    ════════════════════════════════════════════════════════════════════ */
@@ -409,11 +375,9 @@
 .app.sidebar-resizing .sidebar-resize::after { opacity: 1; }
 
 /* ── Narrow widths (container-driven; floor is 145px) ─────────────── */
-/* Below 185px the meta row can't fit cwd + time: keep the time (more
-   scannable), hide the path. Tighten the session row's left gutter and
-   the head side padding to give titles a few more pixels. */
+/* Prioritize the title and actionable status in the narrowest sidebar. */
 @container (max-width: 185px) {
-  .session-cwd { display: none; }
+  .session-time:not(.needs-attention) { display: none; }
   .session-list li a { padding-left: var(--space-4); }
   .session-status { left: 0.45rem; }
   .session-list li.current.session-streaming .session-status,
@@ -464,9 +428,7 @@
 .session-list li{ border-radius: var(--radius-sm); margin-bottom: 0; }
 .session-list li.current,
 .session-list li.current:hover{ background: var(--accent-soft); }
-.session-list li a { padding: 9px 10px 9px 24px; }
 .session-list li.current a { color: var(--text); }
-.session-list li:focus-within .session-actions { opacity: 1; pointer-events: auto; }
 
 /* Match the disclosure, title and right action axes across both lists. */
 .sidebar-content .sidebar-head { padding: 6px 8px; gap: 3px; }
@@ -498,29 +460,30 @@
 }
 #ordinary-group #sessions .session-title { font-size: var(--fs-sm); font-weight: 400; }
 #ordinary-group #sessions li.current .session-title { font-weight: 600; }
-#sessions .session-actions > button[data-confirm] {
-  position: relative; color: var(--accent-dim); background: var(--accent-soft); font-size: 0;
-}
-#sessions .session-actions > .session-close[data-confirm] { color: var(--error); background: var(--error-bg); }
-#sessions .session-actions > button[data-confirm] svg { display: none; }
-#sessions .session-actions > button[data-confirm]::after { content: '✓'; font-size: 15px; font-weight: 600; }
-#sessions .session-actions:has([data-confirm]) { opacity: 1; pointer-events: auto; }
-#sessions li:has([data-confirm]) .session-meta { visibility: hidden; }
-#sessions li:has([data-confirm]) > a::after { position: absolute; left: 24px; bottom: 6px; color: var(--accent-dim); font-size: 11px; content: attr(data-confirm); }
+#sessions .session-menu > button[data-confirm] { background:var(--accent-soft); }
+#sessions .session-menu > .session-close[data-confirm] { background:var(--error-bg); }
+#sessions .session-menu > button[data-confirm]::after { content:attr(data-confirm); margin-left:auto; font-size:var(--fs-xs); font-weight:600; }
 #sessions .session-group-head { padding: 6px 10px 4px 8px; font-weight: 500; }
 #sessions .session-group-head::after { content: ""; flex: 1; height: 1px; background: var(--border-light); }
 #sessions .bucket-count { order: 1; }
-.session-list li[data-session-id] > a { padding-block: 7px; min-height: 52px; box-sizing: border-box; }
-.session-list .session-title { line-height: 1.5; }
-.session-list .session-meta { margin-top: 2px; line-height: 1.45; gap: 6px; }
 #sessions .session-status { width: 6px; height: 6px; left: 9px; }
-#sessions li.current .session-title { font-weight: 600; }
-#sessions li.current:not(.session-streaming, .session-unread) .session-status {
-  height: 16px; width: 3px; left: 10px; border-radius: 3px; opacity: 1; background: var(--accent-dim);
+#sessions li:not(.session-streaming,.session-unread) .session-status { opacity: 0; }
+#sessions li:has(.session-title-edit) :is(.session-actions,.session-time) { display: none; }
+@media (hover:hover) and (pointer:fine) {
+  /* Clip rather than hide so Tab can still reach the first action. */
+  #sessions li:not(:hover,:focus-within,:has([aria-busy='true'],.session-menu:popover-open)) .session-actions {
+    width: 0; overflow: clip; margin: 0;
+  }
+  #sessions li:is(:hover,:focus-within,:has([aria-busy='true'],.session-menu:popover-open)) .session-time { display: none; }
+  #sessions .session-actions > button { flex: none; border-radius: 6px; }
 }
-#sessions .session-actions > button:not(.session-close):hover { background: var(--bg-elevated); }
-#sessions li:has(.session-pin-btn[aria-busy="true"]) a { padding-right: 5.5rem; }
-#sessions li:is(:hover,:focus-within,:has(.session-pin-btn[aria-busy="true"])) .session-time { visibility: hidden; }
+@media (hover:none), (pointer:coarse) {
+  #sessions li > a { min-height: 44px; padding-right: 2px; }
+  #sessions .session-actions > :not(.session-more) { display: none; }
+  #sessions .session-more { width: 40px; height: 40px; }
+}
+#sessions .session-menu > :is(.session-pin-btn,.session-edit)::after { content: attr(title); margin: 0; color: inherit; }
+#sessions .session-menu > .session-pin-btn.pinned svg { color: var(--accent); }
 #ordinary-group :is(button,a):focus-visible { outline: 2px solid var(--accent-dim); outline-offset: -2px; border-radius: var(--radius-sm); }
 @container (max-width: 214px) {
   .sidebar-content .sidebar-head { padding-inline: 4px; gap: 1px; }
@@ -528,8 +491,7 @@
   #sessions { padding-inline: 5px; }
 }
 
-.session-actions > .session-proxy[data-enabled="true"] { color: var(--accent-dim); }
-.session-actions > .session-proxy:disabled { opacity: .4; cursor: wait; }
+.session-menu > .session-proxy[data-enabled="true"] svg { color: var(--accent-dim); }
 
 /* Reveal search only when needed; keep active queries visible across both groups. */
 .sidebar-icon-btn {
@@ -572,7 +534,7 @@
   background: var(--bg2);
 }
 .sidebar-find[hidden] { display: none; }
-.sidebar-find-status, .sidebar-search-message, .sidebar-search-empty, .sidebar-search-hint {
+.sidebar-find-status, .sidebar-search-message {
   margin: 0; padding: 6px 12px; color: var(--text-dim);
   font-size: var(--fs-xs); line-height: 1.5; overflow-wrap: anywhere;
 }
@@ -628,8 +590,8 @@
 .conversation-entries[hidden] { display: none; }
 .conversation-entry {
   display: flex; align-items: center; min-width: 0;
-  border: 1px solid var(--border-light); border-radius: var(--radius-md);
-  color: var(--text); background: var(--bg-elevated);
+  border: var(--hairline-w) solid var(--border); border-radius: 10px;
+  color: var(--text); background: var(--bg-elevated); box-shadow: inset 0 1px var(--edge-highlight);
 }
 .conversation-entry:hover { border-color: var(--border-mid); }
 .conversation-entry[data-active="true"] {
@@ -642,11 +604,11 @@
 }
 .conversation-entry-open {
   display: flex; align-items: center; flex: 1; gap: 8px; min-width: 0;
-  padding: 5px 8px; text-align: start;
+  padding: 7px 8px 7px 9px; text-align: start;
 }
 .conversation-entry-mark {
-  display: grid; place-items: center; flex: none; width: 26px; height: 26px;
-  border-radius: var(--radius-sm); color: var(--accent-dim); background: var(--accent-soft);
+  display: grid; place-items: center; flex: none; width: 24px; height: 24px;
+  border-radius: 7px; color: var(--accent-dim); background: var(--accent-soft);
 }
 .conversation-entry[data-active="true"] .conversation-entry-mark { background: var(--bg-elevated); }
 .conversation-entry-icon { width: 16px; height: 16px; }
@@ -678,19 +640,21 @@
 .conversation-resource-dialog .p-head{display:flex;align-items:center;justify-content:space-between;padding:18px 20px;border-bottom:0}
 .conversation-resource-dialog .p-body{padding:4px 20px 20px}
 .conversation-resource-dialog .extension-resource-note{padding-bottom:0;border-bottom:0}
+.conversation-resource-dialog .extension-resource-confirm>button{min-height:36px}
+@media(pointer:coarse){.conversation-resource-dialog .extension-resource-confirm>button{min-height:44px}}
 @media(max-width:600px){.conversation-resource-dialog{margin:auto 0 0;width:100%;max-height:85dvh;border-radius:20px 20px 0 0;padding-bottom:env(safe-area-inset-bottom)}}
 
 .conversation-welcome .plugin-config-label:has(input[type="checkbox"]){display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;min-height:40px}
 .conversation-welcome input[type="checkbox"]{width:18px;height:18px;min-height:0;flex:0 0 18px;margin:0;padding:0;accent-color:var(--accent)}
 
 /* Compact resource controls keep settings on their conversation entry. */
-.conversation-entry-control,.plugin-entry-control{flex:none;position:relative;margin-right:3px;min-width:44px}
+.conversation-entry-control{flex:none;position:relative;margin-right:3px;min-width:44px}
 .resource-toggle-host>.extension-resource{display:flex;align-items:center;justify-content:center}
 .resource-toggle-host>.plugins-message:empty{display:none}
 .resource-toggle-host>.plugins-message:not(:empty){position:absolute;z-index:5;right:0;top:100%;width:200px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border,var(--line));font-size:12px;overflow-wrap:anywhere}
 .resource-inline-toggle,.resource-inline-setup{position:relative;display:block;width:44px;height:40px;min-height:40px;padding:0!important;border:0!important;border-radius:8px;background:transparent!important;box-shadow:none!important;color:inherit;cursor:pointer}
-.resource-inline-toggle::before{content:'';position:absolute;width:28px;height:16px;left:8px;top:12px;border-radius:999px;background:var(--text-faint,var(--muted));opacity:.35;transition:background .15s,opacity .15s}
-.resource-inline-toggle::after{content:'';position:absolute;width:12px;height:12px;left:10px;top:14px;border-radius:50%;background:var(--bg);box-shadow:0 1px 2px #0002;transition:transform .15s}
+.resource-inline-toggle::before{content:'';position:absolute;width:26px;height:15px;left:9px;top:12px;border-radius:999px;background:var(--text-faint);opacity:.35;transition:background .15s,opacity .15s}
+.resource-inline-toggle::after{content:'';position:absolute;width:11px;height:11px;left:11px;top:14px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0003;transition:transform .15s}
 .resource-inline-toggle[aria-checked=true]::before{background:var(--accent);opacity:1}
 .resource-inline-toggle[aria-checked=true]::after{transform:translateX(12px)}
 .resource-inline-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
@@ -715,8 +679,10 @@
 @media(max-width:480px){.resource-toggle-footer .extension-resource-actions>button{flex:1 1 0}}
 
 /* Keep the resource status secondary to the entry label and switch. */
-.conversation-entry:has(.resource-inline-status),.plugin-entry:has(.resource-inline-status){position:relative;padding-bottom:21px}
-.conversation-entry-control:has(.resource-inline-status),.plugin-entry-control:has(.resource-inline-status){position:static}
+.conversation-entry:has(.resource-inline-status) { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; row-gap:0; }
+.conversation-entry-control:has(.resource-inline-status), .conversation-entry-control:has(.resource-inline-status) > .extension-resource { display:contents; }
+.conversation-entry .resource-inline-status { position:relative; inset:auto; grid-column:1 / -1; grid-row:2; margin:0 8px 6px 12px; }
+.conversation-entry .resource-inline-toggle { justify-self:end; grid-column:2; grid-row:1; }
 .resource-inline-status{
   position:absolute;inset-inline:12px;bottom:5px;padding-inline-start:12px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-dim,var(--muted));

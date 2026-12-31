@@ -1,4 +1,5 @@
 import { lang, t } from "./i18n.js";
+import { icon } from './icons.js';
 import { extractMath, renderMathIn } from "./math.js";
 import { scheduleIdleWork } from "./stream/idle-work.js";
 
@@ -147,17 +148,19 @@ const highlightCodeEl = (el) => {
   // Add copy button to code blocks
   const pre = el.parentElement;
   if (pre && pre.tagName === "PRE" && !pre.querySelector(".code-copy-btn")) {
+    pre.dataset.language = el.dataset.language || 'code';
     const btn = document.createElement("button");
+    btn.type = 'button';
     btn.className = "code-copy-btn";
     btn.title = t("copy");
-    btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>`;
+    btn.innerHTML = icon('copy', {size: 'mic'});
     btn.addEventListener("click", async () => {
       if (await copyWithFallback(el.textContent || "", 'code')) {
         btn.classList.add("copied");
-        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 6 5 9 10 2"/></svg>`;
+        btn.innerHTML = icon('check', {size: 'mic'});
         setTimeout(() => {
           btn.classList.remove("copied");
-          btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1"/><path d="M8 4V2.5A1.5 1.5 0 0 0 6.5 1h-3A1.5 1.5 0 0 0 2 2.5v3A1.5 1.5 0 0 0 3.5 7H4"/></svg>`;
+          btn.innerHTML = icon('copy', {size: 'mic'});
         }, 1200);
       }
     });

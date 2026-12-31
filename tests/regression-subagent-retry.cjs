@@ -294,6 +294,23 @@ test('bounded continuation keeps whole tool groups even if long commentary must 
   assert.deepEqual(retained.slice(2), [...observations, report]);
   const next = retainSubagentHistory([...retained, { role: 'assistant', content: 'large '.repeat(10_000) }], 2048);
   assert.deepEqual(next, retained, 'repeated trimming does not stack synthetic notes or split completed calls');
+  const followUp = { role: 'user', content: retained[1].content };
+  const replay = retainSubagentHistory([...original, followUp, report], 2048);
+  assert.deepEqual(replay.slice(-3), [report, followUp, report], 'a literal user follow-up is not a leading omission notice');
+});
+
+test('bounded continuation never silently drops a user correction to keep tool history', async () => {
+  const { retainSubagentHistory } = await import('../dist/bridges/subagent-history.js');
+  const history = [{ role: 'user', content: 'Original task' }, assistantCalls('read'), toolOutput('read', 'result '.repeat(380))];
+  const task = 'Read only from now on. '.repeat(150);
+  const outMeta = {};
+  await runChild(async function* () { yield response({ content: 'Understood' }, 'stop'); }, { history, task, outMeta });
+  const kept = retainSubagentHistory(outMeta.messages, 2048);
+  assert(kept?.some(m => m.role === 'user' && m.content === task), 'the follow-up must take priority over tool output');
+  assert.equal(kept.at(-1).content, 'Understood');
+  assert(!kept.some(m => m.role === 'tool' || m.tool_calls?.length));
+  const tooLarge = { role: 'user', content: 'limit '.repeat(10_000) };
+  assert.equal(retainSubagentHistory([...outMeta.messages, tooLarge], 2048), undefined);
 });
 
 test('subagent checkpoints reject incomplete tool groups and cap large inline payloads', async () => {

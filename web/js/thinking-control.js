@@ -12,7 +12,8 @@ function applyState(session, data, seq, identity) {
   if (data.model !== identity.model || data.provider !== identity.provider || typeof data.level !== "string"
     || !Array.isArray(data.levels) || !data.levels.every(v => typeof v === "string")) throw new Error("Invalid thinking capabilities");
   Object.assign(session.agentInfo, { thinkingLevel: data.level, thinkingLevels: data.levels,
-    thinkingSupported: data.supported === true, thinkingDefault: data.defaultLevel });
+    thinkingSupported: data.supported === true, thinkingDefault: data.defaultLevel,
+    codexFast: typeof data.codexFast === 'boolean' ? data.codexFast : undefined });
   document.dispatchEvent(new CustomEvent("ash:thinking-changed", { detail: { session } }));
   return true;
 }
@@ -32,20 +33,44 @@ export async function loadThinking(session) {
     throw err;
   }
 }
-export async function saveThinking(session, level) {
-  if (session._thinkingPending) return false;
+export function saveThinking(session, level) {
+  if (!thinkingChoices(session.agentInfo).includes(level)) return Promise.resolve(false);
+  return saveSelection(session, { level });
+}
+export function saveCodexFast(session, codexFast) {
+  if (typeof session.agentInfo.codexFast !== 'boolean' || session.state.isProcessing) return Promise.resolve(false);
+  return saveSelection(session, { codexFast });
+}
+async function saveSelection(session, selection) {
+  if (session.state?.isSubmitting || session._thinkingPending || session._modelSelectionPending) return false;
   const identity = { model: session.agentInfo.model, provider: session.agentInfo.provider };
-  if (!thinkingChoices(session.agentInfo).includes(level)) return false;
   const seq = session._thinkingRequestSeq = (session._thinkingRequestSeq || 0) + 1;
   session._thinkingPending = true;
   try {
-    const res = await fetch(`/${session.id}/thinking`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ level, ...identity }) });
+    document.dispatchEvent(new CustomEvent('ash:busy-change'));
+    const fast = 'codexFast' in selection;
+    const ack = { field: fast ? 'codexFast' : 'thinkingLevel', value: fast ? selection.codexFast : selection.level, confirmed: false };
+    session._thinkingAck = ack;
+    let res, data;
+    try {
+      res = await fetch(`/${session.id}/thinking`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...selection, ...identity }) });
+      if (res.ok) data = await res.json();
+    } catch (err) {
+      // A missing response is not a rejection. Only this POST's live field
+      // confirmation can stand in for it, never pre-existing picker state.
+      if (err?.name !== 'SyntaxError' && session._thinkingAck === ack && ack.confirmed
+        && session.agentInfo.model === identity.model && session.agentInfo.provider === identity.provider
+        && session.agentInfo[ack.field] === ack.value) return true;
+      throw err;
+    } finally {
+      delete session._thinkingAck;
+    }
     if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
-    const applied = applyState(session, await res.json(), seq, identity);
+    const applied = applyState(session, data, seq, identity);
     // Our own SSE acknowledgement can arrive before the POST response. It is
     // still a confirmed save, unless a later event changed the model or level.
     return applied || (session.agentInfo.model === identity.model && session.agentInfo.provider === identity.provider
-      && session.agentInfo.thinkingLevel === level);
+      && ('codexFast' in selection ? session.agentInfo.codexFast === selection.codexFast : session.agentInfo.thinkingLevel === selection.level));
   } finally {
     session._thinkingPending = false;
     document.dispatchEvent(new CustomEvent("ash:thinking-changed", { detail: { session } }));

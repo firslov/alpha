@@ -59,7 +59,7 @@ function env(extra={}) {
    return spawn;
   };
  }
- const hub=()=>load('src/hub.ts','export const audit = {startHub,featuresFor,createSession,exportConversation,rewindToTurn,rewindToEntry,unarchiveSession,archiveSession,setCwdEndpoint,openSseMulti,submit,saveArchivedSession,loadArchivedSessions,savePinnedSessions,loadPinnedSessions,togglePin,setAutoApprove,uploadImage,decidePermission,permissionReplayFrame,routeEvent,flushSegment,saveSessionMeta,updateConfig,shutdownHub};').audit;
+ const hub=()=>load('src/hub.ts','export const audit = {startHub,featuresFor,createSession,rewindToTurn,rewindToEntry,unarchiveSession,archiveSession,setCwdEndpoint,openSseMulti,submit,saveArchivedSession,loadArchivedSessions,savePinnedSessions,loadPinnedSessions,togglePin,setAutoApprove,uploadImage,decidePermission,permissionReplayFrame,routeEvent,flushSegment,saveSessionMeta,updateConfig,shutdownHub};').audit;
  return {dir,context,load,hub,timers,settings,auth,clock:v=>now=v,os:fakeOS};
 }
 class Res extends EventEmitter {

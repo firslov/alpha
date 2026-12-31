@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AcpBridge, type AcpBridgeExtra } from '../../bridges/acp.js';
+import { AcpBridge, AcpStartupError, CatalogNetworkError, type AcpBridgeExtra } from '../../bridges/acp.js';
 import type { IntegrationModel, IntegrationModule } from '../../integrations.js';
 import { readNetworkPolicy } from '../../network-policy.js';
 import { antigravityOptions, ANTIGRAVITY_SERVICE_URL } from './bridge.js';
@@ -33,15 +33,27 @@ function groupModels(available: string[], current?: string): IntegrationModel[] 
 }
 
 export const readModels: NonNullable<IntegrationModule['readModels']> = async (resolveProxy, signal) => {
+  try { return await probeModels(resolveProxy, signal); }
+  catch (error) {
+    // Only retry a definitively failed, tool-free lookup. The original outer
+    // deadline covers cleanup, backoff and both probes. Never retry a prompt.
+    if (!(error instanceof CatalogNetworkError)) throw error;
+    await delay(350, undefined, { signal });
+    return probeModels(resolveProxy, signal);
+  }
+};
+
+const probeModels: typeof readModels = async (resolveProxy, signal) => {
   signal.throwIfAborted();
-  const options = antigravityOptions(true, () => resolveProxy(ANTIGRAVITY_SERVICE_URL), !readNetworkPolicy().proxyEnabled);
-  const cwd = mkdtempSync(path.join(realpathSync(tmpdir()), 'alpha-agy-catalog-'));
+  let cwd: string | undefined;
   let models: IntegrationModel[] = [];
   let reportWindow!: (size: number) => void;
   const initialWindow = new Promise<number>(resolve => { reportWindow = resolve; });
   let bridge: AcpBridge | undefined;
   const stop = () => bridge?.terminate();
   try {
+    const options = antigravityOptions(true, () => resolveProxy(ANTIGRAVITY_SERVICE_URL), !readNetworkPolicy().proxyEnabled);
+    cwd = mkdtempSync(path.join(realpathSync(tmpdir()), 'alpha-agy-catalog-'));
     // Inspect session/new only. Returning undefined leaves the CLI selection untouched.
     bridge = new AcpBridge({ cwd, extra: {
       ...options, args: ['acp', '--sandbox', '--include-default-customizations=false', '--disable-telemetry'],
@@ -58,7 +70,7 @@ export const readModels: NonNullable<IntegrationModule['readModels']> = async (r
     signal.addEventListener('abort', stop, { once: true });
     await bridge.ready();
     signal.throwIfAborted();
-    if (!models.length) throw Error('Antigravity did not report any available models.');
+    if (!models.length) throw new AcpStartupError('catalog_empty');
     // agy sends usage_update just after session/new, not in availableModels.
     // Wait only on this shared lookup, never on an interactive model request.
     const active = models.find(model => model.current);
@@ -69,11 +81,11 @@ export const readModels: NonNullable<IntegrationModule['readModels']> = async (r
     return models;
   } catch (error) {
     signal.throwIfAborted();
-    throw error;
+    throw error instanceof AcpStartupError ? error : new AcpStartupError('catalog');
   } finally {
     signal.removeEventListener('abort', stop);
     stop();
-    await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 };
 
@@ -84,13 +96,14 @@ export function selectModel(model: string, effort?: string, preferredEffort?: st
     if (model === 'antigravity-auto' && !effort) return;
     const base = model === 'antigravity-auto' && current ? family(current)
       : model.startsWith(prefix) ? model.slice(prefix.length) : model;
+    if (!available.length) throw new AcpStartupError('catalog_empty');
     const choices = available.filter(id => family(id) === base);
+    if (!choices.length) throw Error(`ACP model is not available: ${model}`);
     const level = effort ?? preferredEffort;
     if (level && efforts.includes(level) && choices.includes(`${base}-${level}`)) return `${base}-${level}`;
-    if (effort) throw Error(`Antigravity thinking level is unavailable: ${base} (${effort}). Refresh the model list or select Default.`);
+    if (effort) throw Error('Antigravity thinking level is unavailable. Refresh the model list or select Default.');
     if (current && choices.includes(current)) return current;
     if (choices.includes(base)) return base;
-    if (choices.length) return choices[0];
-    throw Error(`ACP model is not available: ${model}`);
+    return choices[0];
   };
 }

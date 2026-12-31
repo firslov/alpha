@@ -173,12 +173,15 @@ export function migrateDeviceInterconnect(opts: MigrationOptions) {
       const service=opts.sharing.bind(entry.id,new AbortController().signal);
       const oldGrant=typeof prior?.grantId==='string'?prior.grantId:undefined;
       const reusable=oldGrant && JSON.stringify(service.scope(oldGrant))===JSON.stringify(legacy.roots);
+      // A staged credential is our only durable reference to the old grant.
+      // Revoke a superseded scope before replacing that reference, so even
+      // an interrupted retry can never leave a wider scope behind.
+      if(oldGrant && !reusable)opts.sharing.revoke(entry.id,oldGrant);
       const grantId=reusable?oldGrant:opts.sharing.importGrant(entry.id,legacy.roots);
       // A store may throw after persisting credentials. Keep a single publisher on that path.
       mayPublishLegacyIdentity=true;
       try {opts.secrets.write(key,JSON.stringify({...legacy,enabled,grantId,legacyMigrationPending:true}));}
       catch(e){if(grantId!==oldGrant)opts.sharing.revoke(entry.id,grantId);throw e;}
-      if(oldGrant && oldGrant!==grantId)opts.sharing.revoke(entry.id,oldGrant);
     }
     // The legacy switch only initializes the bundled plugin.
     if(enabled && entry.bundled && (!prior || staged)) updateSettingsFile(opts.settingsFile, settings=>{

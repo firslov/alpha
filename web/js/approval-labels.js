@@ -104,7 +104,17 @@ export function presentApproval(card, p) {
       : p.acpExtendedOption
       ? confirming ? t('permission.confirmOption', { name: p.acpExtendedOption }) : p.acpExtendedOption
       : t(confirming ? 'permission.approve_all_confirm' : 'permission.approve_all');
-    if (p.debugResume === true) {
+    if (p.explicit && p.collaboration === true) {
+      all.title = t('approval.collaborationHint');
+      let hint = card.querySelector('.collaboration-hint');
+      if (!hint) {
+        hint = document.createElement('div');
+        hint.className = 'permission-desc collaboration-hint';
+        card.querySelector('.permission-actions').before(hint);
+      }
+      hint.textContent = all.title;
+      all.querySelector('span').textContent = t('approval.collaboration');
+    } else if (p.debugResume === true) {
       const zh = lang.peek() === 'zh';
       all.title = zh ? '允许本次及 10 分钟内同一调试的一次继续，不含新任务或写入授权。' : 'Allow this run and one resume within 10 minutes. No new runs or write grants.';
       all.querySelector('span').textContent = zh ? (confirming ? '确认授权继续一次' : '允许本次及 10 分钟内继续一次') : (confirming ? 'Confirm one resume' : 'Allow + one resume in 10 min');

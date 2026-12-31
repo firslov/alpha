@@ -8,7 +8,7 @@ export const ftsTerms = terms => terms.length<=96 ? terms : [...terms.slice(0,48
 export function queryPlan(query) {
   const value=norm(query), expanded=[];
   const age=/(?:年龄|多少岁|几岁|多大|出生|how old|\bage\b|birth)/i.test(value);
-  const specialty=/(?:专业|学科|教什么|研究方向|major|specialty|discipline)/i.test(value);
+  const specialty=/(?:专业|学科|教什么|研究方向|\b(?:majors?|specialt(?:y|ies)|disciplines?)\b)/i.test(value);
   const identity=/(?:我是谁|我叫什么|我的名字|称呼我|my name|who am i)/i.test(value);
   if(age) expanded.push('年龄','岁','出生','age','born');
   if(specialty) expanded.push('专业','学科','教授','教师','教学','研究','major','discipline');

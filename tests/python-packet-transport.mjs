@@ -26,11 +26,14 @@ test('invalid UTF-8 and oversize packets fail before launch', async () => {
 
 test('host rejects forged RPC frames and oversized results even for an empty packet', async () => {
   const call = { id: 1, role: 'editor', task: 'private' };
-  for (const msg of [{ kind: 'call', ...call }, { kind: 'batch', calls: [call] }, { kind: 'done', result: 'é'.repeat(1024) }]) {
+  const boundary = { kind: 'done', result: 'é'.repeat(1023) }; // 2048 bytes with JSON quotes
+  for (const msg of [{ kind: 'call', ...call }, { kind: 'batch', calls: [call] }, boundary, { kind: 'done', result: 'é'.repeat(1024) }]) {
     let closed = 0;
-    const launcher = { async launch() { return { async send() {}, async receive() { return JSON.stringify(msg) + '\n'; },
+    const frames = [JSON.stringify(msg) + '\n']; // EOF after the frame; a duplicate would mask size errors.
+    const launcher = { async launch() { return { async send() {}, async receive() { return frames.shift() ?? null; },
       async close() { closed++; } }; } };
-    await assert.rejects(run(launcher, Buffer.alloc(0)), { message: 'Invalid or oversized Python workflow frame.' });
+    if (msg === boundary) assert.equal(await run(launcher, Buffer.alloc(0)), boundary.result);
+    else await assert.rejects(run(launcher, Buffer.alloc(0)), { message: 'Invalid or oversized Python workflow frame.' });
     assert.equal(closed, 1);
   }
 });

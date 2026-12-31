@@ -55,11 +55,16 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
     await bridge.compact({kind:'replace',messages:large});await capture.flush();
     const gate=deferred();let closed=false;
     const {getSettings}=await import('agent-sh/settings');getSettings().autoCompact=true;
+    // The already-open bridge has its own settings overlay.
+    bridge.core.handlers.call('config:settings').setSessionOverlay({autoCompact:true});
     handle=async(_data,res)=>{res.on('close',()=>closed=true);await gate.promise;if(!res.destroyed)respond(res,'{}')};
     const before=requests.length,pending=bridge.submit('再次继续');await until(()=>requests.length>before);
     const leaf=store.getActiveLeaf();
     bridge.cancel();assert.equal((await pending).stopReason,'cancelled');await until(()=>closed);gate.resolve();assert.equal(store.getActiveLeaf(),leaf);
     assert.equal(requests.length,before+1,'cancelled auto-compaction must not start the main model request');
+    assert(!requests[before].tools,'cancellation must interrupt a summary, not the main tool-enabled request');
+    assert.deepEqual(events.filter(e=>e.name==='agent:request-status').map(e=>e.payload.phase),
+      ['compacting','summarizing','clear'],'manual operations are silent and cancelled work never enters verification');
 
     for(const phase of ['opening','reading']) await t.test(`semantic gate survives cancellation while ${phase} ignores abort`,{timeout:5000},async()=>{
       const entered=deferred(), release=deferred(), cleaned=deferred();
@@ -133,6 +138,19 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       const input=JSON.parse(data.messages[1].content),id=input.records.at(-1).id;
       respond(res,JSON.stringify({state:{goal:[],open:[],next:[],blockers:[]},history:[{text:'Fixture evidence retained',sourceIds:[id]}]}));
     };
+    await t.test('an automatic summary retry does not post a second progress line',async st=>{
+      const {short}=await openShort(st,8192,shortHistory(8192,9),true,true);
+      let attempts=0;const notices=[];
+      short.onEvent(e=>{if(e.name==='ui:info' && /retrying/.test(e.payload.message))notices.push(e.payload.message)});
+      handle=(data,res)=>{
+        if(data.tools)return respond(res,'Done');
+        if(++attempts>1)return summarize(data,res);
+        res.writeHead(400,{'content-type':'application/json'});
+        res.end(JSON.stringify({error:{type:'codex_proxy_error',status:503,message:'synthetic retry',retryable:true,retry_after:'0'}}));
+      };
+      assert.equal((await short.submit('Summary retry')).stopReason,'end_turn');
+      assert.equal(attempts,2);assert.deepEqual(notices,[]);
+    });
     await t.test('semantic deadline closes the summary socket and resumes the main turn with fallback',async st=>{
       const {short,tree,file}=await openShort(st,8192,shortHistory(8192,9),true,true,{summaryPolicy:{timeoutMs:500}});
       let closed=false,summaryCalls=0,mainCalls=0;
@@ -164,7 +182,9 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       const high=await openShort(st,window,source);
       const {requestBudget}=await import('../dist/history/compaction-strategy.js');
       assert.equal(requestBudget({messages:source,contextWindow:window,maxTokens:output}).shouldCompact,false);
+      const phases=[];high.short.onEvent(e=>{if(e.name==='agent:request-status')phases.push(e.payload.phase)});
       const hi=requests.length;await high.short.submit('High-water fixture');
+      assert.deepEqual(phases,['compacting','summarizing','checkingContext','clear']);
       assert.equal(requests.length-hi,2,'overhead must push this request over the trigger threshold');
       assert(!requests[hi].tools);
       assert.equal(requests[hi].max_tokens,output);
@@ -191,6 +211,7 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       assert.equal(requests.length-start,1);
       settings.setSessionOverlay({autoCompact:true});
       const request=requests[start],base=requestBudget({messages:request.messages,tools:request.tools,contextWindow,maxTokens:request.max_tokens,thresholdRatio:0.9});
+      assert(!request.tools.some(t=>t.function.name==='project_management_create_members'),'no management host in this bridge');
       assert(base.threshold-base.estimate>100,'uncalibrated request should be below the configured high water');
       assert(base.estimate*1.7>base.threshold,'reported usage should cross the high water');
       await run.short.submit('Fixture calibration follow-up');
@@ -398,21 +419,36 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
         waiting.resolve(ms);
         return p;
       }};
-      const {short}=await openShort(st,32768,[],false,false,{conversationAccess});
+      const {short}=await openShort(st,32768,[],false,true,{conversationAccess});
+      const recall=async args=>short.core.handlers.call('tool:conversation_history',args);
       const at=requests.length;
-      handle=(data,res)=>{
+      let original;
+      handle=async(data,res)=>{
         if(requests.length===at+1)return callTool(res,'wait-call','conversation_wait',{targets:[{id:watched.id}],until:'all'});
         const output=data.messages.find(m=>m.tool_call_id==='wait-call')?.content;
-        result={wait:JSON.parse(output ?? '{}'),messages:data.messages};
+        if (requests.length===at+2) return callTool(res,'read-current','conversation_history',{id:'current'});
+        // Check the stale ID while the new input is still live, before end_turn clears both.
+        result={wait:JSON.parse(output ?? '{}'),messages:data.messages,stale:await recall({id:original.id})};
         respond(res,'New direction received');
       };
       const turn=short.submit('Wait for a synthetic member');
       try {
         assert.equal(await Promise.race([waiting.promise,turn.then(()=>null)]),600000);
         assert.equal(requests.length-at,1);
+        original=JSON.parse((await recall({id:'current',limit:4})).content);
+        assert.equal(original.text,'Wait');
+        assert.equal(JSON.parse((await recall({})).content).currentInput.id,original.id);
+        assert.equal(JSON.parse((await recall({id:original.id,offset:original.nextOffset})).content).text,' for a synthetic member');
         assert.equal(short.steer('New direction from the user', 'steering-fixture'),true);
         await until(()=>result);
         assert.equal((await turn).stopReason,'end_turn');
+        const raw=result.messages.find(m=>m.tool_call_id==='read-current').content;
+        const {stripContextWrappers}=await import('agent-sh/session-store');
+        assert.equal(JSON.parse(stripContextWrappers(raw)).text,'New direction from the user');
+        assert.equal(result.stale.isError,true);
+        assert.match(result.stale.content,/Current input no longer available/);
+        assert.equal((await recall({id:original.id})).isError,true);
+        assert.equal((await recall({id:'current'})).isError,true);
         assert.equal(result.wait.reason,'input');
         assert.deepEqual(result.wait.results,[]);
         assert(result.messages.some(m=>m.role==='user' && m.content.includes('New direction from the user')));

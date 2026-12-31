@@ -25,6 +25,13 @@ test('expired login removes registrations and credentials; failed discovery mark
 test('split stream frames, reset and cancellation are handled; credential is never emitted',async t=>{
  const encoder=new TextEncoder(),f=fixture(t,async()=>new Response(new ReadableStream({start(c){c.enqueue(encoder.encode('event: reset\ndata: {}\n\ndata: {"meta":{"name":"hub:'));c.enqueue(encoder.encode('replay-done"},"payload":{}}\n\n'));c.close();}})));f.account.cookie='ash_mobile=secret';const emitted=[];await f.account.subscribe(did,'abc',e=>emitted.push(e),new AbortController().signal);assert.deepEqual(emitted.map(e=>e.meta.name),['backend:reset','hub:replay-done']);assert(!JSON.stringify(emitted).includes('secret'));
 });
+test('cancelling on the first event drops the rest of the same stream chunk',async t=>{
+ const controller=new AbortController(),emitted=[];
+ const f=fixture(t,async()=>new Response('event: reset\ndata: {}\n\ndata: {"meta":{"name":"hub:replay-done"}}\n\n'));
+ f.account.cookie='ash_mobile=synthetic';
+ await f.account.subscribe(did,'abc',event=>{emitted.push(event.meta.name);controller.abort();},controller.signal);
+ assert.deepEqual(emitted,['backend:reset']);
+});
 test('artifact HEAD and versioned GET preserve metadata and never download oversized payloads',async t=>{
  const calls=[],f=fixture(t,async(url,init)=>{calls.push([url,init]);return new Response(init.method==='HEAD'?null:'abc',{headers:{'content-length':'3','x-artifact-version':'v1','content-type':'text/html'}});});f.account.cookie='ash_mobile=token';const head=await f.account.resource(did,{session:'abc',kind:'artifact',path:'a.html',method:'HEAD'},new AbortController().signal);assert.equal(head.size,3);assert.equal(head.data.length,0);const body=await f.account.resource(did,{session:'abc',kind:'artifact',path:'a.html',version:head.version},new AbortController().signal);assert.equal(body.data.toString(),'abc');assert.equal(calls[1][0].searchParams.get('version'),'v1');
 });

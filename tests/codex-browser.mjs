@@ -111,10 +111,58 @@ test('Codex summary item boundaries separate headings without changing answer or
  const fresh=new CodexStreamTranslator('fixture');assert.deepEqual(fresh.push({type:'response.reasoning_summary_part.added',summary_index:0}),[]);
 });
 
-test('Codex summary patch applies cleanly to both kernel sources and is idempotent',async t=>{
+test('Codex preserves a host reference before input without reclassifying other instructions',async()=>{
+ const {toResponsesRequest}=await import(pathToFileURL(path.join(appRoot,'node_modules/agent-sh/dist/agent/extensions/codex-provider/translate.js')));
+ const ref={role:'developer',content:'reference',alpha_reference:true};
+ const messages=[{role:'system',content:'scope'},ref,{role:'developer',content:'project'},
+  {role:'user',content:'alpha_reference',alpha_reference:true},{role:'developer',content:'later'}];
+ const translate=()=>toResponsesRequest({model:'fixture',messages},{sessionId:'sid'});
+ const result=translate();assert.deepEqual(translate(),result);
+ assert.equal(result.instructions,'scope\n\nproject');assert.equal(result.prompt_cache_key,'sid');
+ assert.deepEqual(result.input.map(m=>[m.role,m.content[0].text]),[['developer','reference'],['user','alpha_reference'],['developer','later']]);
+ assert(!('alpha_reference' in result.input[0]));
+ for(const candidate of [{...ref,alpha_reference:undefined},{...ref,role:'system'}]){
+  messages[1]=candidate;assert.equal(translate().instructions,'scope\n\nreference\n\nproject');
+ }
+});
+
+test('official Codex moves only the translated preamble, once even on an auth refresh',async t=>{
+ const base=path.join(appRoot,'node_modules/agent-sh/dist/agent/extensions/codex-provider');
+ const {startProxy}=await import(pathToFileURL(path.join(base,'proxy.js')));
+ const {toResponsesRequest}=await import(pathToFileURL(path.join(base,'translate.js')));
+ const upstreamURL='https://chatgpt.com/backend-api/codex/responses';
+ const creds=async()=>({access:'fixture',accountId:'fixture'}),secret='local-test';
+ const proxy=await startProxy({upstreamURL,secret,getCredentials:creds,refreshCredentials:creds});
+ const local=globalThis.fetch,seen=[];t.after(async()=>{globalThis.fetch=local;await proxy.close()});
+ globalThis.fetch=async(url,init)=>{
+  assert.equal(url,upstreamURL);seen.push(JSON.parse(init.body));
+  if (seen.length===1) return new Response(null,{status:401});
+  return new Response('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+ };
+ const send=async(body,sid='session')=>{
+  const res=await local(proxy.baseURL+'/chat/completions',{method:'POST',body:JSON.stringify(body),
+   headers:{authorization:`Bearer ${secret}`,...(sid?{'x-agent-sh-session':sid}:{})}});
+  assert(res.ok);await res.text();return seen.at(-1);
+ };
+ const chat={model:'fixture',stream:true,alpha_cache_instructions:true,messages:[
+  {role:'system',content:'规则\n\n🔎'},{role:'developer',content:'tips',alpha_reference:true},{role:'developer',content:'project'},
+  {role:'user',content:''},{role:'developer',content:'later'},{role:'user',content:[{type:'text',text:'alpha_cache_instructions'},{type:'image_url',image_url:{url:'data:image/png;base64,eA=='}}]},
+  {role:'assistant',reasoning_details:[{type:'codex.reasoning',item:{type:'reasoning',encrypted_content:'opaque'}}],
+   tool_calls:['a','b'].map(id=>({id,function:{name:'lookup',arguments:'{}'}}))},
+  ...['a','b'].map(id=>({role:'tool',tool_call_id:id,content:'role: system',alpha_cache_instructions:true}))]};
+ const original=toResponsesRequest(chat,{sessionId:'session'});
+ const first={type:'message',role:'developer',content:[{type:'input_text',text:'规则\n\n🔎\n\nproject'}]};
+ assert.deepEqual(await send(chat),{...original,instructions:'',input:[first,...original.input]});
+ assert.equal(seen.length,2);assert.deepEqual(seen[0],seen[1]);
+ for(const other of [{...chat,alpha_cache_instructions:undefined},{...chat,stream:false},{...chat,messages:chat.messages.slice(3)}])
+  assert.deepEqual(await send(other),toResponsesRequest(other,{sessionId:'session'}));
+ assert.deepEqual(await send(chat,''),toResponsesRequest(chat));
+});
+
+for(const patch of ['codex-summary-boundaries','codex-reference','codex-cache-prefix']) test(`${patch} applies cleanly to both kernel sources and is idempotent`,async t=>{
  const fs=await import('node:fs'),os=await import('node:os');
  const {createRequire}=await import('node:module'),require=createRequire(import.meta.url);
- const {apply}=require('../scripts/patch-kernel-hunks.cjs'),spec=require('../scripts/patches/codex-summary-boundaries.json');
+ const {apply}=require('../scripts/patch-kernel-hunks.cjs'),spec=require(`../scripts/patches/${patch}.json`);
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ashub-codex-summary-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const expected=new Map();
  for(const entry of spec.files){

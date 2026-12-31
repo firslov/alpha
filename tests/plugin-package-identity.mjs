@@ -16,7 +16,8 @@ async function fixture(t, mutate, {application=false, afterCheck=false, legacy=f
  fs.writeFileSync(path.join(target,'package.json'),JSON.stringify(oldPkg));fs.writeFileSync(path.join(target,'ashub-plugin.json'),JSON.stringify(oldManifest));
  if(legacy)fs.writeFileSync(path.join(target,'index.mjs'),'//old legacy implementation');
  if(application){fs.mkdirSync(path.join(target,'dist'));fs.writeFileSync(path.join(target,'dist/app.mjs'),'//old implementation');}
- const approved={name:'identity-example',version:'2.0.0',type:'module',engines:{node:'>=22.12.0'},dependencies:{}};
+ const approved={name:'identity-example',version:'2.0.0',type:'module',engines:{node:'>=22.12.0'},dependencies:{},
+  exports:{'.':{node:'./node.mjs',default:'./default.mjs'}},imports:{'#helper':{node:'./node.mjs',default:'./default.mjs'}}};
  const manifest={...oldManifest,configNamespaces:['identity'],defaults:{identity:{preserved:'must-not-clobber'}},setup:{script:'setup.mjs',description:'Generate implementation'}};
  let notices=0,syntaxChecks=0;
  const installer=new PluginInstaller(file,async(script,_args,cwd)=>{
@@ -36,6 +37,8 @@ test('setup cannot change approved package identity, entry resolution or require
   main:pkg=>{pkg.main='unapproved.mjs'},type:pkg=>{pkg.type='commonjs'},
   node:pkg=>{pkg.engines.node='>=99'},dependencies:pkg=>{pkg.dependencies={unapproved:'1.0.0'}},
   exports:pkg=>{pkg.exports={'.':'./unapproved.mjs'}},
+  exportOrder:pkg=>{pkg.exports['.']=Object.fromEntries(Object.entries(pkg.exports['.']).reverse())},
+  importOrder:pkg=>{pkg.imports['#helper']=Object.fromEntries(Object.entries(pkg.imports['#helper']).reverse())},
  };
  for(const [name,change] of Object.entries(mutations))await t.test(name,async t=>{
   const f=await fixture(t,cwd=>{const file=path.join(cwd,'package.json'),pkg=JSON.parse(fs.readFileSync(file));change(pkg);fs.writeFileSync(file,JSON.stringify(pkg))});

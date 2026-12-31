@@ -95,45 +95,14 @@ test('toolbar reconciles both owners on selection changes and keeps mixed panel 
   }
 });
 
-test('dialog mounts the selected id and disposes on replacement, disable or project removal', async () => {
-  const {El} = uiHarness;
-  class Node extends El {
-    showModal() { this.open = true; }
-    close() { this.open = false; this.dispatchEvent({type:'close'}); }
-    getClientRects() { return [{}]; }
-  }
-  const doc = {body:new Node(), createElement:() => new Node(), getElementById:() => null};
-  const mounted = [], disposed = [];
-  const modules = Object.fromEntries(['network-settings','thinking-control','toast','project-status','store','session-manager','extensions/feature-state'].map(name => ['./'+name+'.js', {}]));
-  modules['../vendor/signals-core.js'] = {signal:uiHarness.signal};
-  modules['./i18n.js'] = {t:k => k};
-  modules['./extensions/resource-view.js'] = {mountResource:(_, feature, id, {projectId}) => {
-    mounted.push([feature.pluginId,id,projectId]); return () => disposed.push(id);
-  }};
-  const e = harness.env({globals:{document:doc}, modules});
-  const {open, publish, select} = e.load('web/js/projects.js', `export {openProjectProgress as open, publishGroups as publish};
-    export function select(features) { progressSelection = selectProjectProgress(features); syncProjectProgress(); }`);
-  const project = {id:'p', name:'Project'};
-  const choose = id => select([{id:'provider',pluginId:'owner',scope:'application',state:'active',enabled:true,projectResources:[{id,placement}]}]);
-  const tick = () => new Promise(resolve => setImmediate(resolve));
-  publish([project]); choose('first'); open('p', new Node()); await tick();
-  choose('first'); assert.deepEqual(disposed, []);
-  choose('second'); assert.deepEqual(disposed, ['first']);
-  open('p', new Node()); await tick(); select([]);
-  choose('third'); open('p', new Node()); await tick(); publish([]);
-  assert.deepEqual(disposed, ['first','second','third']);
-  publish([project]); open('p', new Node()); select([]); await tick(); // retired before lazy import resolved
-  assert.deepEqual(mounted, ['first','second','third'].map(id => ['owner',id,'p']));
-});
-
-test('installed strict-manifest plugin publishes its desktop placement and retires it on disable', async () => {
+test('built-in project management keeps its placement when a stale disable request is rejected', async () => {
   const f = await fixture.setup();
   try {
     assert.deepEqual(f.feature.projectResources, [{id: legacyId, placement}]);
-    assert.equal((await f.api(`/api/extensions/${f.feature.id}/enabled`, {enabled:false})).status, 200);
+    assert.equal((await f.api(`/api/extensions/${f.feature.id}/enabled`, {enabled:false})).status, 409);
     const catalog = (await f.api('/api/extensions')).value.features;
-    assert.deepEqual(catalog.find(x => x.id === f.feature.id).projectResources, []);
-    assert.equal(selectProjectProgress(catalog), undefined);
+    assert.deepEqual(catalog.find(x => x.id === f.feature.id).projectResources, [{id:legacyId, placement}]);
+    assert.equal(selectProjectProgress(catalog).feature.id, f.feature.id);
   } finally { await f.hub.shutdown(); }
 });
 

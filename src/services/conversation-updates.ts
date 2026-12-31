@@ -30,22 +30,18 @@ export function supplementTask(session: Session, store: CollaborationTasks, id: 
     catch { return store.uncertainSupplement(id, requestKey); }
     if (delivery !== "queue") { store.rejectSupplement(id, requestKey, oldQuery); return store.supplementReceipt(id, requestKey); }
     item.query = query; item.revision = (item.revision ?? 0) + 1;
-    const index = session.queuedQueries?.indexOf(oldQuery) ?? -1;
-    if (index >= 0) session.queuedQueries![index] = query;
     publish(session, "agent:queue-updated", { ...item, queueId: item.id });
   } else {
     if (!store.isActive(id) || !session.bridge.steer) throw new Error("Task is not active or current-turn steering is unsupported");
     const queueId = randomUUID();
     store.prepareSupplement(id, { requestKey, message, text, queueId, mode: "steer", state: "pending" });
     const item = { id: queueId, query: text, delivery: "steer" as const, queuedAt: Date.now() };
-    (session.queuedItems ??= new Map()).set(queueId, item); (session.queuedQueries ??= []).push(text);
+    (session.queuedItems ??= new Map()).set(queueId, item);
     let accepted: boolean | undefined;
     try { accepted = session.bridge.steer(text, queueId); }
     catch { accepted = undefined; } // Keep the receipt for late acknowledgement, not a phantom queue entry.
     if (!accepted) {
-      if (session.queuedItems.delete(queueId)) {
-        const index = session.queuedQueries.indexOf(text); if (index >= 0) session.queuedQueries.splice(index, 1);
-      }
+      session.queuedItems.delete(queueId);
       if (accepted === undefined) return store.uncertainSupplement(id, requestKey);
       store.rejectSupplement(id, requestKey); return store.supplementReceipt(id, requestKey);
     }

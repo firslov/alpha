@@ -156,7 +156,7 @@ test('restore ignores retired metadata, preserves old files and still publishes 
   }
 });
 
-test('export returns Markdown inputs, not provider state, raw tool outputs or editable context', async () => {
+test('retired export returns 404 without reading or leaking any live conversation state', async () => {
   const f = await fixture();
   try {
     const { value: { instanceId:id } } = await f.api('/sessions', { cwd: f.e.dir });
@@ -169,12 +169,12 @@ test('export returns Markdown inputs, not provider state, raw tool outputs or ed
     ];
     f.bridges[0].messages = messages;
     const snapshot = structuredClone(messages);
-    const exported = await f.api('/' + id + '/export');
-    assert.equal(exported.status,200);
-    assert.deepEqual(exported.value, {messages:[
-      {role:'user',content:'hello'}, {role:'assistant',content:'reply',tool_calls:[{function:{name:'test',arguments:'{}'}}]},
-      {role:'tool',name:'test'},
-    ]});
+    let reads = 0;
+    f.bridges[0].snapshot = async () => { reads++; return { messages }; };
+    const retired = await f.api('/' + id + '/export');
+    assert.equal(retired.status,404);
+    assert.doesNotMatch(JSON.stringify(retired.value),/internal|hidden|hello|reply|messages/);
+    assert.equal(reads,0);
     assert.deepEqual(f.bridges[0].messages, snapshot);
   } finally { await f.close(); }
 });
@@ -208,7 +208,10 @@ test('embedding gets live settlement of completed, cancelled and failed turns ev
 test('session-only app changes and approval revocation invalidate other windows', async () => {
   const f=await fixture();
   try {
-    const app=(await f.api('/api/plugins')).value.plugins.find(p=>p.bundled && p.manifest?.id==='ashub-project-management');
+    const dir=path.join(f.e.dir,'extensions');fs.mkdirSync(dir,{recursive:true});
+    fs.writeFileSync(path.join(dir,'session-only.mjs'),'export default () => {};');
+    const app=(await f.api('/api/plugins')).value.plugins.find(p=>p.name==='session-only');
+    assert.equal((await f.api('/api/plugins',{id:app.id,enabled:false},'PUT')).status,200);
     await f.subscribe();
     for(const change of [{enabled:true},{autoApprove:true},{autoApprove:false},{enabled:false}]) {
       const before=f.events.filter(e=>e.data.kind==='extensions').length;

@@ -18,10 +18,10 @@ import * as activity from '/js/stream/activity.js';
 import * as thinking from '/js/stream/thinking.js';
 import * as groups from '/js/stream/tool-group.js';
 import * as replyApi from '/js/stream/reply.js';
-import {buildToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody} from '/js/stream/renderers.js';
+import {buildToolRow,finishToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody} from '/js/stream/renderers.js';
 import * as output from '/js/stream/live-output.js';
 import {lang} from '/js/i18n.js';
-window.fixture={activity,thinking,groups,replyApi,output,buildToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody,lang};
+window.fixture={activity,thinking,groups,replyApi,output,buildToolRow,finishToolRow,renderDiffBlock,renderSubagentCancellation,renderToolBody,lang};
 </script>`;
 app.whenReady().then(async()=>{
  server=http.createServer((req,res)=>{
@@ -62,7 +62,7 @@ app.whenReady().then(async()=>{
       state:stream.querySelector('.execution-activity').dataset.state,errorHidden:stream.querySelector('.tool-row.err').parentNode.hidden};
     } finally {Element.prototype.querySelectorAll=query;activity.disposeActivity(s);}
    })()`);
-   assert.equal(result.count,n+' 次调用');assert.equal(result.state,'settled');assert(!result.errorHidden);
+   assert.equal(result.count,n+' 次调用');assert.equal(result.state,'settled');assert.equal(result.errorHidden,open);
    if(n>20)console.log('activity burst',JSON.stringify({open,n,...result}));
   }
   return;
@@ -92,7 +92,8 @@ app.whenReady().then(async()=>{
   for(let i=50;i<60;i++)add(i,'err');
   const deferred=!scans&&box.querySelector('.tool-row.err').parentNode.hidden;
   await new Promise(resolve=>setTimeout(resolve,50));
-  const ranked=scans===1&&count()==='60 次调用'&&!box.querySelector('.tool-row.err').parentNode.hidden&&
+  const ranked=scans===1&&count()==='60 次调用'&&box.querySelector('.tool-row.err').parentNode.hidden&&
+    !box.querySelector('.execution-activity-failures')&&box.querySelectorAll('.tool-row.err').length===10&&
     !first.parentNode.hidden&&document.activeElement===first;
   const pending=add(60,null),more=box.querySelector('.execution-activity-more');more.click();
   const all=count()==='61 次调用'&&!box.querySelector('.activity-call[hidden]');more.click();
@@ -110,6 +111,24 @@ app.whenReady().then(async()=>{
  assert.deepEqual(burst,{bounded:true,flushed:true,deferred:true,ranked:true,all:true,sealed:true,terminal:true});
  console.log('PASS live activity batching, focus, preview, late results and terminal timestamps');
  for(const replaying of [false,true]) {
+  const phases=await run(`(()=>{
+   const {activity,groups,buildToolRow}=fixture;
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const s={streamEl:stream,state:{replaying:${replaying},currentTurn:1,isProcessing:true},toolGroup:{},scroll:{stickToBottom:false}};
+   activity.resetActivity(s);activity.activityEvent(s,'agent:processing-start');
+   const work=id=>{const row=buildToolRow({toolCallId:id,name:'read_file',kind:'read'});groups.appendToGroup(s,row);groups.bumpToolCount(s);row.classList.add('ok');groups.refreshToolSummaries(row);groups.closeToolGroup(s);};
+   work('before');groups.append(s,document.createElement('p'));
+   AsHubConversationPresentation.appendCompaction(s,stream,{checkpointId:'between',evictedCount:52748},'zh',null,node=>groups.append(s,node));
+   work('after');groups.append(s,document.createElement('p'));
+   activity.activityEvent(s,'agent:query',{steering:true});s.state.currentTurn++;work('last');
+   groups.append(s,document.createElement('aside'));activity.activityEvent(s,'agent:error');activity.activityEvent(s,'agent:processing-done');
+   const boxes=[...stream.querySelectorAll('.execution-activity')];
+   const result={inline:!!boxes[1]?.querySelector('.execution-compaction')&&!!boxes[1]?.querySelector('.execution-activity-body[hidden] .compaction-marker'),attention:boxes.map(b=>b.dataset.attention),labels:boxes.map(b=>b.querySelector('.execution-activity-label').textContent==='回复中断')};
+   activity.disposeActivity(s);return result;
+  })()`);
+  assert.deepEqual(phases,{inline:true,attention:['false','false','true'],labels:[false,false,true]});
+ }
+ for(const replaying of [false,true]) {
   const order=await run(`(()=>{
    const {activity,thinking,groups,replyApi}=fixture;
    const stream=document.querySelector('.session-stream');stream.replaceChildren();
@@ -121,15 +140,31 @@ app.whenReady().then(async()=>{
    replyApi.fillFinalReply(session,'**Opening complete** Final tail.');replyApi.closeReply(session);
    const first=stream.querySelector('.execution-activity');
    const tool=document.createElement('div');tool.className='tool-row';tool.dataset.toolName='read_file';groups.appendToGroup(session,tool);groups.bumpToolCount(session);
-   replyApi.appendReplyChunk(session,'After tool.');replyApi.closeReply(session,true);activity.activityEvent(session,'agent:processing-done');
+   const previous=tool.closest('.execution-activity');
+   const live=[first.dataset.state,previous.dataset.state];
+   tool.classList.add('ok');groups.refreshToolSummaries(tool);
+   replyApi.appendReplyChunk(session,'After ');
+   thinking.appendThinkingChunk(session,'Late summary');thinking.finalizeThinking(session);
+   replyApi.appendReplyChunk(session,'tool.');
+   thinking.appendThinkingChunk(session,' ');thinking.finalizeThinking(session);
+   const folded=previous.querySelector('.execution-activity-body').hidden;
+   const grouped=[...stream.querySelectorAll('.execution-activity')].map(box=>box.dataset.state);
+   previous.querySelector('.execution-activity-head').click();
+   const revealed=previous.querySelector('.thinking-block-head')?.checkVisibility() && previous.textContent.includes('Late summary');
+   // The next event can close the reply before the browser paints the summary.
+   thinking.appendThinkingChunk(session,'Last fragment');replyApi.closeReply(session,true);thinking.finalizeThinking(session);
+   const owner=previous.textContent.includes('Last fragment');
+   activity.activityEvent(session,'agent:processing-done');
    const replies=[...stream.querySelectorAll('.agent-reply')];
-   return {order:[...stream.children].map(n=>n.className),sameNode:replies[0]===original,
+   return {live,grouped,folded,revealed,owner,order:[...stream.children].map(n=>n.className),sameNode:replies[0]===original,
     firstText:replies[0].querySelector('p').textContent,secondText:replies[1].querySelector('p').textContent,
     paragraphs:first.querySelectorAll('.thinking-block-inner p').length,
     summaries:[...first.querySelectorAll('.thinking-block-inner strong')].map(n=>n.textContent),
     toolsBeforeReply:first.querySelectorAll('.tool-row').length,
     actions:replies.map(r=>[...r.querySelectorAll('.reply-actions button')].map(b=>b.className))};
   })()`);
+  assert.deepEqual({live:order.live,grouped:order.grouped,folded:order.folded,revealed:order.revealed,owner:order.owner},
+    {live:['settled','running'],grouped:['settled','settled'],folded:true,revealed:true,owner:true});
   assert.deepEqual(order.order,['execution-activity','agent-reply','execution-activity','agent-reply']);
   assert(order.sameNode&&order.paragraphs===2&&order.toolsBeforeReply===0);
   assert.deepEqual(order.actions,[[],['reply-quote-btn','reply-copy-btn','reply-share-btn']]);
@@ -304,8 +339,61 @@ app.whenReady().then(async()=>{
   reopened:true,settled:true,settledSelection:true,restored:true,skippedHidden:true,follows:true,leavesReader:true,
   followsOnReopen:true,bounded:true,appended:true,formattedLarge:true});
  console.log('PASS live Markdown: hidden work, split syntax, batching, selection, reopen, settle, replay, scroll, and large-block fallback');
- for(const theme of ['light','dark'])for(const width of [390,1040]){
+ const timings=await run(`(()=>{
+  const {activity,buildToolRow,finishToolRow}=fixture;
+  return [false,true].map(replaying=>{
+   const s={state:{replaying}};activity.resetActivity(s);
+   const stamp=meta=>{activity.beginActivityFrame(s,meta);return activity.activityFrameTime(s)};
+   const start={ts:1700000000000},rebuilt={...start,id:'hub:fixture:branch:1'};
+   return [[start,start],[start,{ts:start.ts+12}],[start,{}],[{},start],[rebuilt,rebuilt]].map(([a,b])=>{
+    const row=buildToolRow({name:'read_file',kind:'read',rawInput:{path:'styles.css'}});
+    const at=stamp(a);if(at!=null)row.dataset.startedAt=String(at);
+    finishToolRow(row,{},'ended',stamp(b));return row.querySelector('.tool-mark').textContent;
+   });
+  });
+ })()`);
+ for(const marks of timings)assert.deepEqual(marks,['<1ms','12ms','','','']);
+ const located=await run(`(()=>{
+  const {buildToolRow,lang}=fixture;lang.value='zh';
+  const row=buildToolRow({name:'locate_read',kind:'execute',rawInput:{path:'docs/<sub>',pattern:'*spec*.md'}});
+  return [row.querySelector('.tool-label').textContent,row.querySelector('.tool-detail').textContent,!!row.querySelector('sub')];
+ })()`);
+ assert.deepEqual(located,['定位并读取','*spec*.md · docs/<sub>',false]);
+ console.log('PASS locate_read displays pattern and directory as text');
+ const diagnostics=await run(`(()=>{
+  const {buildToolRow,finishToolRow,lang}=fixture;lang.value='zh';
+  const show=(raw,failed=false,name='workflow_debug')=>{
+   const row=buildToolRow({name});row.classList.add(failed?'err':'ok');
+   finishToolRow(row,{rawOutput:JSON.stringify(raw),exitCode:failed?1:0},failed?'failed':'ended');
+   const mark=row.querySelector('.tool-mark');
+   if(row.dataset.diagnostic&&failed&&!mark.title.includes('退出码 1'))throw Error('lost workflow exit code');
+   return mark.textContent;
+  };
+  const clean={runId:'a',state:'clean',lastTest:{passed:true}};
+  const recovered={...clean,testEvidence:{observations:[{delta:{nowPassing:1}}]}};
+  return [show(clean),show(recovered),show(recovered,true,'bash'),show({state:'compared',comparable:true,delta:{recurringFailure:1}}),
+   show({state:'incomparable',comparable:false},true),show({runId:'a',state:'unresolved'},true),show({runId:'a',state:'stale'},true)];
+ })()`);
+ assert.deepEqual(diagnostics,['','测试已恢复','退出码 1','失败复现','未验证','未解决','未验证']);
+ for(const theme of ['light','dark','blue'])for(const width of [390,1040]){
   win.setContentSize(width,760);
+  const labels=await run(`(()=>{
+   const {activity,thinking,lang}=fixture;lang.value='zh';
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const s={streamEl:stream,state:{isProcessing:true,replaying:false},thinking:{},toolGroup:{},scroll:{stickToBottom:false}};
+   activity.resetActivity(s);
+   try {
+    document.documentElement.dataset.theme='${theme}';
+    return ['sending','slowHeaders','waiting','slowTotal','slowReply','generating','retrying','compacting','summarizing','checkingContext'].map(phase=>{
+     thinking.updateRequestStatus(s,{phase});
+     const label=stream.querySelector('.thinking-status-label');
+     if(stream.querySelectorAll('.thinking').length!==1 || !label.offsetWidth || label.scrollWidth>label.clientWidth+1 || label.getBoundingClientRect().right>innerWidth) throw Error('request status layout: '+phase);
+     return label.textContent;
+    });
+   } finally {thinking.hideThinking(s);activity.disposeActivity(s);}
+  })()`);
+  assert.deepEqual(labels,['正在等待服务器响应','等待服务器响应已达 10 秒','已连接，正在等待模型输出','累计等待已达 10 秒，正在等模型输出',
+    '等待模型输出已达 10 秒','模型正在生成','正在重试连接','正在整理对话上下文','正在生成对话摘要','正在核验上下文和来源']);
   const result=await run(`(()=>{
    document.documentElement.dataset.theme='${theme}';
    const {activity,thinking,groups,buildToolRow,lang}=fixture;lang.value='zh';
@@ -318,17 +406,17 @@ app.whenReady().then(async()=>{
    for(let i=0;i<3;i++){
     const row=buildToolRow({toolCallId:'wait-'+i,name:'conversation_wait',title:'conversation_wait',kind:'execute',rawInput:{targets:[{id:'review-methods'}]}});
     groups.appendToGroup(session,row);groups.bumpToolCount(session);
-    if(i<2){row.classList.add('ok');const mark=document.createElement('span');mark.className='tool-mark';mark.textContent='✓';row.append(mark);groups.refreshToolSummaries(row);}
+    if(i<2){row.classList.add('ok');row.dataset.startedAt='0';fixture.finishToolRow(row,{},'ended',2100);groups.refreshToolSummaries(row);}
    }
    const box=stream.querySelector('.execution-activity');box.querySelector('.execution-activity-head').click();
    thought.querySelector('.thinking-block-head').click();
    const job=AsHubConversationPresentation.backgroundJob('Background job #7 ($ set -e; run-tests) failed; the agent sees it on your next message.');
    groups.insertStreamNode(session,job);
-   if(!box.contains(job)||box.querySelector('.execution-activity-failures').textContent!=='1 项后台任务失败'||job.querySelector('summary').textContent.includes('set -e')) throw Error('job summary');
+   if(!box.querySelector('.execution-activity-body').contains(job)||!job.matches('[data-status="failed"]')||!job.querySelector('summary').textContent.includes('失败')||job.querySelector('summary').textContent.includes('set -e')||box.querySelector('.execution-activity-head').textContent.includes('失败')) throw Error('job summary');
    job.querySelector('summary').click();
    if(!job.open||!job.querySelector('.job-label').textContent.includes('run-tests')) throw Error('missing job detail');
    job.querySelector('summary').click();
-   const report={names:[...stream.querySelectorAll('.tool-name')].map(n=>n.textContent.trim()),
+   const report={names:[...stream.querySelectorAll('.tool-label')].map(n=>n.textContent.trim()),
     preview:thought.querySelector('.thinking-preview').textContent,formatted:!!thought.querySelector('.thinking-block-inner strong'),
     label:box.querySelector('.execution-activity-label').textContent,count:box.querySelector('.execution-activity-count').textContent,
     overflow:document.documentElement.scrollWidth>innerWidth};
@@ -344,7 +432,7 @@ app.whenReady().then(async()=>{
    target.remove();return {cells,fits};
   })()`);
   assert.equal(tableLayout.cells,2);assert(tableLayout.fits);
-  assert(result.names.every(n=>n==='等待协作结果'),JSON.stringify(result));assert(result.formatted&&result.safe);assert(!result.preview.includes('**'));assert.equal(result.label,'正在等待协作结果');assert.equal(result.count,'3 次调用');assert(!result.overflow);
+  assert(result.names.length===3&&result.names.every(n=>n==='等待协作结果'),JSON.stringify(result));assert(result.formatted&&result.safe);assert(!result.preview.includes('**'));assert.equal(result.label,'正在等待协作结果');assert.equal(result.count,'3 次调用');assert(!result.overflow);
   await fs.promises.writeFile(`/tmp/ashub-activity-${theme}-${width}.png`,(await win.webContents.capturePage()).toPNG());
   const interaction=await run(`(()=>{
    const {lang}=fixture;
@@ -403,10 +491,12 @@ app.whenReady().then(async()=>{
      const row=buildToolRow({toolCallId:String(id),name,title:name,kind:name==='grep'?'search':name==='edit_file'?'write':'read',rawInput:{path:file}});
      const failed=second&&j===n-2;
      row.classList.add(failed?'err':'ok');
-     const mark=document.createElement('span');mark.className='tool-mark';mark.textContent=failed?'✗':'✓';row.append(mark);
+     const diff=name==='edit_file'?{added:1,removed:1,hunks:[{lines:[
+      {type:'removed',oldNo:42,text:'renderPhase();'},{type:'added',newNo:42,text:'renderWorkLog();'}]}]}:null;
+     row.dataset.startedAt='0';
+     fixture.finishToolRow(row,{resultDisplay:{body:{diff}}},failed?'failed':'ended',100+(id%5)*100);
      groups.appendToGroup(session,row);groups.bumpToolCount(session);
-     if(name==='edit_file')row.parentNode.append(renderDiffBlock({added:1,removed:1,hunks:[{lines:[
-      {type:'removed',oldNo:42,text:'renderPhase();'},{type:'added',newNo:42,text:'renderWorkLog();'}]}]},file));
+     if(diff)fixture.output.ensureStepInspector(row).appendChild(renderDiffBlock(diff,file));
     }
     groups.closeToolGroup(session);
     activity.beginActivityFrame(session,{ts:Date.UTC(2026,9,30,12,21,second?58:55)});
@@ -419,16 +509,45 @@ app.whenReady().then(async()=>{
    const collapsed=box.querySelector('.execution-activity-body').hidden;
    head.focus();head.click();
    const preview=visible(),more=show.textContent;
-   show.click();const all=visible().length;show.click();
+   if(!preview.every(call=>{const row=call.querySelector('.tool-row');return row.offsetHeight===27 && row.querySelectorAll('.tool-mark').length===1 && !row.textContent.includes('✓') && getComputedStyle(row).borderTopWidth==='0px';})) throw Error('expected neutral single-line rows');
+   show.click();const all=visible().length;
+   const edit=visible().at(-1).querySelector('.tool-row');
+   if(edit.ariaExpanded!=='false'||edit.querySelector('.tool-mark').textContent!=='+1 −1') throw Error('diff should start folded with totals');
+   edit.click();if(!edit.nextElementSibling.querySelector('.diff-path').offsetHeight)throw Error('diff did not open');
+   edit.dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true,cancelable:true}));
+   if(!edit.nextElementSibling.hidden)throw Error('Space did not fold diff');
+   const fullDetails=visible().some(e=>e.querySelector('.diff-path'))&&visible().some(e=>e.querySelector('.tool-row.err'));
+   show.click();
    const overflow=document.documentElement.scrollWidth>innerWidth;
    return {boxes:stream.querySelectorAll('.execution-activity').length,collapsed,count:head.querySelector('.execution-activity-count').textContent,
     label:head.querySelector('.execution-activity-label').textContent,files:head.querySelector('.execution-activity-changes').textContent,
-    preview:preview.length,priority:preview.some(e=>e.querySelector('.diff-path'))&&preview.some(e=>e.querySelector('.tool-row.err')),
+    preview:preview.length,chronological:preview.every((e,i)=>e.querySelector('.tool-row').dataset.callId===String(i+1)),fullDetails,
     all,more,overflow,nested:[...box.querySelectorAll('.tool-group-head')].some(e=>!e.hidden)};
   })()`);
-  assert.deepEqual(timeline,{boxes:1,collapsed:true,count:'48 次调用',label:'处理记录',files:'已更新 1 个文件',preview:5,priority:true,
-   all:48,more:'查看其余 43 次调用',overflow:false,nested:false});
+  assert.deepEqual(timeline,{boxes:1,collapsed:true,count:'48 次调用',label:'已查阅 46 份资料、更新 1 份文件',files:'已更新 1 个文件',preview:12,chronological:true,fullDetails:true,
+   all:48,more:'展开其余 36 步',overflow:false,nested:false});
   await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT||os.tmpdir(),`ashub-work-log-${theme}-${width}.png`),(await win.webContents.capturePage()).toPNG());
+  const inspected=await run(`(()=>{
+   const {activity,groups,output,buildToolRow,finishToolRow}=fixture;
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const s={streamEl:stream,state:{replaying:true,currentTurn:2},toolGroup:{},scroll:{stickToBottom:false},liveOutput:output.createLiveOutputState()};
+   activity.resetActivity(s);activity.beginActivityFrame(s,{ts:1700000000000});
+   const command='npm test -- '+ 'tests/stream-activity.test.js '.repeat(6)+'<test>';
+   const row=buildToolRow({name:'bash',kind:'execute',toolCallId:'run',rawInput:{command}});
+   groups.appendToGroup(s,row);output.trackToolRow(s,row);
+   const panel=output.ensureStepInspector(row);row.dataset.startedAt=String(activity.activityFrameTime(s));
+   const box=row.closest('.execution-activity');box.querySelector('.execution-activity-head').click();
+   output.appendLiveOutputChunk(s,'test output','run');
+   const live=panel.querySelector('.tool-body-live'),opened=!panel.hidden;
+   live.dispatchEvent(new Event('pointerdown',{bubbles:true}));
+   activity.beginActivityFrame(s,{ts:1700000064000});row.classList.add('err');
+   finishToolRow(row,{exitCode:2},'failed',activity.activityFrameTime(s));output.absorbAsToolBody(s,'run');
+   groups.closeToolGroup(s);activity.activityEvent(s,'agent:processing-done');
+   return [opened,!panel.hidden,live.querySelector('.tool-body-text').textContent,panel.querySelector('code').textContent.endsWith(command),
+     !row.querySelector('.hljs')&&!panel.querySelector('test'),row.querySelector('.tool-mark').textContent,box.querySelector('.execution-activity-duration').textContent,
+     row.offsetHeight,document.documentElement.scrollWidth<=innerWidth];
+  })()`);
+  assert.deepEqual(inspected,[true,true,'test output',true,true,'退出码 2','1m 4s',27,true]);
   const outputLayout=await run(`(()=>{
    const {activity,thinking,groups,buildToolRow,renderToolBody,output,lang}=fixture;lang.value='zh';
    const stream=document.querySelector('.session-stream');stream.replaceChildren();
@@ -451,14 +570,19 @@ app.whenReady().then(async()=>{
    const unfinished=Array.from({length:160},(_,i)=>'Original output '+i).join('\\n');
    output.trackToolRow(s,pending);output.appendLiveOutputChunk(s,unfinished,'pending');output.finalizeLiveOutput(s,false);
    const cancelled=pending.parentNode.querySelector('.tool-body-live');
+   if (!cancelled.parentNode.hidden) throw Error('interrupted output should be inspectable but folded');
+   pending.click();cancelled.querySelector('.tool-body-btn:not(.copy-btn)').click();
    groups.closeToolGroup(s);activity.activityEvent(s,'agent:cancelled');
    stream.querySelector('.execution-activity-head').click();stream.querySelector('.thinking-block-head').click();
+   if (!completed.parentNode.hidden || recorded.ariaExpanded !== 'false') throw Error('live output not collapsed');
+   recorded.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+   if (completed.parentNode.hidden || recorded.ariaExpanded !== 'true') throw Error('keyboard disclosure');
    completed.querySelector('.tool-body-btn:not(.copy-btn)').click();
    const text=completed.querySelector('.tool-body-text'),actions=completed.querySelector('.tool-body-actions');
    const result={untouched:normal.querySelector('.tool-body-text').textContent===original&&!normal.querySelector('strong,notice'),
     full:text.textContent===long&&text.scrollHeight>text.clientHeight,
     fixedFooter:actions.getBoundingClientRect().top>=text.getBoundingClientRect().bottom&&actions.clientHeight>0,
-    bounded:cancelled.textContent===unfinished&&cancelled.scrollHeight>cancelled.clientHeight&&cancelled.clientHeight<500,
+    bounded:cancelled.querySelector('.tool-body-text').textContent===unfinished&&cancelled.querySelector('.tool-body-text').scrollHeight>cancelled.clientHeight&&cancelled.clientHeight<500,
     overflow:document.documentElement.scrollWidth>innerWidth};
    completed.querySelector('.tool-body-btn:not(.copy-btn)').click();
    result.compact=text.scrollHeight>text.clientHeight&&text.clientHeight<135;
@@ -514,6 +638,54 @@ app.whenReady().then(async()=>{
    const records=[trial('none'),trial('reply'),trial('turn')];
    stream.replaceChildren();
    const frag=document.createDocumentFragment(), next=[];
+   const {handlers}=await import('/js/sse.js');
+   const late={_replayInsertToken:0,_replayFrag:frag,state:{replaying:true,currentTurn:5},streamEl:stream,
+     reply:{text:''},thinking:{},toolGroup:{},scroll:{stickToBottom:true},_finishReplayInsert(){}};
+   activity.resetActivity(late);
+   window.requestIdleCallback=fn=>next.push(fn);
+   const fire=(name,data)=>handlers[name].call(late,data);
+   const untagged=id=>{const box=document.createElement('div');box.className='agent-box';box.dataset.turn='5';box.dataset.queryId=id;box.textContent='same';frag.append(box);return box};
+   const request=requestId=>fire('permission:request',{requestId,pending:true,expiresAt:Date.now()+30000});
+   const mounted=untagged('earlier');
+   fire('agent:todo',{todos:[{title:'before',status:'in_progress'}]});const plan=late._todoBlock;
+   request('mounted');
+   late._pendingSwarmCalls=new Map([['group-call',[]]]);
+   fire('subagent:swarm-started',{swarmId:'group',total:2});
+   for(const subagentId of ['nested-1','nested-2']){
+    fire('subagent:started',{swarmId:'group',subagentId,type:'reviewer',task:subagentId});
+    fire('subagent:done',{subagentId,error:'child '+subagentId});
+   }
+   fire('subagent:swarm-done',{swarmId:'group',total:2,done:2,failed:2});
+   fire('subagent:swarm-started',{swarmId:'cancel-group',total:2});
+   const cancelledGroup=late._swarms.get('cancel-group');
+   cancelledGroup.querySelector('.subagent-head').click(); // no children to toggle yet
+   fire('subagent:started',{swarmId:'cancel-group',subagentId:'retained',task:'keep'});
+   if(cancelledGroup.querySelector('.subagent-body').hidden)throw Error('empty group click suppressed the first child');
+   fire('subagent:done',{subagentId:'retained',resumable:true});
+   cancelledGroup.querySelector('.subagent-head').click();
+   fire('subagent:started',{swarmId:'cancel-group',subagentId:'slow',task:'later'});
+   fire('subagent:done',{subagentId:'slow',cancelled:true});
+   fire('subagent:swarm-done',{swarmId:'cancel-group',done:2,cancelled:true});
+   while(frag.childNodes.length<20)frag.append(document.createElement('p'));
+   const waiting=untagged('later');request('waiting');mount.call(late,frag);
+   if(!mounted.isConnected||waiting.isConnected||!next.length)throw Error('expected split replay');
+   fire('agent:query-tagged',{queryId:'earlier',entryId:'11111111'});
+   fire('agent:query-tagged',{queryId:'later',entryId:'22222222'});
+   fire('agent:todo',{todos:[{title:'after',status:'done'}]});
+   fire('permission:resolved',{requestId:'mounted',outcome:'denied'});
+   fire('permission:request-cleanup');
+   fire('agent:tool-completed',{toolCallId:'group-call',rawOutput:'group result'});
+   while(next.length)next.shift()();
+   if(mounted.dataset.entryId!=='11111111'||waiting.dataset.entryId!=='22222222')throw Error('missed a late query receipt during chunked replay');
+   const split={plan:plan===late._todoBlock&&plan.classList.contains('settled')&&stream.querySelectorAll('.todo-block').length===1,
+    decision:!!stream.querySelector('[data-request-id="mounted"].blocked'),cleanup:!!stream.querySelector('[data-request-id="waiting"].decided'),
+    result:stream.querySelector('.subagent-swarm > .subagent-result .tool-body-text')?.textContent==='group result'&&
+     !!stream.querySelector('.subagent-swarm > .subagent-result .copy-btn')&&
+     [...stream.querySelectorAll('.subagent-swarm .subagent-block .subagent-result')].filter((r,i)=>r.textContent.endsWith('child nested-'+(i+1))).length===2};
+   split.kept=cancelledGroup.querySelector('.subagent-id')?.textContent==='#retained';
+   split.folded=cancelledGroup.querySelector('.subagent-body').hidden;
+   if(Object.values(split).includes(false))throw Error('split replay: '+JSON.stringify(split));
+   stream.replaceChildren();
    const s={id:'fixture',_replayInsertToken:0,_replayFrag:frag,state:{replaying:true,currentTurn:0},streamEl:stream,
      reply:{text:''},thinking:{},toolGroup:{},scroll:{stickToBottom:true},_finishReplayInsert(){}};
    window.requestIdleCallback=fn=>next.push(fn);
@@ -526,7 +698,6 @@ app.whenReady().then(async()=>{
    };
    const first=queued('first'),second=queued('second');
    mount.call(s,frag);
-   const {handlers}=await import('/js/sse.js');
    const child = {taskEpoch:'session',nativeTaskId:'t1',subagentId:'s1',type:'plan',task:'one'};
    const snap = {epoch:'session',id:'t1',status:'running',tokens:123};
    const update = x=>handlers['agent:task-update'].call(s,x);
@@ -538,23 +709,129 @@ app.whenReady().then(async()=>{
    handlers['subagent:started'].call(s,child);
    const line = s._nativeTasks.active.get(JSON.stringify(['session','t1']));
    if (!line?.textContent.includes('123 tokens')) throw Error('early snapshot missing');
-   handlers['subagent:done'].call(s,{subagentId:'s1',resumable:false});
+   const childBlock=s._saBlocksBySaId.get('s1');
+   const phase=(value,id='s1')=>handlers['subagent:phase'].call(s,{phase:value,subagentId:id,reason:'429'});
+   for(const value of ['queued','waiting','thinking','streaming','retrying']) {
+    phase(value);phase('clear','unrelated');
+    const label=childBlock.querySelector('.subagent-phase');
+    if(!label.textContent||label.dataset.phase!==value||label.textContent.startsWith('subagent.'))throw Error('phase: '+value);
+   }
+   handlers['subagent:done'].call(s,{subagentId:'s1',resumable:false,usage:{requests:1,clientAttempts:2,input:4,output:2,elapsedMs:60},timing:{queueMs:4,avgFirstByteMs:15,retries:1,retryMs:20,lastRetry:'429'}});
+   phase('waiting');
+   const tip=childBlock.querySelector('.subagent-usage-badge')?.title;
+   if(childBlock.querySelector('.subagent-phase')||!tip?.includes('429')||!tip.includes('15 ms'))throw Error('child settlement');
    update({...snap,status:'done',undelivered:1}); update(snap);
    if(line.dataset.status!=='done'||!line.querySelector('span')||s._nativeTasks.active.size) throw Error('late task update');
    if(!report.textContent.includes('undelivered')) throw Error('missing list warning');
    handlers['hub:task-sync'].call(s,{epoch:'next',ids:[]}); update(snap);
    if(report.textContent.includes('t1')) throw Error('stale list after reconnect');
    s.taskReport = null;
-   handlers['agent:query'].call(s,{query:'first consumed',queueId:'first'},{ts:Date.UTC(2026,0,1)});
+   const images=[{id:'fixture_img_a_b',mimeType:'image/png'}];
+   handlers['agent:query'].call(s,{query:'first consumed',queueId:'first',images},{ts:Date.UTC(2026,0,1)});
    while(next.length) next.shift()();
+   s.state.lastQuery='second queued'; s.scheduleReplayFlush=()=>{};
+   handlers['agent:error'].call(s,{message:'failed turn'});
+   let retried;
+   document.addEventListener('ash:retry-query',e=>{retried=e.detail;},{once:true});
+   handlers['hub:compaction-gap'].call(s,{query:true});
+   stream.querySelector('.err-card-toggle').click();
+   if(retried?.query!=='first consumed'||retried.images?.[0].id!==images[0].id||s.state.retryQuery)throw Error('wrong retry owner');
    const boxes=[...stream.querySelectorAll('.agent-box')];
-   return {records,queue:{count:boxes.length,original:boxes[0]===first&&boxes[1]===second,
-    pending:boxes.filter(b=>b.classList.contains('pending')).map(b=>b.dataset.queueId),separators:stream.querySelectorAll('.turn-sep').length}};
+   const queue={count:boxes.length,original:boxes[0]===first&&boxes[1]===second,
+    pending:boxes.filter(b=>b.classList.contains('pending')).map(b=>b.dataset.queueId),separators:stream.querySelectorAll('.turn-sep').length};
+   const buttons=stream.querySelectorAll('.err-card-toggle').length;
+   handlers['agent:query'].call(s,{query:'[Cross-conversation message / 来自其他对话的消息]\\nTask: abc\\nFrom: {}'},{ts:Date.now()});
+   handlers['agent:error'].call(s,{message:'failed assignment'});
+   if(stream.querySelectorAll('.err-card-toggle').length!==buttons)throw Error('unbound task retry');
+   return {records,queue};
   } finally {window.requestIdleCallback=originalIdle;shell.remove();}
  })()`);
  const expectedReplay={split:true,headerRetained:true,expanded:true,latest:'2026-01-01T15:31:45.000Z',ordered:true,pendingLast:true};
  assert.deepEqual(replay.records,[{...expectedReplay,counts:[43]},{...expectedReplay,counts:[22,21]},{...expectedReplay,counts:[22,21]}]);
  assert.deepEqual(replay.queue,{count:2,original:true,pending:['second'],separators:2});
  console.log('PASS replay mount seam: 22 + 21 merges when eligible without crossing replies or user turns');
+ // Actual event handlers: a background receipt is not the result of eight children.
+ for(const [theme,width,locale] of [['light',760,'zh'],['dark',390,'zh'],['blue',320,'en']]){
+  win.setContentSize(width,760);
+  const batch=await run(`(async()=>{
+   const {handlers}=await import('/js/sse.js'),{activity,lang}=fixture;
+   const {createSubagentBlock}=await import('/js/stream/renderers.js');
+   const summary=task=>createSubagentBlock('reviewer',task).querySelector('.subagent-label').textContent;
+   for(const text of ['1. 检查登录','e.g. check logs','x'.repeat(159)+'🔎']) {
+    if(summary(text)!==text)throw Error('incomplete task summary: '+summary(text));
+   }
+   lang.value='${locale}';document.documentElement.dataset.theme='${theme}';
+   const stream=document.querySelector('.session-stream');stream.replaceChildren();
+   stream.classList.add('chat-body'); // same flex sizing as #session-view-tpl
+   const s={streamEl:stream,state:{replaying:true,currentTurn:2},reply:{text:''},thinking:{},toolGroup:{},scroll:{stickToBottom:false}};
+   activity.resetActivity(s);activity.activityEvent(s,'agent:processing-start');
+   const fire=(name,data)=>handlers[name].call(s,data);
+   const titles=['检查会话切换和历史消息的显示顺序','核对排队与撤回操作','验证长回复中的 Markdown 和公式渲染','检查归档恢复与分支切换','复核工作流验收条件','测试跨窗口状态同步','核对移动端的窄屏布局','检查断线重连后的数据一致性'];
+   const tasks=titles.map((title,i)=>({agent:'reviewer',task:title+(i?'':'。核对同文提问、分支和重连后的历史记录，确保用户消息不重复。使用模拟数据覆盖分批加载、压缩期间的消息落库和异步任务结束，确认历史内容与实时内容保持一致。<end>')}));
+   const toolCallId='parallel',rawOutput='Started background job #8 (8 parallel: '+tasks.map(x=>x.agent).join(', ')+').';
+   fire('agent:tool-started',{name:'spawn_agent',toolCallId,rawInput:{tasks,background:true}});
+   fire('agent:tool-completed',{toolCallId,exitCode:0,rawOutput});
+   tasks.forEach(({task},i)=>{
+    const subagentId='s18806263765509'+i,nativeTaskId='t'+(57+i);
+    fire('subagent:started',{type:'reviewer',task,toolCallId,subagentId,nativeTaskId,taskEpoch:'test'});
+    for(let j=0;j<3+i%3;j++){
+     const id=subagentId+'-tool-'+j;
+     fire('agent:tool-started',{name:'read_file',toolCallId:id,rawInput:{path:'src/history/message-'+j+'.ts'}});
+     fire('agent:tool-completed',{toolCallId:id,exitCode:0});
+    }
+    fire('subagent:done',{subagentId,usage:{requests:5,input:9600,output:366,cached:1200,elapsedMs:[56700,41800,53500,66300,31900,54900,54900,57100][i]}});
+    fire('agent:task-update',{id:nativeTaskId,epoch:'test',status:'done',background:true});
+   });
+   activity.activityEvent(s,'agent:processing-done');stream.querySelector('.execution-activity-head').click();
+   const blocks=[...stream.querySelectorAll('.subagent-block')],heads=blocks.map(b=>b.querySelector('.subagent-head'));
+   const visible=el=>el.offsetHeight>0, label=h=>h.querySelector('.subagent-label');
+   return {rows:heads.length,compact:heads.every(h=>visible(h)&&h.offsetHeight<=36&&h.scrollWidth<=h.clientWidth+1&&label(h).clientWidth>=70),
+     privateDetails:!blocks.some(b=>/Started background|#s1880|t57|9600/.test(b.innerText)),
+     concise:!heads[0].innerText.includes('reviewer · reviewer')&&label(heads[1]).innerText===titles[0]&&
+       stream.querySelector('.execution-activity-label').textContent.includes(lang.value==='zh'?'8 项任务':'8 tasks'),
+     durations:heads.slice(1).every(h=>/\\ds/.test(h.innerText)),
+     folded:!visible(blocks[0].querySelector('.subagent-result')),overflow:stream.scrollWidth>stream.clientWidth+1||document.documentElement.scrollWidth>innerWidth};
+  })()`);
+  const capture=async suffix=>{if(process.env.ASHUB_ACTIVITY_OUTPUT){await new Promise(r=>setTimeout(r,100));await fs.promises.writeFile(path.join(process.env.ASHUB_ACTIVITY_OUTPUT,`agents-${theme}-${suffix}.png`),(await win.webContents.capturePage()).toPNG());}};
+  await capture('list');
+  assert.deepEqual(batch,{rows:9,compact:true,privateDetails:true,concise:true,durations:true,folded:true,overflow:false});
+  const expanded=await run(`(()=>{
+   const [group,first,next]=document.querySelectorAll('.session-stream .subagent-block');
+   const toggle=b=>b.querySelector('.subagent-head').click();toggle(group);
+   const receipt=group.innerText.includes('Started background job #8')&&group.querySelector('.copy-btn')?.offsetWidth>0;
+   toggle(group);toggle(first);
+   return {receipt,details:['#s188062637655090','t57','9600','<end>'].every(t=>first.innerText.includes(t)),
+    tools:[...first.querySelectorAll('.tool-row')].filter(r=>r.offsetHeight).length,isolated:!next.innerText.includes('t58')&&!group.innerText.includes('Started background'),
+    overflow:first.scrollWidth>first.clientWidth+1};
+  })()`);
+  assert.deepEqual(expanded,{receipt:true,details:true,tools:3,isolated:true,overflow:false});
+  await capture('open');
+  const late=await run(`(async()=>{
+   const {handlers}=await import('/js/sse.js'),stream=document.querySelector('.session-stream');stream.replaceChildren();
+   const s={streamEl:stream,state:{replaying:true,currentTurn:3},reply:{text:''},thinking:{},toolGroup:{},scroll:{stickToBottom:false}};
+   fixture.activity.resetActivity(s);
+   const fire=(name,data)=>handlers[name].call(s,data);
+   fire('subagent:started',{subagentId:'slow',type:'reviewer',task:'超时任务',nativeTaskId:'t1',taskEpoch:'epoch'});
+   fire('subagent:phase',{subagentId:'slow',phase:'retrying'});
+   stream.querySelector('.execution-activity-head').click();
+   const row=stream.querySelector('.subagent-block'),head=row.querySelector('summary');
+   if(!head.querySelector('.subagent-phase').offsetWidth)throw Error('retry notice hidden');
+   head.click();head.click();
+   fire('subagent:done',{subagentId:'slow',timedOut:true,error:'timeout detail'});
+   fire('agent:task-update',{epoch:'epoch',id:'t1',status:'failed',undelivered:1});
+   const warned=['.subagent-degraded','.subagent-notice'].every(c=>head.querySelector(c)?.offsetWidth>0);
+   const closed=!row.open&&!row.innerText.includes('timeout detail');head.click();
+   const tasks=[{task:'inspect <first>'},{task:'inspect <second>'}];
+   fire('agent:tool-started',{name:'spawn_agent',toolCallId:'bad',rawInput:{tasks,task:'mixed'}});
+   fire('agent:tool-completed',{toolCallId:'bad',exitCode:1,rawOutput:'Use either tasks or a single task.'});
+   const rejected=stream.querySelector('.subagent-batch.subagent-failed');
+   if(!rejected||rejected.open||rejected.innerText.includes('inspect'))throw Error('unexpected rejected batch disclosure');
+   rejected.querySelector('summary').click();
+   if(!tasks.every(t=>rejected.innerText.includes(t.task))||!rejected.innerText.includes('Use either tasks'))throw Error('lost rejected batch prompts or error');
+   return {warned,closed,error:row.innerText.includes('timeout detail'),overflow:head.scrollWidth>head.clientWidth+1};
+  })()`);
+  assert.deepEqual(late,{warned:true,closed:true,error:true,overflow:false});
+  console.log('PASS eight background subagents, disclosure, original receipt, task, statistics and nested tools',theme,width);
+ }
 }).then(()=>finish(0),e=>{console.error(e);finish(1)});
 function finish(code){clearTimeout(watchdog);win?.destroy();server?.close();try{fs.rmSync(profile,{recursive:true,force:true})}catch{}app.exit(code);}

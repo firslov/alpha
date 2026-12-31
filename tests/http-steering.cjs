@@ -4,7 +4,8 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
  const e=env();e.context.process.env.ASHUB_TOKEN='steer-test';const Ash=e.load('src/bridges/ash.ts').AshBridge;let b;
  class Fixture extends Bridge {
   constructor(o){super(o);Object.assign(this,{supportsQueue:true,supportsSteering:true,queryQueue:[],queuedIds:[],steering:new Map(),closed:false,core:{bus:{emit:(name,p)=>{
-   if(name==='agent:steer'&&this.consumeImmediately)this.consume(p.id);
+   if(name==='agent:steer'&&this.dropImmediately)queueMicrotask(()=>this.withdrawQueued(p.id));
+   else if(name==='agent:steer'&&this.consumeImmediately)this.consume(p.id);
    if(name==='agent:steer-cancel'&&this.steering.has(p.id)){const query=this.parseSubmission(this.steering.get(p.id)).query;this.steering.delete(p.id);this.emit('event',{name:'agent:queued-done',payload:{queueId:p.id,query,dropped:true}});}
   }}}});}
   assertOpen(){} assertCanSubmit(){return Ash.prototype.assertCanSubmit.call(this);} isProcessing(){return !!this.pendingTurn;}
@@ -28,7 +29,9 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
   const q=await api(`/${id}/submit`,{query:'later',delivery:'queue'});
   const image=await api('/api/upload',{sessionId:id,mimeType:'image/png',data:'aW1hZ2U='});
   const first=await api(`/${id}/submit`,{query:'same',delivery:'steer'});
+  headers['X-Alpha-Submission']='second-tab-image';
   const second=await api(`/${id}/submit`,{query:'same',delivery:'steer',images:[{id:image.id,mimeType:'image/png'}]});
+  delete headers['X-Alpha-Submission'];
   assert.deepEqual((await api(`/${id}/queue`)).map(i=>i.delivery),['queue','steer','steer']);
   await api(`/${id}/queue/withdraw`,{id:first.queueId,requestId:'withdraw-steer-001'});
   b.emit('event',{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'Before steer'}]}});
@@ -36,10 +39,20 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
   assert.equal((await call(`/${id}/queue/withdraw`,{id:second.queueId,requestId:'withdraw-steer-002'})).status,409);
   assert.deepEqual((await api(`/${id}/queue`)).map(m=>m.id),[q.queueId]);
   assert.equal((await api('/sessions'))[0].isProcessing,true,'steer must not finish the current task');
+  b.dropImmediately=true;headers['X-Alpha-Submission']='early-withdrawal';
+  const early=await api(`/${id}/submit`,{query:'later',delivery:'steer'});
+  delete headers['X-Alpha-Submission'];b.dropImmediately=false;
   b.consumeImmediately=true;const fast=await api(`/${id}/submit`,{query:'fast',delivery:'steer'});
   await new Promise(r=>setTimeout(r,30));
+  const dropped=frames.filter(f=>f.payload?.queueId===early.queueId);
+  assert.deepEqual(dropped.map(f=>[f.meta.name,f.payload.dropped,f.payload.submissionId]),[['agent:queued-done',true,'early-withdrawal']]);
+  assert.deepEqual((await api(`/${id}/queue`)).map(m=>m.id),[q.queueId]);
   const consumed=frames.filter(f=>f.meta.name==='agent:query'&&f.payload.steering);
   assert.equal(consumed.length,2);assert.equal(consumed[0].payload.images[0].id,image.id,'persisted image refs, not raw data');
+  assert.equal(consumed[0].payload.submissionId,'second-tab-image');
+  assert.equal(consumed[0].payload.submittedAt,frames.find(f=>f.meta.name==='agent:queued'&&f.payload.queueId===second.queueId).meta.ts);
+  assert(Number.isSafeInteger(consumed[1].payload.submittedAt),'immediate steering retains admission time even without a queue acknowledgement');
+  assert.equal(frames.find(f=>f.meta.name==='agent:queued'&&f.payload.queueId===second.queueId)?.payload.submissionId,'second-tab-image');
   assert(frames.findIndex(f=>f.meta.name==='agent:response-segment')<frames.indexOf(consumed[0]));
   assert(!frames.some(f=>f.meta.name==='agent:queued'&&f.payload.queueId===fast.queueId),'late acknowledgement cannot recreate a consumed item');
   assert.equal(frames.filter(f=>f.meta.name==='agent:processing-start').length,1);

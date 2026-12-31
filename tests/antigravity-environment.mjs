@@ -30,7 +30,70 @@ test('agy probes preserve arguments in spaced Unicode paths and reject overflow'
     controller.abort();
     assert.equal((await pending).ok,false);
     await fs.unlink(exe);
+    assert.equal((await probeAgy(exe,['--version'],opts)).ok,false);
+    assert.equal((await probeAgy(exe,['--version'],{...opts,signal:controller.signal})).ok,false);
   }
+});
+
+test('cancelling a CLI probe stops work started by its launcher', async t => {
+  const {probeAgy} = await import('../dist/builtin-plugins/google-antigravity/probe.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alpha-probe-'));
+  t.after(() => fs.rm(dir, {recursive:true, force:true, maxRetries:5, retryDelay:100}));
+  const win = process.platform === 'win32', exe = path.join(dir, win ? 'agy.cmd' : 'agy');
+  await fs.writeFile(path.join(dir, 'worker.cjs'), `require('fs').writeFileSync('started', 'yes');
+    setTimeout(() => require('fs').writeFileSync('late', 'unexpected'), 700);`);
+  await fs.writeFile(exe, win ? '@echo off\r\n"%NODE_PROBE%" worker.cjs\r\n' : '#!/bin/sh\n"$NODE_PROBE" worker.cjs &\nwait\n', { mode:0o755 });
+  const controller = new AbortController(), env = { ...process.env, NODE_PROBE:process.execPath };
+  const pending = probeAgy(exe, ['usage','--json'], {env, cwd:dir, signal:controller.signal, timeout:5000, maxBuffer:4096});
+  for (let i=0; i<150 && !await fs.stat(path.join(dir,'started')).catch(()=>false); i++) await new Promise(r=>setTimeout(r,20));
+  controller.abort();
+  assert.equal((await pending).ok,false);
+  await fs.access(path.join(dir,'started'));
+  await new Promise(r=>setTimeout(r,800));
+  await assert.rejects(fs.access(path.join(dir,'late')), {code:'ENOENT'});
+});
+
+test('closing ACP stops the agent behind a launcher even when it ignores stdin EOF', {timeout:10000}, async t => {
+  const {AcpBridge} = await import('../dist/bridges/acp.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alpha ACP 测试 '));
+  t.after(() => fs.rm(dir, {recursive:true, force:true, maxRetries:5, retryDelay:100}));
+  const win = process.platform === 'win32', exe = path.join(dir, win ? 'agent.cmd' : 'agent');
+  await fs.writeFile(exe, win ? '@echo off\r\n"%NODE_AGENT%" worker.cjs\r\n' : '#!/bin/sh\n"$NODE_AGENT" worker.cjs\nexit $?\n', {mode:0o755});
+  await fs.writeFile(path.join(dir,'worker.cjs'), `
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method} = JSON.parse(line);
+      const result = method === 'initialize' ? {protocolVersion:1} : {sessionId:'worker'};
+      process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');
+      if (method === 'session/new') setTimeout(() => { require('fs').writeFileSync('late','unexpected'); process.exit(0); },1200);
+    });`);
+  const bridge = new AcpBridge({cwd:dir, extra:{command:exe,env:{...process.env,NODE_AGENT:process.execPath}}});
+  try { await bridge.ready(); } finally { bridge.close(); }
+  await new Promise(r=>setTimeout(r,1350));
+  await assert.rejects(fs.access(path.join(dir,'late')), {code:'ENOENT'});
+});
+
+if (process.platform !== 'win32') test('ACP launcher exiting before close cannot leave a live worker behind', {timeout:10000}, async t => {
+  const {AcpBridge} = await import('../dist/bridges/acp.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alpha-acp-exit-'));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  await fs.writeFile(path.join(dir,'launcher.cjs'), `
+    const worker = require('node:child_process').fork('worker.cjs', [], {stdio:['inherit','inherit','ignore','ipc']});
+    worker.once('message', () => process.exit(0));`);
+  await fs.writeFile(path.join(dir,'worker.cjs'), `
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method} = JSON.parse(line);
+      const result = method === 'initialize' ? {protocolVersion:1} : {sessionId:'worker'};
+      console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+      if (method === 'session/new') {
+        process.send('ready');
+        setTimeout(() => { require('fs').writeFileSync('late','unexpected'); process.exit(); },1200);
+      }
+    });`);
+  const bridge = new AcpBridge({cwd:dir, extra:{command:process.execPath,args:['launcher.cjs']}});
+  const closed = new Promise(resolve => bridge.onClose(resolve));
+  try { await bridge.ready(); await closed; } finally { bridge.close(); }
+  await new Promise(r=>setTimeout(r,1350));
+  await assert.rejects(fs.access(path.join(dir,'late')), {code:'ENOENT'});
 });
 
 const testOptions = {
@@ -46,6 +109,8 @@ test('Antigravity quota exposes only valid fractions and future resets, with ind
   const weekly = n=>({window:'weekly',remaining_fraction:n,reset_time:new Date(12000).toISOString(),name:'private'});
   assert.equal(parse(weekly(1.1),weekly(-1),weekly(null),weekly('0.4'),{...weekly(1),reset_time:'invalid'}).is_available,false);
   assert.deepEqual(parse(weekly(0)).windows,[{seconds:604800,remaining:0,resetAt:12000}]);
+  assert.deepEqual(parse({...weekly(.00004),window:'hourly'},{...weekly(.00003),window:'daily'},weekly(0))
+    .windows.map(w=>w.seconds),[86400,604800],'rounding must not hide the exhausted window');
   assert.deepEqual(parse({...weekly(.8),window:'hourly'},{...weekly(.6),window:'daily'},weekly(1),weekly(0))
     .windows.map(w=>[w.seconds,w.remaining]),[[86400,60],[604800,0]]);
   const service=createProviderBalanceService({now:()=>now,localQuota:async p=>{assert.equal(p,'antigravity');reads++;return parse(weekly(.7654));}});
@@ -87,6 +152,8 @@ async function proxyFixture(t, beforeCleanup) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ashub-agy-env-test-'));
   const report = path.join(dir, 'environment.jsonl');
   const agy = path.join(dir, 'agy');
+  // The extensionless launcher uses require even when TMPDIR is under an ESM package.
+  await fs.writeFile(path.join(dir, 'package.json'), '{"type":"commonjs"}');
   await fs.writeFile(agy, `#!${process.execPath}\n` + `
 const fs = require('node:fs');
 const readline = require('node:readline');
@@ -100,6 +167,12 @@ fs.appendFileSync(${JSON.stringify(report)}, JSON.stringify({
 }) + '\\n');
 readline.createInterface({input:process.stdin}).on('line', line => {
   const message = JSON.parse(line);
+  const fail = process.env.ASHUB_FIXTURE_FAIL;
+  if (fail === message.method) {
+    const text = process.env.ASHUB_FIXTURE_ERROR || 'Authentication service unreachable';
+    console.log(JSON.stringify({jsonrpc:'2.0',id:message.id,error:{code:-32000,message:text+' PRIVATE',data:'PRIVATE'}}));
+    return;
+  }
   const result = message.method === 'initialize'
     ? { protocolVersion: 1, agentCapabilities: { loadSession: true } }
     : { sessionId: 'fake-session' };
@@ -149,6 +222,33 @@ test('Antigravity resolves the current route per launch and preserves explicit H
   late.reject(Error('late proxy lookup failure'));
 });
 
+test('Antigravity startup distinguishes login, RPC stage and proxy observations without exposing subprocess data', testOptions, async t => {
+  const { dir, createAntigravityBridge, reports } = await proxyFixture(t);
+  const check = async (resolve, code, pattern, restoreState) => {
+    const bridge = createAntigravityBridge({ cwd: dir, restoreState }, resolve);
+    try {
+      await assert.rejects(bridge.ready(), error => {
+        assert.equal(error.code, code);
+        assert.match(error.message, pattern);
+        assert(!error.message.includes(dir));
+        assert.doesNotMatch(error.message, /PRIVATE|unreachable/);
+        if (code !== 'login_required') assert.doesNotMatch(error.message, /login|sign in/i);
+        return true;
+      });
+    } finally { bridge.terminate(); }
+  };
+  process.env.ASHUB_FIXTURE_FAIL = 'initialize';
+  await check(async () => { throw Error('PRIVATE'); }, 'initialize', /initialize failed\. System proxy lookup failed/);
+  process.env.ASHUB_FIXTURE_FAIL = 'session/new';
+  await check(async () => 'PROXY name:PRIVATE@localhost:80', 'session_new', /session\/new failed\. The system proxy route/);
+  await check(() => new Promise(() => {}), 'session_new', /System proxy lookup timed out/);
+  process.env.ASHUB_FIXTURE_FAIL = 'session/load';
+  await check(async () => 'DIRECT', 'session_load', /session\/load failed\.$/, { acpSessionId: 'PRIVATE' });
+  process.env.ASHUB_FIXTURE_ERROR = 'Authentication required';
+  await check(async () => 'DIRECT', 'login_required', /agy acp --login/, { acpSessionId: 'PRIVATE' });
+  assert.equal((await reports()).length, 5, 'no automatic retry');
+});
+
 test('Antigravity restores with the current proxy and a cancelled preparation never launches the CLI', testOptions, async t => {
   let hub;
   const { dir, createAntigravityBridge, reports } = await proxyFixture(t, () => hub?.shutdown());
@@ -187,21 +287,21 @@ test('Antigravity restores with the current proxy and a cancelled preparation ne
   await hub.shutdown();
   route = 'DIRECT';
   await start();
-  const restore = await request(`/${id}/export`);
+  const restore = await request(`/${id}/autocomplete`);
   assert.equal(restore.status, 200);
-  assert.deepEqual(await restore.json(), { messages: [] });
+  assert.deepEqual(await restore.json(), { items: [] });
   assert.equal((await reports()).at(-1).proxy, null, 'restoration must resolve the current proxy');
   const starts = (await reports()).length;
 
   const deleting = holdProxyLookup();
-  const abandonedRestore = request(`/${deleteId}/export`);
+  const abandonedRestore = request(`/${deleteId}/autocomplete`);
   const restoring = await deleting.entered.promise;
   const restoreCancelled = assert.rejects(restoring.ready(), /ACP bridge closed/);
   assert.equal((await request(`/${deleteId}/`, undefined, 'DELETE')).status, 200);
   await restoreCancelled;
   deleting.release.resolve('PROXY 127.0.0.1:7101');
   await (await abandonedRestore).text();
-  assert.equal((await request(`/${deleteId}/export`)).status, 404);
+  assert.equal((await request(`/${deleteId}/autocomplete`)).status, 404);
 
   const stopping = holdProxyLookup();
   const abandonedCreate = request('/sessions', { cwd: dir, kind: 'antigravity' }).then(response => response.status, () => 0);

@@ -32,7 +32,28 @@ test('default browse touches only the requested tail of the active branch projec
   assert.equal(reads,3);
 });
 
-test('browse and literal search keep newest-first pages, exact totals and exhausted cursors', () => {
+test('history pages can stay anchored across appends without reading a discarded branch', async () => {
+  for(const query of [undefined,'Match']) {
+    let entries=history(13);
+    const store={getHistoryEntries:()=>entries,getRevision:()=>entries.length};
+    const tool=historyTool(createHistoryReader(()=>store));
+    const args={query,limit:2};
+    const page=async q=>JSON.parse((await tool.execute(q)).content);
+    const first=await page(args);
+    assert.equal(first.anchor,'m12');
+    entries=history(16);
+    const more={...args,anchor:first.anchor,offset:first.nextOffset};
+    const second=await page(more);
+    assert.deepEqual(second.entries.map(e=>e.id),query?['m6','m3']:['m10','m9']);
+    assert.equal(second.total,first.total);assert.equal(second.anchor,first.anchor);
+    assert.equal((await page(args)).entries[0].id,'m15');
+    entries=history(8);
+    assert.match((await tool.execute(more)).content,/active branch/);
+    assert((await tool.execute({anchor:'m1',id:'m2'})).isError);
+  }
+});
+
+test('browse and literal search keep newest-first pages, exact totals and exhausted cursors', async () => {
   const entries = Object.freeze(history(23));
   const read = createHistoryReader(() => ({getHistoryEntries:() => entries}));
   for (const query of [undefined,'','mATch','missing',' ']) {
@@ -55,5 +76,20 @@ test('browse and literal search keep newest-first pages, exact totals and exhaus
   }
   assert.deepEqual(createHistoryReader(() => ({getHistoryEntries:() => []}))({}),{entries:[],nextOffset:null,total:0});
   assert.throws(() => read({limit:31}), /bounds/);
+  assert.throws(() => read({query:'Match',limit:1700}), /bounds.*30 entries/);
   assert.throws(() => read({offset:-1}), /bounds/);
+  const tool=historyTool(read,undefined,()=>({id:'current:test',text:'live input'}));
+  assert.match(tool.input_schema.properties.limit.description, /30 entries.*12000 characters/);
+  const query='😀'.repeat(tool.input_schema.properties.query.maxLength);
+  const emoji=historyTool(createHistoryReader(()=>({getHistoryEntries:()=>[{...entries[0],message:{role:'user',content:query}}]})));
+  const found=await emoji.execute({query});
+  assert.equal(found.isError,false,found.content);
+  assert.equal(JSON.parse(found.content).total,1);
+  assert.throws(()=>read({query:query+'a'}),/Invalid search text/);
+  assert.equal(read({id:'m0',limit:12000}).id,'m0');
+  const {id,nextOffset}=JSON.parse((await tool.execute({id:'current',limit:4})).content);
+  assert.match((await tool.execute({id,query:'live'})).content,/cannot combine.*query/i);
+  assert.match((await tool.execute({id,offset:-1})).content,/bounds.*12000 characters/);
+  assert.match((await tool.execute({id:'current',offset:nextOffset})).content,/returned current input ID/);
+  assert.equal(JSON.parse((await tool.execute({id,offset:nextOffset})).content).text,' input');
 });

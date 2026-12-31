@@ -20,6 +20,7 @@ class Element extends ChildNode {
   constructor() {
     super();
     this.childNodes = []; this.value = ''; this.innerHTML = ''; this.dataset = {}; this.className = '';
+    this.style = {setProperty(name, value) { this[name] = value; }};
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
       remove: name => this.classList.toggle(name, false),
@@ -883,7 +884,7 @@ test('mobile project groups show members and prioritize approvals without losing
   assert.deepEqual(sessionRows(r).map(row => row.dataset.sessionId), ['aaaaaa','bbbbbb']);
   assert.equal(sessionRows(r)[0].dataset.status, 'approval');
   assert.equal(sessionRows(r).filter(row => row.dataset.status === 'approval').length, 1);
-  assert(groupMembers(r, 'p').some(node => node.dataset.navKey === 'tasks:p'));
+  assert(!groupMembers(r, 'p').some(node => node.dataset.navKey === 'tasks:p'), 'ignore legacy project task capability');
   r.$('session-search').value = 'Writer'; r.$('session-search').oninput();
   assert.deepEqual(sessionRows(r).map(row => row.dataset.sessionId), ['bbbbbb']);
   assert.equal(r.run('session'), 'aaaaaa');
@@ -918,7 +919,20 @@ test('Codex unknown cache is distinct from measured zero and resets with replay'
   r.send('agent:usage', {prompt_tokens:5000,completion_tokens:1000,cache_reported:false});
   assert.match(r.$('usage').textContent, /缓存未提供/); assert.match(r.$('usage').textContent, /上下文 5%/); assert.doesNotMatch(r.$('usage').textContent, /缓存 0%/);
   r.send('agent:usage', {prompt_tokens:5000,prompt_cache_hit_tokens:0,prompt_cache_miss_tokens:5000,cache_reported:true}); assert.match(r.$('usage').textContent, /缓存 0%/);
+  const chip = r.$('usage');
+  chip.onclick();
+  const panel = r.$('modal-body');
+  assert.match(panel.textContent,/缓存命中率0%命中 0 · 未命中 5,000/);
+  r.send('agent:usage',{estimated_context_tokens:75000,prompt_tokens:155000,completion_tokens:1100,total_tokens:156123,cache_reported:false});
+  assert.equal(chip.dataset.level,'warn'); assert.equal(chip.dataset.compact,'上下文 ≈75%');
+  assert.match(panel.textContent,/≈75,000 \/ 100,000 tokens缓存命中率未提供输入155,000输出1,100总计156,123 tokens/);
+  r.send('agent:usage',{estimated_context_tokens:101000});
+  assert.equal(chip.dataset.level,'hot'); assert.equal(chip.style['--used'],'100%'); assert.match(panel.textContent,/≈101%/);
+  r.send('agent:usage',{estimated_context_tokens:null,prompt_tokens:500000});
+  assert.equal(chip.dataset.level,'unknown'); assert.equal(chip.dataset.compact,'500.0k tokens');
+  assert.match(panel.textContent,/上下文未提供/); assert.doesNotMatch(panel.textContent,/500%/);
   r.send('hub:branch-switched'); assert.equal(r.$('usage').textContent, '');
+  assert.equal(r.$('modal').open,false); assert.equal(chip.dataset.compact,undefined);
 });
 test('workspace links retain owner, Unicode paths and traversal for desktop validation', () => {
   const r = setup();
@@ -933,13 +947,6 @@ test('workspace links retain owner, Unicode paths and traversal for desktop vali
   assert.equal(r.run("artifactTarget('https://example.com/file.zip','aaaaaa')"), null);
   assert.equal(r.run("artifactTarget('javascript:alert(1)','aaaaaa')"), null);
 });
-test('task output from a dismissed or replaced dialog cannot overwrite the new modal', async () => {
-  const r = setup(), pending = deferred(); r.run("user='alice';device='desktop'");r.fetch(()=>pending.promise);
-  const request=r.run("showTasks({id:'p',name:'Old project'})");r.run("modal('Account',[el('p','Account details')])");
-  pending.resolve(ok([]));await request;assert.equal(r.$('modal-title').textContent,'Account');
-});
-
-
 test('streamed tool output coalesces per tool and stays attached across reply chunks', () => {
   const r = setup(); r.send('agent:processing-start');
   r.send('agent:tool-started', {toolCallId:'one',name:'bash'});
@@ -976,89 +983,12 @@ test('partial agent info preserves the current mobile model label', () => {
   assert.equal(r.$('model').textContent, 'gpt-test');
   assert.equal(r.$('model').title, 'codex · gpt-test · 思考 · high');
 });
-test('mobile task detail keeps the preamble and hides only the exact delivery echo', async () => {
-  const r=setup();r.run("user='alice';device='desktop'");
-  const summary=JSON.stringify({checks:[{criterion:1,observation:'Done',outcome:'met',evidence:'trace'}]});
-  const text='Checking…\n\n'+summary+'\n';
-  r.fetch(async()=>ok({text,delivery:{summary},nextOffset:text.length,hasMore:false,terminal:true,state:'completed'}));
-  await r.run("showTask({id:'p',name:'Project'},{id:'t',message:'Review',recipientId:'bbbbbb'})");
-  const article=r.$('modal-body').querySelector('.task-output');
-  assert.equal(article.children[0].textContent,'Checking…\n\n');
-  const report=article.querySelector('.delivery-report');
-  assert.equal(report.querySelector('.delivery-observation').textContent,'Done');
-  assert.equal(report.querySelector('.delivery-original').children.at(-1).textContent,summary);
-});
-test('a running task remains refreshable at its current output boundary', async () => {
-  const r = setup(); r.run("user='alice';device='desktop'");
-  const offsets = [];
-  r.fetch(async (_url, options) => {
-    const {args} = JSON.parse(options.body); offsets.push(args.offset);
-    return ok(args.offset === 0
-      ? {text:'First 🟡',nextOffset:8,hasMore:false,terminal:false,state:'running'}
-      : {text:' finished',nextOffset:17,hasMore:false,terminal:true,state:'completed'});
-  });
-  await r.run("showTask({id:'p',name:'Project'},{id:'t',message:'Review',recipientId:'bbbbbb'})");
-  const article = r.$('modal-body').children.find(e => e.className.includes('task-output'));
-  const more = r.$('modal-body').children.at(-1);
-  assert.equal(more.hidden, false);
-  assert.equal(more.textContent, '刷新进度');
-  await more.onclick();
-  assert.deepEqual(offsets, [0,8]); assert.equal(article.innerHTML, 'First 🟡 finished');
-  assert.equal(more.hidden, true);
-});
-test('old specialized tasks and their material are excluded from mobile lists and detail',async()=>{
-  const r=setup({mobile:true});r.run("user='alice';device='desktop'");
-  const argsSeen=[];
-  r.fetch(async(_url,options)=>{
-    const {args}=JSON.parse(options.body);argsSeen.push(args);
-    const legacy={id:'r',taskProfile:'inline-review',message:'private excerpt',text:'private response',state:'running'};
-    return ok(args.taskId?legacy:[legacy,{id:'normal',message:'visible',state:'running'}]);
-  });
-  await r.run("showTasks({id:'p',name:'Project'})");
-  const body=r.$('modal-body');
-  assert.equal(body.children.length,2);assert.equal(body.children.at(-1).children[1].textContent,'visible');
-  await body.children.at(-1).onclick();
-  assert.equal(body.querySelector('.task-output').innerHTML,'');
-  assert.match(body.querySelector('.task-error').textContent,/任务结果不可用/);
-  assert.deepEqual(argsSeen,[{projectId:'p'},{projectId:'p',taskId:'normal',offset:0}]);
-});
-
-test('task pagination errors are visible in the dialog and retry the same offset', async () => {
-  const r = setup(); r.run("user='alice';device='desktop'");
-  let count = 0; const offsets = [];
-  r.fetch(async (_url, options) => {
-    const {args} = JSON.parse(options.body); offsets.push(args.offset); count++;
-    if (count === 2) return failure(503,'电脑暂时离线');
-    return ok(count === 1
-      ? {text:'First',nextOffset:5,hasMore:true,terminal:true}
-      : {text:' last',nextOffset:10,hasMore:false,terminal:true});
-  });
-  await r.run("showTask({id:'p',name:'Project'},{id:'t',message:'Review',recipientId:'bbbbbb'})");
-  const error = r.$('modal-body').children.find(e => e.className === 'task-error');
-  const article = r.$('modal-body').children.find(e => e.className.includes('task-output'));
-  const more = r.$('modal-body').children.at(-1);
-  await more.onclick(); assert.equal(error.textContent, '电脑暂时离线');
-  assert.equal(article.innerHTML,'First'); assert.equal(more.disabled,false);
-  await more.onclick(); assert.deepEqual(offsets,[0,5,5]);
-  assert.equal(article.innerHTML,'First last'); assert.equal(error.textContent,'');
-});
-test('a late task page failure does not surface in another dialog', async () => {
-  const r = setup(), pending = deferred(); r.run("user='alice';device='desktop'");
-  let count = 0;
-  r.fetch(async () => ++count === 1 ? ok({text:'First',nextOffset:5,hasMore:true,terminal:true}) : pending.promise);
-  await r.run("showTask({id:'p',name:'Project'},{id:'t',message:'Review',recipientId:'bbbbbb'})");
-  const request = r.$('modal-body').children.at(-1).onclick();
-  r.run("modal('Account',[el('p','Current account')])");
-  pending.resolve(failure(503,'Old task failed')); await request;
-  assert.equal(r.$('notice').textContent,''); assert.equal(r.$('modal-title').textContent,'Account');
-});
-
 test('a temporary capability lookup failure recovers on the next session refresh', async () => {
   const r = setup(); r.run("user='alice';device='desktop'"); let attempts = 0;
   r.fetch(async (_url, options) => {
     const {op} = JSON.parse(options.body);
     if (op === 'sessions') return ok([{instanceId:'aaaaaa',title:'Shared'}]);
-    if (op === 'capabilities') return ++attempts === 1 ? failure(503,'Temporary disconnect') : ok({projects:true,tasks:true,artifacts:true});
+    if (op === 'capabilities') return ++attempts === 1 ? failure(503,'Temporary disconnect') : ok({projects:true,artifacts:true});
     if (op === 'project-groups') return ok([{id:'p',name:'Project',sessionIds:['aaaaaa']}]);
     throw Error('Unexpected operation');
   });
@@ -1178,11 +1108,23 @@ test('mobile picker uses native levels and confirms saves before selecting them'
 test('mobile model switch stays open and replaces the effort ladder from the desktop', async () => {
   const r = thinkingFixture(); await r.$('model').onclick();
   const native = {model:'gpt-5.4',provider:'codex',level:'default',levels:['low','medium','high','xhigh'],supported:true};
-  r.action(async ({op})=>op==='model'?{ok:true}:native);
+  r.action(async ({op})=>op==='model'?{ok:true}:{...native,codexFast:true});
   await r.$('modal-body').children[1].children.find(b=>b.dataset.model==='gpt-5.4').onclick();
   assert.equal(r.$('modal').open,true); assert.equal(r.run('modelInfo.provider'),'codex');
   assert.deepEqual(r.levels().map(b=>b.dataset.level),['default','low','medium','high','xhigh']);
   r.send('agent:info',{thinkingLevel:'xhigh'}); assert.equal(r.option('xhigh')['aria-pressed'],'true');
+  assert.match(r.$('model').textContent,/⚡/); assert.match(r.$('model').title,/Fast/);
+  const fast=()=>r.footer().children.find(e=>e.className==='model-fast');
+  assert.equal(fast(),undefined,'older publishers only show the current Fast indicator');
+  r.run('capabilities.codexFast=true');
+  r.send('agent:info',{codexFast:false}); assert.equal(r.$('model').textContent,native.model);
+  assert.equal(fast()['aria-pressed'],'false');
+  await fast().onclick();
+  assert.deepEqual(r.calls.at(-1),{op:'set-thinking',args:{session:'aaaaaa',model:native.model,provider:'codex',codexFast:true}});
+  assert.equal(fast()['aria-pressed'],'true');
+  r.send('agent:info',{thinkingLevels:[]});assert.equal(fast(),undefined);
+  r.send('agent:info',{codexFast:true}); r.send('agent:info',{thinkingLevels:[]});
+  assert.doesNotMatch(r.$('model').title,/Fast/);
 });
 test('thinking GET cannot overwrite a newer desktop change, including switch away and back', async () => {
   const r = thinkingFixture(), pending = deferred();
@@ -3009,6 +2951,59 @@ for (const mode of ['live', 'compact replay']) {
   assert.equal(newer.tools.has('shared-call'), true);
  });
 
+ test(`batch receipt is independent of a cancelled child (${mode})`, () => {
+  for (const early of [false, true]) {
+   const { r, send } = subagentDiagnosticFixture(mode), toolCallId = 'batch';
+   send('agent:processing-start');
+   send('agent:tool-started', { name:'spawn_agent', toolCallId, rawInput:{ tasks:[{task:'A'.repeat(2000)},{task:'B'}] } });
+   const phase = r.run('details');
+   if (mode === 'live') { phase.box.open = true; phase.box.ontoggle(); }
+   for (const subagentId of ['a','b']) send('subagent:started', { toolCallId, subagentId });
+   const receipt = () => send('agent:tool-completed', { toolCallId, exitCode:0 });
+   if (early) receipt();
+   send('subagent:done', { toolCallId, subagentId:'a', cancelled:true });
+   assert.equal(phase.tools.has(toolCallId), !early);
+   assert.equal(phase.agents.size, 1);
+   if (!early) receipt();
+   send('subagent:done', { toolCallId, subagentId:'b' });
+   phase.box.open = true; phase.box.ontoggle();
+   assert.equal(phase.callRows.get('tool:batch').start.detailsOmitted === true, mode !== 'live');
+   assert.deepEqual(['tool:batch','agent:a','agent:b'].map(key=>phase.callRows.get(key).row.dataset.state), ['done','cancelled','done']);
+  }
+ });
+
+ test(`one child ID keeps separate launch outcomes in the same or different phases (${mode})`, () => {
+  for (const split of [true, false]) for (const reverse of [false, true]) {
+   const { r, send } = subagentDiagnosticFixture(mode);
+   send('agent:processing-start');
+   const start = toolCallId => {
+    send('agent:tool-started', { toolCallId, name:'review' });
+    send('subagent:started', { toolCallId, subagentId:'shared', task:toolCallId });
+    return r.run('details');
+   };
+   const a = start('A');
+   if (split) send('agent:response-segment', { text:'Next review' });
+   const b = start('B');
+   assert.equal(a !== b, split);
+   const phases = [...new Set([a, b])];
+   const open = () => { for (const phase of phases) { phase.box.open = true; phase.box.ontoggle(); } };
+   if (mode === 'live') open();
+   const done = toolCallId => send('subagent:done', { toolCallId, subagentId:'shared', cancelled:toolCallId !== 'B', result:'detail '.repeat(300) });
+   done('missing');
+   assert.equal(a.agents.size + (split ? b.agents.size : 0), 2);
+   done(reverse ? 'B' : 'A');
+   assert.equal(r.run("agentSteps.get('shared')"), reverse ? a : b);
+   done(reverse ? 'A' : 'B');
+   send('agent:tool-completed', { toolCallId:'B', exitCode:0 });
+   open();
+   assert.equal(a.agents.size + b.agents.size, 0);
+   assert.equal(r.run('agentSteps.size'), 0);
+   assert.deepEqual(phases.flatMap(p=>[...p.callRows.values()].filter(c=>c.start?.subagentId).map(c=>[c.start.task,c.row.dataset.state])), [['A','cancelled'],['B','done']]);
+   assert.equal(a.callRows.get('tool:A').row.dataset.state, 'cancelled');
+   assert.equal(b.callRows.get('tool:B').row.dataset.state, 'done');
+  }
+ });
+
  test(`a child completion outside the visible window cannot claim the current launch (${mode})`, () => {
   const { r, send } = subagentDiagnosticFixture(mode);
   send('agent:query', { query: 'Visible current request' });
@@ -3636,6 +3631,48 @@ test('foreground recovery does not keep instructing the already-visible user to 
  pending.resolve(ok([{id:'desktop',online:true}]));for(let n=0;n<20;n++)await Promise.resolve();assert.equal(r.$('connection').textContent,title);assert.equal(r.run('device'),'other');
 });
 
+test('foreground recovery locks sending before the cross-tab status lookup resolves',async()=>{
+ const r=syncFixture(),reply=deferred();let calls=0;
+ r.emit('hub:replay-done');r.$('query').value='keep';assert.equal(r.$('send').disabled,false);
+ r.fetch(async()=>ok({state:'done'}));
+ await r.run("storage.set(key('pending'),'prior');checkPending('prior',generation,key('pending'))");
+ r.fetch(()=>{calls++;return reply.promise;});
+ r.run("localStorage.setItem(key('pending'),'from-other-tab');refreshDevices=async()=>true;resumeRemoteView()");
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(calls,1);assert.equal(r.$('send').disabled,true);
+ await r.$('composer').onsubmit({preventDefault(){}});
+ assert.equal(calls,1);assert.equal(r.run("storage.get(key('pending'))"),'from-other-tab');
+ reply.resolve(ok({state:'done'}));await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(r.$('send').disabled,false);assert.equal(r.$('query').value,'keep');
+});
+test('relinquishing an old send does not hide later requests or leave a stale notice',async()=>{
+ const r=syncFixture();r.emit('hub:replay-done');r.fetch(async()=>ok({state:'pending'}));
+ await r.run("storage.set(key('pending'),'mine');localStorage.setItem(key('pending'),'theirs');checkPending('mine',generation,key('pending'))");
+ r.run("localStorage.removeItem(key('pending'));localStorage.setItem(key('pending'),'later');refreshDevices=async()=>true;resumeRemoteView()");
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(r.run('sending'),true);
+ const late=deferred();r.fetch(()=>late.promise);const lookup=r.run("checkPending('later',generation,key('pending'))");
+ r.run("localStorage.removeItem(key('pending'))");late.resolve(ok({state:'pending'}));await lookup;
+ assert.equal(r.run('sending'),false);assert.equal(r.run('noticeSource'),undefined);
+});
+test('a restored pending send unlocks when its owner in another tab settles between polls',async()=>{
+ const r=setup();let calls=0;
+ r.run("user='alice';device='computer';session='abcdef';streamReady=true;sending=true;localStorage.setItem(key('pending'),'request-1')");
+ r.$('query').value='new draft';r.fetch(async()=>{calls++;return ok({state:'pending'});});
+ const before=new Set(r.timers.keys());
+ await r.run("checkPending('request-1',generation,key('pending'))");assert.equal(r.run('sending'),true);
+ r.run("localStorage.removeItem(key('pending'))");
+ for(const [id,fn] of [...r.timers])if(!before.has(id))fn();
+ assert.equal(r.run('sending'),false);assert.equal(calls,1);assert.equal(r.$('query').value,'new draft');
+});
+test('a restored status lookup follows a replacement request made while the poll is in flight',async()=>{
+ const r=setup(),reply=deferred();let calls=0;
+ r.run("user='alice';device='computer';session='abcdef';streamReady=true;sending=true;localStorage.setItem(key('pending'),'old')");
+ r.$('query').value='my draft';r.fetch(async()=>++calls===1?reply.promise:ok({state:'done'}));
+ const old=r.run("checkPending('old',generation,key('pending'))");
+ r.run("localStorage.setItem(key('pending'),'new')");reply.resolve(ok({state:'done'}));await old;
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(calls,2);assert.equal(r.run('sending'),false);assert.equal(r.$('query').value,'my draft');
+});
 test('late missing receipt cannot release a newer pending confirmation after reconnect',async()=>{
   const r=setup(),late=deferred();let calls=0;
   r.run("user='alice';device='computer';session='abcdef';streamReady=true;sending=true;storage.set(key('pending'),'request-1');storage.set(key('pending')+':draft','once')");r.$('query').value='once';
@@ -3646,6 +3683,47 @@ test('late missing receipt cannot release a newer pending confirmation after rec
   assert.equal(r.run("storage.get(key('pending'))"),'request-1');assert.equal(r.run('sending'),true);assert.equal(r.$('query').value,'once');
 });
 
+test('passive hide after initial restore respects a changed or cleared shared draft',()=>{
+ for(const other of ['other','']){
+  const r=syncFixture();r.run("localStorage.setItem(key('draft'),'old');restoreDraft()");assert.equal(r.$('query').value,'old');
+  r.run(`localStorage.setItem(key('draft'),${JSON.stringify(other)})`);
+  r.context.document.hidden=true;r.listeners.get('visibilitychange').fn();assert.equal(r.run("localStorage.getItem(key('draft'))"),other);
+  r.$('query').value='my edit';r.$('query').oninput();assert.equal(r.run("localStorage.getItem(key('draft'))"),'my edit');
+ }
+});
+test('hiding an old tab or settling its send preserves image references withdrawn in another tab',async()=>{
+ const first=syncFixture();
+ const open=()=>{
+  const tab=syncFixture();tab.context.localStorage=first.context.localStorage;
+  tab.run('images=draftImages();restoreDraft();renderAttachments()');return tab;
+ };
+ first.run('restoreDraft()');
+ const second=open();
+ second.fetch(async()=>ok({query:'returned',images:[{id:'aaaaaa_img_a_b',mimeType:'image/png'}]}));
+ await second.run("withdrawMessage({id:'queued'})");
+ const check=()=>{
+  const restored=open();assert.equal(restored.$('query').value,'returned');
+  assert.equal(restored.run('images.length'),1);assert.equal(restored.run('images[0].id'),'aaaaaa_img_a_b');
+  return restored;
+ };
+ check();first.context.document.hidden=true;first.listeners.get('visibilitychange').fn();check();
+ first.fetch(async()=>ok({state:'done'}));
+ await first.run("storage.set(key('pending'),'one');storage.set(key('pending')+':images','[]');checkPending('one',generation,key('pending'))");
+ const owner=check();
+ owner.run("storage.set(key('pending'),'two');storage.set(key('pending')+':images',JSON.stringify([images[0].id]))");
+ first.run(`localStorage.setItem(key('draft')+':images',JSON.stringify([{id:'aaaaaa_img_a_b'},{id:'newer'}]))`);
+ owner.fetch(async()=>ok({state:'done'}));await owner.run("checkPending('two',generation,key('pending'))");
+ const restored=open();assert.equal(restored.run('JSON.stringify(images.map(img=>img.id))'),'["newer"]');
+ restored.$('attachments').children[0].querySelector('.draft-image-remove').onclick();
+ second.listeners.get('window:pagehide').fn();assert.equal(open().run('images.length'),0);
+});
+test('terminal send and leaving the page preserve a different shared draft',async()=>{
+ for(const state of ['done','missing','unknown'])for(const value of ['old','']){
+  const r=syncFixture();r.$('query').value=value;r.fetch(async()=>ok({state}));
+  await r.run("saveDraft();storage.set(key('pending'),'one');storage.set(key('pending')+':draft','old');localStorage.setItem(key('draft'),'other');checkPending('one',generation,key('pending'))");
+  r.context.document.hidden=true;r.listeners.get('visibilitychange').fn();assert.equal(r.run("localStorage.getItem(key('draft'))"),'other',state);
+ }
+});
 test('late terminal receipt still settles its request but cannot affect another account or newer draft',async()=>{
   const r=setup(),late=deferred();let calls=0;
   r.run("user='alice';device='computer';session='abcdef';streamReady=true;sending=true;storage.set(key('pending'),'request-1');storage.set(key('pending')+':draft','sent earlier');images=[{id:'sent'},{id:'new'}];storage.set(key('pending')+':images','[\"sent\"]')");r.$('query').value='edited draft';

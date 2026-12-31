@@ -93,6 +93,34 @@ test('specified inference routes the exact registered pair to an isolated client
   assert.equal(requests.length,1,'an invalid or changed selection cannot fall back to the foreground endpoint');
 });
 
+test('specified inference waits for shared capacity and rechecks the selection before sending', async t=>{
+  const {modelAdmission,modelCapacityKey}=await import('../dist/model-admission.js');
+  const {base,requests}=await endpoint(t), {bridge,register,endpoints}=fixture();
+  const endpointConfig={apiKey:'fixture-key',baseURL:base+'/v1'};
+  const selected=register('busy-organizer',endpointConfig), key=modelCapacityKey(endpointConfig);
+  const slots=await Promise.all(Array.from({length:12},()=>modelAdmission.acquire(key,'front','foreground')));
+  t.after(()=>slots.forEach(release=>release()));
+  const acquire=modelAdmission.acquire.bind(modelAdmission);
+  let queued=Promise.withResolvers();
+  t.mock.method(modelAdmission,'acquire',(...args)=>{queued.resolve(args[0]);return acquire(...args);});
+  const stop=new AbortController();
+  const cancelled=bridge.backgroundCompleteSpecified(messages,stop.signal,selected);
+  assert.equal(await Promise.race([queued.promise,cancelled]),key);
+  stop.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  assert.equal(bridge.specifiedBackgroundControllers.size,0);
+  queued=Promise.withResolvers();
+  const pending=bridge.backgroundCompleteSpecified(messages,AbortSignal.timeout(3000),selected);
+  assert.equal(await Promise.race([queued.promise,pending]),key);
+  assert.equal(requests.length,0);
+  endpoints.get(selected.provider).apiKey='replacement';
+  slots[0]();
+  await assert.rejects(pending,/配置已变化/);
+  assert.equal(requests.length,0,'an outdated request must not leave the queue');
+  assert.equal(await bridge.backgroundCompleteSpecified(messages,AbortSignal.timeout(3000),selected),'{"memories":[]}');
+  assert.equal(requests.length,1);
+});
+
 test('in-flight specified inference discards its reply when the authorized transport changes',async t=>{
   let received;
   const started = new Promise(resolve=>{received=resolve;});

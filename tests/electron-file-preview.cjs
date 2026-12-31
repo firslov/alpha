@@ -69,6 +69,25 @@ app.whenReady().then(async()=>{
   if(reviewErrors.length)throw Error(reviewErrors.join('\n'));
   await previewKeyboard(win);
   const preview = code => win.webContents.executeJavaScript(code);
+  const releases=await preview(`(async()=>{
+   const pdfjs=await import('/vendor/pdfjs/pdf.min.mjs');
+   const probe=pdfjs.getDocument({url:new URL('/artifact?path=multipage.pdf',location.href).href});
+   const proto=Object.getPrototypeOf(await (await probe.promise).getPage(1));await probe.destroy();
+   const {render,cleanup}=proto,events=[];
+   proto.cleanup=function(...args){events.push('release '+this.pageNumber);return cleanup.apply(this,args);};
+   proto.render=function(...args){
+    const task=render.apply(this,args);events.push('start '+this.pageNumber);
+    if(this.pageNumber===1)queueMicrotask(()=>document.querySelector('.artifact-preview button[title=下一页]').click());
+    return task;
+   };
+   try{
+    await AsHubFilePreview.open({url:'/artifact?path=multipage.pdf',name:'multipage.pdf',lang:'zh',pdfBase:'/vendor/pdfjs/'});
+    for(let n=0;n<200&&!events.includes('release 2');n++)await new Promise(resolve=>setTimeout(resolve,10));
+    return events;
+   }finally{Object.assign(proto,{render,cleanup});AsHubFilePreview.close();}
+  })()`);
+  assert.deepEqual(releases,['start 1','release 1','start 2','release 2']);
+  console.log('PASS interrupted PDF rendering releases each page before painting the next');
   const width = () => preview("document.querySelector('.artifact-preview-image').getBoundingClientRect().width");
   const zoomIn = "document.querySelector('.artifact-preview button[title=放大]').click()";
   await preview("AsHubFilePreview.open({url:'/artifact?path=NAV.SVG',name:'NAV.SVG',lang:'zh'})");

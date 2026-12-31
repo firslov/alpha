@@ -55,9 +55,10 @@ export function normalize(input, now = Date.now(), previous) {
         if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time))
             throw Error('时间格式应为 HH:mm');
         if (s.cadence === 'weekly') {
-            s.weekday = Number(input.weekday);
-            if (!Number.isInteger(s.weekday) || s.weekday < 0 || s.weekday > 6)
+            const day = input.weekday;
+            if (!(typeof day === 'number' || typeof day === 'string') || !/^[0-6]$/.test(String(day)))
                 throw Error('请选择星期');
+            s.weekday = Number(day);
         }
     }
     if (input.until) {

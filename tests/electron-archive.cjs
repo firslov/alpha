@@ -250,14 +250,15 @@ app.whenReady().then(async () => {
     await click(row(first)+' .archive-history');
     await wait(`document.querySelector('#archive-messages strong')?.textContent === '已归档的回复'`);
     assert.equal(await js(`(()=>{const p=document.querySelector('#archive-preview');const b=document.querySelector('#archive-back').getBoundingClientRect();return p.clientWidth>0 && p.scrollWidth<=p.clientWidth+1 && b.left>=0 && b.right<=innerWidth;})()`),true);
-    await click('#archive-back');
+    assert(await js(`!!document.querySelector('#archive-preview-meta').textContent && !document.querySelector('#archive-preview-restore').hidden`));
     const restore = JSON.stringify(row(first)+' .archive-restore');
     // Stall the UI's POST before sending it to the real Hub. Reopening the
     // drawer must not resubmit it or lose focus if the user returns to the row.
     await js(`(()=>{const real=window.fetch.bind(window);window.restorePosts=0;
       window.fetch=(url,options)=>{if(url!=='/api/sessions/unarchive')return real(url,options);
         window.restorePosts++;return new Promise(resolve=>{window.releaseArchiveRestore=()=>resolve(real(url,options));});};
-      const b=document.querySelector(${restore});b.focus();b.click();b.click();})()`);
+      const b=document.querySelector('#archive-preview-restore');b.focus();b.click();b.click();})()`);
+    assert.equal(await js(`document.querySelector('#archive-preview-restore').getAttribute('aria-disabled')`),'true');
     await click('#archive-close'); await open(); await wait(`${isOpen} && ${visible}.length===2`);
     await js(`(()=>{const b=document.querySelector(${restore});b.focus();b.click();})()`);
     assert.equal(await js('restorePosts'),1);
@@ -287,6 +288,108 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.querySelector('#archive-filter').value`),'另一条历史');
     assert.equal(win.webContents.getURL(),before);
     console.log('PASS across two Electron windows: remote restore keeps the current drawer, filter, and keyboard focus');
+
+    // A late local preview restore should not pull focus back from the drawer header.
+    await api('/api/sessions/archive',{id:second});await click('#archive-refresh');
+    await wait(`${visible}.length===1 && ${visible}[0]===${JSON.stringify(second)}`);
+    await click(row(second)+' .archive-history');
+    await js(`document.querySelector('#archive-preview-restore').click();document.querySelector('#archive-close').focus()`);
+    assert.equal(await js('restorePosts'),2);await js('releaseArchiveRestore()');
+    await wait(`${visible}.length===0 && document.querySelector('#archive-preview').hidden`);
+    assert.equal(await js('document.activeElement.id'),'archive-close','restore must respect focus moved out of preview');
+    console.log('PASS delayed local archive restore respects focus outside the preview');
+
+    // Delay delivery, not the Hub mutation. Another window can re-archive
+    // the same ID before the first renderer gets the response (or loses it).
+    const delayed = [];
+    for (const lost of [false, true]) {
+      await api('/api/sessions/archive',{id:second});
+      await wait(`${visible}.length===1`);
+      const [old] = await api('/api/sessions/archived');
+      await js(`window.fetch=async (url,opts)=>{
+        const response=await window.originalArchiveFetch(url,opts);
+        if(url==='/api/sessions/unarchive' && response.ok){
+          await new Promise(resolve=>{window.deliverRestore=resolve});
+          if(${lost}) throw new TypeError('response lost');
+        }
+        return response;
+      }; true`);
+      await click(row(second)+' .archive-restore');
+      await wait(`!!window.deliverRestore && ${visible}.length===0`);
+      assert(await jsSecond(`fetch('/api/sessions/archive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:${JSON.stringify(second)}})}).then(r=>r.ok)`));
+      await wait(`${visible}.length===1`);
+      assert.notEqual((await api('/api/sessions/archived'))[0].revision,old.revision);
+      await click(row(second)+' .archive-history');
+      await wait(`document.querySelector('#archive-messages').textContent.includes('给 另一条历史 的归档问题')`);
+      await js(`window.fetch=window.originalArchiveFetch;window.deliverRestore();delete window.deliverRestore`);
+      await wait(`document.querySelector(${JSON.stringify(row(second)+' .archive-restore')})?.getAttribute('aria-disabled')===null`);
+      delayed.push(await js(`({open:!document.querySelector('#archive-preview').hidden,error:document.querySelector('#archive-preview-error').textContent})`));
+      await click('#archive-back');
+      await click(row(second)+' .archive-restore');
+      await wait(`${visible}.length===0`);
+    }
+    assert.deepEqual(delayed,[{open:true,error:''},{open:true,error:''}]);
+    console.log('PASS delayed restore and lost response leave a re-archived preview and list usable');
+
+    // A closed drawer can miss the empty list between restore and re-archive.
+    await api('/api/sessions/archive',{id:second});
+    await wait(`${visible}.length===1`);
+    const [failedVersion] = await api('/api/sessions/archived');
+    const rowError = `document.querySelector(${JSON.stringify(row(second)+' .archive-row-error')}).textContent`;
+    await js(`window.fetch=async (url,opts)=>{
+      if(url==='/api/sessions/unarchive') return new Response(null,{status:503});
+      const response=await window.originalArchiveFetch(url,opts);
+      if(url!=='/api/sessions/archived') return response;
+      return {ok:response.ok,json:async()=>{
+        const items=await response.json(); window.seenRevision=items[0]?.revision; return items;
+      }};
+    }; true`);
+    await click(row(second)+' .archive-restore');
+    await wait(`!!${rowError}`);
+    const failure = await js(rowError);
+    const reopen = async revision => {
+      await js('delete window.seenRevision');
+      await open();
+      await wait(`${isOpen} && window.seenRevision===${JSON.stringify(revision)}`);
+      await click(row(second)+' .archive-history');
+      await wait(`document.querySelector('#archive-messages').textContent.includes('给 另一条历史 的归档问题')`);
+      return js(`[${rowError},document.querySelector('#archive-preview-error').textContent]`);
+    };
+    await click('#archive-close');
+    assert.deepEqual(await reopen(failedVersion.revision),[failure,failure]);
+    await click('#archive-close');
+    const rearchiveSecond = async () => {
+      for (const action of ['unarchive','archive']) {
+        assert(await jsSecond(`fetch('/api/sessions/${action}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:${JSON.stringify(second)}})}).then(r=>r.ok)`));
+      }
+    };
+    await rearchiveSecond();
+    const [replacement] = await api('/api/sessions/archived');
+    assert.notEqual(replacement.revision,failedVersion.revision);
+    assert.deepEqual(await reopen(replacement.revision),['',''],'restore failure belongs only to the failed archive revision');
+    await js('window.fetch=window.originalArchiveFetch; delete window.seenRevision');
+    await click('#archive-preview-restore');
+    await wait(`${visible}.length===0 && document.querySelector('#archive-preview').hidden`);
+    console.log('PASS restore failure survives same-version reopen only, not replacement in another window');
+
+    // Delay the POST itself: a click for V1 must not restore V2 at the Hub.
+    await api('/api/sessions/archive',{id:second});
+    await wait(`${visible}.length===1`);
+    const [clicked] = await api('/api/sessions/archived');
+    await js(`window.fetch=(url,opts)=>url!=='/api/sessions/unarchive' ? window.originalArchiveFetch(url,opts) :
+      new Promise(resolve=>{window.sendStaleRestore=async()=>{
+        const response=await window.originalArchiveFetch(url,opts);resolve(response);return response.status;
+      }}); true`);
+    await click(row(second)+' .archive-restore');
+    await rearchiveSecond();
+    const [current] = await api('/api/sessions/archived');
+    assert.notEqual(current.revision,clicked.revision);
+    const status = await js('window.fetch=window.originalArchiveFetch;window.sendStaleRestore()');
+    assert.deepEqual([status,(await api('/api/sessions/archived'))[0]?.revision],[412,current.revision]);
+    await wait(`${visible}.length===1 && document.querySelector(${JSON.stringify(row(second)+' .archive-restore')})?.getAttribute('aria-disabled')===null && !${rowError}`);
+    await click(row(second)+' .archive-restore');
+    await wait(`${visible}.length===0`);
+    console.log('PASS stale restore POST rejected; replacement archive still available and restorable');
 
     // A stale confirmation must not delete a subsequently re-archived copy.
     fixture.clock(Date.now() + 60000);

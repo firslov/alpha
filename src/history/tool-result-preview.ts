@@ -6,21 +6,37 @@ import { ImageReference } from '../image-context.js';
 // Structured receipts, edits, permissions, images and provider-specific
 // tool protocols keep their own semantics. Only bound large plaintext logs.
 const logTools = new Set(['bash', 'read_file', 'grep', 'glob', 'ls']);
-const repeatableReads = new Set(['read_file', 'read_files', 'grep', 'glob', 'ls']);
+const repeatableReads = new Set(['read_file', 'read_files', 'locate_read', 'grep', 'glob', 'ls']);
 const threshold = 12_000;
 interface Evidence { text: string; ref: string; preview?: string }
 const cache = new WeakMap<object, Evidence>();
 export const isTextLogTool = (name: unknown) => typeof name === 'string' && logTools.has(name);
 
 function evidence(message: AgentMessage): Evidence | undefined {
+  if (message.role !== 'tool') return;
   const text = message.content;
-  if (message.role !== 'tool' || typeof text !== 'string' || text.length <= threshold) return;
+  if (typeof text !== 'string' || text.length <= threshold) return;
   const existing = cache.get(message);
   if (existing?.text === text) return existing;
   // Content identity survives compaction/restore and reused provider call IDs.
   const item = { text, ref: createHash('sha256').update(JSON.stringify(text)).digest('hex') };
   cache.set(message, item);
   return item;
+}
+
+// ACP cold replay only. Never clip a current batch, mixed error result or
+// arbitrary JSON. Keep each path and status, plus a lossless archive link.
+export function archivedBatchPreview(text: string): string {
+  if (text.length <= threshold || !text.startsWith('[')) return text;
+  try {
+    const rows = JSON.parse(text);
+    if (!Array.isArray(rows) || !rows.length || rows.length > 5 ||
+        !rows.every(row => row?.ok === true && typeof row.path === 'string' && typeof row.text === 'string')) return text;
+    const summary = JSON.stringify(rows.map(({path, text}) => ({path, ok:true, chars:text.length})));
+    if (summary.length > 2000) return text;
+    const ref = evidence({role:'tool',content:text})!.ref;
+    return `[alpha: archived read_files ${summary}. Full result: conversation_history({"toolResult":"${ref}"}); use nextOffset for more.]`;
+  } catch { return text; }
 }
 
 export function recallToolResult(messages: Iterable<AgentMessage>, ref: string): string | undefined {

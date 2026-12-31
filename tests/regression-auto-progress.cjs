@@ -15,13 +15,14 @@ function fixture() {
   const document = new Node(), lang = {value:'en'};
   document.createElement = tag => new Node(tag);
   const t = key => key;
-  const e = env({modules:{'../i18n.js':{lang,t}},globals:{document}});
+  const e = env({modules:{'../i18n.js':{lang,t},'../utils.js':{}},globals:{document}});
   const activity = e.load('web/js/stream/activity.js');
   const group = e.load('web/js/stream/tool-group.js');
   const s = {streamEl:new Node(),state:{replaying:false},toolGroup:{},scroll:{stickToBottom:false},liveOutput:{rows:new Map()}};
   document.append(s.streamEl); activity.resetActivity(s);
   const noop = ()=>{};
   Object.assign(e.context,group,{ t, closeReply:noop, finalizeThinking:noop, startNewSegment:noop,
+    activityFrameTime:activity.activityFrameTime,finishToolRow:e.load('web/js/stream/renderers.js').finishToolRow,
     TODO_TOOL_NAME:'todolist',SWARM_TOOL_NAME:'agentswarm',SUBAGENT_TOOL_NAMES:{},
     saIdFromToolId:id=>id?.split('-tool-')[0]??'',
     appendLiveOutputChunk:noop, maybeScroll:noop, absorbAsToolBody:()=>false,
@@ -40,6 +41,7 @@ test('simple calls stay quiet; one live line counts distinct top-level calls, no
   const x=fixture();x.fire('agent:processing-start');
   x.start('one');x.end('one');x.start('two','grep');x.start('two','grep');assert.equal(x.lines().length,0);
   x.start('three','edit_file');assert.equal(x.lines().length,1);assert.match(x.text(),/1 returned/);
+  assert(x.lines()[0].parentNode.classList.contains('execution-activity-head'),'progress stays inside the disclosure header');
   x.end('three','',{exitCode:2});x.end('three');assert.match(x.text(),/2 returned/);assert.match(x.text(),/1 issue/);
   x.end('two');assert.match(x.text(),/3 returned/);assert.doesNotMatch(x.text(),/success|complete/i);
   x.fire('agent:todo');x.start('four');assert.equal(x.lines().length,0);

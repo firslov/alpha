@@ -64,6 +64,32 @@ export function assignmentMemory(entries: MessageEntry[], memory: WorkingMemory,
   }, mode, quotes);
 }
 
+// Never parse a summary as a task receipt. Only the journal can attest to
+// both the marker on this branch and the exact original messages it replaced.
+export function verifiedCheckpoint(store: SessionStore, row: AgentMessage) {
+  const id = row.meta?.ashubCheckpoint;
+  if (typeof id !== 'string' || typeof row.content !== 'string') return;
+  const entry = store.getEntry(id);
+  if (entry?.type !== 'compaction' || !store.getBranch().some(e =>
+    e === entry || (e.type === 'message' && e.message.meta?.ashubCheckpoint === id))) return;
+  // A retained legacy fallback is repaired on read. Compare the active wire
+  // row to the canonical rendering below, not the obsolete stored string.
+  const sources = store.getHistoryEntries(entry.parentId);
+  const end = sources.findIndex(e => e.id === entry.firstKeptId);
+  if (end < 1) return;
+  const evicted = sources.slice(0, end), cp = entry.checkpoint;
+  if (!cp) {
+    // Match the original legacy rendering, never a user-quoted lookalike.
+    const original = store.buildMessages(entry.id)[0];
+    if (original?.meta?.ashubCheckpoint !== id || original.content !== row.content) return;
+    return {evicted, next:sources[end].message, memory:fallbackMemory(evicted), mode:'fallback', quotes:undefined} as const;
+  }
+  const valid = validateCheckpointMemory(cp, new Set(evicted.map(e => e.id)));
+  const memory = valid ?? fallbackMemory(evicted), mode = valid ? cp.mode : 'fallback';
+  if (renderMemory(evicted, memory, mode, cp.userQuotes) !== row.content) return;
+  return {evicted, next:sources[end].message, memory, mode, quotes:cp.userQuotes} as const;
+}
+
 // One immutable checkpoint per active turn. Verify that the marker and its
 // rendered content still correspond to the active branch, including rewrites.
 export function assignmentHistory(previous: Previous, store?: SessionStore): AssignmentHistory {
@@ -73,19 +99,13 @@ export function assignmentHistory(previous: Previous, store?: SessionStore): Ass
     const id = row.meta?.ashubCheckpoint;
     if (typeof id !== 'string' || typeof row.content !== 'string') return;
     if (cached?.id === id && cached.original === row.content && cached.protectedInputs === protectedInputs) return cached.view;
-    const entry = store.getEntry(id);
-    if (entry?.type !== 'compaction' || !entry.checkpoint || !store.getBranch().some(e =>
-      e === entry || (e.type === 'message' && e.message.meta?.ashubCheckpoint === id))) return;
-    const sources = store.getHistoryEntries(entry.parentId);
-    const end = sources.findIndex(e => e.id === entry.firstKeptId);
-    if (end < 1) return;
-    const evicted = sources.slice(0, end), hidden = indexArchived(evicted, previous, protectedInputs, sources[end].message);
+    const source = verifiedCheckpoint(store, row);
+    if (!source) return;
+    const {evicted, memory, mode, quotes} = source;
+    const hidden = indexArchived(evicted, previous, protectedInputs, source.next);
     cached = {id, original:row.content, protectedInputs};
     if (!hidden.size) return;
-    const cp = entry.checkpoint, valid = validateCheckpointMemory(cp, new Set(evicted.map(e => e.id)));
-    const memory = valid ?? fallbackMemory(evicted), mode = valid ? cp.mode : 'fallback';
-    if (renderMemory(evicted, memory, mode, cp.userQuotes) !== row.content) return;
-    cached.view = {content:assignmentMemory(evicted, memory, mode, cp.userQuotes, hidden), tail:hidden.get(evicted[end-1].id)?.task};
+    cached.view = {content:assignmentMemory(evicted, memory, mode, quotes, hidden), tail:hidden.get(evicted.at(-1)!.id)?.task};
     return cached.view;
   }};
 }

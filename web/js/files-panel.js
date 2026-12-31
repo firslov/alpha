@@ -2,6 +2,7 @@ import { previewArtifact } from "./links.js";
 import { formatFileMention } from "./file-mention.js";
 import { currentSessionId } from "./state.js";
 import { t } from "./i18n.js";
+import { icon as glyph } from './icons.js';
 import { toast } from "./toast.js";
 import { activeSession } from "./session-manager.js";
 import { effect } from "../vendor/signals-core.js";
@@ -16,6 +17,41 @@ const filesCwd = document.getElementById("files-cwd");
 const filesEmpty = document.getElementById("files-empty");
 
 const LS_FILES = "ash.files-open";
+
+const count = document.createElement('span');
+count.className = 'files-count';
+if (filesCwd?.parentElement) {
+  const summary = document.createElement('div');
+  summary.className = 'files-summary';
+  filesCwd.parentElement.insertBefore(summary, filesCwd);
+  summary.append(filesCwd, count);
+}
+
+const pathBar = document.createElement('div');
+pathBar.className = 'files-path';
+pathBar.hidden = true;
+pathBar.innerHTML = glyph('folder');
+const pathText = document.createElement('span');
+const copyPath = document.createElement('button');
+copyPath.className = 'p-icon-btn';
+copyPath.type = 'button';
+copyPath.innerHTML = glyph('copy');
+pathBar.append(pathText, copyPath);
+filesBody?.insertBefore(pathBar, filesBody.firstChild);
+copyPath.addEventListener('click', async () => {
+  const path = pathText.textContent;
+  if (!path || pathBar.hidden || filesPanel.hidden) return;
+  const signal = fetchAbort?.signal;
+  try {
+    await navigator.clipboard.writeText(path);
+    if (!signal?.aborted) toast(t('copied'));
+  } catch {
+    // A delayed permission denial must not change selection in another view.
+    if (signal?.aborted || document.activeElement !== copyPath) return;
+    window.getSelection()?.selectAllChildren(pathText);
+    toast(t('plugins.copyManually'));
+  }
+});
 
 // Set initial text (JS manages this dynamically, so no data-i18n in HTML)
 if (filesEmpty) filesEmpty.textContent = t("files.loading");
@@ -86,27 +122,25 @@ const makeEntryEl = (f, basePath) => {
   if (f.kind === "dir") {
     const chevron = document.createElement("span");
     chevron.className = "files-row-chevron";
-    chevron.innerHTML = `<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M3 2L7 5L3 8"/>
-    </svg>`;
+    chevron.innerHTML = glyph('chevron-right', {size: 'mic'});
     el.appendChild(chevron);
   }
 
   const icon = document.createElement("span");
   icon.className = `files-row-icon ${f.kind}`;
-  icon.innerHTML = f.kind === "dir"
-    ? `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M1 3.5a1.5 1.5 0 0 1 1.5-1.5h3L7 4h4.5a1.5 1.5 0 0 1 1.5 1.5V11a1.5 1.5 0 0 1-1.5 1.5H2.5A1.5 1.5 0 0 1 1 11V3.5z"/>
-       </svg>`
-    : `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M3 1.5h5l3 3v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V2.5a1 1 0 0 1 1-1z"/>
-        <polyline points="8 1.5 8 4.5 11 4.5"/>
-       </svg>`;
+  icon.innerHTML = glyph(f.kind === 'dir' ? 'folder' : 'file');
   const name = document.createElement("span");
   name.className = "p-row-main";
   name.textContent = f.name;
   el.appendChild(icon);
   el.appendChild(name);
+  // The Hub uses zero for unknown sizes; do not mislabel every file as empty.
+  if (f.kind !== 'dir' && Number.isFinite(f.size) && f.size > 0) {
+    const size = document.createElement('span');
+    size.className = 'files-size';
+    size.textContent = f.size < 1024 ? `${f.size} B` : f.size < 1048576 ? `${Math.ceil(f.size / 1024)} KB` : `${(f.size / 1048576).toFixed(1)} MB`;
+    el.appendChild(size);
+  }
 
   const owner = currentSessionId();
   const insert = () => {
@@ -267,8 +301,10 @@ const fetchFiles = async () => {
   fetchAbort?.abort();
   fetchAbort = null;
   const mySeq = ++fetchSeq;
-  filesCwd.textContent = "";
-  filesCwd.title = "";
+  filesCwd.textContent = '';
+  filesCwd.title = '';
+  pathBar.hidden = true;
+  pathText.textContent = pathText.title = count.textContent = '';
   if (!sid) {
     filesBody.querySelectorAll(":scope > .files-row, :scope > .files-children").forEach(el => el.remove());
     filesCwd.textContent = ""; filesCwd.title = "";
@@ -286,6 +322,10 @@ const fetchFiles = async () => {
     if (mySeq !== fetchSeq) return;  // a newer fetch took over
     filesCwd.textContent = data.cwd || "";
     filesCwd.title = data.cwd || "";
+    pathBar.hidden = !data.cwd;
+    pathText.textContent = pathText.title = data.cwd || '';
+    copyPath.title = t('plugins.copyPath'); copyPath.setAttribute('aria-label', copyPath.title);
+    count.textContent = `· ${data.files?.length ?? 0}`;
     renderFiles(data.files || [], "");
   } catch (e) {
     if (e?.name === "AbortError" || mySeq !== fetchSeq) return;

@@ -8,7 +8,15 @@ export function initPluginInstall(panel, onInstalled) {
   let preview = null, previewToken = '', job = null, busy = false, error = '', phase = '', pollTimer, notified = false;
   const el = (tag, cls, value) => { const n = document.createElement(tag); n.className = cls; if (value !== undefined) n.textContent = value; return n; };
   const api = async (query, options) => {
-    const r = await fetch(`/api/plugins/install${query}`, options);
+    let r;
+    try { r = await fetch(`/api/plugins/install${query}`, options); }
+    catch (e) {
+      // Only the fixed GET transport can signal a lost read, never JSON decoding or a write.
+      if (!options && e instanceof TypeError && e.message === 'Failed to fetch') {
+        throw Object.assign(Error(e.message), { lostRead: true });
+      }
+      throw e;
+    }
     if (!r.ok) throw Object.assign(Error(await r.text() || `HTTP ${r.status}`), { status: r.status });
     return r.json();
   };
@@ -77,7 +85,10 @@ export function initPluginInstall(panel, onInstalled) {
           if (busy) return;
           busy = true; error = ''; phase = 'checking'; paint();
           try { preview = await api(`?action=preview&id=${encodeURIComponent(preview.token)}`); }
-          catch (e) { error = e.message; }
+          catch (e) {
+            error = e.message;
+            if (e.status === 404) { preview = null; rememberPreview(null); }
+          }
           finally { busy = false; phase = ''; paint(); }
         });
         actions.append(recheck);
@@ -95,8 +106,10 @@ export function initPluginInstall(panel, onInstalled) {
             remember(job.id); phase = ''; paint(); void poll();
           } catch (e) {
             error = e.message;
-            if (e.status && e.status < 500) { remember(null); busy = false; paint(); }
-            else {
+            if (e.status && e.status < 500) {
+              if (e.status === 404) { preview = null; rememberPreview(null); }
+              remember(null); busy = false; paint();
+            } else {
               job = { id: token, name: preview.name, version: preview.version, state: 'running' };
               phase = ''; paint(); void poll();
             }
@@ -145,11 +158,7 @@ export function initPluginInstall(panel, onInstalled) {
       error = e.message;
       // Recover only this upload, never another window's or an older ZIP's plan.
       try {
-        for (let attempt = 0; requestId && attempt < 6; attempt++) {
-          if (await recoverPreview(requestId)) break;
-          if (e.status || attempt === 5) break;
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
+        if (requestId) await recoverPreview(requestId, e.status ? 1 : 6);
       } catch { /* Keep the original upload error. */ }
       if (e.status) rememberUpload(null);
     }
@@ -169,7 +178,18 @@ export function initPluginInstall(panel, onInstalled) {
       else { error = e.message; if (e.status === 404) rememberPreview(null); }
     } finally { busy = !!job; phase = ''; paint(); if (job) void poll(); }
   };
-  const recoverPreview = async requestId => {
+  const recoverPreview = async (requestId, attempts = 6) => {
+    // A temporary GET failure consumes one lookup, just like a pending listing.
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 200));
+      try {
+        if (await lookupPreview(requestId)) return;
+      } catch (e) {
+        if (attempt + 1 === attempts || (!e.lostRead && ![408, 502, 503, 504].includes(e.status))) throw e;
+      }
+    }
+  };
+  const lookupPreview = async requestId => {
     const candidates = await api(`?action=previews&requestId=${encodeURIComponent(requestId)}`);
     if (!Array.isArray(candidates) || !candidates.length) return false;
     const candidate = candidates[0];
@@ -183,12 +203,9 @@ export function initPluginInstall(panel, onInstalled) {
     else if (token) void restorePreview(token);
     else if (uploadId) {
       busy = true; phase = 'checking'; paint();
-      void (async () => {
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (await recoverPreview(uploadId)) return;
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
-      })().catch(e => { error = e.message; }).finally(() => { busy = false; phase = ''; paint(); });
+      void recoverPreview(uploadId).then(() => {
+        if (!preview) error = t('plugins.previewUnavailable');
+      }).catch(e => { error = e.message; }).finally(() => { busy = false; phase = ''; paint(); });
     }
   } catch {}
   paint();

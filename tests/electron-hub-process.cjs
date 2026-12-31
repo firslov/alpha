@@ -68,11 +68,12 @@ async function test() {
     assert.deepEqual(await sessions(base), []);
     const catalog = await fetch(`${base}/api/plugins`);
     assert.equal(catalog.status, 200);
-    const browser = (await catalog.json()).plugins.find(p => p.manifest?.id === 'ashub-browser-automation');
-    assert(browser, 'bundled browser must still be discoverable');
-    assert.match(browser.compatibilityError ?? '', /Unsupported host capability: browser-pages/);
+    assert(!(await catalog.json()).plugins.some(p => p.manifest?.id === 'ashub-browser-automation'));
+    const features = await fetch(`${base}/api/extensions`);
+    const browser = (await features.json()).features.find(f=>f.capabilities?.includes('browser-pages'));
+    assert(browser && !browser.enabled && browser.state !== 'active');
     const enable = await fetch(`${base}/api/plugins`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Ashub-Local': '1' },
-      body: JSON.stringify({ id: browser.id, enabled: true }) });
+      body: JSON.stringify({ id: browser.pluginId, enabled: true }) });
     assert.equal(enable.status, 400);
     assert.match(await enable.text(), /Unsupported host capability: browser-pages/);
     const { instanceId } = await sessions(base, { method: 'POST', body: JSON.stringify({ cwd: dir, kind: 'agent' }) });

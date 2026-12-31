@@ -29,9 +29,17 @@ const {once}=require('node:events');
    assert.equal((await fetch(base+'/api/settings/network',{method:'PUT',headers:{...headers,Origin:'https://bad.invalid'},body:'{"enabled":false}'})).status,403);
    const a=await api('/sessions',{cwd:e.dir});const b=await api('/sessions',{cwd:e.dir});
    assert.deepEqual(await api('/api/settings/network'),{proxyEnabled:true,sessions:{}});
-   await api('/api/settings/network',{enabled:false},'PUT');
-   await api('/api/settings/network',{enabled:true,session:a.instanceId},'PUT');
-   assert.deepEqual(await api('/api/settings/network'),{proxyEnabled:false,sessions:{[a.instanceId]:true}});
+   const snapshots = [];
+   for (const body of [{enabled:false},{enabled:true,session:a.instanceId},undefined]) {
+     const response = await call('/api/settings/network',body,body ? 'PUT' : 'GET');
+     assert.equal(response.status,200);
+     snapshots.push({policy:await response.json(),version:response.headers.get('X-asHub-Network-Version')});
+   }
+   assert.deepEqual(snapshots[0].policy,{proxyEnabled:false,sessions:{}});
+   for(const {policy} of snapshots.slice(1)) assert.deepEqual(policy,{proxyEnabled:false,sessions:{[a.instanceId]:true}});
+   const order=snapshots.map(({version})=>{assert.match(version,/^[^:]+:\d+$/);return version.split(':');});
+   assert.equal(new Set(order.map(([epoch])=>epoch)).size,1);
+   assert(+order[0][1] < +order[1][1] && +order[1][1] < +order[2][1], 'GET and PUT snapshots have a common server order');
    assert.equal((await call('/api/settings/network',{enabled:'false'},'PUT')).status,400);
    assert.equal((await call('/api/settings/network',{enabled:true,session:'ffff'},'PUT')).status,400);
    // Saving a previously opened settings editor cannot undo immediate toggles.

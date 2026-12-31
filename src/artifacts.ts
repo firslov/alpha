@@ -9,12 +9,15 @@ export async function openArtifact(cwd: string, requested: string) {
   const fail = (status: number, message: string) => Object.assign(new Error(message), { status });
   if (!requested || requested.includes("\0")) throw fail(400, "Invalid file path");
   const root = await fs.promises.realpath(cwd);
-  const inside = (target: string) => {
-    const relative = path.relative(root, target);
+  const inside = (target: string, base = root) => {
+    const relative = path.relative(base, target);
     return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   };
   const candidate = path.resolve(root, requested);
-  if (!inside(candidate)) throw fail(403, "File is outside this conversation's working directory");
+  // Absolute links can use the session's original directory alias. The final
+  // target must still be inside the canonical workspace in either spelling.
+  if (!inside(candidate) && !(path.isAbsolute(requested) && inside(candidate, cwd)))
+    throw fail(403, "File is outside this conversation's working directory");
   const resolved = await fs.promises.realpath(candidate);
   if (!inside(resolved)) throw fail(403, "File is outside this conversation's working directory");
   if (!(await fs.promises.stat(resolved)).isFile()) throw fail(404, "File not found");
@@ -51,8 +54,13 @@ export async function serveArtifact(req: IncomingMessage, res: ServerResponse, c
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "sandbox",
     });
-    if (req.method === "HEAD") { res.end(); return; }
-    await pipeline(file.createReadStream({ autoClose: false }), res);
+    if (req.method === "HEAD" || stat.size === 0) { res.end(); return; }
+    // A concurrent writer can extend or truncate the open file. Never send
+    // beyond Content-Length or finish an incomplete response on a live socket.
+    const stream = file.createReadStream({ autoClose: false, end: stat.size - 1 });
+    await pipeline(stream, res, { end: false });
+    if (stream.bytesRead !== stat.size) res.destroy();
+    else res.end();
   } catch (e) {
     if (!res.headersSent && !res.destroyed) {
       const code = (e as NodeJS.ErrnoException).code;

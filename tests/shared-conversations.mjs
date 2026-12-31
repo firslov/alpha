@@ -42,7 +42,10 @@ test('legacy identity, exact grant and receipts migrate once, disabled state sur
 });
 test('failed credential migration rolls back new grant and leaves original credentials and journal untouched',t=>{
  const dir=fixture(t),settingsFile=path.join(dir,'settings.json');fs.writeFileSync(settingsFile,'{}');const saved=JSON.stringify({deviceId:'old',deviceToken:'token',username:'u',roots:[dir]});const sharing=new SharedConversations(path.join(dir,'grants.json'));
+ const journal=path.join(dir,'remote','remote-requests.json'),original=JSON.stringify({'old:request':{digest:'stable',state:'done'}});
+ fs.mkdirSync(path.dirname(journal));fs.writeFileSync(journal,original);
  assert.throws(()=>migrateDeviceInterconnect({settingsFile,sessionsDir:dir,sharing,legacy:{read:()=>saved},secrets:{read:()=>null,write:()=>{throw Error('locked');}}}),/locked/);
+ assert.equal(fs.readFileSync(journal,'utf8'),original);
  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir,'grants.json'))),{});assert(!fs.existsSync(path.join(dir,'device-interconnect-migrated.json')));assert.equal(pluginCatalog(settingsFile).find(p=>p.manifest?.id==='ashub-multi-machine').enabled,false);
 });
 test('host scopes local API, blocks administration and persistent approvals, filters SSE and revokes live channels',async t=>{
@@ -68,11 +71,16 @@ test('host scopes local API, blocks administration and persistent approvals, fil
 });
 
 test('shared account quota is scoped to an ordinary session and its current provider before and after the query', async t=>{
- const dir=fixture(t),owner=new AbortController();let provider='antigravity',change=false,reads=0;
+ const dir=fixture(t),owner=new AbortController();let provider='antigravity',model,change=false,reads=0,lateChange=false;
  const server=http.createServer((req,res)=>{
-  if(req.url==='/sessions')return res.end(JSON.stringify([{instanceId:'aaaa',kind:'agent',cwd:dir}]));
-  if(req.url==='/aaaa/thinking')return res.end(JSON.stringify({provider}));
-  assert.equal(req.url,'/api/balance?provider=antigravity&refresh=1');reads++;if(change)provider='codex';res.end('{"is_available":true}');
+  if(req.url==='/sessions')return res.end(JSON.stringify([{instanceId:'aaaa',kind:'agent',cwd:dir,provider,model}]));
+  if(req.url==='/aaaa/thinking'){
+   res.end(JSON.stringify({provider,model}));
+   if(lateChange && reads===3 && !model)provider='codex';
+   if(lateChange && reads===4)model='new';
+   return;
+  }
+  assert.equal(req.url,'/api/balance?provider=antigravity'+(model?'&model=prior':'')+'&refresh=1');reads++;if(change)provider='codex';res.end('{"is_available":true}');
  });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>{owner.abort();server.closeAllConnections();server.close()});
  const access=new SharedConversations(path.join(dir,'grants.json'),'host-private');access.start(server.address().port);
  const id=access.approve('plugin',access.prepare('plugin',{roots:[dir]}));const channel=access.bind('plugin',owner.signal).open(id);
@@ -80,6 +88,10 @@ test('shared account quota is scoped to an ordinary session and its current prov
  await assert.rejects(channel.request('/aaaa/codex-quota'));await assert.rejects(channel.request('/bbbb/antigravity-quota'));
  assert.equal(reads,0);assert.equal((await read()).is_available,true);
  change=true;await assert.rejects(read());await assert.rejects(read());assert.equal(reads,2);
+ change=false;provider='antigravity';lateChange=true;
+ await assert.rejects(read(),/提供商不匹配/);assert.equal(reads,3);
+ provider='antigravity';model='prior';
+ await assert.rejects(read(),/模型已更改/);assert.equal(reads,4);
 });
 
 test('shared SSE reads through partial and filtered chunks until replay completes', {timeout:5000}, async t => {
@@ -102,6 +114,27 @@ test('shared SSE reads through partial and filtered chunks until replay complete
  assert.equal(await stream.text(),query+done);
 });
 
+test('aborting a paused shared SSE stream stops polling and discards queued frames', async t=>{
+ const dir=fixture(t),grants=new SharedConversations(path.join(dir,'grants.json')),stop=new AbortController();
+ grants.start(1);
+ const id=grants.approve('plugin',grants.prepare('plugin',{roots:[dir]}));
+ const channel=grants.bind('plugin',new AbortController().signal).open(id);
+ let lookups=0;
+ t.mock.method(globalThis,'fetch',async url=>{
+  if(url.endsWith('/sessions')){lookups++;return Response.json([{instanceId:'aaaa',kind:'agent',cwd:dir}]);}
+  assert.match(url,/\/events\?/);return new Response('data: {"meta":{"source":"aaaa","name":"agent:query"}}\n\n');
+ });
+ t.mock.timers.enable({apis:['setInterval']});
+ const stream=await channel.events('aaaa',true,stop.signal);
+ try {
+  await new Promise(setImmediate); // no consumer: the first frame fills the stream queue
+  t.mock.timers.tick(15000);assert.equal(lookups,2);
+  stop.abort();t.mock.timers.tick(30000);
+  assert.equal(lookups,2,'paused stream kept polling after abort');
+  await assert.rejects(stream.text(),{name:'AbortError'});
+ } finally {channel.close();await stream.body.cancel().catch(()=>{});}
+});
+
 test('interrupted migration merges compatibility publisher receipts before retrying, without resetting newer device settings',t=>{
  const dir=fixture(t),settingsFile=path.join(dir,'settings.json'),sessionsDir=path.join(dir,'hub-sessions');fs.writeFileSync(settingsFile,'{}');fs.mkdirSync(path.join(sessionsDir,'remote'),{recursive:true});
  const source=path.join(sessionsDir,'remote','remote-requests.json');fs.writeFileSync(source,JSON.stringify({'same:old':{digest:'first',state:'pending'}}));
@@ -116,20 +149,29 @@ test('interrupted migration merges compatibility publisher receipts before retry
 });
 
 test('migration retry follows disable, scope reduction and account rebind made through the compatibility connection',t=>{
- for(const change of ['disable','scope','account']){
+ for(const change of ['disable','scope','scope-retry','account']){
   const dir=fixture(t),settingsFile=path.join(dir,'settings.json'),sessionsDir=path.join(dir,'hub-sessions');fs.writeFileSync(settingsFile,'{}');const nested=path.join(dir,'limited');fs.mkdirSync(nested);
   let legacy={deviceId:'original',deviceToken:'original-token',username:'alice',deviceName:'Original',roots:[dir],enabled:true};const vault=new Map(),sharing=new SharedConversations(path.join(dir,'grants.json'));
   const opts={settingsFile,sessionsDir,sharing,legacy:{read:()=>JSON.stringify(legacy)},secrets:{read:k=>vault.get(k)||null,write:(k,v)=>vault.set(k,v)}};
   const rename=fs.renameSync, mock=t.mock.method(fs,'renameSync',(from,to)=>{if(to.endsWith('device-interconnect-migrated.json'))throw Error('interrupted');return rename(from,to);});
   assert.throws(()=>migrateDeviceInterconnect(opts),/interrupted/);mock.mock.restore();const [key]=vault.keys(),before=JSON.parse(vault.get(key));
   if(change==='disable')legacy={...legacy,enabled:false};
-  if(change==='scope')legacy={...legacy,roots:[nested]};
+  if(change.startsWith('scope'))legacy={...legacy,roots:[nested]};
+  if(change==='scope-retry') {
+   // A second interruption must not strand the broad grant after the new
+   // credential becomes the only durable pointer to a grant.
+   const revoke=sharing.revoke.bind(sharing);
+   const interruption=t.mock.method(sharing,'revoke',(plugin,id)=>{if(id===before.grantId)throw Error('cannot save revocation');return revoke(plugin,id);});
+   assert.throws(()=>migrateDeviceInterconnect(opts),/cannot save revocation/);
+   interruption.mock.restore();
+   opts.sharing=new SharedConversations(path.join(dir,'grants.json'));
+  }
   if(change==='account')legacy={...legacy,deviceId:'replacement',deviceToken:'new-token',username:'bob',deviceName:'Replacement'};
   migrateDeviceInterconnect(opts);const current=JSON.parse(vault.get(key));
   for(const field of ['deviceId','deviceToken','username','deviceName','enabled','roots'])assert.deepEqual(current[field],legacy[field],change+' '+field);
-  const owner=pluginCatalog(settingsFile).find(p=>p.manifest?.id==='ashub-multi-machine').id,service=sharing.bind(owner,new AbortController().signal);
+  const owner=pluginCatalog(settingsFile).find(p=>p.manifest?.id==='ashub-multi-machine').id,service=opts.sharing.bind(owner,new AbortController().signal);
   assert.deepEqual(service.scope(current.grantId),legacy.roots);
-  if(change==='scope')assert.equal(service.scope(before.grantId),null,'superseded scope cannot be reused');
+  if(change.startsWith('scope'))assert.equal(service.scope(before.grantId),null,'superseded scope cannot be reused');
  }
 });
 

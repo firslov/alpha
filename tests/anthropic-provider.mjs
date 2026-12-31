@@ -21,11 +21,20 @@ test('Anthropic builtin owns a session proxy, translates streaming cache usage a
   delete process.env.ANTHROPIC_BASE_URL;
 
   const requests = [];
+  let toolCase;
   const upstream = http.createServer(async (req, res) => {
     let body = '';
     for await (const part of req) body += part;
     requests.push({ path: req.url, headers: req.headers, body: JSON.parse(body) });
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if(toolCase) {
+      const events=[{type:'message_start',message:{id:'msg_tool',usage:{input_tokens:2}}},
+        {type:'content_block_start',index:0,content_block:{type:'tool_use',id:'empty',name:'fixture_optional',input:{}}}];
+      if(toolCase!=='cut') events.push({type:'content_block_stop',index:0},
+        {type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:1}},{type:'message_stop'});
+      for(const event of events)res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      return res.end();
+    }
     for (const event of [
       { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 4, cache_read_input_tokens: 20, cache_creation_input_tokens: 3 } } },
       { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
@@ -117,6 +126,13 @@ test('Anthropic builtin owns a session proxy, translates streaming cache usage a
   assert.equal(chunks.at(-1).usage.prompt_tokens, 27);
   assert.equal(chunks.at(-1).usage.prompt_tokens_details.cached_tokens, 20);
 
+  toolCase='complete';
+  assert.match(await (await send(first.apiKey)).text(),/"finish_reason":"tool_calls"/);
+  toolCase='cut';
+  const cut=await (await send(first.apiKey)).text();
+  assert.doesNotMatch(cut,/"finish_reason":"tool_calls"|\[DONE\]/);
+  assert.match(cut,/"partial":true/);assert.match(cut,/"retryable":false/);
+  toolCase=undefined;
   config.models.push('claude-second');
   await update();
   assert.deepEqual(provider.models.map(m => m.id), config.models);

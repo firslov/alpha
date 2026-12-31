@@ -20,9 +20,9 @@ function settlement(usage?: LocalModelChunk['usage']): BusEvent {
 /** Bind below the ordinary message, image, budget and admission guards. A
  * provider never receives the kernel, the SDK credentials or a tool executor.
  * Like an SDK it can only produce tool-call deltas for the current agent loop. */
-export function bindLocalModels(client: LlmClient, sessionId: string | undefined, lifetime: AbortSignal, interrupt?: () => void,
+export function bindLocalModels(client: LlmClient, sessionId: string | undefined, lifetime: AbortSignal, interrupt?: LocalModelRequest['interruptTools'],
   mainPrefix?: (messages: LocalModelRequest['messages'], signal: AbortSignal) => number | undefined,
-  main?: { isAssignment: () => boolean; onEvent: (event: BusEvent) => void }) {
+  main?: { isAssignment: () => boolean; canRecall?: () => boolean; onEvent: (event: BusEvent) => void }) {
   let epoch: AbortController | undefined;
   let scope: AbortSignal | undefined;
   let compacted: AbortSignal | undefined;
@@ -71,7 +71,7 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
       ...(typeof effort === 'string' && { effort }),
       ...(typeof preferredEffort === 'string' && { preferredEffort }),
       conversation: scope && dynamicPrefix !== undefined ? { scope, dynamicPrefix,
-        ...(main && { noReuse: main.isAssignment(), settleUsage: (usage, group) => {
+        ...(main && { noReuse: main.isAssignment(), canRecall: main.canRecall?.(), settleUsage: (usage, group) => {
           if (!metered.has(group)) main.onEvent(settlement(usage));
         } }),
         ...(owned && compacted === run && { autoCompacted: true }) } : undefined,
@@ -79,8 +79,8 @@ export function bindLocalModels(client: LlmClient, sessionId: string | undefined
       messages: options.messages, maxTokens: options.max_tokens,
       receipts: owned?.receipts.splice(0),
       signal: signal ? AbortSignal.any(owned ? [signal, owned.controller.signal, lifetime] : [signal, lifetime]) : lifetime,
-      interruptTools: owned && (() => {
-        if (lease === owned && !signal?.aborted && !lifetime.aborted) interrupt?.();
+      interruptTools: owned && ((cause) => {
+        if (lease === owned && !signal?.aborted && !owned.controller.signal.aborted && !lifetime.aborted) interrupt?.(cause);
       }),
     };
     if (owned) compacted = undefined;

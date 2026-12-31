@@ -76,6 +76,10 @@ export class AssistantPanel {
     const theme=running && this.themeScope();
     const pilot=theme ? this.store.themeOverviewEnabled() : false;
     const binding={conversationId:id,profileRevision:profile.revision};
+    if(!running && this.a.learning.config().pendingRevoke) return {
+      actions:[action('pause','重试撤销',binding),action('authorize','开启记忆',binding)],
+      note:'记忆已暂停，宿主授权撤销未完成。请重试撤销。',rows:[]
+    };
     const model=running && this.modelScope();
     const canChangeModel=this.modelCanManage(model);
     const actions=[...(canChangeModel?[action('model-settings','整理模型',{...binding,grantId:model.grantId,modelRevision:model.modelRevision})]:[]),

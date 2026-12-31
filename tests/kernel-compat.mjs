@@ -58,11 +58,11 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
-    if (interruption) {
+    if (interruption && !['length','content_filter','stop'].includes(interruption)) {
       setTimeout(() => res.destroy(), 30);
       return;
     }
-    res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: interruption || (delta.tool_calls ? 'tool_calls' : 'stop') }], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }) + '\n\n');
     res.end('data: [DONE]\n\n');
   } catch (err) { res.writeHead(500); res.end(String(err)); }
 });
@@ -153,6 +153,7 @@ try {
     for (const marker of ['GLOBAL_PROMPT_RULE_PRESERVED', 'PROJECT_PROMPT_RULE_PRESERVED', 'GLOBAL_SKILL_PRESERVED', 'EXTENSION_PROMPT_RULE_PRESERVED']) assert(prompt.includes(marker), marker);
     assert(prompt.includes('Current working directory: ' + dir));
     assert.match(prompt, /alpha also shows tool activity and result previews/);
+    assert.match(prompt, /findings essential to the user's goal.*avoid repeating logs unless requested/);
     assert(!prompt.includes('You are ash,'));
     assert(!prompt.includes('FILE MODIFICATION POLICY:'));
     assert(!prompt.includes('never instruct the user to run terminal commands themselves'));
@@ -373,6 +374,29 @@ try {
       assert.deepEqual(await launch({agent:'worker',tools:['bash']}), ['bash']);
     } finally { modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
   });
+  await check('checked_run uses one model tool round per pair and preserves individual command permissions', async () => {
+    let calls=0;
+    const approved=[];
+    const off=bridge.onEvent(e=>{
+      if(e.name!=='permission:request')return;
+      approved.push(e.payload.title);
+      queueMicrotask(()=>bridge.decidePermission(e.payload.requestId,'approved'));
+    });
+    const pairs=[{command:`printf '{"n":42}'`,path:'computed.json'},
+      {command:'printf supplement',onSuccess:'printf verified'}];
+    modelReply=()=>{
+      const args=pairs[calls++];
+      return args ? {tool_calls:[{index:0,id:'pair'+calls,type:'function',function:{name:'checked_run',arguments:JSON.stringify(args)}}]} : {content:'DONE'};
+    };
+    try {
+      await within(bridge.submit('Calculate the fixture and verify it'));
+      assert.equal(calls,3);
+      assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir,'computed.json'),'utf8')),{n:42});
+      assert.deepEqual(approved.filter(x=>x.startsWith('bash: ')),pairs.flatMap(p=>[p.command,...(p.onSuccess?[p.onSuccess]:[])]).map(s=>'bash: '+s));
+      assert.match(JSON.stringify(requests.at(-1).messages),/supplement.*verified/);
+      assert(requests.at(-1).tools.some(t=>t.function.name==='checked_run'));
+    } finally { off(); modelReply=()=>({content:'KERNEL_REPLY_OK'}); }
+  });
   await check('independent edits in one model reply retain separate decisions and receipts', async () => {
     const paths = ['left.txt','right.txt'].map(name => path.join(dir,name));
     for (const file of paths) await fs.writeFile(file,'before');
@@ -395,6 +419,311 @@ try {
       const receipts = requests.at(-1).messages.filter(m=>m.role==='tool' && m.tool_call_id.startsWith('fixture_edit_file_'));
       assert.equal(new Set(receipts.map(m=>m.tool_call_id)).size,2);
     } finally { off(); modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
+  });
+  await check('one reply can edit then verify; failed or denied edits stop dependent calls', async () => {
+    for (const mode of ['split','success','miss','deny','check-fails','misordered','intercept','steer','detach','late-edit','split-detach','bad-check','bad-edit','bad-command']) {
+      const split=mode==='split'||mode==='split-detach', detach=mode==='detach'||mode==='split-detach';
+      const files = ['a','b'].map(id=>path.join(dir,`batch-${mode}-${id}.txt`));
+      for (const p of files) await fs.writeFile(p,'original');
+      const approvals=[];
+      const detached = Promise.withResolvers();
+      const undo=mode==='late-edit' ? bridge.core.handlers.advise('tool:dispatch',async (next,ctx)=>{
+        const result=await next(ctx);
+        if (ctx.name==='edit_file' && ctx.args.path===files[0]) {
+          bridge.core.bus.emit('agent:tool-detach',{toolCallId:'combo_late-edit_1'});
+          await new Promise(resolve=>setImmediate(resolve));
+        }
+        return result;
+      }) : detach ? bridge.core.handlers.advise('tool:dispatch',async (next,ctx)=>{
+        const result=next(ctx);
+        if (ctx.name==='bash' && ctx.args.command===testCommand)
+          bridge.core.bus.emit('agent:tool-detach',{toolCallId:`combo_${mode}_3`});
+        if (ctx.name==='checked_run') detached.resolve(result);
+        return result;
+      }) : mode==='intercept' ? bridge.core.handlers.advise('tool:dispatch',(next,ctx)=>ctx.name==='edit_file'
+        ? {isError:false,exitCode:0,content:'Edited '+ctx.args.path} : next(ctx)) : undefined;
+      const off=bridge.onEvent(({name,payload})=>{
+        if (name!=='permission:request') return;
+        approvals.push(payload.title);
+        if (mode==='steer' && payload.title===`edit_file: ${files[0]}`) bridge.steer('Pause this batch','pause-batch');
+        const decision=mode==='deny' && payload.title===`edit_file: ${files[1]}` ? 'denied' : 'approved';
+        queueMicrotask(()=>bridge.decidePermission(payload.requestId,decision));
+      });
+      let replies=0;
+      const testCommand=mode==='check-fails'?'exit 9':`node -e "if(!['a','b'].every(x=>require('fs').readFileSync('batch-${mode}-'+x+'.txt','utf8')==='changed'))process.exit(5)"`;
+      const final=`printf verified > batch-${mode}.ok`;
+      const call=(name,args,index)=>({index,id:`combo_${mode}_${index}`,type:'function',function:{name,arguments:JSON.stringify(args)}});
+      modelReply=()=>{
+        replies++;
+        if (replies===1) return {tool_calls:[call('read_files',{files:files.map(path=>({path}))},0)]};
+        const command=mode==='bad-command'?{toString:null}:testCommand;
+        const verify=call('checked_run',mode==='bad-check'?1:{command,onSuccess:final},3);
+        if (split && replies===3) return {tool_calls:[{...verify,index:0}]};
+        if (replies!==2) return {content:'BATCH_DONE'};
+        const edits=files.map((path,i)=>call('edit_file',{path,old_text:mode==='miss'&&!i?'absent':'original',new_text:'changed'},i+1));
+        if (mode==='bad-edit') edits[0]=call('edit_file',null,1);
+        if (split) return {tool_calls:edits.map((v,index)=>({...v,index}))};
+        return {tool_calls:(mode==='misordered'?[verify,...edits]:[...edits,verify]).map((v,index)=>({...v,index}))};
+      };
+      try {
+        await within(bridge.submit('Apply the two fixture edits and only then run the checks: '+mode));
+        assert.equal(replies,split?4:3,'read, edit+check, answer');
+        const receipts=requests.at(-1).messages.filter(m=>m.role==='tool'&&m.tool_call_id.startsWith(`combo_${mode}_`)&&!m.tool_call_id.endsWith('_0'));
+        assert.equal(receipts.length,3); assert.equal(new Set(receipts.map(m=>m.tool_call_id)).size,3,'keep every tool receipt');
+        if (mode==='late-edit') assert.match(receipts.find(m=>m.tool_call_id.endsWith('_1')).content,/background as job/);
+        if (detach) {
+          assert.match(receipts.find(m=>m.tool_call_id.endsWith('_3')).content,/background as job/);
+          const settled=await within(detached.promise);
+          assert.equal(settled.isError,true,mode+': detached check must not begin another step');
+        }
+        const passed=mode==='success'||mode==='split', ran=passed||mode==='check-fails'||detach;
+        const edited=ran||mode==='bad-check'||mode==='bad-command';
+        if (mode==='bad-command') assert(!approvals.some(s=>s.startsWith('checked_run: ')));
+        if (edited) assert.deepEqual(approvals.filter(s=>s.startsWith('edit_file: ')),files.map(f=>'edit_file: '+f));
+        if (mode==='bad-edit') assert.deepEqual(approvals,[]);
+        assert.deepEqual(approvals.filter(s=>s.startsWith('bash: ')),ran?['bash: '+testCommand,...(passed?['bash: '+final]:[])]:[],mode);
+        if (!ran) assert.match(receipts.find(m=>m.tool_call_id.endsWith('_3')).content,/not run/i);
+        if (passed) assert.equal(await fs.readFile(path.join(dir,`batch-${mode}.ok`),'utf8'),'verified');
+        else await assert.rejects(fs.stat(path.join(dir,`batch-${mode}.ok`)),{code:'ENOENT'});
+        assert.deepEqual(await Promise.all(files.map(p=>fs.readFile(p,'utf8'))),edited?['changed','changed']:[mode==='deny'||mode==='late-edit'?'changed':'original','original']);
+      } finally { undo?.(); off(); modelReply=()=>({content:'KERNEL_REPLY_OK'}); }
+    }
+  });
+  await check('locate and read uses one model call, two native dispatches, and stops on revocation',async()=>{
+    const folder=path.join(dir,'lookups');await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder,'one spec.md'),'LOCATED_LINE\nsecond');
+    for(const mode of ['normal','revoke','deny','shadow']) {
+      const id='lookup_'+mode,dispatch=[];let revoked=false,replies=0;
+      const filter=view=>!revoked ? view : {...view,tools:view.tools.flatMap(t=>t.name!=='read_file'?[t]:mode==='shadow'?[{...t,execute:()=>{throw Error('shadowed');}}]:[])};
+      bridge.core.bus.onPipe('agent:tools:visible',filter);
+      const undo=bridge.core.handlers.advise('tool:dispatch',async(next,ctx)=>{
+        if(['ls','read_file'].includes(ctx.name))dispatch.push(ctx.name);
+        const result=await next(ctx);
+        if(ctx.name==='ls') {
+          if(mode==='revoke'||mode==='shadow')revoked=true;
+          if(mode==='deny')return {content:'Permission denied',exitCode:1,isError:true};
+        }
+        return result;
+      });
+      modelReply=()=>++replies===1?{tool_calls:[{index:0,id,type:'function',function:{name:'locate_read',arguments:JSON.stringify({path:'lookups',pattern:'*spec*.md',limit:1})}}]}:{content:'LOOKUP_DONE'};
+      try {
+        await within(bridge.submit('Read the single local spec: '+mode));
+        const receipt=(await bridge.snapshot()).messages.find(m=>m.role==='tool'&&m.tool_call_id===id);
+        const wire=requests.at(-1).messages.find(m=>m.role==='tool'&&m.tool_call_id===id);
+        assert.equal(replies,2);assert(receipt && wire?.content.includes(receipt.content),mode);
+        assert.deepEqual(dispatch,mode==='normal'?['ls','read_file']:['ls'],mode);
+        if(mode==='normal')assert.deepEqual(JSON.parse(receipt.content),{read:true,path:path.join('lookups','one spec.md'),text:'1\tLOCATED_LINE\n[1 more lines, use offset=2 to continue]'});
+        else {assert.match(receipt.content,/^Error:/);assert.doesNotMatch(receipt.content,/LOCATED_LINE/);}
+      } finally {undo();bridge.core.bus.offPipe('agent:tools:visible',filter);modelReply=()=>({content:'KERNEL_REPLY_OK'});}
+    }
+  });
+  await check('structured edit plan uses one call, native approval, confirmed writes and conditional checks', async () => {
+    for (const mode of ['both','one','edits','unread','alias','bad','miss','denied','steer','intercept','drift','check-error','detach','mixed','null','encoding','cached','cancel','denied-final','prior-drift','revoke','revoke-shell','located','withheld','copied','withheld-range','copy-check','json-check','json-bash']) {
+      const files = ['a','b'].map(x=>path.join(dir,`plan-${mode}-${x}`));
+      for (const f of files) await fs.writeFile(f,'original');
+      const binary=Buffer.concat([Buffer.from('original'),Buffer.from([0xff])]);
+      if(mode==='encoding')await fs.writeFile(files[0],binary);
+      const edits=files.map(path=>({path,old_text:'original',new_text:'changed'}));
+      if(mode==='alias') edits[1].path=files[0];
+      if(mode==='bad') edits[1].new_text=false;
+      if(mode==='miss') edits[1].old_text='missing';
+      const marker=path.join(dir,`plan-${mode}.ok`);
+      const cloneCheck=['copy-check','json-check','json-bash'].includes(mode);
+      const command=cloneCheck?`printf started > plan-${mode}.ok`:mode==='check-error'?'exit 9':`node -e "if(!['a','b'].every(x=>require('fs').readFileSync('plan-${mode}-'+x,'utf8')==='changed'))process.exit(5)"`;
+      const onSuccess=`printf done > plan-${mode}.ok`;
+      const args={edits,...(mode==='edits'?{}:{command}),...(['one','edits'].includes(mode)?{}:{onSuccess})};
+      const approvals=[], id='plan_'+mode, detached=Promise.withResolvers();
+      let revoked;
+      const filter=view=>revoked?{...view,tools:view.tools.filter(t=>t.name!==revoked)}:view;
+      bridge.core.bus.onPipe('agent:tools:visible',filter);
+      const off=bridge.onEvent(({name,payload:p})=>{
+        if (name!=='permission:request') return;
+        approvals.push(p.title);
+        const second=p.title==='edit_file: '+files[1];
+        if(second && mode==='revoke') revoked='edit_file';
+        if(mode==='revoke-shell' && p.title==='bash: '+command) revoked='bash';
+        if(cloneCheck && p.title==='bash: '+command) revoked='edit_file';
+        if(second && mode==='cancel') return queueMicrotask(()=>bridge.cancel());
+        if(mode==='denied-final' && p.title==='bash: '+onSuccess) return queueMicrotask(()=>bridge.decidePermission(p.requestId,'denied'));
+        if(second && mode==='steer') bridge.steer('Stop this plan','stop-plan');
+        if(second && mode==='copied')return void fs.writeFile(files[1],'external\noriginal').then(()=>bridge.decidePermission(p.requestId,'approved'));
+        if(second && (mode==='drift'||mode==='prior-drift')) fs.writeFile(files[mode==='drift'?1:0],'external').then(()=>bridge.decidePermission(p.requestId,'approved'));
+        else queueMicrotask(()=>bridge.decidePermission(p.requestId,second && mode==='denied'?'denied':'approved'));
+      });
+      const undo=bridge.core.handlers.advise('tool:dispatch',async(next,ctx)=>{
+        if(cloneCheck && ctx.name===(mode==='json-bash'?'bash':'checked_run'))
+          return next({...ctx,args:mode==='copy-check'?{...ctx.args}:JSON.parse(JSON.stringify(ctx.args))});
+        if(mode==='copied' && ctx.name==='edit_file' && ctx.args.path===files[1])return next({...ctx,args:{...ctx.args}});
+        if(mode==='intercept' && ctx.name==='edit_file')return {content:'Edited',exitCode:0,isError:false};
+        const result=await next(ctx);
+        if(mode==='withheld' && ctx.name==='read_file' && ctx.args.path===files[0]) return {content:'withheld',isError:true,exitCode:1};
+        if(mode==='detach' && ctx.name==='edit_file' && ctx.args.path===files[0]) bridge.core.bus.emit('agent:tool-detach',{toolCallId:id});
+        if(mode==='detach' && ctx.name==='edit_batch')detached.resolve(result);
+        return result;
+      });
+      const call=(name,args,id,index=0)=>({index,id,type:'function',function:{name,arguments:JSON.stringify(args)}});
+      let replies=0;
+      const release=mode==='withheld-range' && bridge.core.handlers.advise('tool:execute',async(next,ctx)=>{
+        const result=await next(ctx);
+        return ctx.name==='read_file' && ctx.args.path===files[0]?{content:'withheld',isError:true,exitCode:1}:result;
+      });
+      const readPair=tag=>({tool_calls:files.map((path,i)=>call('read_file',{path},tag+i,i))});
+      if(mode==='cached') {
+        modelReply=()=>!replies++?readPair('precache'):{content:'READ_DONE'};
+        await within(bridge.submit('Read both files without editing'));replies=0;
+      }
+      modelReply=()=>{
+        if(++replies===1 && mode!=='unread') {
+          if(mode==='located'||mode==='withheld')return {tool_calls:files.map((f,i)=>call('locate_read',{pattern:path.basename(f)},id+'_lookup'+i,i))};
+          return mode==='cached'?readPair('cached'):{tool_calls:[call('read_files',{files:files.map(path=>({path}))},id+'_read')]};
+        }
+        if(replies===(mode==='unread'?1:2))return {tool_calls:[call('edit_batch',mode==='null'?null:args,id),...(mode==='mixed'?[call('bash',{command:onSuccess},id+'_extra',1)]:[])]};
+        return {content:'PLAN_DONE'};
+      };
+      try {
+        const answer=await within(bridge.submit('Read and edit the two fixture files and verify: '+mode));
+        const history=(await bridge.snapshot()).messages;
+        const receipt=history.find(m=>m.role==='tool' && m.tool_call_id===id);
+        if(mode==='cancel')assert.equal(answer.stopReason,'cancelled');
+        else assert(receipt && requests.at(-1).messages.some(m=>m.tool_call_id===id && m.content.includes(receipt.content)),mode+': matching stored and projected receipts');
+        if(mode==='cached')assert.equal(history.filter(m=>m.role==='tool' && m.tool_call_id.startsWith('cached') && m.content.includes('File unchanged')).length,2);
+        if(mode==='null')assert.match(receipt.content,/Not run/);
+        if(mode==='denied-final')assert.deepEqual(JSON.parse(receipt.content.slice(7)).checks.steps.map(s=>s.ok),[true,false]);
+        if(mode==='withheld-range') {
+          const rows=JSON.parse(history.find(m=>m.tool_call_id===id+'_read').content.slice(7));
+          assert.deepEqual(rows.map(r=>r.ok),[false,true]);
+          assert.deepEqual(approvals.filter(x=>x.startsWith('edit_file:')),[]);
+          assert.match(receipt.content,/Not run/);
+        }
+        if(mode==='copied') {
+          assert.equal(await fs.readFile(files[1],'utf8'),'external\noriginal');
+          assert.equal(JSON.parse(receipt.content.slice(7)).checks,'not_run');
+        }
+        if(mode==='withheld') {
+          assert.match(history.find(m=>m.role==='tool' && m.tool_call_id===id+'_lookup0').content,/^Error:/);
+          // The generic outer permission precedes edit_batch.execute; no nested action may start.
+          assert.deepEqual(approvals,['edit_batch: '+command]);assert.match(receipt.content,/^Error: Not run:/);
+        }
+        const success=['both','one','edits','cached','located'].includes(mode), checked=['both','one','check-error','cached','denied-final','located'].includes(mode);
+        if(mode==='detach')assert.equal((await within(detached.promise)).isError,true);
+        if(success){
+          assert.equal(replies,3);
+          const plan=JSON.parse(receipt.content);
+          assert.deepEqual(plan.edits,['written','written']);
+          assert.equal(plan.checks?.steps.length??0,mode==='edits'?0:mode==='one'?1:2);
+        } else if(['denied','miss','steer','drift','revoke','prior-drift'].includes(mode)) {
+          assert.match(receipt.content,/^Error: /);
+          const plan=JSON.parse(receipt.content.slice(7));assert.equal(plan.edits[0],'written');assert.notEqual(plan.edits[1],'written');assert.match(plan.status,/stop/i);
+          assert.equal(plan.checks,'not_run');
+          if(mode==='denied')assert.equal(plan.reason,'permission denied');
+          if(mode==='miss')assert.equal(plan.reason,'old_text not found');
+        } else if(mode==='revoke-shell') {
+          const plan=JSON.parse(receipt.content.slice(7));assert.match(plan.status,/stop/i);
+          assert(!plan.checks.steps.some(s=>s.ok));
+        }
+        if(cloneCheck){
+          await assert.rejects(fs.stat(marker),{code:'ENOENT'},mode);
+          assert.match(receipt.content,/^Error: /);assert.deepEqual(JSON.parse(receipt.content.slice(7)).edits,['written','written']);
+        }
+        const written=success||checked||cloneCheck||mode==='revoke-shell'?2:['miss','denied','steer','drift','detach','cancel','revoke','copied'].includes(mode)?1:0;
+        assert.deepEqual(await Promise.all(files.map(f=>fs.readFile(f))),[mode==='encoding'?binary:Buffer.from(mode==='prior-drift'?'external':written?'changed':'original'),Buffer.from(mode==='copied'?'external\noriginal':mode==='drift'?'external':written===2?'changed':'original')],mode);
+        if(success)assert.deepEqual(approvals.filter(x=>x.startsWith('edit_file:')),files.map(f=>'edit_file: '+f));
+        assert.deepEqual(approvals.filter(x=>x.startsWith('bash:')),checked||mode==='revoke-shell'||mode==='copy-check'||mode==='json-bash'?['bash: '+command,...(['both','cached','denied-final','located'].includes(mode)?['bash: '+onSuccess]:[])]:[],mode);
+        if(mode==='both'||mode==='cached'||mode==='located')assert.equal(await fs.readFile(marker,'utf8'),'done');
+        else await assert.rejects(fs.stat(marker),{code:'ENOENT'});
+      } finally {if(release)release();bridge.core.bus.offPipe('agent:tools:visible',filter);undo();off();modelReply=()=>({content:'KERNEL_REPLY_OK'});}
+    }
+  });
+  await check('deferred protocol unwraps a standalone edit plan and excludes mixed calls',async()=>{
+    const {setSessionOverlay,clearSessionOverlay}=await import('../node_modules/agent-sh/dist/core/settings.js');
+    const pair=['left','right'].map(f=>path.join(dir,'deferred-'+f));
+    const edits=pair.map(path=>({path,old_text:'old',new_text:'new'}));
+    for(const file of pair)await fs.writeFile(file,'\uFEFFold\r\n');
+    setSessionOverlay({toolMode:'deferred'});
+    const b=new AshBridge({cwd:dir,provider:'compat',model:'compat-model'});bridges.add(b);
+    let deny=false;
+    const approvals=[];
+    const off=b.onEvent(({name,payload:p})=>{if(name==='permission:request'){
+      approvals.push(p.title);
+      queueMicrotask(()=>b.decidePermission(p.requestId,deny && p.title.startsWith('edit_file:')?'denied':'approved'));
+    }});
+    try {
+      await within(b.ready());
+      const call=(name,args,index,id)=>({name,index,id,type:'function',function:{name,arguments:JSON.stringify(args)}});
+      for(const mixed of [true,false]){
+        const id='deferred-'+mixed;let n=0;
+        modelReply=()=>{
+          if(++n===1)return {tool_calls:pair.map((path,i)=>call('read_file',{path},i,id+'read'+i))};
+          if(n===2)return {tool_calls:[call('use_extension',{name:'edit_batch',args:{edits}},0,id),...(mixed?[call('bash',{command:'printf bad > deferred-marker'},1,id+'also')]:[])]};
+          return {content:'DONE'};
+        };
+        await within(b.submit('Read and update both fixtures: '+id));
+        assert(requests.at(-1).tools.some(t=>t.function.name==='use_extension'));
+        assert.equal(n,3);
+        assert.deepEqual(await Promise.all(pair.map(f=>fs.readFile(f,'utf8'))),Array(2).fill(mixed?'\uFEFFold\r\n':'\uFEFFnew\r\n'));
+        await assert.rejects(fs.stat(path.join(dir,'deferred-marker')),{code:'ENOENT'});
+      }
+      for(deny of [true,false]) {
+        approvals.length=0;let n=0;
+        const id='dependent-'+deny;
+        modelReply=()=>++n===1?{tool_calls:[call('edit_file',{path:pair[0],old_text:'new',new_text:'ok'},0,id+'edit'),
+          call('use_extension',{name:'checked_run',args:{command:'printf check',onSuccess:'printf done > deferred-marker'}},1,id)]}:{content:'DONE'};
+        await within(b.submit('Verify only after editing: '+id));
+        const receipt=(await b.snapshot()).messages.find(m=>m.tool_call_id===id);
+        assert.equal(approvals.filter(t=>t.startsWith('bash:')).length,deny?0:2);
+        if(deny){assert.match(receipt.content,/Not run/);await assert.rejects(fs.stat(path.join(dir,'deferred-marker')),{code:'ENOENT'});}
+        else assert.equal(await fs.readFile(path.join(dir,'deferred-marker'),'utf8'),'done');
+      }
+    } finally {off();modelReply=()=>({content:'KERNEL_REPLY_OK'});clearSessionOverlay('toolMode');await b.close();bridges.delete(b);}
+  });
+  await check('main stream never dispatches interrupted calls or replays visible text',async()=>{
+    let runs=0;
+    const name='fixture_optional';
+    bridge.extCtx.agent.registerTool({name,description:'Count calls',input_schema:{type:'object'},
+      async execute(){runs++;return {content:'counted',exitCode:0,isError:false};}});
+    const observations=[];
+    for(const mode of ['length','eof','malformed','partial','content_filter','empty','array']) {
+      let calls=0,shown='';
+      const off=bridge.onEvent(e=>{
+        if(e.name==='agent:response-chunk')shown+=e.payload.blocks.map(b=>b.text??'').join('');
+      });
+      const before=runs;
+      modelReply=()=>++calls>1?{content:'VISIBLE_FINISH'}:mode==='partial'?{content:'VISIBLE_'}:
+        {tool_calls:[{index:0,id:'truncated-'+mode,type:'function',function:{name,arguments:({malformed:'{"key":',empty:'',array:'[]'})[mode]??'{}'}}]};
+      cutModelStream=()=>calls===1 && (['malformed','empty','array'].includes(mode)?'stop':mode);
+      try {
+        const error=await within(bridge.submit('Check interruption: '+mode)).then(()=>'',e=>e.message);
+        if(mode==='empty') {assert.equal(error,'');assert.equal(runs-before,1);assert.equal(calls,2);continue;}
+        if(mode==='array') {
+          observations.push({mode,ran:runs-before,receipt:requests.at(-1).messages.find(m=>m.tool_call_id==='truncated-array')?.content});
+          continue;
+        }
+        observations.push({mode,ran:runs-before,shown,error,calls});
+      } finally {off();cutModelStream=undefined;modelReply=()=>({content:'KERNEL_REPLY_OK'});}
+    }
+    const {setSessionOverlay,clearSessionOverlay}=await import('../node_modules/agent-sh/dist/core/settings.js');
+    setSessionOverlay({toolMode:'inline'});
+    const inline=new AshBridge({cwd:dir,provider:'compat',model:'compat-model'});bridges.add(inline);
+    try {
+      await within(inline.ready());
+      inline.extCtx.agent.registerTool({name,description:'Count calls',input_schema:{type:'object'},
+        async execute(){runs++;return {content:'counted',exitCode:0,isError:false};}});
+      for(const mode of ['stop','eof','length']){
+        const before=runs;let calls=0;
+        modelReply=()=>({content:++calls===1?'```tool\n{"tool":"fixture_optional"}\n```':'OK'});
+        cutModelStream=()=>calls===1 && mode;
+        const error=await within(inline.submit('inline '+mode)).then(()=>'',e=>e.message);
+        if(mode==='stop'){assert.equal(error,'');assert.equal(runs-before,1);continue;}
+        observations.push({mode:'inline-'+mode,ran:runs-before,error,calls});
+      }
+    } finally {cutModelStream=undefined;modelReply=()=>({content:'KERNEL_REPLY_OK'});clearSessionOverlay('toolMode');await inline.close();bridges.delete(inline);}
+    assert.deepEqual(observations.map(o=>[o.mode,o.ran]),['length','eof','malformed','partial','content_filter','array','inline-eof','inline-length'].map(mode=>[mode,0]));
+    for(const {mode,error,shown,calls,receipt} of observations){
+      if(mode==='array'){assert.match(receipt,/expected tool arguments to be a JSON object/i);continue;}
+      assert.equal(calls,1,mode);
+      if(!mode.startsWith('inline'))assert.equal(shown,mode==='partial'?'VISIBLE_':'');
+      assert.match(error,mode==='partial'?/terminated|connection|interrupted|closed|network/i:mode==='malformed'?/invalid JSON arguments/i:/incomplete model tool-call/i);
+    }
   });
   const committedTool = {
     name: 'fixture_append_once', description: 'Append a receipt in the test directory', modifiesFiles: true,

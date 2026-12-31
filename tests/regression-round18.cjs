@@ -61,6 +61,21 @@ async function tabs(){
   u.e.context.fetch=async(url,opts)=>{if(url.startsWith('/api/skills/installed')){const r=new Res();await h.featuresFor().skills.listInstalledSkills(req({},url,'GET'),r);return response(r.json())}if(url==='/api/skills/uninstall'){deletes++;const r=new Res();await h.featuresFor().skills.uninstallSkill(req(JSON.parse(opts.body)),r);return response(r.json(),r.statusCode===200)}return response({skills:[{id:btn.dataset.id,name:'sample',description:'Market item'}]})};
   const m=u.e.load('web/js/skills-panel.js','export const audit={refreshSkills,refreshInstalled};');await m.audit.refreshSkills();await m.audit.refreshInstalled();await btn.events.click.at(-1)();const match=localSource===btn.dataset.id;assert(deletes===(match?1:0)&&fs.existsSync(skill)===!match);if(!match)assert(btn.disabled);
  });
+ await check('R18 installed-tab removal clears the marketplace even when relisting fails',async()=>{
+  const u=ui(), row=new El(), card=new El();u.doc.getElementById('skills-overlay').hidden=true;
+  row.dataset.name='sample';card.dataset={name:'sample',id:'gitee:owner/sample'};
+  u.doc.getElementById('skills-installed-list').querySelectorAll=()=>[row];
+  u.doc.getElementById('skills-list').querySelectorAll=()=>[card];
+  let removed=false;
+  u.e.context.fetch=async(url,options)=>{
+   if(url.startsWith('/api/skills/installed')){if(removed)throw Error('offline');return response({installed:[{name:'sample',path:'/fixture/sample',sourceId:'github:other/sample'}]});}
+   if(url==='/api/skills/uninstall'){removed=true;return response({ok:true});}
+   return response({skills:[card.dataset]});
+  };
+  const m=u.e.load('web/js/skills-panel.js','export const audit={refreshSkills,refreshInstalled};');
+  await m.audit.refreshSkills();await m.audit.refreshInstalled();assert(card.disabled);
+  await row.events.click.at(-1)();assert(removed&&!card.disabled,'stale source conflict after removal');
+ });
  await check('R18 uninstall rechecks source on server before deleting',async()=>{
   const e=env(),h=e.hub(),skill=path.join(e.dir,'skills','sample');fs.mkdirSync(skill,{recursive:true});fs.writeFileSync(path.join(skill,'SKILL.md'),'retain');fs.writeFileSync(path.join(skill,'.ashub-source.json'),JSON.stringify({url:'https://github.com/new/sample.git',subdir:''}));
   const r=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'sample',path:skill,sourceId:'github:old/sample'}),r);assert(r.statusCode===409&&fs.existsSync(skill));const explicit=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'sample',path:skill}),explicit);assert(explicit.statusCode===200&&!fs.existsSync(skill));
@@ -72,7 +87,7 @@ async function tabs(){
   const e=env({modules:{'node:child_process':{execFile:(command,args,opts,done)=>done(null,'git@github.com:owner/sample.git\n')}}}),h=e.hub(),skill=path.join(e.dir,'skills','sample');fs.mkdirSync(path.join(skill,'.git'),{recursive:true});fs.writeFileSync(path.join(skill,'SKILL.md'),'legacy');const r=new Res();await h.featuresFor().skills.listInstalledSkills(req({},'/api/skills/installed','GET'),r);assert(r.json().installed[0].sourceId==='github:owner/sample');
  });
  await check('R18 full-repository install records source for subsequent matching uninstall',async()=>{
-  const e=env({modules:{'node:child_process':{execFile:(command,args,opts,done)=>{if(args[0]==='clone'){fs.mkdirSync(args.at(-1),{recursive:true});fs.writeFileSync(path.join(args.at(-1),'SKILL.md'),'installed')}done(null,'')}}}}),h=e.hub(),r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:owner/sample'}),r);assert(r.statusCode===200&&r.json().sourceId==='github:owner/sample');const listed=new Res();await h.featuresFor().skills.listInstalledSkills(req({},'/api/skills/installed','GET'),listed);assert(listed.json().installed[0].sourceId==='github:owner/sample');const removed=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'sample',sourceId:'github:owner/sample'}),removed);assert(removed.statusCode===200);
+  const e=env({modules:{'node:child_process':{execFile:(command,args,opts,done)=>{if(args[0]==='clone'){fs.mkdirSync(args.at(-1),{recursive:true});fs.writeFileSync(path.join(args.at(-1),'SKILL.md'),'installed')}done(null,args[0]==='--version'?'git version 2.50.1':'')}}}}),h=e.hub(),r=new Res();await h.featuresFor().skills.installSkill(req({id:'github:owner/sample'}),r);assert(r.statusCode===200&&r.json().sourceId==='github:owner/sample');const listed=new Res();await h.featuresFor().skills.listInstalledSkills(req({},'/api/skills/installed','GET'),listed);assert(listed.json().installed[0].sourceId==='github:owner/sample');const removed=new Res();await h.featuresFor().skills.uninstallSkill(req({name:'sample',sourceId:'github:owner/sample'}),removed);assert(removed.statusCode===200);
  });
  await check('R18 transferred agent opens a conversation view before subscribing',async()=>{
   const u=await tabs();await u.accept({sessionId:'bbbbbb',kind:'agent'});const view=u.created.find(el=>el['session-id']==='bbbbbb');assert(view.tagName==='session-view');

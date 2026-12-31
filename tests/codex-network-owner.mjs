@@ -89,6 +89,45 @@ test('Codex selection is session-local, survives restore, and is used for both m
   assert.equal(calls.length,beforeFailure,'restoration must not fall back to the default account');
 });
 
+test('session quota never follows a replaced account until explicit profile reselection',async t=>{
+  const {once}=await import('node:events');
+  const original=globalThis.fetch, oldToken=process.env.ASHUB_TOKEN, accounts=[];
+  process.env.ASHUB_TOKEN='local-quota-fixture';
+  const write=(accountId,access)=>fs.writeFileSync(authFile,JSON.stringify({accountId,access,refresh:'fixture',expires:Date.now()+3600000}));
+  write('first','one');
+  let hub,active;
+  t.after(async()=>{
+    try {await hub?.shutdown();} finally {
+      globalThis.fetch=original; fs.rmSync(authFile,{force:true});
+      if(oldToken===undefined)delete process.env.ASHUB_TOKEN;else process.env.ASHUB_TOKEN=oldToken;
+    }
+  });
+  globalThis.fetch=async(input,init)=>{
+    const req=new Request(input,init);
+    if(req.url!=='https://chatgpt.com/backend-api/wham/usage')throw Error('unexpected fixture request');
+    accounts.push(req.headers.get('ChatGPT-Account-Id'));return Response.json({credits:{balance:'7'}});
+  };
+  const {startHub}=await import('../dist/hub.js'),{AshBridge}=await import('../dist/bridges/ash.js');
+  hub=startHub({host:'127.0.0.1',port:0,webRoot:path.resolve(import.meta.dirname,'../web'),
+    makeBridge:opts=>(active=new AshBridge({...opts,provider:'codex',model:'fixture-model'}))});
+  await once(hub.server,'listening');
+  const call=async(route,body)=>{
+    const res=await original('http://127.0.0.1:'+hub.server.address().port+route,{method:body?'POST':'GET',body:JSON.stringify(body),
+      headers:{authorization:'Bearer local-quota-fixture','content-type':'application/json'}});
+    assert.equal(res.status,200);return res.json();
+  };
+  const {instanceId}=await call('/sessions',{cwd:dir});
+  await active.execCommand('/codex-switch','default');
+  const quota=()=>call('/api/balance?provider=codex&refresh=1&session='+instanceId);
+  assert.equal((await quota()).credits,'7');
+  write('first','rotated');assert.equal((await quota()).credits,'7');
+  write('second','two');await active.getModels();
+  assert.equal((await quota()).is_available,false,'a replacement is not the account bound to the model');
+  assert.deepEqual(accounts,['first','first']);
+  await active.execCommand('/codex-switch','default');
+  assert.equal((await quota()).credits,'7');assert.deepEqual(accounts,['first','first','second']);
+});
+
 function expireCredentials() {
   fs.writeFileSync(authFile, JSON.stringify({
     access: 'expired-fixture', refresh: 'fixture-refresh', accountId: 'fixture-account', expires: 1,
@@ -109,6 +148,20 @@ function createHost(t, owner) {
   t.after(() => host.close());
   return { host, provider: () => provider };
 }
+
+test('stable review identity belongs only to the active registered Codex proxy, profile and account',async t=>{
+  expireCredentials();const {host,provider}=createHost(t,'identity');await host.sync();
+  const {id,baseURL,apiKey}=provider();
+  const identity=()=>host.reviewIdentity(id,baseURL,apiKey);
+  const first=identity();assert.match(first,/^[a-f0-9]{64}$/);
+  assert.equal(host.reviewIdentity(id,baseURL,'wrong'),undefined);
+  assert.equal(host.reviewIdentity(id,baseURL+'/alternate',apiKey),undefined);
+  assert.equal(host.reviewIdentity('unregistered',baseURL,apiKey),undefined);
+  const write=(accountId)=>fs.writeFileSync(authFile,JSON.stringify({accountId,access:'rotated',refresh:'fixture',expires:Date.now()+3600000}));
+  write('fixture-account');assert.equal(identity(),first);
+  write('replaced');assert.equal(identity(),undefined);
+  write('fixture-account');host.close();assert.equal(identity(),undefined);
+});
 
 for (const proxyEnabled of [true, false]) {
   test(`Codex refresh from catalog activation uses the owner instead of global ${proxyEnabled ? 'proxy' : 'direct'}`, { timeout: 10000 }, async t => {

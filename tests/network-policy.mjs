@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { createPolicyFetch, withNetworkSession, registerNetworkEndpoint, readNetworkPolicy, writeNetworkPolicy } from '../dist/network-policy.js';
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 
@@ -14,6 +15,7 @@ test('concurrent conversations keep separate routes across async work and global
   const proxied = async (_, init) => { routes.push(['proxy', init.body]); return new Response('proxy'); };
   const direct = async (_, init) => { assert(init.dispatcher); routes.push(['direct', init.body]); return new Response('direct'); };
   const send = createPolicyFetch(proxied, direct, () => policy);
+  await assert.rejects(send('https://provider.invalid/v1', { headers: { bad: 'line\nbreak' } }), TypeError);
   await Promise.all(['aaaa', 'bbbb', 'cccc'].map(id => withNetworkSession(id, async () => {
     await new Promise(r => setImmediate(r));
     await send('https://provider.invalid/v1', { method: 'POST', body: id });
@@ -36,6 +38,33 @@ test('Codex conversion server uses exact registered session and URL; cleanup is 
   assert.equal(await (await send(request)).text(), 'direct');
   other(); assert.equal(await (await send(request)).text(), 'proxy');
 });
+test('observed requests record the policy, never a guessed proxy path, including transport errors', async t => {
+  const { observeCodexUsage } = await import('../dist/providers/codex-usage.js');
+  const url='https://provider.invalid/responses', before=globalThis.fetch, events=[];
+  const send=async()=>new Response('data: {"type":"response.completed","response":{}}\n\n');
+  globalThis.fetch=createPolicyFetch(send,async()=>{throw Error('PRIVATE')},()=>({proxyEnabled:true,sessions:{aaaa:false}}));
+  const unregister=registerNetworkEndpoint(url,'aaaa');
+  const stops=['aaaa','bbbb'].map(id=>observeCodexUsage(url,id,()=>{},event=>events.push(event)));
+  t.after(()=>{stops.forEach(stop=>stop());unregister();globalThis.fetch=before;});
+  await Promise.all([assert.rejects(fetch(url,{headers:{session_id:'aaaa'}}),/PRIVATE/),fetch(url,{headers:{session_id:'bbbb'}}).then(r=>r.text())]);
+  assert.equal(events.find(e=>e.phase==='error').networkPolicy,'direct');
+  assert.equal(events.find(e=>e.phase==='complete').networkPolicy,'default');
+  assert.doesNotMatch(JSON.stringify(events.map(({requestId,...event})=>event)),/PRIVATE|provider\.invalid|aaaa|bbbb/);
+});
+
+test('policy routing forwards one-shot headers intact to both transports', async t => {
+  const url = 'https://provider.invalid/responses';
+  t.after(registerNetworkEndpoint(url, 'aaaa'));
+  const transport = route => async (input, init) => {
+    const headers = new Request(input, init).headers;
+    return Response.json([route, headers.get('session_id'), headers.get('x-test')]);
+  };
+  const send = createPolicyFetch(transport('proxy'), transport('direct'), () => ({proxyEnabled:true,sessions:{aaaa:false}}));
+  for (const [id, route] of [['aaaa','direct'],['bbbb','proxy']]) {
+    const headers = [['session_id',id],['x-test','preserved']].values();
+    assert.deepEqual(await (await send(url, {headers})).json(), [route,id,'preserved']);
+  }
+});
 test('preferences persist overrides, reset inheritance and preserve unrelated settings', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-policy-')), file = path.join(dir, 'settings.json');
   try {
@@ -46,6 +75,26 @@ test('preferences persist overrides, reset inheritance and preserve unrelated se
     assert.deepEqual(readNetworkPolicy(file), { proxyEnabled: false, sessions: {} });
     assert.deepEqual(JSON.parse(fs.readFileSync(file)).custom, { keep: true });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+test('policy commit and response use the transaction snapshot even if later reads fail', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-policy-')), file = path.join(dir, 'settings.json');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const before = { proxyEnabled: false, sessions: { aaaa: true } };
+  fs.writeFileSync(file, JSON.stringify({ 'ashub.network': before }));
+  const read = fs.readFileSync;
+  let reads = 0;
+  const mock = t.mock.method(fs, 'readFileSync', (name, ...args) => {
+    if (name === file && ++reads > 1) throw Error('fixture: read unavailable');
+    return read(name, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const saved = writeNetworkPolicy(false, 'bbbb', file);
+    const expected = { proxyEnabled: false, sessions: { aaaa: true, bbbb: false } };
+    assert.deepEqual({ disk: JSON.parse(read(file, 'utf8'))['ashub.network'], saved }, { disk: expected, saved: expected });
+    assert.throws(() => writeNetworkPolicy(true, undefined, file), /read unavailable/);
+    assert.deepEqual(JSON.parse(read(file, 'utf8'))['ashub.network'], expected);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 test('direct mode really bypasses a broken environment proxy without changing the global dispatcher', async () => {
   const server = http.createServer((_, res) => res.end('direct')); server.listen(0, '127.0.0.1'); await once(server, 'listening');

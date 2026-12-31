@@ -11,8 +11,26 @@ test('activity hints are bounded, scoped, immutable and removed on disable',()=>
  service.list('p')[0].label='changed';assert.equal(service.list('p')[0].label,'验收中');
  assert.equal(service.list('other').length,0);assert.throws(()=>api.replace([{...hint,label:'x'.repeat(201)}]));
  valid=false;assert.equal(service.list('p').length,0);valid=true;
+ const scoped=new PluginActivities((p,s)=>s===p+'-owner',()=>changes++);
+ const both=scoped.bind('plugin',control.signal), hints=['p','q'].map(p=>({...hint,projectId:p,sessionId:p+'-owner'}));
+ both.replace(hints);both.replace(hints);
+ for(const h of hints)assert.equal(scoped.list(h.projectId)[0]?.sessionId,h.sessionId);
+ assert.equal(changes,2,'an identical two-project snapshot must not cause another invalidation');
  control.abort();assert.equal(service.list('p').length,0);assert.throws(()=>api.replace([hint]));
 });
+test('desktop hints retain the publisher through collisions without adding it to shared text hints',()=>{
+ const {PluginActivities,sharedActivities}=env().load('src/services/plugin-activities.ts');
+ const service=new PluginActivities(()=>true,()=>{}),first=new AbortController();
+ const hint={id:'a'.repeat(64),projectId:'p',sessionId:'owner',label:'build · 编译',state:'running'};
+ for(const [id,controller] of [['one',first],['two',new AbortController()]]){
+  service.bind(id,controller.signal).replace([{...hint,pluginId:'spoof'}]);
+ }
+ const list=()=>structuredClone(service.list('p'));
+ assert.deepEqual(list(),['one','two'].map(pluginId=>({...hint,pluginId})));
+ first.abort();assert.deepEqual(list(),[{...hint,pluginId:'two'}]);
+ assert.deepEqual(structuredClone(sharedActivities(list(),new Set(['owner']))),[hint]);
+});
+
 test('resource summaries are attributed by the host, immutable and narrowed before sharing',()=>{
  const {PluginActivities,sharedActivities}=env().load('src/services/plugin-activities.ts');
  const h=new PluginActivities(()=>true,()=>{}),api=h.bind('my-plugin',new AbortController().signal);
@@ -20,6 +38,12 @@ test('resource summaries are attributed by the host, immutable and narrowed befo
  api.replace([v]);v.progress.approvalSessions[0].count=8;const [a]=h.list('p');assert.equal(a.pluginId,'my-plugin');assert.equal(a.progress.approvalSessions[0].count,1);a.progress.approvalSessions[0].count=3;assert.equal(h.list('p')[0].progress.approvalSessions[0].count,1);
  const [visible]=sharedActivities(h.list('p'),new Set(['owner']));assert.equal(visible.progress.confirmation,1);assert.equal(visible.progress.running,2);assert.doesNotMatch(JSON.stringify(visible),/private/);
  assert.throws(()=>api.replace([v]));assert.throws(()=>api.replace([{...v,progress:{resourceId:'board',running:0,confirmation:-1}}]));assert.equal(h.list('p').length,1);
+ const progress={...h.list('p')[0].progress,approvalAlternatives:[['private','owner']]};
+ api.replace([{...v,progress}]);progress.approvalAlternatives[0].pop();
+ const [fallback]=sharedActivities(h.list('p'),new Set(['owner']));
+ assert.deepEqual(structuredClone(fallback.progress.approvalSessions),[{sessionId:'owner',count:2}]);
+ assert.doesNotMatch(JSON.stringify(fallback),/private|approvalAlternatives/);
+ assert.throws(()=>api.replace([{...v,progress}]));
 });
 
 test('project GET reuses only its own validated snapshot; writes still check live membership',async()=>{
@@ -61,7 +85,7 @@ test('project GET reuses only its own validated snapshot; writes still check liv
   reads=0;readsOfHints.length=0;
   const first=await call(endpoint);
   assert.equal(reads,1,'successful GET should read the validated project file once');
-  assert(first.version);assert.deepEqual(first.data.find(p=>p.id===from.id).activities,[original,{...progress,pluginId:'fixture'}]);
+  assert(first.version);assert.deepEqual(first.data.find(p=>p.id===from.id).activities,[{...original,pluginId:'fixture'},{...progress,pluginId:'fixture'}]);
   const snapshot=readsOfHints.find(p=>p.id===from.id).snapshot;
   assert.equal(snapshot.id,from.id);assert.deepEqual([...snapshot.sessionIds],[id]);
   assert.equal(observed.list(from.id,{id:to.id,sessionIds:new Set([id])}).length,0,'snapshot must belong to the same project');
@@ -82,7 +106,7 @@ test('project GET reuses only its own validated snapshot; writes still check liv
   assert((await call(endpoint)).data.every(p=>!p.activities),'old group hint cannot move with the session');
   const moved={...original,projectId:to.id,label:'Moved'};
   plugin.replace([original,moved]);
-  assert.deepEqual((await call(endpoint)).data.find(p=>p.id===to.id).activities,[moved]);
+  assert.deepEqual((await call(endpoint)).data.find(p=>p.id===to.id).activities,[{...moved,pluginId:'fixture'}]);
   control.abort();assert((await call(endpoint)).data.every(p=>!p.activities));
  }finally{await h.shutdown();}
 });

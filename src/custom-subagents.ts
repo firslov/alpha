@@ -63,7 +63,7 @@ function writePaths(input: unknown): string[] {
   if (!Array.isArray(input) || input.length < 1 || input.length > 12 || new Set(input).size !== input.length ||
       !Array.from(input).every(file => typeof file === 'string' && file.length <= 300 && file.split('/').every(part =>
         /^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_. -]*$/u.test(part) && !/[ .]$/u.test(part) &&
-        !/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/iu.test(part))))
+        !/^(?:con|prn|aux|nul|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu.test(part))))
     throw new CustomSubagentError('Use up to 12 exact project-relative file paths without wildcards or hidden components');
   return [...input];
 }
@@ -151,7 +151,11 @@ export class CustomSubagentStore {
     if (grant && !normalized.tools.some(t => t === 'write_file' || t === 'edit_file'))
       throw new CustomSubagentError('Select a file-write tool before requesting preapproved paths');
     const current = this.read(projectId);
-    if (current.profiles.some(p => customSubagentNameKey(p.name) === customSubagentNameKey(normalized.name))) throw new CustomSubagentError('A custom subagent with that name already exists');
+    // Name and exact ID share one lookup field. Keep both unambiguous even
+    // when a name normalizes to an existing role ID.
+    const key = customSubagentNameKey(normalized.name);
+    if (current.profiles.some(p => p.id === key || customSubagentNameKey(p.name) === key))
+      throw new CustomSubagentError('A custom subagent with that name or ID already exists');
     if (current.profiles.length >= MAX_PROFILES) throw new CustomSubagentError('Maximum number of custom subagents reached');
     const writeGrant = grant && { ...grant, paths: [...grant.paths] };
     return { profile: Object.freeze({ ...normalized, tools: Object.freeze([...normalized.tools]) }),

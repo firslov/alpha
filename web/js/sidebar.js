@@ -5,16 +5,16 @@ import { networkPolicy, saveNetworkPolicy } from "./network-settings.js";
 import { initUnifiedSidebarSearch } from "./sidebar-unified-search.js";
 import { createProject, showProjects, sidebarProjects, loadSidebarProjects, revealSidebarProject } from "./projects.js";
 import { escape } from "./utils.js";
-import { homeDir, headerTopic, headerCwd } from "./state.js";
+import { homeDir, headerTopic } from "./state.js";
 import { effect, untracked } from "../vendor/signals-core.js";
 import { activeSessionId, switchTo, spaEnabled, sessions, openTab, openTabs, closeTab, setSessionKind } from "./session-manager.js";
 import { getSession, setSessions, updateSession, pinnedIds, allSessions, bump } from "./store.js";
 import { t } from "./i18n.js";
+import { icon } from './icons.js';
 import { toast } from "./toast.js";
 
 const sessionList = document.getElementById("sessions");
 const sessionTopic = document.getElementById("session-topic");
-const sessionCwdMeta = document.getElementById("session-cwd-meta");
 const createButton = document.getElementById("sidebar-create");
 const ordinaryToggle = document.getElementById("ordinary-toggle");
 const ordinaryCount = document.getElementById("ordinary-count");
@@ -166,7 +166,7 @@ const bindSidebarConfirmation = (button, list, session, label, message, run) => 
   button.addEventListener('blur', reset);
   button.addEventListener('keydown', ev => {
     preventRepeatedActivation(ev);
-    if (ev.key === 'Escape' && disarmAction === reset) { ev.stopPropagation(); reset(); }
+    if (ev.key === 'Escape' && disarmAction === reset) { ev.preventDefault(); ev.stopPropagation(); reset(); }
   });
   button.addEventListener('click', async ev => {
     ev.preventDefault();
@@ -195,33 +195,18 @@ const bindSidebarConfirmation = (button, list, session, label, message, run) => 
 const syncPinButton = (button, id, isPinned) => {
   const pending = pinPending === id;
   button.classList.toggle("pinned", isPinned);
+  button.setAttribute('aria-pressed', String(isPinned));
   button.title = pending ? `${t(isPinned ? "unpin" : "pin")} — ${t("loading")}` : t(isPinned ? "unpin" : "pin");
   button.setAttribute("aria-busy", String(pending));
   button.setAttribute("aria-disabled", String(pending));
 };
 
 export const setSessionTopic = (title) => { headerTopic.value = title ?? ""; };
-export const setSessionCwd = (cwd) => { headerCwd.value = cwd ?? ""; };
-
-const homeRelativeCwd = (cwd) => {
-  if (!cwd) return "";
-  const home = homeDir.value;
-  if (home && cwd.startsWith(home)) return "~" + cwd.slice(home.length);
-  return cwd;
-};
 
 if (sessionTopic) {
   effect(() => {
     sessionTopic.textContent = headerTopic.value;
     sessionTopic.dataset.empty = t("untitled");
-  });
-}
-
-if (sessionCwdMeta) {
-  effect(() => {
-    const cwd = headerCwd.value;
-    sessionCwdMeta.textContent = homeRelativeCwd(cwd);
-    if (cwd) sessionCwdMeta.title = cwd;
   });
 }
 
@@ -245,7 +230,6 @@ effect(() => {
   if (!s) return;
   const hasTitle = s.title && s.title !== s.instanceId;
   setSessionTopic(hasTitle ? s.title : "");
-  setSessionCwd(s.cwd);
 });
 
 let sessionLabels = new Map();
@@ -399,7 +383,10 @@ const updateNetworkButton = button => {
   button.dataset.enabled = String(enabled); button.ariaPressed = String(enabled);
   button.title = `${t(enabled ? "network.on" : "network.off")} · ${t(policy?.sessions?.[id] === undefined ? "network.inherit" : "network.custom")}\n${t("network.tabHint")}`;
   button.ariaLabel = button.title;
-  button.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/>${enabled ? '<path d="m8 12 3 3 5-6"/>' : '<path d="m9 9 6 6m0-6-6 6"/>'}</svg>`;
+  button.innerHTML = icon(enabled ? 'proxy' : 'direct');
+  const label = document.createElement('span');
+  label.textContent = t(enabled ? 'network.on' : 'network.off');
+  button.append(label);
 };
 const refreshNetworkButtons = () => sessionList?.querySelectorAll(".session-proxy").forEach(updateNetworkButton);
 const createNetworkButton = id => {
@@ -424,11 +411,20 @@ effect(() => {
   refreshNetworkButtons();
 });
 
+function renderSessionLabel(link, directory, session) {
+  const { title, instanceId, cwd } = session;
+  const name = title && title !== instanceId ? title : t('untitled');
+  link.title = cwd ? `${name}\n${cwd}` : name;
+  link.innerHTML = `<span class="session-title">${escape(name)}</span>${sessionTimeLabel(session)}`;
+  directory.hidden = !cwd;
+  directory.title = cwd || '';
+  directory.textContent = cwd ? shortenCwd(cwd) : '';
+}
+
 const renderSessionItem = (s, isPinned = false) => {
   const li = document.createElement("li");
   li.dataset.sessionId = s.instanceId;
   const isCurrent = s.instanceId === activeSessionId.peek();
-  const hasTitle = s.title && s.title !== s.instanceId;
   if (isCurrent) li.className = "current";
   if (s.isProcessing) li.classList.add("session-streaming");
   else if (s.hasUnread) li.classList.add("session-unread");
@@ -447,10 +443,9 @@ const renderSessionItem = (s, isPinned = false) => {
       ev.preventDefault();
     }
   });
-  const title = escape(hasTitle ? s.title : t("untitled"));
-  const cwdText = s.cwd ? `<span class="session-cwd" title="${escape(s.cwd)}">${escape(shortenCwd(s.cwd))}</span>` : "";
-  const timeText = sessionTimeLabel(s);
-  a.innerHTML = `<span class="session-title" title="${title}">${title}</span><span class="session-meta">${cwdText}${timeText}</span>`;
+  const directory = document.createElement('div');
+  directory.className = 'session-cwd p-popover-head';
+  renderSessionLabel(a, directory, s);
   li.appendChild(a);
 
   const statusDot = document.createElement("span");
@@ -460,7 +455,7 @@ const renderSessionItem = (s, isPinned = false) => {
   const editBtn = document.createElement("button");
   editBtn.className = "session-edit";
   editBtn.title = t("edit.title");
-  editBtn.textContent = "✎";
+  editBtn.innerHTML = icon('edit', {size: 'mic'});
   editBtn.addEventListener("click", (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
@@ -470,7 +465,7 @@ const renderSessionItem = (s, isPinned = false) => {
   const close = document.createElement("button");
   close.className = "session-close";
   close.title = t("close.session");
-  close.textContent = "×";
+  close.innerHTML = icon('close', {size: 'mic'});
   bindSidebarConfirmation(close, sessionList, s, "close", "close.session.confirm", async () => {
     const response = await fetch(`/${s.instanceId}/`, { method: "DELETE" });
     if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
@@ -513,7 +508,7 @@ const renderSessionItem = (s, isPinned = false) => {
   const archiveBtn = document.createElement("button");
   archiveBtn.className = "session-archive-btn";
   archiveBtn.title = t("archive");
-  archiveBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>`;
+  archiveBtn.innerHTML = icon('archive', {size: 'mic'});
   bindSidebarConfirmation(archiveBtn, sessionList, s, "archive", "archive.confirm", async () => {
     const response = await fetch("/api/sessions/archive", {
       method: "POST",
@@ -556,7 +551,7 @@ const renderSessionItem = (s, isPinned = false) => {
   // Pin button — keeps session at top of list.
   const pinBtn = document.createElement("button");
   pinBtn.className = "session-pin-btn";
-  pinBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`;
+  pinBtn.innerHTML = icon('pin', {size: 'mic'});
   pinBtn.addEventListener("keydown", preventRepeatedActivation);
   pinBtn.addEventListener("click", async (ev) => {
     ev.preventDefault();
@@ -572,7 +567,11 @@ const renderSessionItem = (s, isPinned = false) => {
       if (!response.ok) throw new Error();
       const result = await response.json();
       if (result.pinned === wasPinned || typeof result.pinned !== "boolean") throw new Error();
-      await renderSessions(true);
+      ++pinReadSeq;
+      const confirmed = new Set(pinnedIds.peek());
+      if (result.pinned) confirmed.add(id); else confirmed.delete(id);
+      pinnedIds.value = confirmed;
+      await renderSessions(true, { fromCache: true });
     } catch {
       toast(`${t(wasPinned ? "unpin" : "pin")} — ${t("error")}`, { type: "error" });
     } finally {
@@ -589,7 +588,7 @@ const renderSessionItem = (s, isPinned = false) => {
   cwdBtn.className = "session-cwd-btn";
   cwdBtn.title = t("change.dir");
   cwdBtn.disabled = s.supportsCwdChange === false;
-  cwdBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
+  cwdBtn.innerHTML = icon('folder', {size: 'mic'});
   cwdBtn.addEventListener("click", async (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
@@ -618,14 +617,51 @@ const renderSessionItem = (s, isPinned = false) => {
     }
   });
 
-  // Hover action cluster — .session-actions lays these out as a 3×2 grid
-  // (cwd / archive / pin over edit / proxy / close) overlaying the row's right edge.
-  const actions = document.createElement("span");
-  actions.className = "session-actions";
-  actions.append(cwdBtn, archiveBtn, pinBtn, editBtn);
-  if ((s.kind ?? 'agent') === 'agent') actions.append(createNetworkButton(s.instanceId));
-  actions.append(close);
-  li.appendChild(actions);
+  const actions = document.createElement('span');
+  actions.className = 'session-actions';
+  const more = document.createElement('button');
+  more.type = 'button'; more.className = 'session-more';
+  more.title = t('projects.chatActions'); more.setAttribute('aria-label', more.title);
+  more.innerHTML = icon('more');
+  const menu = document.createElement('div');
+  menu.className = 'session-menu p-popover';
+  menu.setAttribute('popover', 'auto');
+  menu.setAttribute('data-sidebar-action-menu', '');
+  more.setAttribute('aria-expanded', 'false');
+  // Mark the trigger as an invoker so light-dismiss does not close and
+  // immediately reopen the menu when the user clicks the same button.
+  more.popoverTargetElement = menu;
+  more.addEventListener('click', ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    if (menu.matches(':popover-open')) { menu.hidePopover(); return; }
+    // Touch layouts keep only More in the row. Reuse the real controls so
+    // both layouts share pin state, pending requests and rename behavior.
+    if (editBtn.parentNode === actions && !editBtn.offsetWidth) directory.after(pinBtn, editBtn);
+    menu.showPopover({source:more});
+    const anchor = more.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(anchor.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(8, anchor.bottom + menu.offsetHeight + 8 <= innerHeight ? anchor.bottom : anchor.top - menu.offsetHeight) + 'px';
+    menu.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+  });
+  menu.addEventListener('toggle', () => {
+    const open = menu.matches(':popover-open');
+    more.setAttribute('aria-expanded', String(open));
+    if (!open && editBtn.parentNode === menu) more.before(pinBtn, editBtn);
+  });
+  menu.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return;
+    ev.preventDefault(); ev.stopPropagation(); menu.hidePopover(); more.focus({preventScroll:true});
+  });
+  menu.addEventListener('click', ev => {
+    if (ev.target.closest('.session-cwd-btn,.session-edit,.session-pin-btn')) menu.hidePopover();
+  }, true);
+  cwdBtn.append(cwdBtn.title); archiveBtn.append(archiveBtn.title); close.append(close.title);
+  actions.append(pinBtn, editBtn, more);
+  menu.append(directory, cwdBtn);
+  if ((s.kind ?? 'agent') === 'agent') menu.append(createNetworkButton(s.instanceId));
+  const separator = document.createElement('hr'); separator.className = 'p-popover-sep';
+  menu.append(archiveBtn, separator, close);
+  li.append(actions, menu);
 
   sessionList.appendChild(li);
   sessionRows.set(s.instanceId, li);
@@ -637,11 +673,7 @@ const renderSessionItem = (s, isPinned = false) => {
     // Never rewrite a row being renamed — replacing the innerHTML would
     // destroy the edit input and blur-commit a half-typed title.
     if (a && li.dataset.sessionId !== editingId) {
-      const hasTitle = s.title && s.title !== s.instanceId;
-      const title = escape(hasTitle ? s.title : t("untitled"));
-      const cwdText = s.cwd ? '<span class="session-cwd" title="' + escape(s.cwd) + '">' + escape(shortenCwd(s.cwd)) + '</span>' : "";
-      const timeText = sessionTimeLabel(s);
-      a.innerHTML = '<span class="session-title" title="' + title + '">' + title + '</span><span class="session-meta">' + cwdText + timeText + '</span>';
+      renderSessionLabel(a, li.querySelector('.session-cwd'), s);
     }
     li.className = "";
     if (isPinned) li.classList.add("session-pinned");
@@ -653,23 +685,30 @@ const renderSessionItem = (s, isPinned = false) => {
     const networkButton = li.querySelector(".session-proxy");
     if ((s.kind ?? 'agent') !== 'agent') networkButton?.remove();
     else if (networkButton) updateNetworkButton(networkButton);
-    else li.querySelector(".session-actions")?.insertBefore(createNetworkButton(s.instanceId), li.querySelector(".session-close"));
+    else li.querySelector('.session-menu')?.insertBefore(createNetworkButton(s.instanceId), li.querySelector('.session-archive-btn'));
     const pinBtn = li.querySelector(".session-pin-btn");
     if (pinBtn) syncPinButton(pinBtn, s.instanceId, isPinned);
   };
 
 // Fetch the pinned set and update the store signal only when it actually
 // changed. Returns true on change so callers can trigger a rebuild.
-const refreshPinned = async () => {
+let pinReadSeq = 0;
+const refreshPinned = async (render) => {
+  const read = ++pinReadSeq;
   try {
     const pinnedRes = await fetch("/api/sessions/pinned", { cache: "no-store" });
     if (!pinnedRes.ok) return false;
     const data = await pinnedRes.json();
-    if (!Array.isArray(data.pinned)) return false;
+    if (read !== pinReadSeq || !Array.isArray(data.pinned)) return false;
     const next = new Set(data.pinned);
     const cur = pinnedIds.peek();
     if (next.size === cur.size && [...next].every((id) => cur.has(id))) return false;
     pinnedIds.value = next;
+    if (render !== sessionsRenderSeq) {
+      // A newer render may have reused the inventory without reading pins.
+      fullHashCache = '';
+      void renderSessions(false, { fromCache: true });
+    }
     return true;
   } catch { return false; }
 };
@@ -696,6 +735,7 @@ const renderSessions = async (force = false, opts = null) => {
     // Local attention and entry changes can reuse the latest fetched list.
     let list;
     if (opts?.snapshot) {
+      ++sessionsFetchSeq; // The project inventory supersedes outstanding sidebar reads.
       list = lastSessionsList = opts.snapshot;
     } else if (opts?.fromCache && lastSessionsList) {
       list = lastSessionsList;
@@ -710,10 +750,10 @@ const renderSessions = async (force = false, opts = null) => {
     const render = ++sessionsRenderSeq;
     // Explicit pinned refresh (fallback poll): pin state lives outside the
     // content hash, so a change made in another window must force a rebuild.
-    if (opts?.refreshPinned && await refreshPinned()) force = true;
+    if (opts?.refreshPinned && await refreshPinned(render)) force = true;
     if (render !== sessionsRenderSeq) return;
     const fullHash = JSON.stringify(list.map((s) => [
-      s.instanceId, s.title, s.cwd, s.isProcessing, s.hasUnread, s.lastModified ?? s.startedAt, s.kind ?? "agent", s.projectId,
+      s.instanceId, s.title, s.cwd, s.isProcessing, s.hasUnread, s.lastModified, s.startedAt, s.kind ?? "agent", s.projectId,
       s.projectExternal, s.model, s.provider, s.thinkingLevel, s.waitingApproval, s.queuedCount, s.lastTurnError, s.lastTurnErrorAt, s.readOnlyContext, s.supportsCwdChange,
     ]));
     if (!force && fullHash === fullHashCache) return;
@@ -738,21 +778,25 @@ const renderSessions = async (force = false, opts = null) => {
       }
     }
     if (!storeInSync) {
+      fullHashCache = ''; // Store changes precede the asynchronous pin refresh.
       storeContentHash = contentHash;
       // Update store with fresh data
       for (const s of list) setSessionKind(s.instanceId, s.kind ?? "agent");
       if (!opts?.snapshot) setSessions(list);
       // Refresh pinned only alongside substantive list changes (or forced
       // refreshes such as pin toggles) — not on every turn-end/title frame.
-      await refreshPinned();
+      if (!opts?.refreshPinned) await refreshPinned(render);
       if (render !== sessionsRenderSeq) return;
     } else {
-      // Open search needs to see recency changes immediately.
+      // Publish recency changes to search and invalidate older project polls.
+      let changed = false;
       for (const s of list) {
         const cur = getSession(s.instanceId);
-        if (cur) { cur.lastModified = s.lastModified; cur.startedAt = s.startedAt; }
+        if (cur && (cur.lastModified !== s.lastModified || cur.startedAt !== s.startedAt)) {
+          cur.lastModified = s.lastModified; cur.startedAt = s.startedAt; changed = true;
+        }
       }
-      if (findOpen) bump();
+      if (changed || findOpen) bump();
     }
 
     // Moving a focused rename input can blur/commit it. Reconcile after editing.
@@ -1057,7 +1101,7 @@ const queueRefresh = (event) => {
     // Project membership also determines which rows belong in this list.
     const domains = event.detail?.domains;
     if (Array.isArray(domains) && !domains.some(kind => kind === "sessions" || kind === "projects")) return;
-    ++sessionsFetchSeq; ++sessionsRenderSeq;
+    ++sessionsFetchSeq; ++sessionsRenderSeq; ++pinReadSeq;
     _refreshPinnedQueued = true;
   }
   if (!_refreshQueued) _refreshQueued = Promise.resolve().then(() => {
@@ -1103,9 +1147,7 @@ effect(() => {
   }
   if (activeLi) {
     const titleSpan = activeLi.querySelector(".session-title");
-    const cwdSpan = activeLi.querySelector(".session-cwd");
     setSessionTopic(titleSpan?.textContent && titleSpan.textContent !== t("untitled") ? titleSpan.textContent : "");
-    setSessionCwd(cwdSpan?.title ?? "");
   }
 });
 
@@ -1134,7 +1176,11 @@ export const updateSessionTitle = (sid, title) => {
     const href = a?.getAttribute("href") ?? "";
     if (href === `/${sid}/`) {
       const titleSpan = li.querySelector(".session-title");
-      if (titleSpan) titleSpan.textContent = title;
+      if (titleSpan) {
+        titleSpan.textContent = title;
+        const cwd = li.querySelector('.session-cwd')?.title;
+        a.title = cwd ? `${title}\n${cwd}` : title;
+      }
       break;
     }
   }

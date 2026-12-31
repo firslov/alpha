@@ -10,7 +10,8 @@ import activate from '../examples/extensions/project-management/index.mjs';
 import { EventEmitter } from 'node:events';
 import { recordPlan, workflow } from '../examples/extensions/project-management/work.mjs';
 import { ExtensionMessages } from '../dist/services/extension-messages.js';
-function fixture(t, projectPolicy=false) {
+import { sharedActivities } from '../dist/services/plugin-activities.js';
+function fixture(t, projectPolicy=false, seed=true) {
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'continuation-'));let now=100000,busy=false;const sent=[];let control=new AbortController();
  const host={sessions:[{instanceId:'owner',kind:'agent',title:'Coordinator',isProcessing:false},{instanceId:'member',kind:'agent',title:'Member'}],projects:[{id:'p',name:'Project',sessionIds:['owner','member']}]};
  const tasks=[{id:'task',sourceId:'owner',recipientId:'member',state:'running',revision:1}];
@@ -24,7 +25,7 @@ function fixture(t, projectPolicy=false) {
  const services={dataDirectory:dir,messages:api,host:{snapshot:()=>structuredClone(host)},collaboration:{snapshot:()=>structuredClone(tasks),subscribe:()=>()=>{}},activities:{replace:v=>hints=v}};
  let app=new Continuation(services,{now:()=>now,delay:100});
  const plan={spec:{goal:'Test exact scope'},goal:'Test exact scope',steps:[{id:'build',member:'member',output:'file',criteria:'test',dependsOn:[],attempts:[{id:'attempt',taskId:'task'}]},{id:'check',member:'member',dependsOn:['build'],attempts:[]}]};
- const save=()=>app.db.prepare('INSERT INTO work VALUES(?,?,?,?) ON CONFLICT(project,owner,name) DO UPDATE SET data=excluded.data').run('p','owner','work',JSON.stringify(plan));save();
+ const save=()=>app.db.prepare('INSERT INTO work VALUES(?,?,?,?) ON CONFLICT(project,owner,name) DO UPDATE SET data=excluded.data').run('p','owner','work',JSON.stringify(plan));if(seed)save();
  const authorize=(name='work')=>{const row=app.view().rows.find(row=>row.title===name),a=row.actions[0];const p=app.prepare(a.id,a.values);const id=messages.approve('plugin',messages.prepare('plugin',p.authorization));p.execute(id);return id;};
  const advance=(ms=31000)=>{now+=ms;app.tick();};
  t.after(()=>{app.stop();messages.close();control.abort();fs.rmSync(dir,{recursive:true,force:true});});
@@ -49,6 +50,21 @@ test('only an approved current wake gets a fresh evidence snapshot; it never acc
   }});
  t.after(()=>dispose.forEach(fn=>fn()));
  const load=handlers.get('project:continuation-snapshot');
+ const frontier=handlers.get('project:task-frontier');
+ const links=[{work:'work',attempt:'attempt'}];
+ assert.deepEqual(await frontier({links}),[{work:'work',state:'active',round:undefined,steps:[['build','dispatched'],['check','waiting']]}]);
+ assert.deepEqual(await frontier({links:[{work:'work',attempt:'stale'}]}),[]);
+ // The last settlement remains the sole current receipt until round 2 starts dispatching.
+ const original=structuredClone(f.plan);
+ f.plan.spec.iteration={reviewStep:'check',maxRounds:3,confirmations:2};
+ f.plan.iteration={round:2,streak:1,state:'active',history:[{round:1,outcome:'met',attempt:'settle'}]};
+ f.plan.steps[0].attempts=[];f.save();
+ const settled={links:[{work:'work',attempt:'settle'}]};
+ assert.deepEqual(await frontier(settled),[{work:'work',state:'active',round:2,steps:[['build','ready'],['check','waiting']]}]);
+ f.plan.steps=original.steps;f.save();assert.deepEqual(await frontier(settled),[]);
+ delete f.plan.iteration;f.plan.spec=original.spec;f.save();
+ assert.equal(f.sent.length,0);
+ await assert.rejects(frontier({links,signal:AbortSignal.abort()}),/abort/i);
  f.authorize();Object.assign(f.tasks[0],{state:'completed',terminal:true,revision:2});f.advance();f.advance();await f.messages.pump();
  const {d}=f.sent[0];
  assert.equal(await load({...d,message:'工作流 work 有待处理状态。先用 project_work_status'}),undefined);
@@ -60,50 +76,55 @@ test('only an approved current wake gets a fresh evidence snapshot; it never acc
  f.tasks[0].receiptPersisted=false;assert.equal(await load(d),undefined);
  delete f.tasks[0].receiptPersisted;f.app.save({...f.app.records()[0],enabled:false});assert.equal(await load(d),undefined);
 });
-test('one confirmed project policy enrolls only a new started ordinary workflow and does not revive it after disabling',async t=>{
+test('new plans follow their coordinator without switches, and a stop cannot re-arm them',async t=>{
  const f=fixture(t,true),scope={projectId:'p'},board=()=>f.app.view(0,scope,false,true);
- const setup=board().actions.find(a=>a.id==='policy-setup');
- const form=f.app.prepare(setup.id,setup.values,scope).execute().form;
- assert.equal(form.action,'policy-confirm');assert.equal(form.fields[0].value,'owner');
- const enable=f.app.prepare(form.action,{owner:'owner'},scope);
+ assert(!board().actions.some(a=>a.id.startsWith('policy-')));
+ for(const id of ['policy-setup','policy-confirm','policy-off','enable','pause'])assert.throws(()=>f.app.prepare(id,{owner:'owner'},scope));
  assert.deepEqual(f.api.workflowPolicies(),[]);assert.deepEqual(f.app.records(),[]);
- const id=f.messages.approveWorkflowPolicy('plugin',f.messages.prepareWorkflowPolicy('plugin',enable.workflowPolicy));
- enable.execute(id,scope);
- assert.equal(f.api.workflowPolicies()[0].owner,'owner');
  const insert=f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)');
- const plan=(label,part)=>({ ...structuredClone(f.plan),generation:randomUUID(),createdAt:100001,
+ const plan=(label,part)=>({ ...structuredClone(f.plan),autoContinue:true,generation:randomUUID(),createdAt:100001,
   steps:[{...structuredClone(f.plan.steps[0]),...part}],goal:label });
  insert.run('p','owner','draft',JSON.stringify(plan('draft',{attempts:[]})));
  insert.run('p','owner','local',JSON.stringify(plan('local',{executor:{kind:'python'}})));
  insert.run('p','owner','ordinary',JSON.stringify(plan('ordinary',{})));
- const fresh=f.app.db.prepare('SELECT data FROM work WHERE name=?'),grant=()=>f.app.records().find(r=>r.policyId===id);
+ const fresh=f.app.db.prepare('SELECT data FROM work WHERE name=?'),grant=()=>f.app.records()[0];
  f.advance();assert.equal(f.app.records().length,1);assert(grant());
  f.tasks[0].state='completed';f.advance();f.advance();
  const wake=grant().pending.key;
  assert.match(f.api.lookup(wake).message,/工作流 ordinary/);
  assert.equal(f.api.lookup(wake).state,'queued');
- const off=board().actions.find(a=>a.id==='policy-off');
- f.app.prepare(off.id,off.values,scope).execute(undefined,scope);
+ assert(board().rows.every(row=>row.actions.every(a=>a.id==='stop-work')));
+ f.messages.stopTarget('owner');
  await f.messages.pump();assert.equal(f.sent.length,0);assert.equal(f.api.lookup(wake).state,'cancelled');
- const next=f.app.prepare('policy-confirm',{owner:'owner'},scope);
- const second=f.messages.approveWorkflowPolicy('plugin',f.messages.prepareWorkflowPolicy('plugin',next.workflowPolicy));
- next.execute(second,scope);f.advance();f.advance();
+ f.advance();f.advance();
  assert.equal(f.app.records().length,1);assert.equal(grant().enabled,false);
  assert.equal(JSON.parse(fresh.get('ordinary').data).steps[0].attempts[0].review,undefined);
 });
 
-test('project policy recovers an already admitted receipt without enrolling a prepared draft or resending',async t=>{
+test('default enrollment respects stops before the first tick and only wakes for successful local receipts',async t=>{
+ const f=fixture(t,true,false);
+ const insert=f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)');
+ const local=(name,createdAt,state)=>insert.run('p','owner',name,JSON.stringify({
+  ...f.plan,autoContinue:true,generation:randomUUID(),createdAt,
+  steps:[{id:'review',executor:{kind:'subagent'},dependsOn:[],attempts:[{id:name,localReceipt:{state,result:'fixture'}}]},
+   ...(name==='verified-receipt'?[{id:'sibling',member:'member',dependsOn:[],attempts:[{id:'done',taskId:'task',review:{decision:'blocked',block:{scope:'step'}}}]}]:[])]}));
+ local('before-stop',99999,'completed');f.messages.stopTarget('owner');
+ f.advance();assert.deepEqual(f.app.records(),[]);
+ local('failed',100001,'failed');f.advance();assert.deepEqual(f.app.records(),[]);
+ local('verified-receipt',100002,'completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/工作流 verified-receipt.*不启动本地步骤/);
+});
+
+test('default enrollment recovers an already admitted receipt without enrolling a prepared draft or resending',async t=>{
  const f=fixture(t,true),scope={projectId:'p'};
- const enable=f.app.prepare('policy-confirm',{owner:'owner'},scope);
- const id=f.messages.approveWorkflowPolicy('plugin',f.messages.prepareWorkflowPolicy('plugin',enable.workflowPolicy));
- enable.execute(id,scope);
- const d=dispatchFixture(f);Object.assign(f.plan,{createdAt:100001,generation:randomUUID()});f.save();
+ assert.equal(f.app.records().length,0);
+ const d=dispatchFixture(f);Object.assign(f.plan,{autoContinue:true,createdAt:100001,generation:randomUUID()});f.save();
  f.advance();assert.equal(f.app.records().length,0,'a prepared key by itself is not a started workflow');
  d.accept('completed');d.lookup({state:'accepted',receipt:{...d.receipt,projectId:'another'}});
  f.advance();assert.equal(f.app.records().length,0,'a differently scoped receipt must not arm a workflow');
  d.lookup({state:'accepted',receipt:d.receipt});
  f.advance();assert.equal(d.stored().taskId,d.receipt.taskId);
- assert.equal(f.app.records()[0].policyId,id);assert.equal(d.stored().review,undefined);
+ assert.equal(f.api.authorization(f.app.records()[0].grantId).revoked,false);assert.equal(d.stored().review,undefined);
  f.advance();await f.messages.pump();await f.messages.pump();
  assert.equal(f.tasks.length,1);assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/1 项待验收/);
 });
@@ -126,12 +147,10 @@ test('a confirmed rate-limit rejection keeps the original wake intent and approv
  assert.equal(f.api.authorization(grant).revoked,false);
 });
 
-test('a project-authorized wake is delivered once and distinguishes queued from running',async t=>{
+test('a default project wake is delivered once and distinguishes queued from running',async t=>{
  const f=fixture(t,true),scope={projectId:'p'};
- const enable=f.app.prepare('policy-confirm',{owner:'owner'},scope);
- const id=f.messages.approveWorkflowPolicy('plugin',f.messages.prepareWorkflowPolicy('plugin',enable.workflowPolicy));
- enable.execute(id,scope);
- const plan={...structuredClone(f.plan),generation:randomUUID(),createdAt:100001};
+ assert.equal(f.app.records().length,0);
+ const plan={...structuredClone(f.plan),autoContinue:true,generation:randomUUID(),createdAt:100001};
  f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','owner','fresh',JSON.stringify(plan));
  f.tasks[0].state='completed';f.advance();f.advance();
  const row=()=>f.app.view(0,scope,false,true).rows.find(r=>r.title==='fresh');
@@ -144,32 +163,52 @@ test('a project-authorized wake is delivered once and distinguishes queued from 
  assert.equal(f.app.records()[0].state,'stalled');
 });
 
-test('stop and replacement are durable, plan-specific and preserve existing reviews',t=>{
+test('stop durably flags an outstanding task before cancellation and clears it only on confirmation',t=>{
+ const f=fixture(t),scope={projectId:'p'};
+ f.plan.steps[0].attempts[0].requestKey='original-key';f.save();
+ const read=()=>JSON.parse(f.app.db.prepare("SELECT data FROM work WHERE name='work'").get().data);
+ let during;
+ f.services.collaboration.stopWorkflowTask=()=>{during=read();return 'ended';};
+ const stop=f.app.view(0,scope,false,true).rows[0].actions.find(a=>a.id==='stop-work');
+ f.app.prepare(stop.id,stop.values,scope).execute(undefined,scope);
+ assert.equal(during.closure.state,'stopped');
+ assert.equal(during.closure.unconfirmedStops,1,'a restart here must warn that the task may still run');
+ assert.equal(read().closure.unconfirmedStops,undefined);
+});
+
+test('stop and automatic replacement are durable, plan-specific and preserve existing reviews',t=>{
  const f=fixture(t),scope={projectId:'p'},board=()=>f.app.view(0,scope,false,true);
  f.plan.steps[0].attempts[0].requestKey='original-key';f.plan.generation=randomUUID();f.save();
  const other=structuredClone(f.plan);other.generation=randomUUID();other.steps[0].attempts=[{id:'other-attempt',taskId:'other-task',requestKey:'other-key'}];
  f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','owner','other',JSON.stringify(other));
  f.tasks.push({id:'other-task',sourceId:'owner',recipientId:'member',state:'running'});
  const stopped=[];f.services.collaboration.stopWorkflowTask=({taskId})=>{stopped.push(taskId);return 'unconfirmed';};
+ const quick={...scope,viewKey:'quick-current-0'},list=f.app.readProjectView(quick);
+ assert.equal(list.viewKey,quick.viewKey);assert.equal(list.selection,undefined);
+ const clear=list.rows.find(r=>r.title==='work').actions.find(a=>a.id==='clear-work');
+ const pending=f.app.prepare(clear.id,clear.values,quick);
+ assert.equal(pending.preview.fields[0].value,'work');assert.deepEqual(stopped,[]);
+ assert.throws(()=>f.app.prepare(clear.id,clear.values,{projectId:'another'}),/变化/);
+ f.plan.steps[0].attempts[0].updated=true;f.save();
+ assert.throws(()=>pending.execute(),/变化/);assert.deepEqual(stopped,[]);
  const stop=board().rows.find(r=>r.title==='work');assert.equal(stop.primaryAction,'stop-work');
  const a=stop.actions.find(a=>a.id==='stop-work');
  assert.throws(()=>f.app.prepare(a.id,a.values,{projectId:'another'}),/变化/);
- const stoppedView=f.app.prepare(a.id,a.values,scope).execute(undefined,scope);
+ const stoppedView=f.app.prepare(clear.id,clear.values,quick).execute(undefined,quick);
+ assert.equal(stoppedView.viewKey,'quick-current-0');
+ assert.deepEqual(stoppedView.rows.map(r=>r.title),['other']);
  assert.match(stoppedView.note,/已停止 · work\n有 1 项已提交工作未能确认中断/);
  assert.deepEqual(stopped,['task']);assert.equal(f.tasks[1].state,'running');
  assert.deepEqual(board().rows.map(r=>r.title),['other']);
  const old=()=>f.app.view(0,scope,true,true).rows.find(r=>r.title==='work');
  assert.equal(old().status,'已停止');assert.match(old().detail,/未能确认中断/);
  f.restart();assert.equal(old().status,'已停止');
- const next=structuredClone(other);next.steps=next.steps.map(s=>({...s,attempts:[{id:'done',review:{decision:'accepted'}}]}));
- f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)').run('p','owner','replacement',JSON.stringify(next));
  other.steps[0].attempts[0].review={decision:'blocked',reason:'original scope'};
  f.app.db.prepare('UPDATE work SET data=? WHERE name=?').run(JSON.stringify(other),'other');
- const choose=board().rows[0].actions.find(a=>a.id==='choose-successor');
- const form=f.app.prepare(choose.id,choose.values,scope).execute().form;
- const selected=form.fields[0].options.find(o=>o.label==='replacement');
- const replacement=f.app.prepare(form.action,{...form.values,successor:selected.value},scope);
- assert(replacement.preview);replacement.execute(undefined,scope);
+ assert.deepEqual(f.app.readProjectView(quick).rows[0].actions.map(a=>a.id),['clear-work']);
+ const spec={goal:'replacement',steps:[{id:'check',executor:{kind:'subagent'},dependsOn:[]}]};
+ recordPlan(f.app.db,['p','owner','replacement'],spec,new Map());
+ assert.deepEqual(board().rows.map(r=>r.title),['replacement']);
  const data=JSON.parse(f.app.db.prepare('SELECT data FROM work WHERE name=?').get('other').data);
  assert.deepEqual(data.steps[0].attempts[0].review,{decision:'blocked',reason:'original scope'});
  const end=f.app.view(0,scope,true,true).rows.find(r=>r.title==='other');
@@ -200,6 +239,9 @@ test('workflow progress counts each started plan once; precisely bound approvals
  const summary=()=>f.hints.find(x=>x.progress)?.progress;
  assert.deepEqual(summary(),{resourceId:'ashub-project-progress',running:1,confirmation:1,approvalSessions:[{sessionId:'member',count:1}]});
  assert.doesNotMatch(JSON.stringify(f.hints),/request-correct/);
+ const hint=f.hints.find(h=>h.progress);
+ assert.equal(hint.state,'confirmation');
+ assert.match(hint.label,/work .*待确认\nblocked .*已阻塞\nactive .*运行中/);
  const view=f.app.view(0,{projectId:'p',locale:'en'},null,true);
  assert.equal(view.title,'Workflows');assert.equal(view.subtitle,'Project');
  assert.equal(view.rows[0].title,'work');assert.equal(view.rows[0].status,'Needs your confirmation');
@@ -209,7 +251,10 @@ test('workflow progress counts each started plan once; precisely bound approvals
  pending=[];f.advance();assert.deepEqual(summary(),{resourceId:'ashub-project-progress',running:2,confirmation:0});
  f.tasks[0].state='completed';f.advance();assert.equal(summary().running,2,'completed but not accepted is still awaiting coordination');
  delete f.services.collaboration.workflowRequests;
- f.tasks[1].state='failed';step.attempts[0].review={decision:'accepted'};f.save();f.advance();assert.equal(summary(),undefined);
+ f.tasks[1].state='failed';step.attempts[0].review={decision:'accepted'};f.save();f.advance();
+ assert.deepEqual(summary(),{resourceId:'ashub-project-progress',running:0,confirmation:0});
+ assert.equal(f.hints.find(h=>h.progress).state,'blocked');
+ assert.match(f.hints.find(h=>h.progress).label,/work · 已验收 1\/2 步/);
  assert.equal(f.sent.length,0);
 });
 
@@ -238,6 +283,13 @@ test('remote projection has no approval identifier and reports only requests for
  task.recipientId='member';task.state='running';
  requests=[member,local];
  const v=remote();assert.equal(v.rows[0].status,'需在桌面确认');
+ f.app.publish(new Map(),[]);
+ const hints=f.hints.filter(h=>h.sessionId===owner);
+ for(const members of [[owner],[owner,'member']]) {
+  const visible=sharedActivities(hints,new Set(members));
+  assert.equal(visible[0]?.progress.confirmation,1,'one plan is visible once even when its earliest approval is private');
+  if(members.length===1)assert.doesNotMatch(JSON.stringify(visible),/member/);
+ }
  assert.doesNotMatch(JSON.stringify(v),/hidden-member-request|owner-request|approvalRequestId|conversationId|delete-plans/);
  assert.deepEqual(v.rows[0].actions,[]);
 
@@ -292,14 +344,14 @@ test('passive views immediately reflect durable stop without changing the ledger
  const f=fixture(t),grant=f.authorize();
  f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();f.advance();
  const project={projectId:'p'},before=f.app.view(0,project,false,true).rows[0];
- assert.match(before.detail,/自动接续：已开启/);
+ assert.doesNotMatch(before.detail,/自动接续：/);assert.equal(before.status,'正在协调处理');
  const saved=JSON.stringify(f.app.records());
  f.messages.stopTarget('owner');
  assert.equal(f.api.authorization(grant).revoked,true);
  f.app.tick=()=>assert.fail('passive reading must not run the scheduler');
  assert.equal(f.app.view(0,{},false,true).rows[0].status,'已暂停');
  const row=f.app.view(0,project,false,true).rows[0];
- assert.match(row.detail,/自动接续：已暂停/);assert(!row.actions.some(a=>a.id==='pause'));
+ assert.doesNotMatch(row.detail,/自动接续：/);assert(!row.actions.some(a=>a.id==='pause'));
  assert.equal(row.selectionKey,before.selectionKey);
  assert.equal(JSON.stringify(f.app.records()),saved);
  assert.equal(f.sent.length,1);
@@ -312,7 +364,7 @@ test('paused automation does not hide a running sibling or label failed work as 
  f.tasks.push({id:'sibling',sourceId:'owner',recipientId:'member',state:'running'});
  const view=()=>f.app.view(0,{projectId:'p'},false,true).rows[0];
  assert.equal(view().status,'成员正在执行');assert.match(view().detail,/1 项待协调验收/);
- assert.match(view().detail,/自动接续：已暂停/);
+ assert.doesNotMatch(view().detail,/自动接续：/);
  f.tasks[0].state='failed';assert.doesNotMatch(view().detail,/待协调验收/);
  f.tasks[1].state='cancelled';assert.equal(view().status,'任务结果待核对');
  assert.equal(f.api.authorization(grant).revoked,true);
@@ -333,7 +385,7 @@ test('idle continuation skips untracked plans and a panel refresh reuses one hos
 });
 
 test('existing workflows stay off; only user-confirmed grant enables continuation',t=>{
- const f=fixture(t);f.tasks[0].state='completed';f.advance();assert.equal(f.app.records().length,0);assert.equal(f.app.view().rows[0].status,'自动接续未开启');
+ const f=fixture(t);f.tasks[0].state='completed';f.advance();assert.equal(f.app.records().length,0);assert.equal(f.app.view().rows[0].status,'当前计划');
  f.authorize();f.advance();assert.equal(f.app.records()[0].state,'queued');assert.equal(f.sent.length,0);
 });
 test('retired review steps cannot be continued, even if the member ID now appears native',async t=>{
@@ -374,7 +426,7 @@ test('combined review grants are rejected at preview and cancelled even after a 
 });
 
 test('project progress distinguishes a live local request from a lost sibling receipt and preserves approval priority',async t=>{
- const f=fixture(t),entered=Promise.withResolvers(),finish=Promise.withResolvers(),dispose=[];
+ const f=fixture(t,false,false),entered=Promise.withResolvers(),finish=Promise.withResolvers(),dispose=[];
  const work='parallel-local',signal=new AbortController().signal;
  let calls=0,requests=[];
  f.services.collaboration.workflowRequests=()=>requests;
@@ -513,6 +565,220 @@ function history(f,scope={}) {
  return navigate(f,view,view.actions.find(a=>a.label.startsWith('已结束（')).label,scope);
 }
 
+// Produce the closed ledger through the ordinary plan, receipt, settlement and
+// replacement paths. Only the host responses and the project are synthetic.
+async function restoreFixture(t,{legacy=false,wake=false}={}) {
+ const f=fixture(t,!legacy,false),cwd=f.services.dataDirectory,dispose=[],calls=[];
+ f.host.projects[0].cwd=cwd;
+ for(const s of f.host.sessions)Object.assign(s,{cwd,projectId:'p'});
+ const work='original',step='settle',scope={projectId:'p',viewKey:'quick-ended-0'},current={projectId:'p',viewKey:'current-0'};
+ const signal=new AbortController().signal,roundResult={outcome:'progress',progressKey:'verified.input'};
+ const run=workflow({services:f.services,bus:new EventEmitter(),onDispose:fn=>dispose.push(fn),agent:{getTools:()=>[]},
+  list:()=>['ashub:catalog','ashub:work:run-local','ashub:work:reviewer','ashub:work:guard-dispatch','ashub:collaboration:dispatch-receipt','tool:execute','tool:conversation_send'],
+  call:async(name,p)=>{
+   if(name==='ashub:catalog')return {currentId:'owner',currentProjectId:'p',projects:f.host.projects,conversations:[]};
+   assert.equal(name,'ashub:work:run-local');calls.push(p.attemptId);
+   if(calls.length===4)return {state:'completed',result:JSON.stringify({roundResult:{outcome:'met'},
+    checks:[{criterion:1,outcome:'met',observation:'reviewed',evidence:'original fixture'}]})};
+   if(calls.length===1)return {state:'completed',result:JSON.stringify({roundResult,
+    checks:[{criterion:1,outcome:'met',observation:'private observation',evidence:'private evidence'}]})};
+   if(calls.length===2)return {state:'not_started',reason:'preflight'};
+   return {state:'failed',diagnostic:{code:'subagent_failed',failed:[1]},usage:{calls:1}};
+  }});
+ t.after(()=>dispose.forEach(fn=>fn()));
+ await run('plan',{work,goal:'Synthetic review',iteration:{reviewStep:step,maxRounds:2,confirmations:1},steps:[{
+  id:step,executor:{kind:'subagent',agent:'reviewer',task:'Check synthetic input'},output:'evidence',
+  criteria:[{initialState:'fixture',action:'inspect',expected:'verified'}]}]},signal);
+ const initial=f.app.readProjectView(current).rows[0];
+ const stop=initial.actions.find(a=>a.id==='stop-work'),enable=initial.actions.find(a=>a.id==='enable');
+ if(wake)f.authorize(work);
+ const first=await run('run_local',{work,step,round:1},signal);
+ if(wake){f.advance();f.advance();await f.messages.pump();assert.equal(f.sent.length,1);}
+ await run('review',{work,step,round:1,attempt:first.attempt,decision:'accepted',reason:'verified',roundResult,
+  checks:[{criterion:1,outcome:'met',evidence:'private check'}],result:{key:'verified',version:'v1',evidence:'private index',replaces:null}},signal);
+ const args={work,step,round:2};
+ const early=await run('run_local',args,signal);
+ const failed=await run('run_local',{...args,previousAttempt:early.attempt},signal);
+ assert.equal(failed.state,'failed');
+ await run('review',{...args,attempt:failed.attempt,decision:'blocked',reason:'private reason',block:{resumeWhen:'verify recovery'}},signal);
+ const read=()=>JSON.parse(f.app.db.prepare('SELECT data FROM work WHERE project=? AND owner=? AND name=?').get('p','owner',work).data);
+ const write=p=>f.app.db.prepare('UPDATE work SET data=? WHERE project=? AND owner=? AND name=?').run(JSON.stringify(p),'p','owner',work);
+ const replace=(name,db=f.app.db)=>recordPlan(db,['p','member',name],read().spec,new Map([['owner',f.host.sessions[0]]]));
+ const close=name=>{
+  const a=f.app.readProjectView(current).rows.find(r=>r.title===name).actions.find(a=>a.id==='stop-work');
+  f.app.prepare(a.id,a.values,current).execute(undefined,current);
+ };
+ const action=(s=scope,app=f.app)=>app.readProjectView(s).rows.find(r=>r.title===work)?.actions.find(a=>a.id==='restore-work');
+ const prepare=(a=action(),s=scope,app=f.app)=>app.prepare(a.id,a.values,s);
+ const oldStop=f.app.prepare(stop.id,stop.values,current);
+ replace('successor');
+ assert.equal(read().closure.state,'superseded');assert.equal(action(),undefined);
+ close('successor');
+ return {f,work,scope,current,read,write,replace,close,action,prepare,oldStop,stop,enable,run,args,calls};
+}
+
+test('desktop restores the same failed settlement for manual review, never a new plan or grant',async t=>{
+ const {f,work,scope,read,action,prepare,run,args,calls}=await restoreFixture(t);
+ const preserved=()=>['work_rounds','work_results','receipts','continuation'].map(table=>f.app.db.prepare(`SELECT * FROM ${table}`).all())
+  .concat(f.app.db.prepare('SELECT * FROM work WHERE name<>?').all(work));
+ const before=read(),other=preserved(),a=action();
+ assert.equal(other[0].length,1);assert.equal(other[1].length,1);
+ assert.match(a.label,/恢复/);assert.deepEqual(Object.keys(a.values).sort(),['id','token']);
+ const en={projectId:'p',viewKey:'ended-0',locale:'en'};
+ assert.match(action(en).label,/Restore/);
+ assert(!f.app.view(0,{},true,true).rows.flatMap(r=>r.actions).some(a=>a.id==='restore-work'));
+ assert(f.app.mobileProgress('p','owner','ended').rows.every(r=>!r.actions.length));
+ const preview=prepare(a),english=prepare(action(en),en);
+ assert.match(preview.preview.title,/补审/);assert.match(JSON.stringify(preview.preview),/第 2\/2 轮.*已用 2\/3.*不启动任务/);
+ assert.match(english.preview.title,/manual review/);assert.match(JSON.stringify(english.preview),/Round 2\/2.*2\/3 attempts/);
+ assert.deepEqual(Object.keys(preview).sort(),['execute','preview']);
+ assert.doesNotMatch(JSON.stringify(preview),/private/);assert.deepEqual(read(),before);assert.deepEqual(preserved(),other);
+ const result=preview.execute(undefined,scope);
+ assert.equal(result.viewKey,'quick-current-0');assert.match(result.note,/未启动任务/);
+ assert.equal(result.rows[0].title,work);assert.match(result.rows[0].status,/等待确认补审/);
+ assert.deepEqual(result.rows[0].actions.map(a=>a.id),['clear-work']);
+ const restored=read(),{closure,...prior}=before;
+ const [{id,restoredAt,attempt,round,...archived}]=restored.restoredFrom;
+ assert(id&&restoredAt);assert.equal(attempt,calls.at(-1));assert.equal(round,2);assert.deepEqual(archived,closure);
+ assert.deepEqual(restored,{...prior,autoContinue:false,restoredFrom:restored.restoredFrom});
+ assert.deepEqual(preserved(),other);assert.throws(()=>english.execute(undefined,en));assert.throws(()=>prepare(a));
+ f.hostRestart();f.advance();f.advance();await f.messages.pump();
+ assert.deepEqual(read(),restored);assert.deepEqual(preserved(),other);assert.equal(calls.length,3);assert.deepEqual(f.sent,[]);
+ assert.match(f.app.readProjectView({...en,viewKey:'current-0'}).rows[0].status,/manual review/);
+ const status=await run('status',{work});assert.equal(status.iteration.round,2);assert.deepEqual(status.steps.map(s=>s.state),['blocked']);
+ assert.deepEqual((await run('status',args)).history,prior.steps[0].attempts);
+ assert.match((await run('status',{...args,round:1})).history[0].localReceipt.result,/private evidence/);
+ assert.equal(action(),undefined);
+ const signal=new AbortController().signal;
+ const final=await run('run_local',{...args,supplement:{attempt,resolution:'verified against original fixture'}},signal);
+ assert.equal(final.state,'completed');assert.equal(calls.length,4);
+ const review={...args,attempt:final.attempt,decision:'accepted',reason:'verified recovery',roundResult:{outcome:'met'},
+  checks:[{criterion:1,outcome:'met',evidence:'original fixture'}]};
+ const settled=await run('review',review,signal);assert.equal(settled.completed,true);
+ assert.deepEqual(await run('review',review,signal),settled);
+ assert.deepEqual(read().steps[0].attempts.slice(0,2),prior.steps[0].attempts);
+ assert.equal(read().iteration.history.length,2);assert.equal(read().steps[0].attempts.length,3);
+ assert.equal(read().steps[0].attempts[2].supplement.attempt,attempt);
+ assert.deepEqual(f.sent,[]);
+});
+
+test('restore waits for the superseded workflow’s last admitted wake to settle',async t=>{
+ const {f,action}=await restoreFixture(t,{legacy:true,wake:true});
+ f.advance();assert.equal(action(),undefined);
+ f.sent[0].settled('completed');f.advance();assert(action());
+ assert.equal(f.sent.length,1);
+});
+
+test('restore is scoped to an idle project and rechecks the exact history card under the write lock',async t=>{
+ const {f,scope,read,write,work,action,prepare,replace,close}=await restoreFixture(t);
+ const a=action(),before=read(),owner=f.host.sessions[0],project=f.host.projects[0];
+ for(const invalid of [{},{projectId:'other'},{...scope,viewKey:'quick-current-0'}]) {
+  assert.throws(()=>prepare(a,invalid));assert.throws(()=>prepare(a).execute(undefined,invalid));
+ }
+ for(const values of [{...a.values,token:'bad'},{...a.values,autoContinue:true},{id:a.values.id}])assert.throws(()=>prepare({...a,values}));
+ for(const patch of [{backendUnavailable:true},{projectWorker:true},{readOnlyContext:true},{projectAccess:'read-only'},
+  {isProcessing:true},{projectId:'other'},{projectExternal:true},{cwd:path.join(project.cwd,'other')},{kind:'terminal'}]) {
+  const pending=prepare(a),prior=structuredClone(owner);
+  Object.assign(owner,patch);assert.equal(action(),undefined);assert.throws(()=>pending.execute(undefined,scope));
+  for(const k of Object.keys(patch))delete owner[k];Object.assign(owner,prior);
+ }
+ const moved=prepare(a),cwd=project.cwd;
+ owner.cwd=project.cwd=path.join(cwd,'new');assert.throws(()=>moved.execute(undefined,scope));owner.cwd=project.cwd=cwd;
+ const detached=prepare(a);project.sessionIds.shift();assert.throws(()=>detached.execute(undefined,scope));project.sessionIds.unshift('owner');
+ const other=new Continuation(f.services);t.after(()=>other.stop());
+ const race=prepare(a);replace('racing',other.db);
+ const rows=()=>other.db.prepare('SELECT * FROM work ORDER BY rowid').all();
+ const concurrent=rows();assert.equal(action(),undefined);assert.throws(()=>race.execute(undefined,scope));
+ assert.deepEqual(rows(),concurrent);assert.deepEqual(read(),before);
+ // Leaving hides the successor but does not close it. Restoration promises not to change it.
+ project.sessionIds.pop();
+ assert.equal(action(),undefined);
+ assert.throws(()=>race.execute(undefined,scope));assert.deepEqual(rows(),concurrent);
+ project.sessionIds.push('member');close('racing');
+ for(const change of [p=>p.generation=randomUUID(),p=>p.steps[0].attempts.at(-1).review.reason='changed']) {
+  const pending=prepare(a),p=read();change(p);write(p);
+  assert.throws(()=>pending.execute(undefined,scope));assert.deepEqual(read(),p);write(before);
+ }
+ const pending=prepare(a);
+ f.app.db.exec(`CREATE TEMP TRIGGER fail_restore AFTER UPDATE ON work BEGIN SELECT RAISE(ABORT,'rollback restore'); END`);
+ assert.throws(()=>pending.execute(undefined,scope),/rollback restore/);assert.deepEqual(read(),before);
+ f.app.db.exec('DROP TRIGGER fail_restore');
+ const parallel=prepare(action(scope,other),scope,other),old=prepare(a);
+ f.restart();assert.throws(()=>old.execute(undefined,scope));assert.throws(()=>prepare(a));
+ prepare().execute(undefined,scope);const restored=rows();assert.throws(()=>parallel.execute(undefined,scope));assert.deepEqual(rows(),restored);
+ assert.equal(restored.filter(r=>r.name===work).length,1);
+});
+
+test('restore rejects anything except a reviewed, original single-reviewer failure within the existing limits',async t=>{
+ const {f,scope,read,write,action,prepare}=await restoreFixture(t);
+ const original=read(),a=action();assert(a);
+ for(const mutate of [
+  p=>delete p.generation,p=>p.closure.state='stopped',p=>delete p.closure,p=>p.closure.unconfirmedStops=1,
+  p=>p.iteration.state='limited',p=>p.iteration.state='stalled',p=>p.iteration.state='completed',
+  p=>p.iteration.round=3,p=>p.iteration.history=[],p=>p.iteration.history[0].repeated=true,
+  p=>p.spec.iteration.reviewStep='another',p=>p.spec.goal='different',p=>p.steps.push(structuredClone(p.steps[0])),
+  (p,s)=>s.executor.task='changed', (p,s)=>s.member='member',(p,s)=>s.reviewOnly=true,
+  (p,s)=>{s.executor.parallel=p.spec.steps[0].executor.parallel=2;},
+  (p,s)=>{s.criteria=p.spec.steps[0].criteria='text only';},
+  (p,s)=>{delete s.executor.agent;delete p.spec.steps[0].executor.agent;},
+  (p,s)=>s.attempts.unshift({id:'extra',localReceipt:{state:'not_started'}}),
+  (p,s)=>delete s.attempts[0].localReceipt,(p,s)=>s.attempts.push({id:'later'}),
+  (p,s,last)=>last.supplement={attempt:'previous'},(p,s,last)=>last.taskId='not-local',
+  (p,s,last)=>delete last.review,(p,s,last)=>last.review.decision='accepted',(p,s,last)=>delete last.localReceipt,
+  (p,s,last,r)=>r.partial=null,(p,s,last,r)=>r.partial=[null],(p,s,last,r)=>r.result='unexpected',
+  (p,s,last,r)=>delete r.diagnostic,(p,s,last,r)=>r.diagnostic.failed=[2],(p,s,last,r)=>r.diagnostic.code='result_too_large',
+  ...['not_started','denied','unavailable','completed','timed_out','cancelled'].map(state=>(p,s,last,r)=>r.state=state),
+ ]) {
+  const p=structuredClone(original),s=p.steps[0],last=s.attempts.at(-1);mutate(p,s,last,last.localReceipt);write(p);
+  assert.equal(action(),undefined,String(mutate));assert.throws(()=>prepare(a));assert.deepEqual(read(),p);
+ }
+ write(original);const pending=prepare(a);f.app.fault='fixture outage';assert.equal(action(),undefined);
+ assert.throws(()=>pending.execute(undefined,scope));assert.deepEqual(read(),original);
+});
+
+test('the project card and handoff use the current revised snapshot, not the original empty pin list',async t=>{
+ const {f,read,write,work,current,run}=await restoreFixture(t);
+ const p=read(),s=p.steps[0],a=s.attempts.at(-1);delete p.closure;
+ a.recheck={attempt:s.attempts[0].id,inputs:['before','after'].map((stage,i)=>({stage,path:stage+'.txt',sha256:String(i).repeat(64)}))};
+ write(p);
+ const handoff=await run('status',{work,view:'handoff'});
+ assert.equal(handoff.steps[0].checkpoints.length,2);assert.equal(handoff.steps[0].execution.remaining,1);
+ assert.match(f.app.readProjectView(current).rows[0].disclosure.detail,/输入 2 份 · 尝试 2\/3/);
+});
+
+test('stop during the gap between failed review and recovery retires the handoff action',async t=>{
+ const {f,read,write,run,work,current,close,calls,args}=await restoreFixture(t);
+ const p=read(),s=p.steps[0],a=s.attempts.at(-1),pin='a'.repeat(64);
+ // Simulate restart after the first failure committed but before its recovery claim.
+ delete p.closure;delete a.review;delete a.reviewedAt;s.attempts=[a];a.recoverOnce=true;
+ s.checkpoints=[{stage:'research',path:'research.md',sha256:pin}];
+ a.localReceipt.binding=pin;a.localReceipt.diagnostic.causes=['iteration_limit'];write(p);
+ const execution=async()=> (await run('status',{work,view:'handoff'})).steps[0].execution;
+ assert.equal((await execution()).resumeAttempt,a.id);
+ assert.equal(f.app.readProjectView(current).rows[0].status,'可接续补审');
+ close(work);
+ assert.equal((await execution()).resumeAttempt,undefined);
+ assert.equal((await run('status',args)).step.execution.state,'failed');
+ await assert.rejects(run('run_local',{...args,resumeAttempt:a.id},new AbortController().signal),/已停止/);
+ assert.equal(calls.length,3);
+});
+
+test('restore invalidates pre-replacement controls and never re-enables legacy reminders, including on revise',async t=>{
+ const {f,scope,current,read,write,action,prepare,oldStop,stop,enable,replace,close}=await restoreFixture(t,{legacy:true});
+ const first=action();prepare(first).execute(undefined,scope);
+ const restored=read();assert.throws(()=>oldStop.execute(undefined,current));assert.throws(()=>prepare(stop,current));
+ assert.deepEqual(read(),restored);assert.throws(()=>prepare(first));
+ replace('again');close('again');
+ const p=read();p.steps[0].attempts.at(-1).review={decision:'revise',reason:'verify recovery'};
+ p.steps[0].executor.parallel=p.spec.steps[0].executor.parallel=1;write(p);
+ assert.throws(()=>prepare(first));const next=action();assert.notEqual(next.values.token,first.values.token);
+ prepare(next).execute(undefined,scope);f.restart();
+ assert.equal(read().restoredFrom.length,2);assert.deepEqual(read().restoredFrom[0],restored.restoredFrom[0]);
+ assert.deepEqual(read().steps,p.steps);assert.throws(()=>prepare(enable,current));
+ const row=f.app.readProjectView(current).rows[0];assert.deepEqual(row.actions.map(a=>a.id),['stop-work']);
+ assert.match(row.status,/等待确认补审/);assert.deepEqual(f.app.records(),[]);assert.deepEqual(f.sent,[]);
+});
+
 test('history is scoped, read-only and pageable without inspecting terminal rows',t=>{
  const f=fixture(t),scope={projectId:'p'},insert=f.app.db.prepare('INSERT INTO work VALUES(?,?,?,?)');
  const done=structuredClone(f.plan);done.steps.forEach(s=>s.attempts=[{id:'a',review:{decision:'accepted'}}]);
@@ -577,7 +843,7 @@ test('mobile progress remains read-only and discoverable during a scheduler outa
  assert.deepEqual(later.view().rows.map(r=>r.title),['late-plan']);
  assert(!first.view().rows.some(row=>row.title==='late-plan'));
  writer.exec('DROP TABLE continuation'); // Work is still readable independently of automation storage.
- assert.match(later.view().rows[0].detail,/自动接续：不可用/);
+ assert.doesNotMatch(later.view().rows[0].detail,/自动接续：/);assert.match(later.view().note,/自动接续不可用/);
  f.host.projects[0].sessionIds=f.host.projects[0].sessionIds.filter(s=>s!==owner);
  assert.equal(first.remote.conversationId(),null);assert.throws(()=>first.view(),/协调对话已不可用/);
 });
@@ -727,8 +993,9 @@ for(const running of [false,true])test(`deletion revokes only selected automatio
  assert.equal(f.api.authorization(unrelated).revoked,false);
  assert.equal(f.api.lookup(selected).state,running?'running':'cancelled');
  assert.equal(f.api.lookup(other).state,running?'running':'queued');
- assert.equal(f.hints.filter(h=>!h.progress).length,1);
- assert.equal(f.hints.find(h=>h.progress)?.progress.running,1);
+ assert.equal(f.hints.length,1);
+ assert.equal(f.hints[0].progress.running,1);
+ assert.match(f.hints[0].label,/^unrelated · /);
  if(running) {
   f.sent.find(s=>s.d.key===selected).settled('completed');
   assert.equal(f.api.lookup(selected).state,'completed');
@@ -775,7 +1042,7 @@ test('deleting the last plan unregisters its remote browse directory without pro
 });
 
 test('a legacy send entering admission after preview only delays deletion until its call returns',async t=>{
- const f=fixture(t),db=f.app.db,bus=new EventEmitter(),entered=Promise.withResolvers(),release=Promise.withResolvers();
+ const f=fixture(t,false,false),db=f.app.db,bus=new EventEmitter(),entered=Promise.withResolvers(),release=Promise.withResolvers();
  let advise;const dispose=[];
  const run=workflow({bus,services:{dataDirectory:f.services.dataDirectory},onDispose:fn=>dispose.push(fn),
   list:()=>[],agent:{adviseTool:(name,fn)=>{if(name==='conversation_send')advise=fn;}},
@@ -799,7 +1066,7 @@ test('a legacy send entering admission after preview only delays deletion until 
 });
 
 test('deleting and recreating the same name invalidates confirmations',t=>{
- const f=fixture(t),db=f.app.db;
+ const f=fixture(t,false,false),db=f.app.db;
  const member=f.host.sessions[1];
  const spec={goal:'Synthetic scope',steps:[{id:'check',member:'member',dependsOn:[]}]};
  const scope=['p','owner','reused'],members=new Map([['member',member]]);
@@ -818,7 +1085,8 @@ test('deleting and recreating the same name invalidates confirmations',t=>{
 test('first-round attempt cap revokes the grant without treating three tries as settled rounds',t=>{
  const f=fixture(t);f.plan.spec.iteration={reviewStep:'check',maxRounds:3,confirmations:1};
  f.plan.iteration={round:1,streak:0,state:'active',history:[]};f.save();const grant=f.authorize();
- const record=f.app.records()[0];assert.equal(f.hints.find(h=>!h.progress)?.id,record.id);
+ const record=f.app.records()[0];assert.equal(f.hints.length,1);assert.equal(f.hints[0].state,'running');
+ assert.equal(f.app.view().rows[0].rowId,record.id);
  f.plan.steps[0].attempts=[{id:'a'},{id:'b'},{id:'c',review:{decision:'revise'}}];f.save();
  f.app.inspect=()=>assert.fail('terminal plan should not inspect or recover dispatch');f.advance();
  assert.equal(f.api.authorization(grant).revoked,true);assert.deepEqual(f.hints,[]);
@@ -980,6 +1248,16 @@ test('restart at an in-progress submit checkpoint pauses instead of replaying an
  assert.equal(f.api.authorization(grant).revoked,true);
  assert.equal(f.sent.length,0);
 });
+test('restart reconciles the exact admission receipt between the two commits without another send',async t=>{
+ const f=fixture(t);f.tasks[0].state='completed';const grant=f.authorize();
+ const submit=f.api.submit;let record;
+ f.services.messages={...f.api,submit:request=>{record=f.app.records()[0];return submit(request);}};
+ f.advance();assert.equal(record.pending.submitting,true);
+ f.app.save(record);f.hostRestart();
+ assert.equal(f.app.records()[0].pending.submitting,undefined);
+ await f.messages.pump();assert.equal(f.api.authorization(grant).used,1);
+ assert.deepEqual(f.sent.map(s=>s.d.key),[record.pending.key]);
+});
 test('an admitted wake with a missing receipt is never submitted again after restart',t=>{
  const f=fixture(t);f.tasks[0].state='completed';const grant=f.authorize();f.advance();
  const key=f.app.records()[0].pending.key;
@@ -1043,6 +1321,7 @@ test('iterative wakeups ignore revision churn and stop when a queued round hits 
  f.plan.spec.iteration={reviewStep:'check',maxRounds:2,confirmations:2};
  f.plan.iteration={round:1,streak:0,state:'active',history:[]};f.save();
  assert.match(f.app.view(0,{projectId:'p'}).rows[0].detail,/第 1 轮.*连续达标 0\/2/);
+ assert.equal(f.hints.find(h=>h.progress).label,'work · 第 1 轮 · 已验收 0/2 步');
  const grant=f.authorize();f.tasks[0].state='completed';f.advance();
  f.tasks[0].revision++;f.advance();await f.messages.pump();
  assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/第 1 轮/);
@@ -1079,6 +1358,25 @@ test('scope changes and departed members revoke grants before admission',async t
 test('partial delivery does not wake until task is terminal; failures wake for assessment, never auto-reexecute',async t=>{
  const f=fixture(t);f.authorize();f.tasks[0].deliverySubmitted=true;f.tasks[0].revision++;f.advance();assert.equal(f.app.records()[0].state,'waiting');
  f.tasks[0].state='failed';f.advance();f.advance();await f.messages.pump();assert.equal(f.sent.length,1);assert.match(f.sent[0].d.message,/failed/);f.sent[0].settled('failed');f.advance();assert.equal(f.app.records()[0].state,'error');
+});
+test('a failed wake stays recorded but renewed progress and idle time change only its presentation',async t=>{
+ const f=fixture(t);f.plan.spec.iteration={reviewStep:'check',maxRounds:20,confirmations:2};
+ f.plan.iteration={round:1,streak:0,state:'active',history:[]};f.save();f.authorize();
+ f.tasks[0].state='completed';f.advance();f.advance();await f.messages.pump();f.sent[0].settled('failed');f.advance();
+ const record=f.app.records()[0];assert.equal(record.enabled,false);assert.equal(record.state,'error');
+ assert.equal(f.app.view().rows[0].status,'接续异常，已暂停');assert.equal(f.hints[0].state,'paused');
+ const finished=f.api.lookup(record.pending.key).finishedAt;
+ delete record.pausedAt;f.app.save(record); // existing installations have only the message receipt
+ f.plan.steps[0].attempts[0].review={decision:'accepted'};f.plan.steps[0].attempts[0].reviewedAt=finished;f.save();
+ assert.equal(f.app.view().rows[0].status,'接续异常，已暂停');
+ f.plan.steps[0].attempts[0].reviewedAt=finished+1;f.save();
+ assert.equal(f.app.view().rows[0].status,'已暂停');
+ f.plan.steps[0].attempts=[];Object.assign(f.plan.iteration,{round:2,openedAt:finished+2,history:[{round:1,outcome:'progress'}]});f.save();f.restart();
+ assert.doesNotMatch(f.app.view(0,{projectId:'p'}).rows[0].detail,/接续未确认完成/);
+ assert.equal(f.hints[0].state,'waiting');assert.match(f.hints[0].label,/第 2 轮/);
+ f.advance(86400000);assert.deepEqual(f.hints,[]);assert.deepEqual(f.app.records()[0],record);
+ f.plan.steps[0].attempts=[{id:'new',taskId:'task'}];f.tasks[0].state='running';f.save();f.advance();
+ assert.equal(f.hints[0].state,'running');assert.equal(f.sent.length,1);
 });
 test('stale approval cannot widen scope or enable after dispatch becomes uncertain',t=>{
  const f=fixture(t);const values=f.app.view().rows[0].actions[0].values;const preview=f.app.prepare('enable',values);f.plan.spec.goal='Changed';f.save();assert.throws(()=>preview.execute('grant'),/范围/);
@@ -1135,7 +1433,7 @@ test('passive views show exact terminal tasks before the dispatch receipt is lin
 
 test('prepared, admitting and durable dispatch are distinct; link and wake do not imply acceptance',async t=>{
  const f=fixture(t),d=dispatchFixture(f),grant=f.authorize();
- assert.equal(d.row().status,'简报已准备，待派发');assert.match(d.row().detail,/自动接续：已开启/);
+ assert.equal(d.row().status,'简报已准备，待派发');assert.doesNotMatch(d.row().detail,/自动接续：/);
  d.attempt.dispatchPhase='started';f.save();d.lookup({state:'dispatching'});
  f.advance();assert.equal(d.row().status,'正在派发');assert.equal(f.app.records()[0].pending,null);
  assert.equal(f.api.authorization(grant).revoked,false);assert.equal(d.stored().taskId,undefined);
@@ -1168,7 +1466,7 @@ test('a legacy pending attempt can recover its receipt after restart without res
  delete d.attempt.dispatchPhase;f.save();
  const saved=f.app.records()[0];f.app.pause(saved,'blocked','存在明确阻塞、成员回执缺失或派发结果待确认');
  d.accept('interrupted');f.hostRestart();
- const row=d.row();assert.equal(row.status,'任务结果待核对');assert.match(row.detail,/自动接续：已暂停/);
+ const row=d.row();assert.equal(row.status,'任务结果待核对');assert.doesNotMatch(row.detail,/自动接续：/);
  assert.doesNotMatch(row.detail,/回执缺失/);assert.equal(row.actions[0].label,'恢复接续');
  assert.equal(d.stored().taskId,d.receipt.taskId);assert.equal(f.api.authorization(grant).revoked,true);
  f.advance();await f.messages.pump();assert.equal(f.sent.length,0);assert.equal(f.app.records()[0].enabled,false);
@@ -1207,8 +1505,18 @@ test('scoped block preserves an independent branch across restart, then pauses w
  f.plan.steps[0].attempts.push({id:'a2',taskId:'t2',review:{decision:'accepted'}});f.save();
  f.sent[1].settled('completed');f.advance();f.advance();await f.messages.pump();
  assert.equal(f.sent.length,3);assert.match(f.sent[2].d.message,/1 项 ready/);
+ const local={id:'local',executor:{kind:'python'},dependsOn:['check'],attempts:[]};
+ f.plan.steps.push(local);
  f.plan.steps[1].attempts=[{id:'a3',taskId:'t3',review:{decision:'accepted'}}];f.save();
  f.sent[2].settled('completed');f.advance();f.advance();await f.messages.pump();
+ assert.equal(row().status,'本地步骤待手动执行 · local');assert.match(row().detail,/局部阻塞/);
+ const localReady=f.app.mobileProgress('p','owner').rows[0];
+ assert.equal(localReady.status,'本地步骤待手动执行');assert.match(localReady.detail,/局部阻塞/);
+ assert.doesNotMatch(JSON.stringify(localReady),/private detail|local/);
+ assert.equal(f.sent.length,3);assert.equal(f.api.authorization(grant).revoked,false);
+ local.attempts.push({id:'local1',localReceipt:{state:'completed',result:'verified'}});f.save();f.advance();
+ assert.equal(row().status,'本地步骤待验收 · local');assert.match(row().detail,/局部阻塞/);
+ local.attempts[0].review={decision:'accepted'};f.save();f.advance();await f.messages.pump();
  assert.equal(f.sent.length,3);assert.equal(f.api.authorization(grant).revoked,true);assert.equal(row().status,'验收阻塞');
 });
 
@@ -1225,9 +1533,9 @@ test('an explicit review block is still a task block, even with other members ru
  const f=fixture(t);const grant=f.authorize();
  f.plan.steps[1].attempts=[{id:'blocked-attempt',taskId:'blocked-task',review:{decision:'blocked'}}];f.save();
  const row=f.app.view(0,{projectId:'p'}).rows[0];
- assert.equal(row.status,'验收阻塞');assert.match(row.detail,/步骤 check 的验收标记为阻塞/);assert.match(row.detail,/自动接续：已暂停/);
+ assert.equal(row.status,'验收阻塞');assert.match(row.detail,/步骤 check 的验收标记为阻塞/);assert.doesNotMatch(row.detail,/自动接续：/);
  assert.deepEqual(row.actions.map(a=>a.id),['stop-work']);assert.equal(f.api.authorization(grant).revoked,true);assert.equal(f.tasks[0].state,'running');
- assert.equal(f.hints.find(h=>!h.progress)?.state,'blocked');
+ assert.equal(f.hints.length,1);assert.equal(f.hints[0].state,'blocked');
  assert.deepEqual(f.hints.find(h=>h.progress)?.progress,{resourceId:'ashub-project-progress',running:1,confirmation:0});
  assert.equal(f.app.view().actions.length,0);
  f.plan.steps[1].attempts=[];f.save();assert.equal(f.app.view().rows[0].actions[0].label,'恢复接续');

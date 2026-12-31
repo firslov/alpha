@@ -71,8 +71,11 @@ test('shutdown aborts an asynchronous startup immediately and never resurrects i
     ctx.onDispose(() => cleaned++); entered.resolve(ctx.signal); await gate.promise; return { stop() { stopped++; } };
   } }], { timeoutMs: 1000 });
   const starting = registry.start(); const signal = await entered.promise;
+  let reentrant;
+  signal.addEventListener('abort', () => { reentrant = registry.close(); }, { once: true });
   const closing = registry.close(); assert.equal(signal.aborted, true);
   await Promise.all([starting, closing]); assert.equal(cleaned, 1);
+  assert.equal(reentrant, closing, 'abort does not enqueue a second shutdown');
   gate.resolve(); await next(); assert.equal(stopped, 1);
   assert.notEqual(registry.snapshot().features[0].state, 'active');
 });
@@ -103,10 +106,16 @@ test('failed settings write never discards unrelated data or reports enabled suc
 });
 
 test('failed teardown remains durably disabled and reports the cleanup failure', async t => {
-  const { registry, file } = fixture(t, [{ id: 'stubborn', name: 'Stubborn', create: () => ({ stop() { throw Error('stop failed'); } }) }]);
+  const { registry, file } = fixture(t, [
+    { id: 'stubborn', name: 'Stubborn', dependencies: ['parent'], create: () => ({ stop() { throw Error('stop failed'); } }) },
+    { id: 'parent', name: 'Parent' },
+  ]);
   await registry.start(); await assert.rejects(registry.setEnabled('stubborn', false), /stop failed/);
   assert.deepEqual(JSON.parse(fs.readFileSync(file))[FEATURES_DISABLED], ['stubborn']);
   assert.equal(registry.snapshot().features[0].enabled, false); assert.equal(registry.snapshot().features[0].state, 'error');
+  await assert.rejects(registry.setEnabled('parent', false), e => e.status === 409);
+  registry.requireActive('parent');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file))[FEATURES_DISABLED], ['stubborn']);
 });
 
 test('discovery refresh reconciles install/toggle/uninstall and config-bound metadata', async t => {
@@ -147,6 +156,24 @@ test('discovered startup failures are attempted once and status stays readable w
   await registry.handle(req, {writeHead(status){assert.equal(status,200);},end(data){snapshot=JSON.parse(data);}});
   assert.equal(snapshot.features.find(f=>f.id==='plugin-delayed').state,'starting');
   gate.resolve(); await startup; assert.equal(attempts,1);
+});
+
+test('shutdown lets an admitted operation finish abort cleanup before releasing its instance', async t => {
+  const order = [], entered = deferred(); let signal;
+  const { registry } = fixture(t, [{ id:'active', name:'Active', create(ctx) {
+    signal = ctx.signal;
+    return { stop() { order.push('stop'); } };
+  } }]);
+  await registry.start();
+  const op = registry.run('active', async () => {
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+    await next();
+    order.push('cleanup');
+  });
+  await entered.promise;
+  await Promise.all([registry.close(), op]);
+  assert.deepEqual(order, ['cleanup','stop']);
 });
 
 test('shutdown releases dependents before their dependencies', async t => {
@@ -195,6 +222,66 @@ test('timeout cannot overlap a replacement with its unfinished activation', asyn
   const {registry}=fixture(t,[{id:'slow',name:'Slow',async create(){attempts++;await gate.promise;}}],{timeoutMs:25});
   await registry.start();await registry.setEnabled('slow',false);await assert.rejects(registry.setEnabled('slow',true),/still finishing/);assert.equal(attempts,1);
   gate.resolve();await next();await registry.setEnabled('slow',true);assert.equal(attempts,2);
+});
+
+test('late cleanup settled during stop must not lose its failure on disable', async t => {
+  for (const fails of [false, true]) {
+    let starts = 0, cleanups = 0;
+    const {registry} = fixture(t, [{id:'sample', name:'Sample', create(ctx) {
+      starts++;
+      return {async stop() {
+        assert.throws(() => ctx.onDispose(() => { cleanups++; if (fails) return Promise.reject(false); }), /ended/);
+        await next();
+      }};
+    }}]);
+    await registry.start();
+    const disable = registry.setEnabled('sample',false);
+    if (fails) {
+      await assert.rejects(disable, /Late extension cleanup failed/);
+      await assert.rejects(registry.setEnabled('sample',true), /restart the application/);
+    } else {
+      await disable; await registry.setEnabled('sample',true);
+    }
+    assert.equal(cleanups,1); assert.equal(starts,fails ? 1 : 2);
+  }
+});
+
+test('a throwing stop getter does not skip registered cleanup', async t => {
+  let cleaned = 0;
+  const {registry} = fixture(t, [{id:'stubborn', name:'Stubborn', create(ctx) {
+    ctx.onDispose(() => cleaned++);
+    return {get stop(){throw Error('stop lookup failed')}};
+  }}]);
+  await registry.start(); await assert.rejects(registry.setEnabled('stubborn',false), /stop lookup failed/);
+  assert.equal(cleaned,1);
+});
+
+for (const kind of ['stop', 'dispose', 'stop getter']) test(`late ${kind} failure prevents a replacement`, async t => {
+  const gate = deferred(); let attempts = 0, calls = 0;
+  const reject = () => { calls++; return Promise.reject(kind === 'stop' ? undefined : false); };
+  const {registry} = fixture(t, [{id:'slow', name:'Slow', async create(ctx) {
+    if (++attempts > 1) return;
+    await gate.promise;
+    if (kind === 'stop getter') return {get stop(){calls++; throw Error('stop lookup failed')}};
+    if (kind === 'stop') return {stop:reject};
+    assert.throws(() => ctx.onDispose(reject), /ended/);
+  }}], {timeoutMs:25});
+  await registry.start(); await registry.setEnabled('slow',false);
+  gate.resolve(); await next(); assert.equal(calls,1);
+  await assert.rejects(registry.setEnabled('slow',true), /restart the application/);
+  assert.equal(attempts,1);
+});
+
+test('replacement waits for cleanup registered by the retiring instance during stop', async t => {
+  const entered=deferred(), gate=deferred(); let revision='1', starts=0;
+  const {registry}=fixture(t,[],{discover:()=>[{id:'plugin-peer',pluginId:'peer',name:'Peer',revision,create(ctx){
+    if (++starts > 1) return;
+    return {stop(){assert.throws(()=>ctx.onDispose(()=>{entered.resolve();return gate.promise}), /ended/);}};
+  }}]});
+  await registry.start(); revision='2';
+  const refresh=registry.refresh(); await entered.promise; await next();
+  const before=starts; gate.resolve(); await refresh;
+  assert.equal(before,1); assert.equal(starts,2);
 });
 
 test('dependency replacement stops affected dependents before dependency then reactivates them',async t=>{

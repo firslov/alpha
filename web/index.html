@@ -84,6 +84,7 @@
   <link rel="stylesheet" href="/css/stream.css" />
   <link rel="stylesheet" href="/css/composer.css" />
   <link rel="stylesheet" href="/css/composer-media.css" />
+  <link rel="stylesheet" href="/css/composer-telemetry.css" />
   <link rel="stylesheet" href="/css/chrome.css" />
   <link rel="stylesheet" href="/css/feedback.css" />
   <link rel="stylesheet" href="/css/workspace.css" />
@@ -99,6 +100,7 @@
   <link rel="stylesheet" href="/css/atlas.css" />
   <link rel="stylesheet" href="/css/atlas-nav.css" />
   <link rel="stylesheet" href="/css/atlas-chat.css" />
+  <link rel="stylesheet" href="/css/submenus.css" />
   <script defer src="/vendor/dompurify.min.js"></script>
   <script defer src="/vendor/highlight.min.js"></script>
   <script defer src="/vendor/highlight-scheme.min.js"></script>
@@ -136,7 +138,7 @@
       <span class="title-brand" role="img" aria-label="alpha"><svg class="brand-wordmark" width="78" height="39" viewBox="0 0 112 56" aria-hidden="true"><use href="#alpha-type"/></svg></span>
       <span class="title-bar-controls">
         <button id="sidebar-toggle" aria-controls="sidebar" aria-expanded="true" class="sidebar-btn sidebar-toggle" data-i18n-title="collapse.sidebar" title="Collapse sidebar">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="4" width="20" height="16" rx="3.5" stroke-width="1.6"/>
             <path d="M8.5 4.5v15" stroke-width="1.5"/>
             <path class="sidebar-toggle-chevron" d="m16.75 9.25-2.75 2.75 2.75 2.75"/>
@@ -145,19 +147,20 @@
       </span>
       <span class="session-head">
         <span class="session-topic" id="session-topic"></span>
-        <span class="session-cwd-meta" id="session-cwd-meta"></span>
       </span>
       <div class="session-tabs" id="session-tabs" role="tablist" hidden></div>
+      <span class="session-cwd-meta usage-location" id="session-cwd-meta" hidden></span>
       <span class="bar-right">
         <span class="chat-title" id="instance"></span>
-        <span class="live-dot" aria-hidden="true"></span>
-        <span class="live-status" id="conn" role="status">connecting…</span>
-        <button class="connection-retry" id="connection-retry" type="button" aria-describedby="conn" hidden></button>
-        <span id="version-label">
-          <span class="version-label checking" id="version-current" title="checking for updates…"></span>
-          <button class="version-label has-update" id="version-update" type="button" hidden></button>
+        <span class="connection-chip">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span class="live-status" id="conn" role="status">connecting…</span>
+          <button class="connection-retry" id="connection-retry" type="button" aria-describedby="conn" hidden></button>
+          <span id="version-label">
+            <span class="version-label checking" id="version-current" title="checking for updates…"></span>
+            <button class="version-label has-update" id="version-update" type="button" hidden></button>
+          </span>
         </span>
-        <span class="spinner" id="spinner" hidden></span>
       </span>
     </header>
     <aside class="sidebar" id="sidebar">
@@ -167,26 +170,27 @@
           <section id="ordinary-group" aria-labelledby="ordinary-label">
             <div class="sidebar-head">
               <button type="button" id="ordinary-toggle" aria-expanded="true" aria-controls="sessions">
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.25h8a2.5 2.5 0 0 1 2.5 2.5v5A2.5 2.5 0 0 1 12 12.25H7L3 14.5v-2.46a2.5 2.5 0 0 1-1.5-2.29v-5A2.5 2.5 0 0 1 4 2.25Z"/><path d="M5 7.25h6"/></svg>
+                <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-9l-6 3v-3a3 3 0 0 1-2-3V7a3 3 0 0 1 3-3ZM8 11h8"/></svg>
                 <span id="ordinary-label" data-i18n="sidebar.ordinary">Conversations</span>
                 <span id="ordinary-count"></span>
               </button>
-              <button type="button" id="sidebar-search-toggle" class="sidebar-icon-btn" aria-controls="sidebar-find" aria-expanded="false" data-i18n-title="sidebar.find.label" data-i18n-aria="sidebar.find.label" title="Find projects and conversations" aria-label="Find projects and conversations"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></button>
-              <button type="button" id="sidebar-create" class="sidebar-icon-btn" data-i18n-title="new.session" data-i18n-aria="new.session" title="New session" aria-label="New session"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+              <button type="button" id="sidebar-search-toggle" class="sidebar-icon-btn" aria-controls="sidebar-find" aria-expanded="false" data-i18n-title="sidebar.find.label" data-i18n-aria="sidebar.find.label" title="Find projects and conversations" aria-label="Find projects and conversations"><svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></button>
+              <button type="button" id="sidebar-create" class="sidebar-icon-btn" data-i18n-title="new.session" data-i18n-aria="new.session" title="New session" aria-label="New session"><svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
             </div>
             <ul id="sessions" class="session-list" aria-labelledby="ordinary-label"></ul>
           </section>
           <div class="sidebar-head projects-head">
             <span data-i18n="projects.title">Projects</span>
-            <button type="button" id="project-create" class="sidebar-icon-btn" aria-label="New project" title="New project" data-i18n-aria="projects.new" data-i18n-title="projects.new"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button type="button" id="project-create" class="sidebar-icon-btn" aria-label="New project" title="New project" data-i18n-aria="projects.new" data-i18n-title="projects.new"><svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
           </div>
           <section id="projects" data-i18n-aria="projects.title" aria-label="Projects"></section>
         </div>
         <div id="sidebar-find" class="sidebar-find" role="search" aria-label="Find projects and conversations" data-i18n-aria="sidebar.find.label" hidden>
           <div class="sidebar-search">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+            <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
             <input id="sidebar-find-input" class="sidebar-filter" type="text" data-i18n-aria="sidebar.find.label" aria-label="Find projects and conversations" data-i18n-placeholder="sidebar.find.placeholder" placeholder="Project, title or folder…" autocomplete="off" spellcheck="false" />
-            <button type="button" id="sidebar-find-close" class="sidebar-icon-btn" data-i18n-title="sidebar.search.close" data-i18n-aria="sidebar.search.close" title="Clear and close search" aria-label="Clear and close search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m7 7 10 10M7 17 17 7"/></svg></button>
+            <kbd aria-hidden="true">Esc</kbd>
+            <button type="button" id="sidebar-find-close" class="sidebar-icon-btn" data-i18n-title="sidebar.search.close" data-i18n-aria="sidebar.search.close" title="Clear and close search" aria-label="Clear and close search"><svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7 10 10M7 17 17 7"/></svg></button>
           </div>
           <p id="sidebar-find-status" class="sidebar-find-status" role="status" hidden></p>
           <div id="sidebar-find-results" class="sidebar-find-results"></div>
@@ -228,7 +232,7 @@
                   <label for="welcome-provider" data-i18n="provider"></label>
                   <div class="welcome-select-wrap">
                     <select class="config-select" id="welcome-provider"></select>
-                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="m3 5 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
                   </div>
                 </div>
                 <div class="welcome-setup-field">
@@ -242,30 +246,52 @@
               </button>
             </div>
           </div>
-          <form class="live-input" id="form">
-            <div class="image-previews" id="image-previews" hidden></div>
-            <button type="button" class="vision-indicator" id="vision-indicator" hidden data-i18n-title="attach.image" title="Attach image">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2"/>
-                <circle cx="8.5" cy="8.5" r="1.5"/>
-                <polyline points="21 15 16 10 5 21"/>
-              </svg>
-            </button>
-            <button type="submit" class="send-btn" id="send-btn" disabled data-i18n-title="send" title="Send (Enter)">
-              <svg class="send-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
-              <svg class="send-stop" width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-                <rect x="1.5" y="1.5" width="9" height="9" rx="2"></rect>
-              </svg>
-            </button>
-            <textarea id="query" aria-label="Message" data-i18n-aria="message.label" aria-describedby="composer-help" autocomplete="off" data-i18n-placeholder="ask.agent" placeholder="Describe what you want to work on…" rows="1"></textarea>
-            <button type="button" class="usage-strip-toggle" id="usage-strip-toggle" data-i18n-title="toggle.status.bar" title="Toggle status bar">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="4 6 7 9 10 6"/>
-              </svg>
-            </button>
-            <div class="composer-help" id="composer-help"><button type="button" id="delivery-mode" class="delivery-mode" hidden></button><span data-i18n="composer.shortcuts"></span><span class="composer-keyboard" data-i18n="composer.keyboard"></span></div>
-            <ul class="autocomplete" id="autocomplete" hidden></ul>
-          </form>
+          <div class="composer-stage">
+            <form class="live-input" id="form">
+              <div class="composer-help composer-inset-notice" id="composer-help" hidden>
+                <span class="composer-notice-text" hidden></span><span class="composer-keyboard" hidden></span>
+              </div>
+              <div class="image-previews" id="image-previews" hidden></div>
+              <textarea id="query" aria-label="Message" data-i18n-aria="message.label" aria-describedby="composer-help" autocomplete="off" data-i18n-placeholder="ask.agent.unified" placeholder="Ask anything, or type / for commands, @ for files…" rows="1"></textarea>
+              <div class="composer-rail">
+                <div class="composer-rail-left">
+                  <span class="model-picker">
+                    <button class="usage-chip usage-model-balance composer-model-btn" type="button" aria-haspopup="dialog" aria-expanded="false" hidden>
+                      <span class="cm-fast" hidden><svg class="ic-mic" viewBox="0 0 24 24" width="12.5" height="12.5" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M14 2 4 14h7l-1 8 10-12h-7Z"/></svg></span>
+                      <span class="cm-name"></span><span class="cm-effort" hidden></span>
+                      <svg class="cm-chev ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+                    </button>
+                  </span>
+                  <span class="composer-rail-sep" id="composer-rail-sep" aria-hidden="true"></span>
+                  <button type="button" class="vision-indicator composer-icon-btn" id="vision-indicator" hidden data-i18n-title="attach.image" title="Attach image">
+                    <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  </button>
+                  <span class="composer-media-slot" id="composer-media-slot"></span>
+                </div>
+                <div class="composer-rail-right">
+                  <button type="button" id="delivery-mode" class="delivery-mode" hidden></button>
+                  <button type="button" class="composer-telemetry-btn" id="composer-telemetry-btn" aria-haspopup="dialog" aria-controls="composer-telemetry" aria-expanded="false" hidden>
+                    <svg class="telemetry-ring" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <g transform="scale(1.333333)"><circle class="t-track" cx="9" cy="9" r="6.8"/><circle class="t-fill" cx="9" cy="9" r="6.8"/></g>
+                    </svg><span class="telemetry-pct"></span>
+                  </button>
+                  <button type="button" class="composer-stop-btn" id="composer-stop-btn" hidden data-i18n-title="interrupt" title="Stop">
+                    <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+                  </button>
+                  <button type="submit" class="send-btn" id="send-btn" disabled data-i18n-title="send" title="Send (Enter)">
+                    <svg class="send-arrow ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+                    <svg class="send-stop ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+                  </button>
+                </div>
+              </div>
+              <ul class="autocomplete" id="autocomplete" hidden></ul>
+            </form>
+            <div class="telemetry-popover" id="composer-telemetry" popover="manual" role="dialog" data-i18n-aria="telemetry.title" tabindex="-1">
+              <div class="telemetry-usage"></div>
+              <div class="telemetry-balance" hidden></div>
+              <div class="quota-details" hidden></div>
+            </div>
+          </div>
         </div>
       </div>
     </main>
@@ -310,19 +336,9 @@
       </div>
       <div class="scroll-actions">
         <button type="button" class="scroll-pill" hidden>
-          <svg width="12" height="12" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-            <line x1="5" y1="1" x2="5" y2="9"></line>
-            <polyline points="3 7 5 9 7 7"></polyline>
-          </svg>
+          <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18m-6-6 6 6 6-6"/></svg>
           <span data-i18n="jump.to.latest">Jump to latest</span>
         </button>
-      </div>
-      <div class="usage-strip" hidden>
-        <span class="model-picker">
-          <button class="usage-chip usage-model-balance" type="button" aria-haspopup="dialog" aria-expanded="false" hidden></button>
-        </span>
-        <span class="usage-chip usage-location" hidden></span>
-        <span class="chat-usage"></span>
       </div>
     </template>
 
@@ -333,16 +349,10 @@
           <span class="p-meta" id="files-cwd" title=""></span>
         </div>
         <button class="p-icon-btn" id="files-refresh" data-i18n-title="refresh" title="Refresh">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <path d="M12 7a5 5 0 1 1-1.2-3.2"></path>
-            <polyline points="9.5 1 12 1 12 3.5"></polyline>
-          </svg>
+          <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2-5.65M15 3h5v5"/></svg>
         </button>
         <button class="p-icon-btn" id="files-close" data-i18n-title="close" title="Close">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-            <line x1="2" y1="2" x2="10" y2="10"></line>
-            <line x1="10" y1="2" x2="2" y2="10"></line>
-          </svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
         </button>
       </div>
       <div class="p-body flush" id="files-body">
@@ -353,23 +363,20 @@
     <aside class="p-drawer" id="archive-panel" aria-labelledby="archive-title" hidden>
       <div class="p-head">
         <button type="button" id="archive-back" class="p-icon-btn" data-i18n-aria="archive.back" data-i18n-title="archive.back" aria-label="Back to archives" title="Back to archives" hidden>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8.5 3-4 4 4 4"/></svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
         </button>
         <div class="p-heading">
           <span id="archive-title" class="p-title" data-i18n="archive.title">Archived conversations</span>
         </div>
         <button type="button" class="p-icon-btn" id="archive-refresh" data-i18n-title="refresh" data-i18n-aria="refresh" title="Refresh" aria-label="Refresh">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
-            <path d="M12 7a5 5 0 1 1-1.2-3.2"/><polyline points="9.5 1 12 1 12 3.5"/>
-          </svg>
+          <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2-5.65M15 3h5v5"/></svg>
         </button>
         <button type="button" class="p-icon-btn" id="archive-close" data-i18n-title="close" data-i18n-aria="close" title="Close" aria-label="Close">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-            <path d="m2 2 8 8m0-8-8 8"/>
-          </svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
         </button>
       </div>
       <div id="archive-search" class="archive-search" role="search" aria-labelledby="archive-title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
         <input id="archive-filter" class="p-input" type="search" aria-label="Search title or folder" data-i18n-aria="archive.search" placeholder="Search title or folder…" data-i18n-placeholder="archive.search" autocomplete="off" />
       </div>
       <div class="p-body flush" id="archive-body">
@@ -377,7 +384,11 @@
         <ul id="archive-list" aria-labelledby="archive-title"></ul>
       </div>
       <section id="archive-preview" class="p-body flush" aria-labelledby="archive-preview-title" hidden>
-        <h2 id="archive-preview-title"></h2>
+        <div class="archive-summary p-group">
+          <div><h2 id="archive-preview-title"></h2><small id="archive-preview-meta"></small></div>
+          <button id="archive-preview-restore" type="button" class="p-btn-primary" hidden></button>
+          <span class="archive-row-error" role="status" id="archive-preview-error"></span>
+        </div>
         <p class="archive-preview-note" data-i18n="archive.readOnly">Read-only conversation text</p>
         <p id="archive-preview-status" class="p-empty" role="status" hidden></p>
         <div id="archive-messages"></div>
@@ -386,98 +397,100 @@
 
     <nav class="toolbar" id="toolbar">
       <button class="toolbar-btn rail-labels-toggle" id="rail-labels-toggle" type="button" data-i18n-title="rail.labels" data-i18n-aria="rail.labels" title="Tool labels" aria-label="Tool labels" aria-pressed="false">
-        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true">
-          <path d="M3 4.5h1m3 0h8M3 9h1m3 0h8m-12 4.5h1m3 0h8"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13"/>
         </svg>
       </button>
       <button class="toolbar-btn" id="files-toggle" data-i18n-title="browse.files" title="Browse files">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M1 3.5a1.5 1.5 0 0 1 1.5-1.5h3L7 4h4.5a1.5 1.5 0 0 1 1.5 1.5V11a1.5 1.5 0 0 1-1.5 1.5H2.5A1.5 1.5 0 0 1 1 11V3.5z"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 6a2 2 0 0 1 2-2h5.5l2.5 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>
         </svg>
       </button>
       <button type="button" class="toolbar-btn" id="archive-toggle" aria-controls="archive-panel" aria-expanded="false" data-i18n-title="archive.title" data-i18n-aria="archive.title" title="Archived conversations" aria-label="Archived conversations">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="1" y="2" width="12" height="3" rx="1"/><path d="M2 5v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5M5.5 8h3"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="5" rx="1.5"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M9.5 13h5"/>
         </svg>
       </button>
+      <div class="rail-divider" aria-hidden="true"></div>
       <button class="toolbar-btn" id="prompt-toggle" data-i18n-title="quick.prompts" title="Quick prompts">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M2 2h4l2 3h4a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/>
-          <line x1="4" y1="6.5" x2="10" y2="6.5"/>
-          <line x1="4" y1="8.5" x2="8" y2="8.5"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 3.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-5 3v-3.3a2 2 0 0 1-1-1.7v-11a2 2 0 0 1 2-2ZM7 9h10M7 13h6"/>
         </svg>
       </button>
       <button class="toolbar-btn" id="skills-toggle" data-i18n-title="skills" title="Skills">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="1.5" y="1.5" width="4" height="4" rx="0.8"/>
-          <rect x="8.5" y="1.5" width="4" height="4" rx="0.8"/>
-          <rect x="1.5" y="8.5" width="4" height="4" rx="0.8"/>
-          <rect x="8.5" y="8.5" width="4" height="4" rx="0.8"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
         </svg>
       </button>
       <button class="toolbar-btn" id="plugins-toggle" type="button" data-i18n-title="plugins.title" data-i18n-aria="plugins.title" title="Plugins" aria-label="Plugins">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4.5 1.5v3m5-3v3M2.5 4.5h9M3.5 4.5v2.5a3.5 3.5 0 0 0 7 0V4.5M7 10.5v2"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.5V8m8-5.5V8M4 8h16M6 8v4a6 6 0 0 0 12 0V8m-6 10v3.5"/>
         </svg>
       </button>
       <button class="toolbar-btn" id="config-toggle" type="button" data-i18n-title="settings" data-i18n-aria="settings" title="Settings" aria-label="Settings">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="1.5" y1="4" x2="12.5" y2="4"/>
-          <circle cx="8" cy="4" r="1.6"/>
-          <line x1="1.5" y1="9" x2="12.5" y2="9"/>
-          <circle cx="5" cy="9" r="1.6"/>
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 7h10m6 0h4M2 17h4m6 0h10"/><circle cx="15" cy="7" r="3"/><circle cx="9" cy="17" r="3"/>
         </svg>
       </button>
       <div class="toolbar-sep"></div>
-      <button class="toolbar-btn" id="export-btn" data-i18n-title="export.md" title="Export conversation as Markdown">
-        <svg width="18" height="18" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M7 1.5v7"/>
-          <polyline points="4 6 7 9 10 6"/>
-          <path d="M2 9.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/>
-        </svg>
-      </button>
       <button class="toolbar-btn" id="lang-toggle" data-i18n-title="toggle.lang" title="Switch language">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"/>
           <line x1="2" y1="12" x2="22" y2="12"/>
           <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
         </svg>
       </button>
       <button class="toolbar-btn" id="theme-toggle" title="Toggle theme">
-        <svg id="theme-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></svg>
+        <svg id="theme-icon" class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+      </button>
+      <button class="toolbar-btn" id="contact-author" type="button" aria-haspopup="dialog" data-i18n-title="author.contact" data-i18n-aria="author.contact" title="Contact author" aria-label="Contact author">
+        <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21.5 11.5c0 4.7-4.25 8.5-9.5 8.5a10.5 10.5 0 0 1-4.2-.85L3 20.5l1.3-4A7.9 7.9 0 0 1 2.5 11.5C2.5 6.8 6.75 3 12 3s9.5 3.8 9.5 8.5Z"/>
+          <path d="M8 11.5h.01m3.99 0h.01m3.99 0h.01" stroke-width="2.4"/>
+        </svg>
       </button>
     </nav>
+
+    <template id="author-contact-template">
+      <dialog class="author-contact" aria-labelledby="author-contact-title" aria-describedby="author-contact-hint">
+        <form method="dialog">
+          <header>
+            <h2 class="p-title" id="author-contact-title" data-i18n="author.contact">Contact author</h2>
+            <button class="p-icon-btn" type="submit" autofocus data-i18n-aria="close" aria-label="Close">
+              <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+            </button>
+          </header>
+          <img src="/assets/author-wechat.png" width="732" height="732" alt="WeChat QR code" data-i18n-aria="author.qr">
+          <p id="author-contact-hint" data-i18n="author.scan">Scan with WeChat to add me</p>
+        </form>
+      </dialog>
+    </template>
 
     <div class="p-drawer" id="skills-overlay" hidden>
       <div class="p-head">
         <div class="p-heading">
           <span class="p-title" data-i18n="skills">Skills</span>
-          <span class="p-meta">~/.agent-sh/skills/</span>
+          <span class="p-meta">~/.agent-sh/skills/ <span class="sk-count" id="skills-count"></span></span>
         </div>
         <button class="p-icon-btn" id="skills-close" data-i18n-title="close" title="Close">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-            <line x1="2" y1="2" x2="10" y2="10"></line>
-            <line x1="10" y1="2" x2="2" y2="10"></line>
-          </svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
         </button>
       </div>
       <div class="sk-controls">
         <div class="p-seg" id="skills-tabs">
           <button class="p-seg-item active" data-tab="market" data-i18n="skills.market">Marketplace</button>
-          <button class="p-seg-item" data-tab="installed" data-i18n="skills.installed">Installed</button>
+          <button class="p-seg-item" data-tab="installed"><span data-i18n="skills.installed">Installed</span> <span id="skills-installed-count"></span></button>
         </div>
       </div>
       <div class="sk-tab-panel" id="skills-panel-market">
         <div class="sk-toolbar">
           <div class="sk-search">
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-              <circle cx="6" cy="6" r="4.5"/><line x1="9.5" y1="9.5" x2="13" y2="13"/>
-            </svg>
+            <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg>
             <input id="skills-search" class="p-input" type="text" data-i18n-placeholder="search.skills" placeholder="Search skills..." autocomplete="off" spellcheck="false" />
           </div>
-          <span class="sk-count" id="skills-count"></span>
           <div class="p-seg p-seg--sm" id="skills-source-tabs">
-            <button class="p-seg-item" data-source="github">GitHub</button>
+            <button class="p-seg-item" data-source="github" aria-label="GitHub" title="GitHub">GH</button>
             <button class="p-seg-item active" data-source="gitee">Gitee</button>
           </div>
         </div>
@@ -498,37 +511,10 @@
           <span class="p-title" data-i18n="settings">Settings</span>
           <span class="p-meta" id="config-path">~/.agent-sh/settings.json</span>
         </div>
-        <button class="p-icon-btn" id="config-reset" data-i18n-title="reset.defaults" title="Reset to defaults">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <path d="M12 7a5 5 0 1 1-1.2-3.2"></path>
-            <polyline points="9.5 1 12 1 12 3.5"></polyline>
-          </svg>
-        </button>
         <button class="p-icon-btn" id="config-close" data-i18n-title="close" title="Close">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-            <line x1="2" y1="2" x2="10" y2="10"></line>
-            <line x1="10" y1="2" x2="2" y2="10"></line>
-          </svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
         </button>
       </div>
-      <details id="desktop-background-settings" class="desktop-background" hidden>
-        <summary data-i18n="background.title">Background activity</summary>
-        <div class="desktop-background-body">
-          <label class="config-toggle">
-            <input id="desktop-background-enabled" type="checkbox" role="switch" disabled aria-describedby="desktop-background-hint" />
-            <span class="config-toggle-slider" aria-hidden="true"></span>
-            <span class="config-toggle-label" data-i18n="background.enabled">Keep running when the window closes</span>
-          </label>
-          <p class="config-hint" id="desktop-background-hint" data-i18n="background.hint">Keep conversations and remote access available from the tray</p>
-          <label class="config-toggle">
-            <input id="desktop-background-awake" type="checkbox" role="switch" disabled aria-describedby="desktop-background-sleep-hint" />
-            <span class="config-toggle-slider" aria-hidden="true"></span>
-            <span class="config-toggle-label" data-i18n="background.awake">Keep awake while remote access is enabled</span>
-          </label>
-          <p class="config-hint" id="desktop-background-sleep-hint" data-i18n="background.sleepHint">The display can turn off · Closing a laptop lid or manual sleep can still disconnect remote access</p>
-          <p id="desktop-background-status" class="config-hint" role="status" hidden></p>
-        </div>
-      </details>
       <div class="p-controls">
         <div class="p-seg" id="config-mode-tabs">
           <button class="p-seg-item active" data-mode="simple" data-i18n="simple">Simple</button>
@@ -541,122 +527,139 @@
       </div>
       <!-- Simple config mode -->
       <div class="p-body" id="config-body-simple">
-        <div class="p-section" data-i18n="config.section.provider">Provider</div>
-        <div class="config-field">
-          <label class="config-label" for="config-provider" data-i18n="provider">Provider</label>
-          <div class="config-select-wrap">
-            <select id="config-provider" class="p-select"></select>
-            <svg class="config-select-chevron" width="10" height="6" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="1 1 5 5 9 1"></polyline>
-            </svg>
+        <section class="p-group config-group" aria-labelledby="config-provider-title">
+          <h3 class="p-group-title" id="config-provider-title" data-i18n="config.section.provider">Provider</h3>
+          <div class="config-field">
+            <label class="config-label" for="config-provider" data-i18n="provider">Provider</label>
+            <div class="config-select-wrap">
+              <select id="config-provider" class="p-select" aria-describedby="config-provider-desc"></select>
+              <svg class="config-select-chevron ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+            </div>
+            <span class="config-hint" id="config-provider-desc"></span>
           </div>
-          <span class="config-hint" id="config-provider-desc">DeepSeek V4 models with 1M context window</span>
-        </div>
-        <div class="config-field" id="config-model-field" hidden>
-          <label class="config-label" for="config-model" data-i18n="model">Model</label>
-          <div class="config-model-wrap">
-            <input id="config-model" class="p-input" type="text" list="config-model-list" placeholder="anthropic/claude-3.5-sonnet" autocomplete="off" spellcheck="false" />
-            <datalist id="config-model-list"></datalist>
-            <button class="p-icon-btn" id="config-model-refresh" type="button" data-i18n-title="refresh" title="Refresh model list">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-                <path d="M12 7a5 5 0 1 1-1.2-3.2"></path>
-                <polyline points="9.5 1 12 1 12 3.5"></polyline>
-              </svg>
-            </button>
+          <div class="config-field">
+            <label class="config-label" for="config-apikey" data-i18n="api.key">API Key</label>
+            <div class="config-apikey-wrap">
+              <input id="config-apikey" class="p-input" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+              <button class="config-apikey-toggle" id="config-apikey-toggle" type="button" data-i18n-title="show.hide.apikey" title="Show/hide API key">
+                <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-8 10-8 10 8 10 8-4 8-10 8-10-8-10-8ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>
+              </button>
+            </div>
+            <span class="config-hint" data-i18n="apikey.hint">Your API key is stored locally in ~/.agent-sh/settings.json</span>
           </div>
-          <span class="config-hint" id="config-model-hint" data-i18n="model.hint">Type to search the OpenRouter catalog</span>
-        </div>
-        <div class="config-field">
-          <label class="config-label" for="config-apikey" data-i18n="api.key">API Key</label>
-          <div class="config-apikey-wrap">
-            <input id="config-apikey" class="p-input" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
-            <button class="config-apikey-toggle" id="config-apikey-toggle" type="button" data-i18n-title="show.hide.apikey" title="Show/hide API key">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M2 8s2.5-5 6-5 6 5 6 5-2.5 5-6 5-6-5-6-5z"/>
-                <circle cx="8" cy="8" r="2"/>
-              </svg>
-            </button>
-          </div>
-          <span class="config-hint" data-i18n="apikey.hint">Your API key is stored locally in ~/.agent-sh/settings.json</span>
-        </div>
+        </section>
 
-        <div class="p-section" data-i18n="config.section.interface">Interface</div>
-        <div class="config-field" id="config-cwd-field">
-          <label class="config-label" for="config-default-cwd" data-i18n="default.cwd">Default Directory</label>
-          <div class="config-cwd-wrap">
-            <input id="config-default-cwd" class="p-input" type="text" spellcheck="false" data-i18n-placeholder="default.cwd.placeholder" placeholder="Home directory" autocomplete="off" />
-            <button class="p-icon-btn" id="config-cwd-pick" type="button" data-i18n-title="browse" title="Browse…">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-            </button>
+        <section class="p-group config-group" aria-labelledby="config-interface-title">
+          <h3 class="p-group-title" id="config-interface-title" data-i18n="config.section.interface">Interface</h3>
+          <div class="config-interface-grid">
+            <div class="config-field" id="config-cwd-field">
+              <label class="config-label" for="config-default-cwd" data-i18n="default.cwd">Default Directory</label>
+              <div class="config-cwd-wrap">
+                <input id="config-default-cwd" class="p-input" type="text" spellcheck="false" data-i18n-placeholder="default.cwd.placeholder" placeholder="Home directory" autocomplete="off" />
+                <button class="p-icon-btn" id="config-cwd-pick" type="button" data-i18n-title="browse" title="Browse…">
+                  <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="config-field">
+              <label class="config-label" for="config-scale" data-i18n="display.scale">Display Scale</label>
+              <div class="config-select-wrap">
+                <select id="config-scale" class="p-select">
+                  <option value="0.8">80%</option>
+                  <option value="0.9">90%</option>
+                  <option value="1" selected>100%</option>
+                  <option value="1.1">110%</option>
+                  <option value="1.2">120%</option>
+                </select>
+                <svg class="config-select-chevron ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+              </div>
+            </div>
           </div>
-          <span class="config-hint">~ = home directory</span>
-        </div>
-        <div class="config-field">
-          <label class="config-label" for="config-scale" data-i18n="display.scale">Display Scale</label>
-          <div class="config-select-wrap">
-            <select id="config-scale" class="p-select">
-              <option value="0.8">80%</option>
-              <option value="0.9">90%</option>
-              <option value="1" selected>100%</option>
-              <option value="1.1">110%</option>
-              <option value="1.2">120%</option>
-            </select>
-            <svg class="config-select-chevron" width="10" height="6" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 1 5 5 9 1"/></svg>
+          <div class="config-field" id="config-network-field">
+            <div class="config-toggle-wrap">
+              <label class="config-toggle">
+                <input type="checkbox" id="config-network-proxy" role="switch" aria-describedby="config-network-hint" disabled />
+                <span class="config-toggle-slider" aria-hidden="true"></span>
+                <span class="config-toggle-label" data-i18n="network.enable">Use proxy</span>
+              </label>
+            </div>
+            <span class="config-hint" id="config-network-hint" data-i18n="network.hint"></span>
           </div>
-        </div>
+        </section>
 
-        <div class="config-field">
-          <label class="config-label" for="config-network-proxy" data-i18n="network.title">VPN / proxy</label>
-          <div class="config-toggle-wrap"><label class="config-toggle">
-            <input type="checkbox" id="config-network-proxy" disabled />
-            <span class="config-toggle-slider"></span>
-            <span class="config-toggle-label" data-i18n="network.enable">Use proxy</span>
-          </label></div>
-          <span class="config-hint" data-i18n="network.hint"></span>
-        </div>
-
-        <div class="p-section" data-i18n="config.section.permissions">Permissions</div>
-        <div class="config-field">
-          <label class="config-label" for="config-auto-approve" data-i18n="permission.auto_approve">Auto-Approve File Operations</label>
-          <div class="config-toggle-wrap">
-            <label class="config-toggle">
-              <input type="checkbox" id="config-auto-approve" />
-              <span class="config-toggle-slider"></span>
-              <span class="config-toggle-label" data-i18n="permission.auto_approve_desc">Skip all permission prompts</span>
-            </label>
+        <details id="desktop-background-settings" class="desktop-background p-group config-group" open hidden>
+          <summary class="p-group-title" data-i18n="background.title">Background activity</summary>
+          <div class="desktop-background-body">
+            <div class="config-field">
+              <label class="config-toggle">
+                <input id="desktop-background-enabled" type="checkbox" role="switch" disabled aria-describedby="desktop-background-hint" />
+                <span class="config-toggle-slider" aria-hidden="true"></span>
+                <span class="config-toggle-label" data-i18n="background.enabled">Keep running when the window closes</span>
+              </label>
+              <p class="config-hint" id="desktop-background-hint" data-i18n="background.hint">Keep conversations and remote access available from the tray</p>
+            </div>
+            <div class="config-field">
+              <label class="config-toggle">
+                <input id="desktop-background-awake" type="checkbox" role="switch" disabled aria-describedby="desktop-background-sleep-hint" />
+                <span class="config-toggle-slider" aria-hidden="true"></span>
+                <span class="config-toggle-label" data-i18n="background.awake">Keep awake while remote access is enabled</span>
+              </label>
+              <p class="config-hint" id="desktop-background-sleep-hint" data-i18n="background.sleepHint">The display can turn off · Closing a laptop lid or manual sleep can still disconnect remote access</p>
+            </div>
+            <p id="desktop-background-status" class="config-hint" role="status" hidden></p>
           </div>
-        </div>
-        <div class="config-actions">
-          <button class="p-btn-primary" id="config-save-simple" data-i18n="save.reload">save & reload</button>
-        </div>
+        </details>
+
+        <section class="p-group config-group config-trust" aria-labelledby="config-trust-title">
+          <h3 class="p-group-title" id="config-trust-title" data-i18n="config.section.permissions">Permissions</h3>
+          <div class="config-field">
+            <label class="config-label" for="config-auto-approve" data-i18n="permission.auto_approve">Auto-approve across all chats</label>
+            <div class="config-toggle-wrap">
+              <label class="config-toggle">
+                <input type="checkbox" id="config-auto-approve" role="switch" />
+                <span class="config-toggle-slider" aria-hidden="true"></span>
+                <span class="config-toggle-label" data-i18n="permission.auto_approve_desc">Skip permission prompts (high risk)</span>
+              </label>
+            </div>
+            <span class="config-hint" role="alert" data-i18n="permission.auto_approve.failed" hidden>Permission status unknown. Reopen settings to retry.</span>
+            <span class="config-hint" data-i18n="permission.auto_approve.legacy" hidden>File operations only. Switch off and on to upgrade.</span>
+            <span class="config-hint" data-i18n="permission.auto_approve.limits">New requests only. Received downloads and persistent-only permissions still require confirmation.</span>
+          </div>
+          <button type="button" hidden class="p-btn" id="config-revoke-collaboration" data-i18n="approval.revokeCollaboration">Revoke chat collaboration access</button>
+        </section>
       </div>
       <!-- Advanced config mode (JSON editor) -->
       <div class="p-body" id="config-body-advanced" hidden>
         <div class="cfg-editor-wrap">
-          <textarea id="config-editor" spellcheck="false"></textarea>
-          <div class="cfg-status-row">
-            <span id="config-valid" hidden data-i18n="valid.json">✓ valid json</span>
-            <span id="config-invalid" hidden data-i18n="invalid.json">✗ invalid json</span>
-          </div>
-        </div>
-        <div class="config-actions">
-          <button class="p-btn" id="config-format" data-i18n="format">format</button>
-          <button class="p-btn-primary" id="config-save" data-i18n="save.reload">save & reload</button>
+          <textarea id="config-editor" spellcheck="false" aria-labelledby="config-path"></textarea>
         </div>
       </div>
+      <footer class="p-footer config-footer">
+        <div class="cfg-status-row" role="status">
+          <span id="config-unsaved" hidden data-i18n="plugins.unsaved">Unsaved</span>
+          <span id="config-valid" hidden data-i18n="valid.json">✓ valid json</span>
+          <span id="config-invalid" hidden data-i18n="invalid.json">✗ invalid json</span>
+        </div>
+        <div class="config-actions">
+          <button type="button" class="p-btn" id="config-reset" data-i18n="reset.defaults">Reset to defaults</button>
+          <button type="button" class="p-btn-primary" id="config-save-simple" data-i18n="save.reload">save & reload</button>
+          <button type="button" class="p-btn" id="config-format" hidden data-i18n="format">format</button>
+          <button type="button" class="p-btn-primary" id="config-save" hidden data-i18n="save.reload">save & reload</button>
+        </div>
+      </footer>
     </div>
 
     <div class="p-drawer" id="plugins-overlay" hidden>
       <div class="p-head">
         <div class="p-heading"><span class="p-title" data-i18n="plugins.title">Plugins</span></div>
-        <button class="p-icon-btn" id="plugins-close" type="button" data-i18n-title="close" title="Close"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m2 2 8 8M10 2l-8 8"/></svg></button>
+        <button class="p-icon-btn" id="plugins-close" type="button" data-i18n-title="close" title="Close"><svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
       </div>
       <div class="p-body">
-        <p class="plugins-intro" data-i18n="plugins.hint">Changes apply when a conversation's kernel starts. Restart alpha to apply them to existing conversations without losing history.</p>
         <div class="plugins-actions">
           <button class="p-btn-primary" id="plugins-install" type="button" data-i18n="plugins.install">Install plugin</button>
           <input id="plugin-archive" type="file" accept=".zip,application/zip" hidden>
           <button class="p-btn" id="plugins-refresh" type="button" data-i18n="plugins.refresh">Refresh status</button>
+          <span class="plugin-apply" data-i18n="plugins.applyHint">New sessions</span>
         </div>
         <p id="plugins-message" class="plugins-message" role="status" aria-live="polite"></p>
         <section id="plugin-install-preview" class="plugin-install-preview" hidden></section>
@@ -672,16 +675,10 @@
           <span class="p-meta"></span>
         </div>
         <button class="p-icon-btn" id="prompt-add-btn" data-i18n-title="prompts.add.prompt" title="add prompt">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-            <line x1="7" y1="2" x2="7" y2="12"></line>
-            <line x1="2" y1="7" x2="12" y2="7"></line>
-          </svg>
+          <svg class="ic-std" width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
         </button>
         <button class="p-icon-btn" id="prompt-close" data-i18n-title="close" title="Close">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-            <line x1="2" y1="2" x2="10" y2="10"></line>
-            <line x1="10" y1="2" x2="2" y2="10"></line>
-          </svg>
+          <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
         </button>
       </div>
       <div class="prompt-seg-wrap">
@@ -708,43 +705,41 @@
       <div class="p-body" id="shortcuts-body" data-panel="shortcuts" hidden>
         <div class="p-section" data-i18n="shortcuts.global">Global</div>
         <div class="sc-group">
-          <div class="sc-row os-mac"><kbd>⌘N</kbd><span data-i18n="shortcuts.new_session">New session</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+N</kbd><span data-i18n="shortcuts.new_session">New session</span></div>
-          <div class="sc-row os-mac"><kbd>⌘W</kbd><span data-i18n="shortcuts.close_tab">Close tab</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+W</kbd><span data-i18n="shortcuts.close_tab">Close tab</span></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.new_session">New session</span><kbd>⌘</kbd><kbd>N</kbd></div>
+          <div class="sc-row os-other"><span data-i18n="shortcuts.new_session">New session</span><kbd>Ctrl</kbd><kbd>N</kbd></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.close_tab">Close tab</span><kbd>⌘</kbd><kbd>W</kbd></div>
+          <div class="sc-row os-other"><span data-i18n="shortcuts.close_tab">Close tab</span><kbd>Ctrl</kbd><kbd>W</kbd></div>
         </div>
         <div class="p-section" data-i18n="shortcuts.navigation">Navigation</div>
         <div class="sc-group">
-          <div class="sc-row os-mac"><kbd>Ctrl+⇧Tab</kbd><span data-i18n="shortcuts.prev_tab">Previous tab</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+⇧Tab</kbd><span data-i18n="shortcuts.prev_tab">Previous tab</span></div>
-          <div class="sc-row os-mac"><kbd>Ctrl+Tab</kbd><span data-i18n="shortcuts.next_tab">Next tab</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+Tab</kbd><span data-i18n="shortcuts.next_tab">Next tab</span></div>
-          <div class="sc-row os-mac"><kbd>⌘1</kbd><span class="sc-range">–</span><kbd>9</kbd><span data-i18n="shortcuts.switch_tab">Switch to tab N</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+1</kbd><span class="sc-range">–</span><kbd>9</kbd><span data-i18n="shortcuts.switch_tab">Switch to tab N</span></div>
+          <div class="sc-row"><span data-i18n="shortcuts.prev_tab">Previous tab</span><kbd>Ctrl</kbd><kbd>⇧</kbd><kbd>Tab</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.next_tab">Next tab</span><kbd>Ctrl</kbd><kbd>Tab</kbd></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.switch_tab">Switch to tab N</span><kbd>⌘</kbd><kbd>1</kbd><span class="sc-range">–</span><kbd>9</kbd></div>
+          <div class="sc-row os-other"><span data-i18n="shortcuts.switch_tab">Switch to tab N</span><kbd>Ctrl</kbd><kbd>1</kbd><span class="sc-range">–</span><kbd>9</kbd></div>
         </div>
         <div class="p-section" data-i18n="shortcuts.panels">Panels</div>
         <div class="sc-group">
-          <div class="sc-row os-mac"><kbd>⌘`</kbd><span data-i18n="shortcuts.toggle_sidebar">Toggle sidebar</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+`</kbd><span data-i18n="shortcuts.toggle_sidebar">Toggle sidebar</span></div>
-          <div class="sc-row os-mac"><kbd>⌘K</kbd><span data-i18n="shortcuts.focus_input">Focus input</span></div>
-          <div class="sc-row os-other"><kbd>Ctrl+K</kbd><span data-i18n="shortcuts.focus_input">Focus input</span></div>
-          <div class="sc-row"><kbd>Esc</kbd><span data-i18n="shortcuts.cancel">Cancel / Close panel</span></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.toggle_sidebar">Toggle sidebar</span><kbd>⌘</kbd><kbd>`</kbd></div>
+          <div class="sc-row os-other"><span data-i18n="shortcuts.toggle_sidebar">Toggle sidebar</span><kbd>Ctrl</kbd><kbd>`</kbd></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.focus_input">Focus input</span><kbd>⌘</kbd><kbd>K</kbd></div>
+          <div class="sc-row os-other"><span data-i18n="shortcuts.focus_input">Focus input</span><kbd>Ctrl</kbd><kbd>K</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.cancel">Cancel / Close panel</span><kbd>Esc</kbd></div>
         </div>
         <div class="p-section" data-i18n="shortcuts.input">Input</div>
         <div class="sc-group">
-          <div class="sc-row"><kbd>Enter</kbd><span data-i18n="shortcuts.submit">Submit</span></div>
-          <div class="sc-row"><kbd>⇧Enter</kbd><span data-i18n="shortcuts.new_line">New line</span></div>
-          <div class="sc-row"><kbd>↑</kbd><span data-i18n="shortcuts.recall_up">Recall previous query</span></div>
-          <div class="sc-row"><kbd>↓</kbd><span data-i18n="shortcuts.recall_down">Next query</span></div>
-          <div class="sc-row"><kbd>⇧Tab</kbd><span data-i18n="shortcuts.cycle_thinking">Cycle thinking level</span></div>
-          <div class="sc-row os-mac"><kbd>⌥B</kbd><span class="sc-range">/</span><kbd>⌥F</kbd><span data-i18n="shortcuts.move_word">Move cursor by word</span></div>
-          <div class="sc-row os-mac"><kbd>Ctrl+B</kbd><span class="sc-range">/</span><kbd>Ctrl+F</kbd><span data-i18n="shortcuts.move_word">Move cursor by word</span></div>
+          <div class="sc-row"><span data-i18n="shortcuts.submit">Submit</span><kbd>Enter</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.new_line">New line</span><kbd>⇧</kbd><kbd>Enter</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.recall_up">Recall previous query</span><kbd>↑</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.recall_down">Next query</span><kbd>↓</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.cycle_thinking">Cycle thinking level</span><kbd>⇧</kbd><kbd>Tab</kbd></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.move_word">Move cursor by word</span><kbd>⌥</kbd><kbd>B</kbd><span class="sc-range">/</span><kbd>⌥</kbd><kbd>F</kbd></div>
+          <div class="sc-row os-mac"><span data-i18n="shortcuts.move_word">Move cursor by word</span><kbd>Ctrl</kbd><kbd>B</kbd><span class="sc-range">/</span><kbd>Ctrl</kbd><kbd>F</kbd></div>
         </div>
         <div class="p-section" data-i18n="shortcuts.syntax">Input syntax</div>
         <div class="sc-group">
-          <div class="sc-row"><kbd>/</kbd><span data-i18n="shortcuts.slash_command">Slash command</span></div>
-          <div class="sc-row"><kbd>@</kbd><span data-i18n="shortcuts.mention">Mention file</span></div>
-          <div class="sc-row"><kbd>#</kbd><span data-i18n="shortcuts.prompt_pick">Insert saved prompt</span></div>
+          <div class="sc-row"><span data-i18n="shortcuts.slash_command">Slash command</span><kbd>/</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.mention">Mention file</span><kbd>@</kbd></div>
+          <div class="sc-row"><span data-i18n="shortcuts.prompt_pick">Insert saved prompt</span><kbd>#</kbd></div>
         </div>
       </div>
     </div>
@@ -754,7 +749,7 @@
   <div class="quick-create-overlay" id="quick-create-overlay" hidden>
     <div class="quick-create-modal">
       <button class="quick-create-close" id="quick-create-close">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <svg class="ic-mic" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
       <div class="quick-create-icon">
         <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round">
@@ -764,7 +759,7 @@
       <div class="quick-create-msg" data-i18n="quick.create.msg">Start a new conversation</div>
       <div class="quick-create-cwd-row">
         <span class="quick-create-cwd-icon">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <svg class="ic-cmp" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </span>
         <input type="text" class="quick-create-cwd" id="quick-create-cwd" spellcheck="false"/>
         <button class="quick-create-pick" id="quick-create-pick" data-i18n="pick.folder">Browse</button>
@@ -777,6 +772,5 @@
   <script src="/js/file-preview.js"></script>
   <script src="/js/file-preview-renderers.js"></script>
   <script type="module" src="/js/client.js"></script>
-  <script type="module" src="/js/export.js"></script>
 </body>
 </html>

@@ -72,15 +72,16 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
       projects: groups, models,
       network: { proxyEnabled: network.proxyEnabled }, host: runtime.version() };
   };
-  const prepare = async (op: Operation, signal?: AbortSignal): Promise<PreparedOperation> => {
+  const prepare = async (op: Operation, targets: Set<string>, signal?: AbortSignal): Promise<PreparedOperation> => {
     signal?.throwIfAborted(); source();
     const b = op.input;
-    const text = (value: unknown, name: string, max: number) => {
+    const text = (value: unknown, name: string, max: number, { trim = true } = {}) => {
       if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`Invalid ${name}`);
-      return value.trim();
+      return trim ? value.trim() : value;
     };
     const directory = (value: unknown) => {
-      const raw = text(value, 'directory', 4096), expanded = expandHome(raw);
+      // Whitespace can be part of the directory name, not just display padding.
+      const expanded = expandHome(text(value, 'directory', 4096, { trim: false }));
       if (!path.isAbsolute(expanded)) throw new Error('Directory must be absolute');
       const cwd = path.resolve(expanded);
       if (!fs.statSync(cwd).isDirectory()) throw new Error('Directory must exist');
@@ -107,7 +108,10 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
         } };
     }
     if (['conversation.update', 'conversation.detach', 'conversation.archive', 'conversation.delete'].includes(op.type)) {
-      const id = text(b.id, 'conversation id', 100), target = sessions.get(id);
+      const id = text(b.id, 'conversation id', 100);
+      if (targets.has(id)) throw new Error('Only one operation per existing conversation is allowed in a plan');
+      targets.add(id);
+      const target = sessions.get(id);
       if (!target || target.kind !== 'agent' || target._closing || target._closed) throw new Error('Target conversation unavailable');
       if (id === sourceId && ['conversation.archive', 'conversation.delete'].includes(op.type)) throw new Error('Cannot archive or delete the requesting conversation');
       const updating = op.type === 'conversation.update';
@@ -272,13 +276,6 @@ export function createHostAccess(sourceId: string, runtime: HostServiceRuntime):
     const signals = [opts.signal, signal].filter((s): s is AbortSignal => !!s);
     const combined = signals.length ? AbortSignal.any(signals) : undefined;
     const targets = new Set<string>();
-    return operations.run(sourceId, request, op => {
-      if (['conversation.update', 'conversation.detach', 'conversation.archive', 'conversation.delete'].includes(op.type)) {
-        const id = String(op.input.id);
-        if (targets.has(id)) throw new Error('Only one operation per existing conversation is allowed in a plan');
-        targets.add(id);
-      }
-      return prepare(op, combined);
-    }, approve, combined);
+    return operations.run(sourceId, request, op => prepare(op, targets, combined), approve, combined);
   } };
 }

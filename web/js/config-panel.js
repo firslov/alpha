@@ -2,6 +2,7 @@ import { effect as networkEffect } from "../vendor/signals-core.js";
 import { networkPolicy, loadNetworkPolicy, saveNetworkPolicy } from "./network-settings.js";
 import { t } from "./i18n.js";
 import { toast } from "./toast.js";
+import { activeSessionId } from "./store.js";
 import { invalidateModelCache, setModelCache, getModelCacheGeneration } from "./sse.js";
 
 const configOverlay = document.getElementById("config-overlay");
@@ -15,11 +16,9 @@ const configProviderDesc = document.getElementById("config-provider-desc");
 const configApikey = document.getElementById("config-apikey");
 const configApikeyToggle = document.getElementById("config-apikey-toggle");
 const configSaveSimple = document.getElementById("config-save-simple");
-const configModelField = document.getElementById("config-model-field");
-const configModelInput = document.getElementById("config-model");
-const configModelList = document.getElementById("config-model-list");
-const configModelRefresh = document.getElementById("config-model-refresh");
-const configModelHint = document.getElementById("config-model-hint");
+const configUnsaved = document.getElementById("config-unsaved");
+const cwdInput = document.getElementById("config-default-cwd");
+const scaleSelect = document.getElementById("config-scale");
 
 const configBodyAdvanced = document.getElementById("config-body-advanced");
 const configEditor = document.getElementById("config-editor");
@@ -58,6 +57,9 @@ const setConfigReady = (ready) => {
   configSaveSimple.disabled = !ready || configSaving || !panelProviderCatalog || !configProvider.value;
   configModeTabs.querySelectorAll(".p-seg-item").forEach(tab => { tab.disabled = tab.dataset.mode === "simple" && !panelProviderCatalog; });
   configReset.disabled = editingLocked;
+  configFormat.disabled = editingLocked;
+  if (!ready) configValid.hidden = configInvalid.hidden = true;
+  updateUnsaved();
 };
 
 let providerCatalog = null;
@@ -68,7 +70,6 @@ const invalidateProviderCatalog = () => {
   providerCatalogGeneration++;
   providerCatalog = null;
   providerCatalogPromise = null;
-  configModelRefresh?.classList.remove("loading");
 };
 document.addEventListener("ash:models-changed", invalidateProviderCatalog);
 
@@ -99,7 +100,6 @@ export const loadProviderCatalog = async ({ force = false } = {}) => {
   if (providerCatalogPromise) return providerCatalogPromise;
 
   const generation = providerCatalogGeneration;
-  configModelRefresh?.classList.add("loading");
   const pending = (async () => {
     try {
       const r = await fetch("/api/models", { headers: { Prefer: 'respond-async' } });
@@ -117,12 +117,10 @@ export const loadProviderCatalog = async ({ force = false } = {}) => {
     } catch (err) {
       if (generation !== providerCatalogGeneration) return loadProviderCatalog();
       console.error("[providers] catalog fetch failed:", err);
-      if (configModelHint) configModelHint.textContent = t("model.load.failed");
       return null;
     }
   })().finally(() => {
     if (providerCatalogPromise === pending) {
-      configModelRefresh?.classList.remove("loading");
       providerCatalogPromise = null;
     }
   });
@@ -143,22 +141,11 @@ const populateProviderSelect = () => {
   configProvider.value = current && ids.includes(current) ? current : ids[0] ?? "";
 };
 
-const renderModelDatalist = (providerId) => {
-  if (!configModelList) return;
-  const entry = providerEntry(providerId);
-  const models = entry?.models ?? [];
-  configModelList.replaceChildren(...models.map(m => {
-    const option = document.createElement("option");
-    option.value = m.id;
-    return option;
-  }));
-};
-
 // Keep explicit JSON settings separate from pending credential edits. Reverting
 // an input then restores the original entry, including whether it existed.
-const providerDraft = () => {
+const providerDraft = (edits = credentialEdits) => {
   const config = JSON.parse(originalConfig || "{}");
-  for (const [id, key] of credentialEdits) {
+  for (const [id, key] of edits) {
     config.providers ??= {};
     const provider = { ...config.providers[id] };
     if (key) {
@@ -172,15 +159,46 @@ const providerDraft = () => {
   return config;
 };
 
-const buildConfig = (providerId = configProvider.value) => {
+const buildConfig = (providerId = configProvider.value, edits = credentialEdits) => {
   if (!providerId || providerId === 'antigravity') return null;
   const apiKey = _revealedApiKey && configApikey.value === _revealedApiKey
     ? _maskedApiKey : configApikey.value.trim();
   const base = JSON.parse(originalConfig || "{}");
-  if (apiKey === (base.providers?.[providerId]?.apiKey ?? "")) credentialEdits.delete(providerId);
-  else credentialEdits.set(providerId, apiKey);
-  return providerDraft();
+  if (apiKey === (base.providers?.[providerId]?.apiKey ?? "")) edits.delete(providerId);
+  else edits.set(providerId, apiKey);
+  return providerDraft(edits);
 };
+
+let savedCwd = "", savedScale = "1";
+const loadLocalPreferences = () => {
+  savedCwd = "";
+  savedScale = "1";
+  try {
+    savedCwd = localStorage.getItem("ash.default-cwd") ?? "";
+    const scale = localStorage.getItem("ash.scale");
+    if (scale && scaleSelect?.querySelector(`option[value="${scale}"]`)) savedScale = scale;
+  } catch {}
+  if (cwdInput) cwdInput.value = savedCwd;
+  if (scaleSelect) scaleSelect.value = savedScale;
+};
+
+// Whitespace alone clears the default; spaces in a real path are significant.
+const draftCwd = () => cwdInput.value.trim() ? cwdInput.value : "";
+
+// Preview the same payload as Save without committing edits (or a revealed key).
+// Browsing providers and the independently persisted switches are not draft edits.
+const updateUnsaved = () => {
+  if (!configReady || configMode !== "simple") {
+    configUnsaved.hidden = true;
+    return;
+  }
+  const draft = buildConfig(configProvider.value, new Map(credentialEdits)) ?? providerDraft();
+  configUnsaved.hidden = JSON.stringify(draft, null, 2) === serverConfig
+    && (!cwdInput || draftCwd() === savedCwd)
+    && (!scaleSelect || scaleSelect.value === savedScale);
+};
+cwdInput?.addEventListener("input", updateUnsaved);
+scaleSelect?.addEventListener("change", updateUnsaved);
 
 // Preserve undo for simple-form edits when someone changes a different
 // provider or an unrelated field in the JSON editor.
@@ -267,12 +285,6 @@ const updateProviderDesc = () => {
   configProviderDesc.textContent = providerDescription(configProvider.value);
 };
 
-const updateModelField = () => {
-  // Model catalog is managed automatically by each provider backend.
-  // No manual model selection is needed in the settings panel.
-  if (configModelField) configModelField.hidden = true;
-};
-
 const validateJson = () => {
   const val = configEditor.value;
   try {
@@ -300,6 +312,9 @@ const switchConfigMode = (mode) => {
   }
   resetApiKeyReveal();
   configMode = mode;
+  configSaveSimple.hidden = configReset.hidden = mode !== 'simple';
+  configFormat.hidden = configSave.hidden = mode !== 'advanced';
+  configValid.hidden = configInvalid.hidden = configUnsaved.hidden = true;
 
   configModeTabs.querySelectorAll(".p-seg-item").forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.mode === mode);
@@ -312,7 +327,6 @@ const switchConfigMode = (mode) => {
     acceptAdvancedDraft(edited);
     parseConfigToSimple(providerDraft());
     updateProviderDesc();
-    updateModelField();
     setConfigReady(configReady);
   } else {
     configBodySimple.setAttribute("hidden", "");
@@ -333,6 +347,7 @@ let _revealedApiKey = "";
 configApikey?.addEventListener("input", () => {
   apiKeyRequest++;
   _revealedApiKey = "";
+  updateUnsaved();
 });
 configApikeyToggle?.addEventListener("click", async () => {
   const request = ++apiKeyRequest;
@@ -394,13 +409,13 @@ configProvider?.addEventListener("change", () => {
   configApikey.value = typeof key === "string" ? key : "";
   originalApiKey = storedApiKey(simpleProviderId);
   updateProviderDesc();
-  updateModelField();
   setConfigReady(configReady);
 });
 
 let configOpener = null;
 export const setConfigOpen = async (on) => {
   const wasOpen = !configOverlay.hidden;
+  if (!on && autoApproveArmed) disarmAutoApprove();
   // Like other drawers, publish the layout state directly on the shell.
   document.querySelector('.app')?.classList.toggle('config-open', on);
   if (on && !wasOpen) {
@@ -455,20 +470,8 @@ export const setConfigOpen = async (on) => {
       configLoadRetry.hidden = false;
     }
 
-    // Default working directory
-    const cwdInput = document.getElementById("config-default-cwd");
-    if (cwdInput) {
-      try { cwdInput.value = localStorage.getItem("ash.default-cwd") ?? ""; } catch {}
-    }
-
-    // Display scale
-    const scaleSelect = document.getElementById("config-scale");
-    if (scaleSelect) {
-      try {
-        const saved = localStorage.getItem("ash.scale") ?? "1";
-        if (scaleSelect.querySelector(`option[value="${saved}"]`)) scaleSelect.value = saved;
-      } catch {}
-    }
+    loadLocalPreferences();
+    updateUnsaved();
   } else {
     const active = document.activeElement;
     const returnFocus = wasOpen && (!active || active === document.body || configOverlay.contains(active));
@@ -509,6 +512,7 @@ configEditor?.addEventListener("input", () => { resetApiKeyReveal(); validateJso
 
 configEditor?.addEventListener("keydown", (ev) => {
   if (ev.key === "Tab") {
+    if (ev.defaultPrevented || ev.isComposing || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     ev.preventDefault();
     const start = configEditor.selectionStart;
     const end = configEditor.selectionEnd;
@@ -557,7 +561,7 @@ let doSave = async (jsonStr, revision = "") => {
     setTimeout(pollModels, 1500);
     toast(t("config.save.done"), { type: "success" });
     // Surface the risky state after every settings save.
-    if (autoApproveToggle?.checked) {
+    if (autoApproveConfirmed && configOverlay.querySelector('[data-i18n="permission.auto_approve.legacy"]')?.hidden) {
       toast(t("permission.auto_approve.on"), { type: "info" });
     }
     return true;
@@ -630,24 +634,29 @@ configSaveSimple?.addEventListener("click", async () => {
   const config = buildConfig();
   if (!config) { toast(t("config.provider.required"), { type: "error" }); return; }
 
-  // Save default working directory
-  const cwdInput = document.getElementById("config-default-cwd");
-  if (cwdInput) {
-    const val = cwdInput.value.trim();
+  // Snapshot only this submission's edits. A reopened panel owns a new draft.
+  const cwd = cwdInput ? draftCwd() : savedCwd;
+  const scale = scaleSelect?.value ?? savedScale;
+  const cwdChanged = cwd !== savedCwd;
+  const scaleChanged = scale !== savedScale;
+  if (!await savePanelConfig(JSON.stringify(config, null, 2) + "\n")) return;
+
+  if (cwdChanged) {
     try {
-      if (val) localStorage.setItem("ash.default-cwd", val);
+      if (cwd) localStorage.setItem("ash.default-cwd", cwd);
       else localStorage.removeItem("ash.default-cwd");
-    } catch {}
+    } catch {
+      toast(t("config.save.failed", { msg: t("default.cwd") }), { type: "error" });
+    }
   }
-
-  // Save display scale
-  const scaleSelect = document.getElementById("config-scale");
-  if (scaleSelect) {
-    try { localStorage.setItem("ash.scale", scaleSelect.value); } catch {}
-    applyScale(scaleSelect.value);
+  if (scaleChanged) {
+    try {
+      localStorage.setItem("ash.scale", scale);
+      applyScale(scale);
+    } catch {
+      toast(t("config.save.failed", { msg: t("display.scale") }), { type: "error" });
+    }
   }
-
-  await savePanelConfig(JSON.stringify(config, null, 2) + "\n");
 });
 
 configFormat?.addEventListener("click", () => {
@@ -662,6 +671,7 @@ configReset?.addEventListener("click", () => {
   if (!configReady) return;
   credentialEdits.clear();
   inferDefaultFromKey = true;
+  loadLocalPreferences();
   resetApiKeyReveal();
   if (configMode === "advanced") {
     configEditor.value = serverConfig;
@@ -672,19 +682,11 @@ configReset?.addEventListener("click", () => {
     configEditor.value = serverConfig;
     parseConfigToSimple(JSON.parse(serverConfig || "{}"));
     updateProviderDesc();
+    updateUnsaved();
   }
 });
 
 configClose?.addEventListener("click", () => setConfigOpen(false));
-
-configModelRefresh?.addEventListener("click", async () => {
-  const generation = configLoadGeneration;
-  const catalog = await loadProviderCatalog({ force: true });
-  if (generation !== configLoadGeneration || !catalog) return;
-  panelProviderCatalog = catalog;
-  populateProviderSelect();
-  updateModelField();
-});
 
 document.addEventListener("langchange", () => {
   updateNotifyLabels();
@@ -696,20 +698,21 @@ document.addEventListener("langchange", () => {
   }
   if (configOverlay && !configOverlay.hasAttribute("hidden")) {
     updateProviderDesc();
-    if (configModelHint && !configModelField?.hidden) {
-      configModelHint.textContent = t("model.hint");
-    }
   }
 });
 
 // Directory picker for default cwd
 document.getElementById("config-cwd-pick")?.addEventListener("click", async () => {
-  const input = document.getElementById("config-default-cwd");
+  const input = cwdInput;
+  const generation = configLoadGeneration;
   if (!input) return;
   try {
     if (window.electronAPI?.pickDirectory) {
       const result = await window.electronAPI.pickDirectory();
-      if (result?.cwd) input.value = result.cwd;
+      if (result?.cwd && generation === configLoadGeneration && configReady && !configSaving) {
+        input.value = result.cwd;
+        updateUnsaved();
+      }
     }
   } catch {}
 });
@@ -722,6 +725,27 @@ const applyScale = (val) => {
 };
 
 import { registerPanel } from './panel-manager.js';
+// Granting requires a live approval card. Settings can only revoke.
+const revokeCollaboration = document.getElementById('config-revoke-collaboration');
+let grantSeq = 0;
+async function refreshCollaboration(revoke = false) {
+  const id = activeSessionId.peek(), seq = ++grantSeq;
+  if (!revokeCollaboration) return;
+  if (revoke && revokeCollaboration.dataset.sessionId !== id) return refreshCollaboration();
+  revokeCollaboration.dataset.sessionId = id;
+  revokeCollaboration.hidden = true;
+  if (!id) return;
+  try {
+    const response = await fetch(`/${id}/collaboration-grant`, { method: revoke ? 'DELETE' : 'GET' });
+    if (!response.ok) throw Error(`HTTP ${response.status}`);
+    const { active } = await response.json();
+    if (seq === grantSeq && id === activeSessionId.peek()) revokeCollaboration.hidden = !active;
+  } catch (error) {
+    if (revoke) { toast(String(error), { type: 'error' }); void refreshCollaboration(); }
+  }
+}
+revokeCollaboration?.addEventListener('click', () => void refreshCollaboration(true));
+
 // Auto-approve toggle — load when config panel opens
 const autoApproveToggle = document.getElementById("config-auto-approve");
 const autoApproveToggleLabel = autoApproveToggle
@@ -734,20 +758,36 @@ let autoApproveConfirmed = null;
 const loadAutoApprove = async () => {
   if (autoApproveSaving) return;
   const request = ++autoApproveSeq;
+  if (autoApproveToggle) autoApproveToggle.disabled = true;
+  const field = autoApproveToggle?.closest?.('.config-field');
+  const legacy = field?.querySelector('[data-i18n="permission.auto_approve.legacy"]');
+  const failure = field?.querySelector('[data-i18n="permission.auto_approve.failed"]');
   try {
     const r = await fetch("/api/settings/auto-approve");
-    if (r.ok) {
-      const { autoApprove } = await r.json();
-      if (request !== autoApproveSeq || autoApproveSaving) return;
-      autoApproveConfirmed = !!autoApprove;
-      if (autoApproveToggle) autoApproveToggle.checked = autoApproveConfirmed;
+    if (!r.ok) throw Error(`HTTP ${r.status}`);
+    const { autoApprove, scope } = await r.json();
+    if (request !== autoApproveSeq || autoApproveSaving) return;
+    if (typeof autoApprove !== 'boolean') throw Error('Invalid auto-approve response');
+    autoApproveConfirmed = autoApprove;
+    if (autoApproveToggle) {
+      autoApproveToggle.checked = autoApprove;
+      autoApproveToggle.indeterminate = false;
+      autoApproveToggle.disabled = false;
     }
-  } catch {}
+    if (legacy) legacy.hidden = !autoApprove || scope === 'all';
+    if (failure) failure.hidden = true;
+  } catch {
+    if (request !== autoApproveSeq || autoApproveSaving) return;
+    autoApproveConfirmed = null;
+    if (autoApproveToggle) autoApproveToggle.indeterminate = true;
+    if (legacy) legacy.hidden = true;
+    if (failure) failure.hidden = false;
+  }
 };
 
 const putAutoApprove = async (on) => {
   if (autoApproveSaving) return;
-  ++autoApproveSeq;
+  const write = ++autoApproveSeq;
   autoApproveSaving = true;
   if (autoApproveToggle) autoApproveToggle.disabled = true;
   const fail = (msg, detail) => {
@@ -759,7 +799,7 @@ const putAutoApprove = async (on) => {
     const r = await fetch("/api/settings/auto-approve", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ autoApprove: on }),
+      body: JSON.stringify({ autoApprove: on, scope: 'all' }),
     });
     if (!r.ok) {
       const text = await r.text();
@@ -767,13 +807,24 @@ const putAutoApprove = async (on) => {
       return;
     }
     autoApproveConfirmed = on;
-    if (autoApproveToggle) autoApproveToggle.checked = on;
+    if (autoApproveToggle) {
+      autoApproveToggle.checked = on;
+      const legacy = autoApproveToggle.closest?.('.config-field')?.querySelector('[data-i18n="permission.auto_approve.legacy"]');
+      if (legacy) legacy.hidden = true;
+    }
     if (on) toast(t("permission.auto_approve.on"), { type: "info" });
   } catch (e) {
-    fail(String(e?.message ?? e));
-  } finally {
+    // A lost acknowledgement is not a rejected write. Read back, never replay.
     autoApproveSaving = false;
-    if (autoApproveToggle) autoApproveToggle.disabled = false;
+    const refresh = loadAutoApprove();
+    const request = autoApproveSeq;
+    await refresh;
+    if (request === autoApproveSeq && autoApproveConfirmed !== on) toast(t("config.save.failed", { msg: String(e?.message ?? e) }), { type: "error" });
+  } finally {
+    if (write === autoApproveSeq) {
+      autoApproveSaving = false;
+      if (autoApproveToggle) autoApproveToggle.disabled = false;
+    }
   }
 };
 
@@ -914,7 +965,7 @@ const createNotifyField = () => {
 
 createNotifyField();
 
-registerPanel('config', { toggleBtnId: 'config-toggle', panelId: 'config-overlay', open: () => { setConfigOpen(true).then(loadAutoApprove); void loadNetworkPolicy(); }, close: () => setConfigOpen(false) });
+registerPanel('config', { toggleBtnId: 'config-toggle', panelId: 'config-overlay', open: () => { void setConfigOpen(true); void loadAutoApprove(); void refreshCollaboration(); void loadNetworkPolicy(); }, close: () => setConfigOpen(false) });
 
 // Network preferences save immediately, like the other system toggles.
 const proxyToggle = document.getElementById("config-network-proxy");

@@ -77,7 +77,7 @@ export default function activate(ctx) {
     }
     ctx.agent.registerTool({
         name: 'scheduled_task_create',
-        description: '仅在用户明确要求时，为当前对话创建单次或周期任务；不会立即执行。时间或重复规则不明确先询问。由宿主按插件设置授权；拒绝或结果不明不得自动重试。',
+        description: '仅在用户明确要求时，为当前对话创建单次或周期任务；不会立即执行。时间或重复规则不明确先询问。授权跟随「所有对话自动批准」；拒绝或结果不明不得自动重试。',
         readOnly: false, modifiesFiles: false,
         input_schema: { type: 'object', properties, required: ['title', 'message', 'cadence'], additionalProperties: false },
         async execute(args, _onChunk, execution) {

@@ -29,6 +29,16 @@ test('child saturation reserves foreground capacity, rotates conversations, and 
   const third = await a2;
   assert.deepEqual(seen, ['other', 'a1', 'b1', 'a2']);
   second(); third(); user(); independent();
+
+  // An earlier listener can release a slot during the same abort dispatch.
+  const shared = new AbortController();
+  const full = await Promise.all(['a', 'b'].map(id => queue.acquire('same', id, 'child')));
+  shared.signal.addEventListener('abort', full[0], { once: true });
+  const stopped = queue.acquire('same', 'queued', 'child', shared.signal);
+  const next = queue.acquire('same', 'live', 'child');
+  shared.abort(new Error('shared stop'));
+  await assert.rejects(stopped, /shared stop/);
+  (await next)(); full[1]();
 });
 
 test('children are not starved when both lanes have eligible demand', async () => {

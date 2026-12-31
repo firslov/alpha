@@ -107,4 +107,15 @@ test('remote enrollment and reconnect bypass proxy while model VPN policy remain
   await assert.rejects(remoteTransport.fetch(new URL(`http://127.0.0.1:${port}/mobile/redirect`),{redirect:'error'}));
   const abort=new AbortController();abort.abort();await assert.rejects(remoteTransport.fetch(new URL(`http://127.0.0.1:${port}/model`),{signal:abort.signal}));
   assert.equal(getGlobalDispatcher(),dispatcher);assert.equal(JSON.stringify(policy),snapshot);
+  // A failed durable disconnect must not claim to have disabled startup.
+  const disconnect=async()=>{
+    const req=Object.assign(Readable.from([]),{method:'POST',url:'/api/mobile/disconnect',headers:{'x-ashub-local':'1'}});
+    let code;await restored.handle(req,{writeHead:n=>code=n,end(){}});return code;
+  };
+  const failWrite=t.mock.method(restored.opts.store,'write',()=>{throw Error('fixture write failed');});
+  assert.notEqual(await disconnect(),200);assert.equal(restored.socket,null);
+  assert.equal(restored.status().status,'error');assert.equal(restored.status().enabled,true);
+  assert.match(restored.status().error,/重启/);
+  failWrite.mock.restore();assert.equal(await disconnect(),200);
+  assert.equal(restored.status().enabled,false);assert.equal(JSON.parse(saved).enabled,false);
 });

@@ -21,6 +21,11 @@ app.whenReady().then(async () => {
    const json = value => {res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
    if(req.url==='/fixture/' && req.method==='DELETE'){deletes++;if(failDelete){res.statusCode=500;return json({error:'delete failed'});}await new Promise(r=>setTimeout(r,60));sessions.splice(0,1);return json({ok:true});}
    if(req.url==='/api/extensions' && workflowFeature)return json({version:1,features:[workflowFeature]});
+   if(req.url==='/api/plugin-resources/fixture/fixture-progress?projectId=scale-0&view=quick-current-0') {
+    let raw=''; for await(const c of req)raw+=c;
+    if(raw && JSON.parse(raw).action==='clear-work') return json({confirmation:{id:'confirm-one',preview:{title:'清除当前工作流？',fields:[{label:'工作流',value:'review'}]}}});
+    return json({view:{actions:[],rows:raw?[]:[{title:'review',status:'验收阻塞',inlineActions:true,actions:[{id:'clear-work',label:'清除',values:{id:'one'}}]}],refresh:false}});
+   }
    if(req.url==='/api/sessions/pinned')return json({pinned});
    if(req.url==='/api/models')return json({providers:[{name:'codex',models:[{id:'gpt-6-astra',thinkingLevels:['low','high','max']},{id:'plain',thinkingLevels:[]}]}]});
    if(req.url==='/fixture/title') {let raw='';for await(const c of req)raw+=c;sessions[0].title=JSON.parse(raw).title;return json({ok:true,title:sessions[0].title});}
@@ -35,6 +40,7 @@ app.whenReady().then(async () => {
     return json(projects);
    }
    if(req.url==='/api/projects')return json(projects);
+   if(req.url.endsWith('/roles'))return json({projectId:req.url.split('/')[3],profiles:[]});
    if(req.url==='/sessions')return json(sessions);
    if(req.url==='/api/projects/workspaces')return json({});
    if(req.url==='/api/projects/session'){
@@ -60,13 +66,14 @@ app.whenReady().then(async () => {
   await wait(`!!document.querySelector('.project-toggle')`);
   assert.equal(await js(`document.querySelector('.project-toggle').getAttribute('aria-expanded')`),'false');
   await js(`document.querySelector('.project-toggle').click()`);
-  await wait(`!!document.querySelector('.project-group-actions button')`);
-  const openGroupMenu = `document.querySelector('.project-heading .project-more').click();`;
+  const manage = `document.querySelector('.project-heading .project-more')`;
   const openChatMenu = `document.querySelector('.project-chat-row .project-more').click();`;
-  await js(openGroupMenu);
-  await wait(`document.querySelector('.project-group-actions:popover-open .project-new-chat')?.textContent==='新建对话'`);
-  assert.equal(await js(`document.activeElement.classList.contains('project-new-chat')`),true);
-  await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`);
+  await js(`${manage}.focus();${manage}.click()`);
+  await wait(`document.querySelector('dialog[open] .project-add-conversation')?.textContent==='新建对话'`);
+  assert(await js(`${manage}.getAttribute('aria-haspopup')==='dialog' && document.activeElement===document.querySelector('dialog input') && !document.querySelector('.project-group-actions,.project-new-chat')`));
+  win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
+  win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
+  await wait(`!document.querySelector('dialog') && document.activeElement===${manage}`);
   assert.equal(await js(`document.querySelector('#projects .project-directory').textContent`),'research');
   assert.equal(await js(`document.querySelector('#projects .project-directory').title`),'/workspace/research');
   assert.equal(await js(`document.querySelector('.project-chat-location').textContent.includes('/workspace')`),false);
@@ -76,10 +83,21 @@ app.whenReady().then(async () => {
   await wait(`!document.querySelector('.project-chat-proxy').disabled`);
   await js(`${openChatMenu}document.querySelector('.project-chat-proxy').click()`);
   await wait(`document.querySelector('.project-chat-proxy').getAttribute('aria-pressed')==='false'`);assert.equal(policy.sessions.fixture,false);
+  const pickerInputs=`document.querySelectorAll('dialog .project-picker input')`;
+  const filter=`document.querySelector('dialog input[type=search]')`;
+  await js(`${manage}.click();${pickerInputs}[0].click();${filter}.value='补充';${filter}.dispatchEvent(new Event('input'));${filter}.focus()`);
   sessions.push({instanceId:'external',title:'补充资料',kind:'agent',cwd:'/workspace/references/外部文献',model:'gpt-6-astra',projectExternal:true});projects[0].sessionIds.push('external');
   // Simulate creation through a plugin/another client. No local store update,
   // tab switch or management dialog should be needed to see the new member.
   await wait(`!!document.querySelector('.project-chat-directory:not([hidden])')`,350);
+  assert.deepEqual(await js(`Array.from(${pickerInputs},c=>[c.checked,c.closest('label').hidden])`),[[false,true],[true,false]],'live membership and unsaved changes must coexist');
+  assert(await js(`document.activeElement===${filter} && ${filter}.value==='补充'`));
+  projects[0].sessionIds.pop();projects.push({id:'other',name:'移入项目',sessionIds:['external']});
+  const refreshPicker=()=>js(`import('/js/projects.js').then(m=>m.loadSidebarProjects()).then(()=>true)`);
+  await refreshPicker();
+  assert(await js(`!${pickerInputs}[1].checked && ${pickerInputs}[1].closest('label').textContent.includes('移入项目')`),'source project did not update');
+  projects.pop();projects[0].sessionIds.push('external');await refreshPicker();
+  await js(`document.querySelector('dialog').close()`);await wait(`!document.querySelector('dialog')`);
   assert.equal(await js(`document.querySelector('.project-chat-directory:not([hidden])').textContent`),'其他目录 · 外部文献');
   assert.equal(await js(`document.querySelector('.project-chat-directory:not([hidden])').title`),'/workspace/references/外部文献');
   await fs.promises.writeFile(path.join(tmp,'ashub-project-directory.png'),(await win.webContents.capturePage()).toPNG());
@@ -91,8 +109,8 @@ app.whenReady().then(async () => {
   await js(externalPin+`.closest('.project-chat-row').querySelector('.project-more').click();`+externalPin+'.click()');
   await wait(`document.querySelector('.project-chat').pathname==='/fixture/' && ${externalPin}.getAttribute('aria-pressed')==='false'`);
   sessions.pop();projects[0].sessionIds.pop();
-  await wait(`!document.querySelector('.project-chat-directory:not([hidden])') && !!document.querySelector('.project-group-actions button')`,350);
-  await js(`${openGroupMenu}document.querySelector('.project-group-actions:popover-open .project-new-chat').click()`);
+  await wait(`!document.querySelector('.project-chat-directory:not([hidden])') && !${manage}.hidden`,350);
+  await js(`${manage}.click();document.querySelector('dialog .project-add-conversation').click()`);
   await wait(`!!document.querySelector('dialog input[name=title]')`);
   assert.equal(await js(`document.querySelector('dialog .project-directory').textContent`),'/workspace/research');
   assert.equal(await js(`document.querySelector('dialog input[name=cwd]')===null`),true);
@@ -138,7 +156,7 @@ app.whenReady().then(async () => {
     await fs.promises.writeFile(path.join(tmp,'ashub-project-root-'+width+'.png'),(await win.webContents.capturePage()).toPNG());
   }
   await js(`document.querySelector('dialog').close()`);await wait(`!document.querySelector('dialog')`);
-  await js(`${openGroupMenu}document.querySelector('.project-group .project-manage').click();document.querySelector('dialog .project-delete').click()`);
+  await js(`${manage}.click();document.querySelector('dialog .project-delete').click()`);
   assert.equal(await js(`document.querySelector('.project-delete-options').hidden`),false);
   assert.equal(await js(`document.querySelector('.project-delete-options input').checked`),true);
   for (const width of [1180,390]) {
@@ -189,7 +207,7 @@ app.whenReady().then(async () => {
   await js(`document.querySelector('#sessions .session-title-edit').dispatchEvent(new Event('blur'))`);
   for (const control of ['session-close', 'session-archive-btn']) {
    const button = `document.querySelector('#sessions [data-session-id="bbbbbb"] .${control}')`;
-   await js(`${button}.focus()`);
+   await js(`${button}.closest('li').querySelector('.session-more').click();${button}.focus()`);
    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
    win.webContents.sendInputEvent({type:'char',keyCode:'\r'});
    await wait(`${button}.hasAttribute('data-confirm')`);
@@ -201,6 +219,8 @@ app.whenReady().then(async () => {
    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
    win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
    await wait(`!${button}.hasAttribute('data-confirm') && document.activeElement===${button}`);
+   await js(`${button}.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`);
+   assert(await js(`document.activeElement===${button}.closest('li').querySelector('.session-more')`));
   }
   sessions[1].title='Live title';
   await js(`import('/js/sidebar.js').then(m=>m.updateSessionTitle('bbbbbb','Live title'))`);
@@ -326,7 +346,7 @@ app.whenReady().then(async () => {
   await js(`window.focusedBefore=document.activeElement;window.topBefore=focusedBefore.getBoundingClientRect().top;`);
   sessions.find(s=>s.projectId==='scale-10').waitingApproval=true;
   await js(`document.dispatchEvent(new CustomEvent('ash:sessions-changed'))`);
-  await wait(`document.querySelector('[data-project-id="scale-10"] .project-summary:not([hidden])')!==null`);
+  await wait(`document.querySelector('[data-project-group="scale-10"] .project-heading .project-summary:not([hidden])')!==null`);
   assert(await js(`document.activeElement===focusedBefore && Math.abs(focusedBefore.getBoundingClientRect().top-topBefore)<=2`));
   await js(`document.querySelector('.app').style.setProperty('--sidebar-w','200px');document.activeElement.closest('.project-chat-row').querySelector('.project-more').focus()`);
   // The grid transition can still be at its initial width immediately after focus.
@@ -380,6 +400,7 @@ app.whenReady().then(async () => {
   await js(`document.querySelector('#sidebar-toggle').click()`);
   for (const control of ['session-close','session-archive-btn']) {
     const target = `document.querySelector('#sessions li[data-session-id] .${control}')`;
+    await js(`${target}.closest('li').querySelector('.session-more').click()`);
     await wait(`!document.querySelector('.app').classList.contains('sidebar-collapsed') && ${target}.getClientRects().length>0`);
     await js(`${target}.focus();${target}.click()`);
     assert(await js(`document.activeElement===${target}`));
@@ -388,6 +409,9 @@ app.whenReady().then(async () => {
     win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
     await wait(`!${target}.hasAttribute('data-confirm') || document.querySelector('.app').classList.contains('sidebar-collapsed')`);
     assert(await js(`document.activeElement===${target} && !document.querySelector('.app').classList.contains('sidebar-collapsed')`),'Escape should cancel only the pending row action, not close the drawer');
+    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
+    win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
+    await wait(`document.activeElement===${target}.closest('li').querySelector('.session-more') && !document.querySelector('.session-menu:popover-open')`);
   }
   win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
   win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
@@ -414,16 +438,25 @@ app.whenReady().then(async () => {
   await wait(`innerWidth>700`);
   assert(await js(`document.querySelector('[data-project-group="scale-29"] .project-other-toggle').getAttribute('aria-expanded')==='true'`), 'search must expand a folded match');
   assert(await js(`!localStorage.getItem('ash.project-others-expanded')`), 'search must not change the saved disclosure');
-  const large = projects.find(p=>p.id==='scale-0'), [coordinator, approver, done] = large.sessionIds;
-  Object.assign(sessions.find(s=>s.instanceId===coordinator),{isProcessing:true,queuedCount:3});
-  Object.assign(sessions.find(s=>s.instanceId===approver),{waitingApproval:true,isProcessing:true});
-  Object.assign(sessions.find(s=>s.instanceId===done),{hasUnread:true});
+  const large = projects.find(p=>p.id==='scale-0'), [coordinator, approver, done, runner] = large.sessionIds;
+  const pinnedChat = sessions.find(s=>s.instanceId===coordinator);
+  pinnedChat.isProcessing=true;
   await js(`document.dispatchEvent(new CustomEvent('ash:sessions-changed'));document.querySelector('[data-project-id="scale-0"]').click()`);
   const group = `document.querySelector('[data-project-group="scale-0"]')`;
   const disclosure = `${group}.querySelector('.project-other-toggle')`;
   const metrics = `${group}.querySelector('.project-other-status')`;
+  const summary = `${group}.querySelector('.project-summary')`;
   const visibleRows = `Array.from(${group}.querySelectorAll('.project-chat')).filter(n=>n.getClientRects().length).length`;
-  await wait(`${metrics}?.textContent.includes('1 项执行中')`);
+  await wait(`${summary}.title==='1 项执行中' && ${group}.querySelector('.project-chat-dot.running')`);
+  assert(await js(`${metrics}.hidden && !${metrics}.textContent && ${disclosure}.title==='暂无待处理活动'`), 'a running pin is not activity in other conversations');
+  pinnedChat.queuedCount=3;
+  Object.assign(sessions.find(s=>s.instanceId===approver),{waitingApproval:true,isProcessing:true});
+  Object.assign(sessions.find(s=>s.instanceId===done),{hasUnread:true});
+  Object.assign(sessions.find(s=>s.instanceId===runner),{isProcessing:true,queuedCount:2});
+  await js(`document.dispatchEvent(new CustomEvent('ash:sessions-changed'))`);
+  await wait(`${summary}.title.includes('2 项执行中')`);
+  assert.equal(await js(`${summary}.title`),'1 项待处理 · 2 项执行中 · 2 个对话有排队 · 1 项新结果');
+  assert.equal(await js(`${disclosure}.getAttribute('aria-label')`),'其他对话 · 119 · 1 项待处理 · 1 项执行中 · 1 个对话有排队 · 1 项新结果');
   assert.equal(await js(`${disclosure}.getAttribute('aria-expanded')`),'false');
   assert.equal(await js(`${metrics}.hidden`),false);
   assert.equal(await js(`${group}.querySelector('.project-other-count').textContent`),'119');
@@ -442,6 +475,15 @@ app.whenReady().then(async () => {
     assert.equal(await js(visibleRows),120);
     assert.equal(await js(`${metrics}.hidden`),true,'expanded list does not repeat the visual status summary');
     assert.equal(await js(`localStorage.getItem('ash.project-others-expanded')`),'["scale-0"]');
+    await js(`${group}.querySelector('.project-other-list .project-chat').focus()`);
+    assert(await js(`document.activeElement.pathname==='/${approver}/'`));
+    large.sessionIds.splice(1,1);
+    await js(`import('/js/projects.js').then(m=>m.loadSidebarProjects()).then(()=>true)`);
+    assert.equal(await js(visibleRows),119);
+    assert(await js(`document.activeElement===${disclosure}`),'a removed member must leave keyboard focus on its disclosure');
+    large.sessionIds.splice(1,0,approver);
+    await js(`import('/js/projects.js').then(m=>m.loadSidebarProjects()).then(()=>true)`);
+    assert.equal(await js(visibleRows),120);
     await press(' ','Space',32);
     assert.equal(await js(visibleRows),1);
     assert(await js(`document.activeElement===${disclosure}`));
@@ -480,15 +522,15 @@ app.whenReady().then(async () => {
         const {first, layout} = await js(`(async () => {
           const measure = () => {
             const list = document.querySelector('#projects'), group = ${group};
-            const header = group.querySelector('.project-toggle'), title = group.querySelector('.project-name');
-            const controls = group.querySelector('.project-heading .project-more'), progress = group.querySelector('.project-sidebar-progress');
+            const header = group.querySelector('.project-labels'), title = group.querySelector('.project-name');
+            const controls = group.querySelector('.project-heading .project-more'), progress = header.querySelector('.project-workflow-icon:not([hidden])');
             const row = group.querySelector('.project-chat'), rowControls = row.closest('.project-chat-row').querySelector('.project-more');
             const count = group.querySelector('.project-count'), bounds = n => n.getBoundingClientRect();
             return { client: list.clientWidth, scroll: list.scrollWidth, gutter: list.offsetWidth - list.clientWidth,
               title: title.clientWidth, row: row.querySelector('.project-chat-name').clientWidth,
               countFits: count.textContent === '120' && count.clientWidth > 0 && count.scrollWidth <= count.clientWidth + 1,
-              progress: bounds(progress).width, headingGap: bounds(progress.hidden ? controls : progress).left - bounds(header).right,
-              progressGap: progress.hidden ? null : bounds(controls).left - bounds(progress).right,
+              progress: !!progress && bounds(progress).width >= 12 && bounds(progress).height >= 12 && bounds(progress).right <= bounds(header).right,
+              headingGap: bounds(controls).left - bounds(header).right,
               rowGap: bounds(rowControls).left - bounds(row).right, headingControl: bounds(controls).width, rowControl: bounds(rowControls).width,
               border: getComputedStyle(group.querySelector('.project-details')).borderInlineStartWidth };
           };
@@ -500,15 +542,16 @@ app.whenReady().then(async () => {
         if (gutter !== null) assert.equal(layout.gutter, gutter, 'fixture must reserve a real scrollbar gutter');
         assert(layout.scroll <= layout.client + 1 && layout.title >= 46 && layout.row >= 48 && layout.countFits &&
           layout.headingGap > 0 && layout.rowGap > 0 && layout.headingControl >= 24 && layout.rowControl >= 24 &&
-          (withWorkflow ? layout.progress >= 24 && layout.progressGap > 0 : layout.progress === 0) && layout.border === '1px',
+          layout.progress === withWorkflow && layout.border === '1px',
           `145px sidebar, ${theme}, ${gutter ?? 'native'}px scrollbar, workflow=${withWorkflow}: ${JSON.stringify({first,layout})}`);
       } finally {
         if (css !== null) await win.webContents.removeInsertedCSS(css);
       }
     }
   };
-  for (const theme of ['light', 'dark']) {
-    await checkNarrowLayout(theme, false);
+  const checkSidebar = async withWorkflow => {
+   for (const theme of ['light', 'dark']) {
+    await checkNarrowLayout(theme, withWorkflow);
     if (process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR) {
       await setSidebarWidth(256);
       const bounds = await js(`(async () => {
@@ -519,16 +562,73 @@ app.whenReady().then(async () => {
         const {left, top, right, bottom} = document.querySelector('.sidebar').getBoundingClientRect();
         return {x: Math.ceil(left), y: Math.ceil(top), width: Math.floor(right-left), height: Math.min(520, Math.floor(bottom-top))};
       })()`);
-      fs.writeFileSync(path.join(process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR, `project-sidebar-${theme}.png`), (await win.webContents.capturePage(bounds)).toPNG());
+      fs.writeFileSync(path.join(process.env.ASHUB_PROJECT_SIDEBAR_PREVIEW_DIR, `project-sidebar-${theme}${withWorkflow?'-active':''}.png`), (await win.webContents.capturePage(bounds)).toPNG());
     }
-  }
+   }
+  };
+  await checkSidebar(false);
   workflowFeature = {id:'fixture-progress',name:'Fixture progress',scope:'application',state:'active',enabled:true,
     pluginId:'fixture',projectResources:[{id:'fixture-progress',placement:'project-progress'}]};
-  large.activities = [{sessionId:coordinator,pluginId:'fixture',progress:{resourceId:'fixture-progress',running:1,confirmation:0}}];
+  large.activities = [{sessionId:coordinator,pluginId:'fixture',state:'running',label:'review · 第 3 轮 · 已验收 1/2 步',progress:{resourceId:'fixture-progress',running:1,confirmation:0}}];
   await js(`(async () => { await (await import('/js/extensions/feature-state.js')).refreshFeaturesForNavigation();
     await (await import('/js/projects.js')).loadSidebarProjects(); })()`);
-  await wait(`${group}.querySelector('.project-sidebar-progress').dataset.state === 'running'`);
-  for (const theme of ['light', 'dark']) await checkNarrowLayout(theme, true);
+  await js(`${group}.querySelector('.project-heading .project-more').click()`);
+  assert(await js(`!!document.querySelector('dialog[open] .project-section-head .project-add-conversation')`));
+  assert.equal(await js(`!!${group}.querySelector('.project-group-actions,.project-sidebar-progress,.project-workflows,.project-usage,.project-history,.project-graph')`),false);
+  const entry = `document.querySelector('dialog[open] .project-dialog-head .project-workflow-icon')`;
+  const rename = `document.querySelector('dialog[open] .project-editor input')`;
+  const updateCatalog = () => js(`import('/js/extensions/feature-state.js').then(m=>m.refreshFeaturesForNavigation())`);
+  await js(`${rename}.value='unsaved draft'; ${rename}.focus()`);
+  const liveFeature=workflowFeature; workflowFeature=null; await updateCatalog();
+  assert(await js(`!${entry}?.getClientRects().length`),'retired workflow entry is not actionable');
+  workflowFeature=liveFeature; await updateCatalog();
+  assert(await js(`!!${entry}?.getClientRects().length && ${rename}.value==='unsaved draft' && document.activeElement===${rename}`),'catalog recovery preserves editor focus and unsaved draft');
+  await js(`document.querySelector('dialog').close()`);
+  await wait(`!document.querySelector('dialog')`);
+  const flow = `${group}.querySelector('.project-workflow-icon')`;
+  assert(await js(`${flow}.matches('.running') && ${flow}.title.includes('第 3 轮') && ${flow}.closest('button').getAttribute('aria-label').includes('1/2')`));
+  await checkSidebar(true);
+  await js(`${flow}.click()`);
+  const quick = 'dialog.project-flow-dialog[open]';
+  await wait(`document.querySelector('${quick} [data-resource-action="clear-work"]')`);
+  assert(await js(`${group}.querySelector('.project-toggle').getAttribute('aria-expanded')==='true' && ${flow}.matches('button')`));
+  await js(`document.querySelector('${quick} [data-resource-action="clear-work"]').click()`);
+  await wait(`document.querySelector('${quick} .extension-resource-confirm')`);
+  await js(`document.querySelector('${quick} .extension-resource-confirm .p-btn').click()`);
+  await wait(`document.querySelector('${quick} [data-resource-action="clear-work"]')`);
+  await js(`document.querySelector('${quick}').close()`); await wait(`!document.querySelector('dialog')`);
+  const reload = () => js(`import('/js/projects.js').then(m => m.loadSidebarProjects()).then(()=>true)`);
+  large.activities[0].state='paused'; large.activities[0].progress.running=0;
+  await reload();
+  assert(await js(`${flow}.matches('.paused:not([hidden])') && !${flow}.getAnimations({subtree:true}).length`));
+  large.activities=[{id:'a'.repeat(64),sessionId:coordinator,state:'error',label:'BZ-P16-20 · 接续异常，已暂停'},
+    {id:'build',sessionId:coordinator,state:'running',label:'正在构建'}]; await reload();
+  assert.equal(await js(`${group}.querySelector('.project-activity').textContent`),'正在构建');
+  large.activities.pop(); await reload();
+  assert(await js(`${group}.querySelector('.project-activity').hidden && !${group}.textContent.includes('接续异常')`));
+  // Exercise the actual host projection: a normal activity can have the same
+  // shape as an old workflow card, even while another plugin owns the board.
+  const {PluginActivities}=require('../dist/services/plugin-activities.js');
+  const hints=new PluginActivities(()=>true,()=>{}), build=new AbortController();
+  const hint={id:'b'.repeat(64),projectId:large.id,sessionId:coordinator,state:'running',label:'build · 编译'};
+  hints.bind('compiler',build.signal).replace([hint]);
+  large.activities.push(...hints.list(large.id));await reload();
+  assert.equal(await js(`${group}.querySelector('.project-activity').textContent`),hint.label);
+  build.abort();large.activities=hints.list(large.id);await reload();
+  assert(await js(`${group}.querySelector('.project-activity').hidden`));
+  assert(await js(`${flow}.hidden && !${flow}.title && !${flow}.closest('button').getAttribute('aria-label').includes('review')`));
   console.log('PASS pinned project folds 119 conversations, keyboard disclosure and 12 narrow layouts with/without an active workflow');
+  await js(`${disclosure}.focus()`);
+  assert(await js(`document.activeElement===${disclosure}`));
+  projects.splice(projects.indexOf(large),1); await reload();
+  assert.equal(await js(`document.activeElement.dataset.projectId`),'scale-1','removing a focused project moves focus to its next heading');
+  await js(`document.getElementById('sidebar-search-toggle').focus()`);
+  projects.splice(0,projects.length-1); await reload();
+  assert.equal(await js(`document.activeElement.id`),'sidebar-search-toggle','background removal must not steal focus');
+  await js(`document.querySelector('.project-toggle').focus()`);
+  assert(await js(`document.activeElement.matches('.project-toggle')`));
+  projects.length=0; await reload();
+  assert.equal(await js(`document.activeElement.id`),'project-create','removing the last focused project leaves a keyboard target');
+  console.log('PASS removing a focused project moves focus to its next heading or create, without stealing outside focus');
  }finally{win?.destroy();server?.closeAllConnections();await new Promise(r=>server?server.close(r):r());clearTimeout(watchdog);fs.rmSync(tmp,{recursive:true,force:true});}
 }).then(()=>app.exit(0),e=>{console.error(e);app.exit(1);});

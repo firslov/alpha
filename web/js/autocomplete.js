@@ -132,7 +132,8 @@ export const attachAutocomplete = ({ inputEl, listEl, fetcher, accept, shouldOpe
   inputEl.addEventListener("compositionstart", () => { composing = true; close(); });
   inputEl.addEventListener("compositionend", () => { composing = false; request(); });
   inputEl.addEventListener("keydown", (ev) => {
-    if (!state.open) return;
+    if (!state.open || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === 'Tab' && (ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey)) return;
     if (ev.key === "Escape") {
       // Dismiss the visible menu even when its choices are already stale.
       // An already-queued caret event at this position must not reopen it.

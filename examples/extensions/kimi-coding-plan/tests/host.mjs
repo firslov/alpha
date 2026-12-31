@@ -8,6 +8,7 @@ const host = process.env.ASHUB_TEST_ROOT;
 test("real alpha loader and kernel integration", { skip: !host }, async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "kimi-host-test-"));
   process.env.AGENT_SH_HOME = dir;
+  process.env.KIMI_CODE_HOME = path.join(dir, 'kimi');
   process.env.KIMI_API_KEY = "fixture";
   const nativeFetch = globalThis.fetch;
   let calls = [],
@@ -83,10 +84,7 @@ test("real alpha loader and kernel integration", { skip: !host }, async () => {
     "ashub-kimi-coding-plan",
   );
   const settings = path.join(dir, "settings.json");
-  await fs.writeFile(
-    settings,
-    JSON.stringify({ extensions: [path.join(root, "index.mjs")] }),
-  );
+  await fs.writeFile(settings, "{}");
   const cores = [],
     runtimes = [];
   try {
@@ -97,7 +95,7 @@ test("real alpha loader and kernel integration", { skip: !host }, async () => {
       preparePluginRegistrations(ctx);
       activateAgent(ctx);
       preparePluginRegistrations(ctx);
-      await loadBuiltinExtensions(
+      const builtinNames = await loadBuiltinExtensions(
         ctx,
         i === 2
           ? ["slash-commands", "codex-provider", "file-autocomplete"]
@@ -105,20 +103,13 @@ test("real alpha loader and kernel integration", { skip: !host }, async () => {
       );
       const runtime = new PluginRuntime(settings);
       runtimes.push(runtime);
-      await runtime.load(ctx);
-      assert.equal(
-        runtime.status[0].state,
-        "loaded",
-        JSON.stringify(runtime.status),
-      );
-      ctx.bus.emit("core:extensions-loaded", {
-        names: ["ashub-kimi-coding-plan"],
-      });
-      const models = ctx.call("agent:get-models");
-      assert.equal(
-        models.find((m) => m.provider === "kimi-coding-plan").id,
-        "k3",
-      );
+      // The host loads Kimi before user extensions, not from a profile entry.
+      await runtime.loadKimi(ctx);
+      const userNames = await runtime.load(ctx);
+      assert.deepEqual(userNames, ["项目管理", "定时任务"], JSON.stringify(runtime.status));
+      ctx.bus.emit("core:extensions-loaded", { names: [...builtinNames, ...userNames] });
+      const kimiModels = () => ctx.call("agent:get-models").filter(m => m.provider === "kimi-coding-plan");
+      assert.deepEqual(kimiModels().map(m => m.id), ["k3"]);
       const endpoint = ctx.call("agent:resolve-endpoint", {
         provider: "kimi-coding-plan",
         id: "k3",
@@ -158,7 +149,10 @@ test("real alpha loader and kernel integration", { skip: !host }, async () => {
         false,
         "refresh must not temporarily unregister the active provider",
       );
-      if (i === 0) runtime.close();
+      if (i === 0) {
+        runtime.close();
+        assert.deepEqual(kimiModels(), []);
+      }
     }
     console.log(
       "PASS: manifest, real alpha plugin loader, two isolated kernel instances, model catalog, native LlmClient SSE/tool parsing, output cap, disable cleanup",

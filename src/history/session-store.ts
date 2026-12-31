@@ -136,6 +136,11 @@ export interface SessionStoreOpts extends HistoryWriterLifecycle {
   readOnly?: boolean;
 }
 
+// A valid branch can exceed V8's string limit even when each entry fits.
+function copyProjectedMessages(messages: AgentMessage[]): AgentMessage[] {
+  return projectToolCalls(messages).messages.map(message => JSON.parse(JSON.stringify(message)));
+}
+
 export class SessionStore {
   private entriesPath: string;
   private leafPath: string;
@@ -355,7 +360,7 @@ export class SessionStore {
     const record = JSON.stringify(e) + "\n" + JSON.stringify({ type: "leaf", leafId: e.id }) + "\n";
     if (transaction) {
       const view = this.readBranchEntries([...branch, e]);
-      const projected = { messages: JSON.parse(JSON.stringify(projectToolCalls(view.messages).messages)) as AgentMessage[], entryIds: view.entryIds };
+      const projected = { messages: copyProjectedMessages(view.messages), entryIds: view.entryIds };
       if (!transaction.isCurrent()) return null;
       // A bounded checkpoint record, the live guard and replacement share
       // one synchronous boundary. Never index a rejected checkpoint.
@@ -412,7 +417,11 @@ export class SessionStore {
         seenCheckpoints.add(checkpoint.id);
         const source = this.getBranch(checkpoint.parentId);
         const end = source.findIndex(entry => entry.id === checkpoint.firstKeptId);
-        if (end >= 0) { stack.push(...source.slice(0, end).reverse()); continue; }
+        if (end >= 0) {
+          // A long-lived checkpoint can exceed V8's argument limit for push(...prefix).
+          for (let i = end - 1; i >= 0; i--) stack.push(source[i]!);
+          continue;
+        }
       }
       if (!seenMessages.has(e.id)) { seenMessages.add(e.id); out.push(e); }
     }
@@ -427,7 +436,7 @@ export class SessionStore {
     const { messages, entryIds } = this.readBranchContext(leafId);
     // The kernel owns the restored messages. It must not be able to mutate
     // nested tool arguments, content parts or metadata in the journal index.
-    return { messages: JSON.parse(JSON.stringify(projectToolCalls(messages).messages)) as AgentMessage[], entryIds };
+    return { messages: copyProjectedMessages(messages), entryIds };
   }
 
   /** Unprojected comparison view. Callers must not mutate journal messages. */
@@ -453,7 +462,8 @@ export class SessionStore {
       const memory = validateCheckpointMemory(checkpoint, new Set(sources.map(e => e.id)));
       const summary = checkpoint ? renderMemory(sources, memory ?? fallbackMemory(sources),
         memory ? checkpoint.mode : 'fallback', checkpoint.userQuotes) : renderEvictedSummary(branch, startIdx);
-      messages.push({ role: "user", content: summary, ...(checkpoint ? { meta: { ashubCheckpoint: c.id } } : {}) });
+      // Legacy cuts also have a durable identity, even without generated memory.
+      messages.push({ role: "user", content: summary, meta: { ashubCheckpoint: c.id } });
       entryIds.push(null);
     }
     for (let i = startIdx; i < branch.length; i++) {
@@ -487,60 +497,63 @@ export class SessionStore {
     try {
       this.meta = JSON.parse(fs.readFileSync(this.metaPath, "utf-8")) as SessionMeta;
     } catch { this.meta = { createdAt: 0 }; }
-    let raw: string;
-    try { raw = fs.readFileSync(this.entriesPath, "utf-8"); }
-    catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return; throw err; }
-    // Detect a torn tail: a process killed mid-append leaves a final line
-    // that lacks its trailing newline or fails to parse. Left in place, the
-    // next append would glue onto it and the combined line would be skipped
-    // as malformed, permanently losing entries. Truncate back to the end of
-    // the last complete line.
-    if (raw) {
-      const lines = raw.split("\n");
-      let lastIdx = lines.length - 1;
-      if (lines[lastIdx] === "") lastIdx--;
-      // Keep a complete final line even when it lacks its trailing newline:
-      // a process killed mid-append can leave the buffer cut exactly between
-      // the last entry and the "\n", and that entry is fully recoverable.
-      // Only truncate when the tail genuinely fails to parse.
-      let tailOk = lastIdx < 0;
-      if (!tailOk) {
-        try { JSON.parse(lines[lastIdx]!); tailOk = true; } catch { /* torn */ }
-      }
-      if (!tailOk && this.sealed) {
-        raw = lines.slice(0, lastIdx).join("\n");
-      } else if (!tailOk) {
-        let keepBytes = 0;
-        for (let i = 0; i < lastIdx; i++) keepBytes += Buffer.byteLength(lines[i]!) + 1;
-        try {
-          fs.truncateSync(this.entriesPath, keepBytes);
-          console.warn(`[session-store] truncated ${Buffer.byteLength(raw) - keepBytes} torn byte(s) from tail of ${this.entriesPath}`);
-          raw = lines.slice(0, lastIdx).join("\n");
-        } catch (err) { throw new Error(`Cannot repair history tail: ${String(err)}`); }
-      } else if (!this.sealed && !raw.endsWith("\n")) {
-        // A complete final line that lost its trailing newline (torn between
-        // the entry and the "\n") parses fine, but the file is left without a
-        // newline.  Restore it so the next append doesn't glue its first line
-        // onto this one — otherwise the combined line becomes malformed and
-        // both entries are dropped on the next load().
-        try { fs.appendFileSync(this.entriesPath, "\n"); }
-        catch (err) { throw new Error(`Cannot repair history newline: ${String(err)}`); }
-      }
-    }
+    let fd: number;
+    try { fd = fs.openSync(this.entriesPath, 'r'); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') return; throw err; }
     let journalLeaf: string | undefined;
-    for (const line of raw.split("\n")) {
-      if (!line) continue;
-      try {
-        const record = JSON.parse(line);
-        if (record.type === "leaf") {
-          if (typeof record.leafId === "string") journalLeaf = record.leafId;
-          continue;
+    let offset = 0, tornAt: number | undefined, needsNewline = false;
+    try {
+      // Split on LF bytes before decoding. A journal can exceed V8's string
+      // limit, and a UTF-8 character can span two reads of the same record.
+      const buffer = Buffer.allocUnsafe(256 * 1024);
+      const parts: Buffer[] = [];
+      const accept = (line: Buffer, terminated: boolean) => {
+        const start = offset;
+        offset += line.length + (terminated ? 1 : 0);
+        tornAt = undefined;
+        let record;
+        try { record = JSON.parse(line.toString('utf8')); }
+        catch (err) {
+          if (!(err instanceof SyntaxError)) throw err;
+          tornAt = start; // Malformed interior records are skipped, never truncated.
+          return;
         }
-        const e = record as SessionEntry;
-        if (!e.id) continue;
-        this.entries.set(e.id, e);
-        if (e.type === "session") this.rootId = e.id;
-      } catch { /* skip malformed */ }
+        if (record?.type === 'leaf') {
+          if (typeof record.leafId === 'string') journalLeaf = record.leafId;
+        } else if (record?.id) {
+          this.entries.set(record.id, record);
+          if (record.type === 'session') this.rootId = record.id;
+        }
+      };
+      for (;;) {
+        const size = fs.readSync(fd, buffer, 0, buffer.length, null);
+        if (!size) break;
+        const chunk = buffer.subarray(0, size);
+        let start = 0;
+        for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+          const tail = chunk.subarray(start, end);
+          accept(parts.length ? Buffer.concat([...parts, tail]) : tail, true);
+          parts.length = 0;
+          start = end + 1;
+        }
+        if (start < size) parts.push(Buffer.from(chunk.subarray(start)));
+      }
+      if (parts.length) {
+        accept(Buffer.concat(parts), false);
+        needsNewline = true;
+      }
+    } finally { fs.closeSync(fd); }
+    if (!this.rootId) return; // Never modify a file the constructor will reject.
+    // Repair only after a successful read to EOF. Keep a parseable last
+    // record even if the newline was lost during the last append.
+    if (!this.sealed && tornAt !== undefined) {
+      try {
+        fs.truncateSync(this.entriesPath, tornAt);
+        console.warn(`[session-store] truncated ${offset - tornAt} torn byte(s) from tail of ${this.entriesPath}`);
+      } catch (err) { throw new Error(`Cannot repair history tail: ${String(err)}`); }
+    } else if (!this.sealed && needsNewline) {
+      try { fs.appendFileSync(this.entriesPath, '\n'); }
+      catch (err) { throw new Error(`Cannot repair history newline: ${String(err)}`); }
     }
     for (const entry of this.entries.values()) this.transcript.add(entry);
     try {

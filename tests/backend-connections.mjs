@@ -28,6 +28,34 @@ test('backend registration and secrets are plugin scoped; open is explicit; arbi
  f.plugin.abort();assert.equal((await f.request(a.id,'sessions')).status,410);assert.equal(f.registry.list().length,1);
  await assert.rejects(a.open());assert.equal(f.opened.length,1,'disabled plugin cannot open windows');
 });
+test('info and serialization stop at adapter revocation',async t=>{
+ const f=await fixture(t);let calls=0,h;
+ const a=adapter({status(){calls++;return 'online';}});Object.defineProperty(a,'label',{get(){h?.dispose();return 'name';}});
+ h=f.scoped.register('first',a);const info=await fetch(`${f.url}/api/backends/${h.id}/info`);
+ const second=f.scoped.register('second',adapter({async request(){return {toJSON(){second.dispose();return 'obsolete';}};}}));
+ const result=await f.request(second.id,'sessions');
+ assert.deepEqual([info.ok,calls,result.ok,(await result.text()).includes('obsolete')],[false,0,false,false]);
+});
+test('reading the request method can revoke it before dispatch',async t=>{
+ const f=await fixture(t),a=adapter();let h,calls=0;
+ Object.defineProperty(a,'request',{get(){h?.dispose();return async()=>{calls++;};}});
+ h=f.scoped.register('machine',a);assert.equal((await f.request(h.id,'sessions')).status,410);assert.equal(calls,0);
+});
+test('adapter failures never return a successful status',async t=>{
+ const f=await fixture(t),h=f.scoped.register('machine',adapter({async request(_,args){throw Object.assign(Error('failure'),args);}}));
+ for(const status of [200,204,403,undefined])assert.equal((await f.request(h.id,'sessions',{status})).status,status===403?403:502);
+});
+test('revocation settles HTTP even if an adapter ignores cancellation',async t=>{
+ const f=await fixture(t),started=deferred(),late=deferred();
+ const entry=f.scoped.register('machine',adapter({request:()=>{started.resolve();return late.promise;}}));
+ const pending=f.request(entry.id,'sessions');await started.promise;entry.dispose();let timer;
+ try{const r=await Promise.race([pending,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1000);})]);assert(r && !r.ok);}
+ finally{clearTimeout(timer);late.resolve([]);await pending;}
+});
+test('invalid backend request bodies are rejected before dispatch',async t=>{
+ const f=await fixture(t),a=f.scoped.register('machine',adapter());
+ for(const body of ['null','{'])assert.equal((await fetch(`${f.url}/api/backends/${a.id}/request`,{method:'POST',body})).status,400);
+});
 test('revocation cancels pending requests and late results cannot become successful responses',async t=>{
  const f=await fixture(t),started=deferred(),late=deferred();let signal;
  const entry=f.scoped.register('machine',adapter({request:async(_o,_a,s)=>{signal=s;started.resolve();return late.promise;}}));
@@ -42,6 +70,21 @@ test('disconnect and host shutdown cancel streams; bounded resources preserve pr
  const head=await fetch(url,{method:'HEAD'});assert.equal(head.headers.get('content-length'),'3');assert.equal(head.headers.get('x-artifact-version'),'abc123');assert.match(head.headers.get('content-disposition'),/^attachment;/);assert.equal(head.headers.get('content-type'),'application/octet-stream');
  assert.equal(await (await fetch(url)).text(),'abc');f.host.abort();assert.equal(f.registry.list().length,0);assert.throws(()=>f.scoped.register('later',adapter()));
 });
+test('a cancelled stream releases its heartbeat before a stalled subscription returns',async t=>{
+ const f=await fixture(t),late=deferred(),timers=new Set();
+ const start=setInterval,stop=clearInterval;
+ t.mock.method(globalThis,'setInterval',(fn,ms,...args)=>{const id=start(fn,ms,...args);if(ms===15000)timers.add(id);return id;});
+ t.mock.method(globalThis,'clearInterval',id=>{timers.delete(id);stop(id);});
+ let cancelled;
+ const entry=f.scoped.register('machine',adapter({subscribe:async(_sid,emit,signal)=>{
+  emit({text:'x'.repeat(6*1024*1024)});cancelled=signal.aborted;await late.promise;
+ }}));
+ try{
+  const response=await fetch(f.url+'/api/backends/'+entry.id+'/events?session=abc');
+  assert.equal(await response.text(),': connected\n\n');assert.equal(cancelled,true);
+  assert.equal(timers.size,0,'cancel must release the live heartbeat immediately');
+ }finally{late.resolve();for(const id of timers)stop(id);}
+});
 test('late event callbacks after disposal are harmless and cannot leak into a replacement connection',async t=>{
  const f=await fixture(t),started=deferred();let emitOld;
  const old=f.scoped.register('machine',adapter({subscribe:async(_sid,emit,signal)=>{emitOld=emit;emit({meta:{name:'old:ready'}});started.resolve();await new Promise(r=>signal.addEventListener('abort',r,{once:true}));}}));
@@ -52,8 +95,31 @@ test('late event callbacks after disposal are harmless and cannot leak into a re
 });
 
 
+test('listing skips a later adapter revoked by an earlier online callback',async t=>{
+ const f=await fixture(t);let calls=0;
+ const first=f.scoped.register('first',adapter({online(){second.dispose();return true;}}));
+ const second=f.scoped.register('second',adapter({online(){calls++;throw Error('disposed');}}));
+ const res=await fetch(f.url+'/api/backends');assert.equal(res.status,200);assert.equal(calls,0);
+ assert.deepEqual((await res.json()).map(row=>row.id),[first.id]);
+});
+test('a backend revoked by its own online check cannot be listed, inspected or subscribed',async t=>{
+ const f=await fixture(t);let calls=0;
+ function register(){const h=f.scoped.register('machine',adapter({online(){h.dispose();return true;},async subscribe(){calls++;}}));return h.id;}
+ register();const list=await (await fetch(f.url+'/api/backends')).json();
+ const info=await fetch(`${f.url}/api/backends/${register()}/info`);
+ const events=await fetch(`${f.url}/api/backends/${register()}/events?session=abc`);
+ assert.deepEqual([list.length,info.ok,events.ok,calls],[0,false,false,0]);
+});
+test('revocation while reading registration metadata leaves no backend',async t=>{
+ const f=await fixture(t),a=adapter();Object.defineProperty(a,'label',{get(){f.plugin.abort();return 'retired';}});
+ assert.throws(()=>f.scoped.register('machine',a),{name:'AbortError'});assert.deepEqual(f.registry.list(),[]);
+});
 test('workspace handles cannot retarget or reopen disposed registrations',async t=>{
- const f=await fixture(t),old=f.scoped.register('machine',adapter());old.dispose();
+ const f=await fixture(t);
+ const stale=f.scoped.register('retired',adapter({online(){stale.dispose();return true;}}));
+ await assert.rejects(stale.open(),/unavailable/);
+ assert.equal(f.opened.length,0,'revocation during online() must prevent opening a window');
+ const old=f.scoped.register('machine',adapter());old.dispose();
  const replacement=f.scoped.register('machine',adapter());assert.equal(replacement.id,old.id);
  await assert.rejects(old.open(),/unavailable/);assert.equal(f.opened.length,0);
  await replacement.open();assert.equal(f.opened[0][0],replacement.id);
@@ -73,4 +139,8 @@ test('owner navigation stays scoped and works after revocation without restoring
  assert.equal((await fetch(base+'/owner',{method:'POST',body:JSON.stringify({plugin:'other-plugin',resource:'admin'})})).status,200);assert.deepEqual(revealed,[['owner-plugin','connections']]);
  entry.dispose();assert.equal((await fetch(base+'/owner',{method:'POST'})).status,200);assert.equal((await fetch(base+'/info')).status,410);
  assert.equal((await fetch(base.replace(entry.id,'f'.repeat(32))+'/owner',{method:'POST'})).status,410);
+ const replacement=registry.bind('owner-plugin',controller.signal).register('machine',adapter());
+ assert.equal(replacement.id,entry.id);
+ assert.equal((await fetch(base+'/owner',{method:'POST'})).status,410);
+ assert.equal(revealed.length,2,'registration without a management resource cannot inherit the old link');
 });

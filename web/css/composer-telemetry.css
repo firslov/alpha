@@ -1,0 +1,17 @@
+.telemetry-popover {
+  --meter: var(--accent);
+  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
+  width: min(310px, 100vw - 20px); overflow: auto; overscroll-behavior: contain;
+  padding: 14px 16px; border: 1px solid var(--border); border-radius: 15px;
+  background: var(--bg-elevated); color: var(--text-mid); box-shadow: var(--shadow-panel-lg);
+  font: 500 var(--fs-sm)/1.55 var(--font-sans); font-variant-numeric: tabular-nums;
+}
+.telemetry-popover:focus { outline: none; }
+.telemetry-usage:not(:empty) ~ :not([hidden]) { border-top:1px solid var(--border-light); margin-top:12px; padding-top:12px; }
+.telemetry-usage > div + div { margin-top: 12px; }
+.telemetry-popover :is(.telemetry-usage,.telemetry-balance) > div { display:grid; grid-template-columns:1fr auto; gap: 0 10px; }
+.telemetry-popover .quota-track { grid-column: 1/-1; overflow:hidden; }
+.telemetry-popover strong { color:var(--text); font:500 var(--fs-xs)/1.7 var(--font-mono); }
+.telemetry-popover [data-level=cache] { --meter:var(--green); }
+.telemetry-popover [data-level=warn] { --meter:var(--warning); }
+.telemetry-popover [data-level=hot] { --meter:var(--red); }

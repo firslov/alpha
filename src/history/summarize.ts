@@ -21,7 +21,9 @@ const PROJECT_SKILLS_NOTE_PREFIX = "[Project skills available:";
 export function isSystemNoteMessage(m: unknown): boolean {
   const msg = m as { role?: string; content?: unknown } | null;
   if (!msg || msg.role !== "user") return false;
-  return typeof msg.content === "string" && msg.content.startsWith(PROJECT_SKILLS_NOTE_PREFIX);
+  // A quoted discovery note followed by instructions is a real user turn.
+  return typeof msg.content === "string" && msg.content.startsWith(PROJECT_SKILLS_NOTE_PREFIX)
+    && msg.content.indexOf("]") === msg.content.length - 1;
 }
 
 export function extractText(content: unknown): string {

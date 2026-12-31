@@ -8,6 +8,7 @@ const ACTIVE = new Set(['submitting', 'queued', 'running']);
 const labels = { submitting: '正在提交', queued: '等待对话空闲', running: '执行中', completed: '本轮已结束（请查看结果）', failed: '执行失败', cancelled: '已取消', expired: '已过期', interrupted: '已中断，未自动重发', missed: '已错过', skipped: '上一轮尚未结束，已跳过', throttled: '距上次提交不足一分钟，已跳过' };
 const presets = { checkin: '打开指定网站，先检查今日是否已经打卡；已完成则跳过，否则打卡一次并核验成功提示。登录失效、出现验证码或结果不确定时停止并说明，不重复提交。', report: '整理截至 {{scheduled_date}} 的项目进展，列出已完成事项、未解决问题和下一步建议。', review: '检查当前项目的近期修改，只报告已确认的问题及其证据，不自动修改文件。' };
 const action = (id, label, values = {}) => ({ id, label, values });
+const deliveryDeadline = (config, at) => Math.min(at + config.graceMinutes * 60000, config.until ?? Infinity);
 /** Reuse the recurrence generator so catch-up has the same DST/anchor rules.
  * Only search the allowed delay window: at most 289 slots at the minimum interval. */
 function latestDue(s, earliest, now) {
@@ -29,7 +30,7 @@ export class Scheduler {
         this.fault = null;
         this.stopped = false;
         this.busy = false;
-        this.state = fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : { version: 1, jobs: [] };
+        this.state = fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : { version: 1, jobs: [], builtIn: true };
         if (this.state.version !== 1 || !Array.isArray(this.state.jobs) || this.state.jobs.length > 100)
             throw Error('定时任务数据格式不正确');
     }
@@ -65,9 +66,13 @@ export class Scheduler {
                 const receipt = this.messages.lookup(run.key);
                 if (run.receiptId && receipt?.id !== run.receiptId) {
                     run.state = 'interrupted';
-                    job.enabled = false;
-                    job.revision = randomUUID();
-                    job.error = run.error = '运行回执缺失或不匹配，任务已暂停，请核对执行结果后再恢复';
+                    if (run.key.startsWith('manual:')) {
+                        run.error = '手动运行回执缺失或不匹配，请核对执行结果';
+                    } else {
+                        job.enabled = false;
+                        job.revision = randomUUID();
+                        job.error = run.error = '运行回执缺失或不匹配，任务已暂停，请核对执行结果后再恢复';
+                    }
                     changed = true;
                 }
                 else if (receipt) {
@@ -93,7 +98,7 @@ export class Scheduler {
         this.addRun(job, run);
         this.save();
         try {
-            const result = this.messages.submit({ grantId, key, values, expiresAt: Math.min(at + job.config.graceMinutes * 60000, job.config.until ?? Infinity) });
+            const result = this.messages.submit({ grantId, key, values, expiresAt: deliveryDeadline(job.config, at) });
             run.receiptId = result.id;
             run.state = result.state;
         }
@@ -101,8 +106,10 @@ export class Scheduler {
             run.state = 'failed';
             run.error = String(e);
             // A manual run has its own grant and must not pause the schedule.
-            if (grantId === job.grantId)
+            if (grantId === job.grantId && job.enabled) {
                 job.enabled = false;
+                job.revision = randomUUID();
+            }
         }
         this.save();
     }
@@ -123,10 +130,12 @@ export class Scheduler {
                     // Sleep may have hidden a newer slot that is still on time.
                     at = latestDue(j.config, now - ON_TIME_MS, now) ?? at;
                 j.nextAt = nextTime(j.config, now);
-                if (j.nextAt === null)
+                const unavailable = !this.target(j.config.targetId);
+                if (j.nextAt === null || unavailable) {
                     j.enabled = false;
-                if (!this.target(j.config.targetId)) {
-                    j.enabled = false;
+                    j.revision = randomUUID();
+                }
+                if (unavailable) {
                     j.error = '目标对话不可用，任务已暂停';
                     this.save();
                     continue;
@@ -136,7 +145,7 @@ export class Scheduler {
                     this.save();
                     continue;
                 }
-                if (now - at > j.config.graceMinutes * 60000 || (j.config.missed === 'skip' && (recovering || now - at > ON_TIME_MS))) {
+                if (now >= deliveryDeadline(j.config, at) || (j.config.missed === 'skip' && (recovering || now - at > ON_TIME_MS))) {
                     this.addRun(j, { at, state: 'missed', targetId: j.config.targetId });
                     this.save();
                     continue;
@@ -168,7 +177,7 @@ export class Scheduler {
         const sessions = this.sessions().map(s => ({ value: s.id, label: s.title || s.id }));
         if (c.targetId && !sessions.some(s => s.value === c.targetId))
             sessions.push({ value: c.targetId, label: '原对话不可用' });
-        return { actions: [action('list', '返回任务列表')], rows: [], note: '默认逐次确认。可在定时任务插件设置中开启「自动批准操作」。任务执行中的工具权限保持不变。', form: { action: 'save', submit: '保存任务', values: job ? { id: job.id, revision: job.revision } : {}, fields: [
+        return { actions: [action('list', '返回任务列表')], rows: [], note: '授权跟随「设置 → 权限 → 所有对话自动批准」。暂停和删除仍需确认。', form: { action: 'save', submit: '保存任务', values: job ? { id: job.id, revision: job.revision } : {}, fields: [
                     field('title', '任务名称', 'text', c.title), field('targetId', '目标对话', 'select', c.targetId, { options: [{ value: '', label: '请选择对话' }, ...sessions] }), field('message', '执行内容', 'textarea', c.message),
                     field('cadence', '重复规则', 'select', c.cadence, { options: [['once', '单次'], ['daily', '每天'], ['weekdays', '工作日'], ['weekly', '每周'], ['interval', '固定间隔']].map(([value, label]) => ({ value, label })) }),
                     field('time', '执行时间', 'time', c.time ?? '09:00', { when: { field: 'cadence', values: ['daily', 'weekdays', 'weekly'] } }),
@@ -202,7 +211,7 @@ export class Scheduler {
         if (action !== 'update') throw Error('无效的操作参数');
         const [current] = this.sessionList(targetId, {id});
         const changes = mergeTask(current, patch);
-        const plan = this.prepare('save', { ...changes, id, revision, targetId }, true);
+        const plan = this.prepare('save', { ...changes, id, revision, targetId });
         plan.preview.fields.unshift(...original);
         if (!job.enabled) {
             plan.autoApproveMessage = false;
@@ -210,7 +219,7 @@ export class Scheduler {
         }
         return plan;
     }
-    prepare(actionId, input, fromSession = false) {
+    prepare(actionId, input) {
         if (this.fault)
             throw Error('调度已停止，请先解决存储或服务错误');
         const simple = view => ({ execute: () => view });
@@ -225,7 +234,11 @@ export class Scheduler {
             return simple(this.editor(job));
         if (actionId === 'history' && job) {
             this.sync();
-            return simple({ refresh: false, actions: [action('list', '返回')], note: '“本轮已结束”不代表业务结果已核验；请进入目标对话查看。', rows: job.runs.map(r => ({ title: timeText(r.at, job.config.timezone), status: labels[r.state] ?? r.state, detail: r.error ?? '', conversationId: r.targetId, actions: [] })) });
+            return simple({ refresh: false, actions: [action('list', '返回')], note: '“本轮已结束”不代表业务结果已核验；请进入目标对话查看。', rows: job.runs.map(r => {
+                const zone = r.timezone ?? job.config.timezone;
+                const detail = [zone !== job.config.timezone && zone, r.error].filter(Boolean).join(' · ');
+                return { title: timeText(r.at, zone), status: labels[r.state] ?? r.state, detail, conversationId: r.targetId, actions: [] };
+            }) });
         }
         const checkDuplicate = config => {
             if (this.state.jobs.some(other => other !== job && other.enabled &&
@@ -237,7 +250,7 @@ export class Scheduler {
         if (actionId === 'save') {
             if (!job && this.state.jobs.length >= 100)
                 throw Error('最多保存 100 个任务');
-            const now = this.now(), config = normalize(input, now, fromSession ? job?.config : undefined), nextAt = nextTime(config, now);
+            const now = this.now(), config = normalize(input, now, job?.config), nextAt = nextTime(config, now);
             // Recheck after confirmation: two simultaneous creates may have
             // passed preparation. Interval anchors are assigned at preparation.
             const checkCreate = () => {
@@ -255,6 +268,9 @@ export class Scheduler {
                     if (job) {
                         this.job(job.id, input.revision);
                         this.revoke(job);
+                        // Pin the prior zone only when it changes, including runs saved by older versions.
+                        if (job.config.timezone !== config.timezone)
+                            for (const run of job.runs) run.timezone ??= job.config.timezone;
                     }
                     else if (this.state.jobs.length >= 100)
                         throw Error('任务数量已达到上限');
@@ -286,12 +302,19 @@ export class Scheduler {
                     throw Error('计划时间已过去，请重试'); this.revoke(job); job.grantId = grantId; job.nextAt = at; job.enabled = true; job.error = undefined; job.revision = randomUUID(); this.save(); return this.view(); } };
         }
         if (actionId === 'run') {
-            this.sync();
-            if (job.runs.some(r => ACTIVE.has(r.state)))
-                throw Error('该任务已有一轮等待或执行中');
+            const checkRun = () => {
+                this.sync(); // A missing receipt can pause the task and change its revision.
+                check();
+                if (job.runs.some(r => ACTIVE.has(r.state)))
+                    throw Error('该任务已有一轮等待或执行中');
+            };
+            checkRun();
             const key = 'manual:' + randomUUID();
-            return { autoApproveMessage: true, authorization: this.grant(job.config, true), preview: { title: '立即执行一次', fields: [{ label: '任务', value: job.config.title }, { label: '时间', value: '不改变原定时计划；对话忙碌时等待空闲' }] }, execute: grantId => { check(); this.sync(); if (job.runs.some(r => ACTIVE.has(r.state)))
-                    throw Error('该任务已有一轮等待或执行中'); this.submit(job, this.now(), grantId, key); return this.view(); } };
+            return { autoApproveMessage: true, authorization: this.grant(job.config, true), preview: { title: '立即执行一次', fields: [{ label: '任务', value: job.config.title }, { label: '时间', value: '不改变原定时计划；对话忙碌时等待空闲' }] }, execute: grantId => {
+                checkRun();
+                this.submit(job, this.now(), grantId, key);
+                return this.view();
+            } };
         }
         throw Error('不支持的任务操作');
     }
@@ -304,6 +327,17 @@ function canonicalZone(timeZone) {
 export { default } from './index.mjs';
 export function activateApplication(ctx) {
     const scheduler = new Scheduler(ctx.services);
+    // Migrate before the first tick. An old package/panel switch must not silently
+    // resume deliveries, or pause them again after the user explicitly resumes.
+    if (!scheduler.state.builtIn) {
+        if (ctx.legacyDisabled) for (const job of scheduler.state.jobs) {
+            if (!job.enabled) continue;
+            job.enabled = false;
+            job.revision = randomUUID();
+        }
+        scheduler.state.builtIn = true;
+        scheduler.save();
+    }
     ctx.onDispose(() => scheduler.stop());
     const dispose = ctx.services.interactions.register('tasks', {
         sessionCreate: 'save',

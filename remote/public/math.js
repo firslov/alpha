@@ -55,11 +55,11 @@ function scheduleIdleWork(items, processFn, opts = {}) {
 
   const runBatch = (deadline) => {
     if (cancelled) return;
-    // Process items until time runs out or batch is complete.
-    const end = Math.min(index + batchSize, total);
+    // Timed-out callbacks have no idle budget. Advance just one slot to avoid starvation.
+    const timedOut = deadline?.didTimeout;
+    const end = Math.min(index + (timedOut ? 1 : batchSize), total);
     while (index < end) {
-      // If we have a deadline hint and are out of time, yield early.
-      if (deadline && deadline.timeRemaining && deadline.timeRemaining() <= 1) break;
+      if (!timedOut && deadline?.timeRemaining && deadline.timeRemaining() <= 1) break;
       const item = items[index];
       index++;
       // Skip DOM nodes that were detached after this batch was queued
@@ -142,7 +142,9 @@ const MAX_DISPLAY_LEN = 2000;
 
 const escapeAttr = (s) => String(s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;")
+  // Keep the placeholder on one Markdown line; the DOM restores TeX line breaks.
+  .replace(/\r/g, "&#13;").replace(/\n/g, "&#10;");
 
 const findCloseDollarDollar = (src, start) => {
   for (let i = start; i < src.length - 1; i++) {
@@ -181,26 +183,51 @@ const inlinePlaceholder = (tex) =>
 const displayPlaceholder = (tex) =>
   `\n\n<span class="math-tex" data-display="1" data-tex="${escapeAttr(tex)}"></span>\n\n`;
 
+// Marked strips container prefixes and normalizes newlines. Tag only possible
+// math delimiters in a lexer-only copy; never change fence syntax or output.
+const codeDelimiters = (src) => {
+  const md = globalThis.marked;
+  if (!md?.lexer || !md.walkTokens) return null;
+  // Even a single indented line can be code. Let Marked distinguish it from paragraph continuation.
+  if (!/ {4}|\t/.test(src) && (!src.includes('\n') || !/`|~~~/.test(src))) return null;
+  const protectedAt = new Set();
+  const tagged = src.replaceAll('\uE000', '\uE001').replace(/\$|\\(?=[[(])/g,
+    (symbol, at) => '\uE000' + at + '\uE000' + symbol);
+  md.walkTokens(md.lexer(tagged), token => {
+    if (token.type !== 'codespan' && token.type !== 'code') return;
+    for (const match of token.raw.matchAll(/\uE000(\d+)\uE000/g)) protectedAt.add(Number(match[1]));
+  });
+  return protectedAt;
+};
+
 const skipFencedCode = (src, i) => {
   let runLen = 0;
   const runStart = i;
   while (i < src.length && src[i] === "`") { runLen++; i++; }
-  if (runLen >= 3) {
-    const closeRe = new RegExp("\\n[ \\t]{0,3}`{" + runLen + ",}[ \\t]*(?:\\n|$)");
+  // A fence starts a block, not a span in prose. Its info string cannot contain backticks.
+  const prefix = runLen >= 3 ? src.slice(src.lastIndexOf('\n', runStart - 1) + 1, runStart) : null;
+  if (prefix !== null && /^(?:[ \t]*>)*[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?$/.test(prefix) &&
+      !/^[^\r\n`]*`/.test(src.slice(i))) {
+    const depth = prefix.split('>').length - 1;
+    const quote = `(?:[ \\t]*>){${depth}}`;
+    // An unfinished fence inside a quote also ends when its container ends.
+    const closeRe = new RegExp("\\n(?:" + quote + "[ \\t]{0,3}`{" + runLen + ",}[ \\t]*(?:\\r?\\n|$)|(?!" + quote + "))");
     const m = closeRe.exec(src.slice(i));
     const end = m ? i + m.index + m[0].length : src.length;
     return { text: src.slice(runStart, end), next: end };
   }
   let j = i;
   while (j < src.length) {
+    if (src[j] === "\n" && /^[ \t>]*\r?\n/.test(src.slice(j + 1))) break;
     if (src[j] === "`") {
       let k = j;
       while (k < src.length && src[k] === "`") k++;
-      if (k - j === runLen) { j = k; break; }
+      if (k - j === runLen) return { text: src.slice(runStart, k), next: k };
       j = k;
     } else j++;
   }
-  return { text: src.slice(runStart, j), next: j };
+  // An unmatched inline delimiter is literal, not a code block.
+  return { text: src.slice(runStart, i), next: i };
 };
 
 // Cache key: "D|<tex>" or "I|<tex>".  Value: rendered HTML string, or null
@@ -271,6 +298,8 @@ const extractMath = (src, placeholder) => {
   let out = "";
   let i = 0;
   const len = src.length;
+  if (!/\$|\\(?=[[(])/.test(src)) return src;
+  const protectedAt = codeDelimiters(src);
   // A host that treats raw HTML as literal can supply inert placeholders.
   const emit = (tex, display, end) => placeholder
     ? placeholder(tex, display, src.slice(i, end))
@@ -279,7 +308,12 @@ const extractMath = (src, placeholder) => {
   while (i < len) {
     const ch = src[i];
 
-    if (ch === "`") {
+    if ((ch === '$' || ch === '\\') && protectedAt?.has(i)) {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "`" && !protectedAt) {
       const { text, next } = skipFencedCode(src, i);
       out += text;
       i = next;

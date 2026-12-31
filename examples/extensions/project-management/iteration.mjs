@@ -5,6 +5,8 @@ export const maxAttemptsPerRound = 3;
 const latest = s => s.attempts.at(-1);
 
 export function normalizeIteration(input, steps, structured) {
+  if (steps.some(s => s.executor && structured(s.criteria) && s.id !== input?.reviewStep))
+    throw Error('结构化本地验收仅用于迭代结算步骤');
   if (input === undefined) return undefined;
   const maxRounds = input?.maxRounds === undefined ? defaultMaxRounds : input.maxRounds;
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -13,8 +15,9 @@ export function normalizeIteration(input, steps, structured) {
       !Number.isSafeInteger(input.confirmations) || input.confirmations < 1 || input.confirmations > maxRounds)
     throw Error('迭代轮次上限和连续达标次数须为正安全整数，连续达标次数不得超过轮次上限');
   const review = steps.find(s => s.id === input.reviewStep);
-  if (!review || review.executor || !structured(review.criteria))
-    throw Error('迭代结算步骤须由普通成员提供结构化验证');
+  if (!review || !structured(review.criteria) ||
+      (review.executor && (review.executor.kind !== 'subagent' || review.executor.agent !== 'reviewer')))
+    throw Error('迭代结算步骤须由普通成员或本地 reviewer 子代理提供结构化验证');
   const depends = new Set();
   const visit = s => {
     for (const id of s.dependsOn) if (!depends.has(id)) {

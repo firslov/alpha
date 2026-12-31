@@ -80,6 +80,7 @@ export class PluginInteractions {
         expires: number;
         run: (requestContext: ResourceRequestContext) => Promise<unknown>;
         result?: Promise<unknown>;
+        settled?: boolean;
     }>();
     constructor(private messages: ExtensionMessages, private requireActive: (pluginId: string) => void, private signal: AbortSignal, private run: <T>(pluginId: string, action: () => T | Promise<T>) => Promise<T> = async (_id, action) => action(), private background?: PluginBackground, private conversations?: ConversationEntries, private sharing?: SharedConversations, private projectResourcesChanged?: () => void, private canAutoApproveMessages?: (pluginId: string) => boolean) { }
     bind(pluginId: string, signal: AbortSignal) {
@@ -152,7 +153,7 @@ export class PluginInteractions {
             guard();
             if (!plan.preview || plan.authorization || typeof plan.execute !== 'function') throw Error('Invalid deletion plan');
             const preview = clone(plan.preview);
-            if (await approve({manualOnly: true, scope: 'once', title: preview.title,
+            if (await approve({manualOnly: true, requireInteraction: true, scope: 'once', title: preview.title,
                 items: [{title: targetId, fields: preview.fields}]}, signal) !== true) throw Error('Deletion denied or cancelled');
             return this.run(pluginId, async () => {
                 guard();
@@ -190,7 +191,7 @@ export class PluginInteractions {
         });
         if (result) return result;
         guard();
-        if (await approve({ manualOnly: true, scope: 'once', title: preview.title,
+        if (await approve({ manualOnly: true, requireInteraction: true, scope: 'once', title: preview.title,
             items: [{title: authorization.spec.label, fields: [...preview.fields, ...authorization.fields]}] }, signal) !== true)
             throw Error('Message authorization denied or cancelled');
         return this.run(pluginId, commit);
@@ -208,9 +209,11 @@ export class PluginInteractions {
         // Resource callbacks may retire or replace registrations. A replacement
         // belongs to the next catalog read, not to this enumeration.
         for (const [key, e] of [...this.entries]) {
-            if (e.signal.aborted || this.entries.get(key) !== e || !e.resource.remote) continue;
+            if (e.signal.aborted || this.entries.get(key) !== e) continue;
             try {
-                const remote = e.resource.remote, sessionId = remote.conversationId();
+                const remote = e.resource.remote;
+                if (!remote) continue;
+                const sessionId = remote.conversationId();
                 let placement: ProjectProgressPlacement | undefined;
                 if ('placement' in remote) {
                     const hint = remote.placement, projectId = hint?.projectId;
@@ -280,7 +283,7 @@ export class PluginInteractions {
                     const p = this.pending.get(input.confirm);
                     if (!p || p.key !== key || p.context !== context || p.entry !== entry || p.expires < Date.now())
                         throw Error('Confirmation expired; review again');
-                    p.result ??= Promise.resolve().then(() => p.run(requestContext));
+                    p.result ??= Promise.resolve().then(() => p.run(requestContext)).finally(() => { p.settled = true; });
                     result = await p.result;
                 }
                 else {
@@ -302,7 +305,6 @@ export class PluginInteractions {
                     if (plan.entryAuthorization && !conversation) throw Error('Conversation entries unavailable');
                     const authorization = plan.authorization ? this.messages.prepare(entry.pluginId, plan.authorization, projectId === null ? undefined : requestContext.locale) : undefined;
                     const workflowPolicy = plan.workflowPolicy ? this.messages.prepareWorkflowPolicy(entry.pluginId, plan.workflowPolicy, requestContext.locale) : undefined;
-                    if (plan.authorization && plan.backgroundAuthorization) throw Error('Conflicting authorizations');
                     if (plan.backgroundAuthorization && !this.background) throw Error('Background services unavailable');
                     const background = plan.backgroundAuthorization ? this.background!.prepare(entry.pluginId, plan.backgroundAuthorization) : undefined;
                     if (plan.backgroundModelChange && !this.background) throw Error('Background services unavailable');
@@ -333,8 +335,6 @@ export class PluginInteractions {
                     };
                     const run = (actionContext: ResourceRequestContext) => this.run(entry.pluginId, () => execute(actionContext));
                     const confirmation = () => {
-                        if (this.pending.size >= 100)
-                            throw Error('Too many pending confirmations');
                         const preview = clone(plan.preview ?? { title: sharing ? '允许访问本机 / Share conversations' : backgroundPreview ? '授权后台处理 / Authorize background processing' : conversation ? '新建专属对话 / Create conversation' : '授权消息投递 / Authorize messages', fields: [] });
                         if (typeof preview.title !== 'string' || !Array.isArray(preview.fields) || preview.fields.length > 32 || preview.fields.some((f: any) => typeof f?.label !== 'string' || typeof f?.value !== 'string'))
                             throw Error('Invalid approval preview');
@@ -346,6 +346,13 @@ export class PluginInteractions {
                         // Only the host can collapse its authorization diagnostics.
                         delete preview.details;
                         if (backgroundPreview?.details) preview.details = backgroundPreview.details;
+                        if (this.pending.size >= 100) {
+                            // Retain duplicate-confirmation receipts until expiry or capacity
+                            // pressure. Never evict a live preview or an in-flight commit.
+                            const receipt = Array.from(this.pending).find(([, p]) => p.settled);
+                            if (!receipt) throw Error('Too many pending confirmations');
+                            this.pending.delete(receipt[0]);
+                        }
                         const id = randomUUID();
                         this.pending.set(id, { key, context, entry, expires: Date.now() + 300000, run });
                         return { confirmation: { id, preview } };

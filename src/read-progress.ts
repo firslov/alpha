@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 // Per consumed query, independent of model sessions and checkpoint boundaries.
 // Compare actual receipts, never suppress a read on the basis of its path.
-const reads = new Set(['read_file', 'read_files', 'ls', 'glob', 'grep']);
+const reads = new Set(['read_file', 'read_files', 'locate_read', 'ls', 'glob', 'grep']);
 // Only short, directed questions qualify. Never infer a budget for a broad
 // review, an implementation request, quoted material or a delegated task.
 function focusedQuestion(query: string) {
@@ -18,6 +18,12 @@ function measureOverlap(known: Map<string, string>, name: string, args: Record<s
   if (name === 'read_file' && typeof args.path === 'string' && content.length <= 12_000) {
     // Longer single reads can be projected to a head/tail preview on the wire.
     parts = [{ path: args.path, text: content }];
+  } else if (name === 'locate_read') {
+    try {
+      const row = JSON.parse(content);
+      if (row?.read!==true || typeof row.path!=='string' || typeof row.text!=='string') return;
+      parts = [row];
+    } catch { return; }
   } else if (name === 'read_files' && Array.isArray(args.files)) {
     const files = args.files;
     try {
@@ -129,7 +135,8 @@ export class ReadProgress {
       this.repeats++;
       if (this.warned) this.stalled++;
     } else {
-      if ((name === 'read_file' || name === 'read_files' || (name === 'grep' && args.output_mode === 'content')) && !content.startsWith('File unchanged')) {
+      if ((name === 'read_file' || name === 'read_files' || (name === 'locate_read' && coverage) ||
+           (name === 'grep' && args.output_mode === 'content')) && !content.startsWith('File unchanged')) {
         this.evidence += Math.min(8000, coverage?.fresh ?? content.length);
       }
       this.stalled = 0;

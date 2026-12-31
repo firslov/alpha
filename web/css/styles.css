@@ -13,46 +13,48 @@
   /* Ivory — warm stone, ink and patinated gold.
      Gold is structural emphasis; semantic colors remain distinct. */
   color-scheme: light;
-  --bg: #f4f2ec;
-  --bg2: #e9e6df;
-  --bg3: #e1ddd3;
+  --bg: #f7f5f0;
+  --bg2: #eceae2;
+  --bg3: #e2dfd5;
   --bg4: #d2cdc1;
-  --bg-elevated: #faf9f5;
-  --accent: #755c37;
-  --accent-rgb: 117, 92, 55;
+  --bg-elevated: #fdfcf9;
+  --accent: #755a32;
+  --accent-rgb: 117, 90, 50;
   --accent-dim: #6e5632;
   --accent-light: #866c43;
-  --accent-hover: #6e5632;
+  --accent-hover: #634b28;
   --accent-glow: rgba(var(--accent-rgb), 0.065);
   --accent-soft: rgba(var(--accent-rgb), 0.085);
   --accent-border: rgba(var(--accent-rgb), 0.30);
-  --cyan: #466369;
-  --cyan-rgb: 70, 99, 105;
+  --cyan: #3b6169;
+  --cyan-rgb: 59, 97, 105;
   --cyan-dim: #415d63;
   --cyan-light: #526f75;
   --cyan-glow: rgba(var(--cyan-rgb), 0.08);
   --cyan-soft: rgba(var(--cyan-rgb), 0.14);
-  --green: #526447;
-  --green-rgb: 82, 100, 71;
+  --green: #456342;
+  --green-rgb: 69, 99, 66;
   --green-dim: #495b3e;
   --green-light: #5b6c50;
-  --red: #8e4e46;
-  --red-rgb: 142, 78, 70;
+  --red: #96463e;
+  --red-rgb: 150, 70, 62;
   --red-dim: #884a43;
   --red-light: #9c574e;
-  --purple: #705a72;
-  --purple-rgb: 112, 90, 114;
-  --amber: #775c2d;
-  --aqua: #456755;
+  --purple: #6d5174;
+  --purple-rgb: 109, 81, 116;
+  --amber: #7d5925;
+  --amber-rgb: 125, 89, 37;
+  --aqua: #3c6553;
+  --aqua-rgb: 60, 101, 83;
 
   /* Semantic status tokens — single source for success/warning/error/info.
      Base tokens alias the per-theme palette, so theme overrides apply. */
   --success:        var(--green);
-  --warning: #775c2d;
-  --warning-rgb: 119, 92, 45;
+  --warning: var(--amber);
+  --warning-rgb: var(--amber-rgb);
   --error:          var(--red);
   --info:           var(--cyan);
-  --on-accent: #faf8f2;
+  --on-accent: #faf8f3;
   --on-error: #faf8f2;
 
   --success-bg:     color-mix(in srgb, var(--success) 8%, transparent);
@@ -77,11 +79,11 @@
   --shadow-elevated:  0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 8px rgba(0, 0, 0, 0.06);
 
   /* Text hierarchy, from primary content to quiet metadata. */
-  --text: #343630;
-  --text-dim: #52564d;
-  --text-mid: #5d6257;
-  --text-faint: #5f6358;
-  --text-muted: #5f6358;
+  --text: #20221d;
+  --text-dim: #3f433a;
+  --text-mid: #52564c;
+  --text-faint: #606459;
+  --text-muted: var(--text-faint);
   --fg: #343630;
 
   /* Borders and surfaces */
@@ -92,7 +94,21 @@
   /* Raised-edge highlight — a subtle "lit" line on the leading edge of an
      elevated surface.  Combined with the drop shadow it gives panels a
      machined/raised read instead of a flat 1px border. */
-  --edge-highlight: rgba(255, 255, 255, 0.70);
+  --edge-highlight: rgb(255 255 255 / 86%);
+  --hairline-w: 1px;
+  --chrome-anchor-w: 2.5px;
+  --chrome-elev-shadow: inset 0 1px var(--edge-highlight), 0 .5px 1px rgb(35 37 32 / 6%), 0 2px 6px rgb(35 37 32 / 4.5%);
+  --surface-inset: #f7f5f0;
+  --surface-inset-hover: #fff;
+  --popover-bg: rgb(253 252 249 / 97%);
+  --popover-shadow: inset 0 1px 0 var(--edge-highlight), var(--shadow-panel-lg);
+  --sticky-footer-bg: rgb(247 245 240 / 90%);
+  --switch-track-off: rgb(32 34 29 / 16%);
+  --switch-thumb-on: #fff;
+  --kbd-bg: #fff;
+  --kbd-shadow: inset 0 1px 0 var(--edge-highlight), 0 1px 0 rgb(32 34 29 / 8%);
+  --chrome-well-bg: rgb(35 37 32 / 5.2%);
+  --chrome-well-shadow: inset 0 .5px 1.5px rgb(35 37 32 / 5%);
 
   /* Sophisticated shadows */
   --shadow-sm:   0 1px 2px rgba(40, 37, 30, 0.035);
@@ -102,6 +118,11 @@
   /* Small controls meet the surface; the composer sits one level above it. */
   --shadow-control: 0 1px 2px rgba(40, 37, 30, 0.05), 0 2px 5px rgba(40, 37, 30, 0.035);
   --shadow-composer: 0 2px 4px rgba(40, 37, 30, 0.035), 0 10px 30px rgba(40, 37, 30, 0.065);
+  --composer-border: rgba(52, 54, 48, 0.13);
+  --composer-focus-bg: #ffffff;
+  --composer-focus-border: rgba(var(--accent-rgb), 0.42);
+  --composer-shadow-idle: inset 0 1px 0 var(--edge-highlight), 0 2px 10px -2px rgb(32 34 29 / 3.5%), 0 1px 2px rgb(32 34 29 / 2.5%);
+  --composer-shadow-focus: inset 0 1px 0 rgb(255 255 255 / 98%), inset 0 0 0 .5px rgba(var(--accent-rgb), .12), 0 8px 24px -8px rgb(32 34 29 / 10%), 0 2px 6px -1px rgba(var(--accent-rgb), .065);
 
   /* Radius system */
   --radius-xs:  4px;
@@ -163,12 +184,21 @@
 
   /* Font-size scale — shared type ramp for component styles (live.css).
      Map hardcoded font-sizes to these instead of adding new literals. */
-  --fs-xs: 0.72rem;  /* badges, timestamps, micro labels */
-  --fs-sm: 0.8rem;  /* secondary/meta text, sidebar items */
-  --fs-md: 0.875rem;  /* default UI body text */
-  --fs-lg: 0.9375rem;   /* emphasized UI text, panel titles */
-  --fs-xl: 1rem;     /* section headings, primary reading size */
-  --fs-2xl: 1.25rem; /* page-level headings, empty-state titles */
+  --fs-micro: 10.5px;
+  --fs-caption: 11.5px;
+  --fs-nav: 12.5px;
+  --fs-code: 13px;
+  --fs-ui: 13.5px;
+  --fs-body: 15px;
+  --fs-h3: 16px;
+  --fs-h2: 18px;
+  --fs-h1: 21px;
+  --fs-xs: var(--fs-caption);
+  --fs-sm: var(--fs-nav);
+  --fs-md: var(--fs-ui);
+  --fs-lg: var(--fs-body);
+  --fs-xl: var(--fs-h3);
+  --fs-2xl: var(--fs-h1);
   --fs-3xl: 2rem;    /* hero/display text */
 
   /* Letter-spacing scale — one tracking system for the whole UI.
@@ -180,10 +210,11 @@
 
   /* Canonical font stacks — use these vars instead of repeating literals.
      Sans: UI text; Mono: code and technical metadata. */
-  --font-cjk: 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC';
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', var(--font-cjk), system-ui, sans-serif;
-  --font-mono: 'Geist Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', ui-monospace, var(--font-cjk), monospace;
-  --font-serif: var(--font-sans);
+  --font-cjk: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC';
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', var(--font-cjk), system-ui, sans-serif;
+  --font-display: 'Geist', var(--font-sans);
+  --font-mono: 'Geist Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', 'Alpha Mono CJK', ui-monospace, var(--font-cjk), monospace;
+  --font-serif: 'Source Serif 4', 'Noto Serif SC', Georgia, serif;
 
   /* Spacing scale — shared rhythm for padding/margin/gap in component
      styles (live.css). Prefer these over ad-hoc rem literals. */
@@ -198,54 +229,58 @@
   --brand-gradient:  linear-gradient(135deg, var(--accent) 0%, var(--accent-dim) 100%);
 }
 
+@media (min-resolution: 2dppx) { :root { --hairline-w: .5px; } }
+
 /* Graphite — charcoal and ivory, with the same restrained gold inlay. */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #272824;
-  --bg2: #21221f;
-  --bg3: #343630;
+  --bg: #21221e;
+  --bg2: #1a1b18;
+  --bg3: #292b26;
   --bg4: #44473e;
-  --bg-elevated: #30322d;
+  --bg-elevated: #2c2e29;
   --surface-message: color-mix(in srgb, var(--bg-elevated) 78%, var(--bg));
   --surface-code: var(--bg2);
-  --accent: #c1a574;
-  --accent-rgb: 193, 165, 116;
-  --accent-dim: #c1a574;
+  --accent: #cbae7c;
+  --accent-rgb: 203, 174, 124;
+  --accent-dim: var(--accent);
   --accent-light: #d1b889;
-  --accent-hover: #d1b889;
-  --accent-glow: rgba(var(--accent-rgb), 0.07);
-  --accent-soft: rgba(var(--accent-rgb), 0.10);
-  --accent-border: rgba(var(--accent-rgb), 0.32);
-  --cyan: #94b0b2;
-  --cyan-rgb: 148, 176, 178;
-  --cyan-dim: #94b0b2;
-  --cyan-light: #a1babe;
-  --green: #a6b593;
-  --green-rgb: 166, 181, 147;
-  --green-dim: #a6b593;
-  --green-light: #b6c5a3;
-  --red: #d99f95;
-  --red-rgb: 217, 159, 149;
-  --red-dim: #d99f95;
-  --red-light: #e2afa6;
-  --purple: #bcaac5;
-  --purple-rgb: 188, 170, 197;
-  --amber: #c7b585;
-  --aqua: #91ae97;
-  --warning: #c7b585;
-  --warning-rgb: 199, 181, 133;
-  --on-accent: #272824;
-  --on-error: #272824;
-  --text: #ebe7dc;
-  --text-dim: #cfcec2;
-  --text-mid: #b3b5a8;
-  --text-faint: #a2a598;
-  --text-muted: #a2a598;
+  --accent-hover: #d7bc8d;
+  --accent-glow: rgba(var(--accent-rgb), .07);
+  --accent-soft: rgba(var(--accent-rgb), .10);
+  --accent-border: rgba(var(--accent-rgb), .32);
+  --cyan: #8db6bb; --cyan-rgb: 141,182,187;
+  --cyan-dim: var(--cyan); --cyan-light: #a1babe;
+  --green: #9fc092; --green-rgb: 159,192,146;
+  --green-dim: var(--green); --green-light: #b6c5a3;
+  --red: #df9b90; --red-rgb: 223,155,144;
+  --red-dim: var(--red); --red-light: #e2afa6;
+  --purple: #c3a8cc; --purple-rgb: 195,168,204;
+  --amber: #d4b67b; --amber-rgb: 212,182,123;
+  --aqua: #8ab7a0; --aqua-rgb: 138,183,160;
+  --on-accent: #1f201c;
+  --on-error: #1f201c;
+  --text: #f1efe6;
+  --text-dim: #ceccc1;
+  --text-mid: #aaa99f;
+  --text-faint: #96988e;
+  --text-muted: var(--text-faint);
   --fg: #ebe7dc;
   --border: rgba(235, 231, 220, 0.12);
   --border-light: rgba(235, 231, 220, 0.075);
   --border-mid: rgba(235, 231, 220, 0.18);
-  --edge-highlight: rgba(255, 255, 255, 0.065);
+  --edge-highlight: rgb(255 255 255 / 8%);
+  --chrome-elev-shadow: inset 0 1px var(--edge-highlight), 0 1px 2px rgb(0 0 0 / 28%), 0 3px 10px rgb(0 0 0 / 16%);
+  --surface-inset: #242621;
+  --surface-inset-hover: #2a2c26;
+  --popover-bg: rgb(44 46 41 / 96%);
+  --sticky-footer-bg: rgb(33 34 30 / 92%);
+  --switch-track-off: rgb(255 255 255 / 15%);
+  --switch-thumb-on: #1e1f1b;
+  --kbd-bg: #262823;
+  --kbd-shadow: inset 0 1px 0 var(--edge-highlight), 0 1px 0 rgb(0 0 0 / 45%);
+  --chrome-well-bg: rgb(0 0 0 / 24%);
+  --chrome-well-shadow: inset 0 1px 2px rgb(0 0 0 / 24%), 0 .5px rgb(255 255 255 / 4%);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.18);
   --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.22);
   --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.30);
@@ -256,6 +291,11 @@
   --shadow-glow: none;
   --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22), 0 3px 8px rgba(0, 0, 0, 0.12);
   --shadow-composer: 0 2px 4px rgba(0, 0, 0, 0.16), 0 12px 32px rgba(0, 0, 0, 0.22);
+  --composer-border: rgba(235, 231, 220, 0.14);
+  --composer-focus-bg: #2e302b;
+  --composer-focus-border: rgba(var(--accent-rgb), 0.44);
+  --composer-shadow-idle: inset 0 1px 0 var(--edge-highlight), 0 3px 14px rgb(0 0 0 / 20%), 0 1px 2px rgb(0 0 0 / 16%);
+  --composer-shadow-focus: inset 0 1px 0 rgb(255 250 240 / 9%), inset 0 0 0 .5px rgba(var(--accent-rgb), .14), 0 12px 28px -8px rgb(0 0 0 / 46%), 0 2px 8px -1px rgba(var(--accent-rgb), .08);
   --scrollbar-thumb: #686d5f;
   --logo-bg: var(--bg-elevated);
 }
@@ -300,8 +340,27 @@ body {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   font-kerning: normal;
-  font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
 }
+@font-face {
+  font-family: 'Alpha Mono CJK';
+  src: local('PingFang SC'), local('Hiragino Sans GB'), local('Microsoft YaHei UI'), local('Noto Sans CJK SC'), local('Noto Sans SC');
+  unicode-range: U+3000-303F, U+3400-9FFF, U+FF00-FFEF;
+  size-adjust: 94%; ascent-override: 96%; descent-override: 22%;
+}
+html { font-family: var(--font-sans); }
+pre, code { font-feature-settings: 'liga' 0, 'calt' 1; }
+:is(.version-label,.session-time,.bucket-count,#ordinary-count,.project-count,.composer-telemetry-btn,.permission-countdown,.tool-mark,.execution-activity-duration,.quota-details strong,.msg-time) { font-variant-numeric: tabular-nums; }
+
+/* Match the visible stroke without changing button hit areas. */
+:is(#toolbar, #sidebar, .app, .p-drawer, .project-dialog, body) svg.ic-std { width: 16.5px; height: 16.5px; stroke-width: 1.55; }
+:is(#toolbar, #sidebar, .app, .p-drawer, .project-dialog, body) svg.ic-cmp { width: 14.5px; height: 14.5px; stroke-width: 1.75; }
+:is(#toolbar, #sidebar, .app, .p-drawer, .project-dialog, body) svg.ic-mic { width: 12.5px; height: 12.5px; stroke-width: 2; }
+svg:is(.ic-std,.ic-cmp,.ic-mic) { flex: none; pointer-events: none; }
+.ic-duo, .toolbar-btn.active > svg.ic-std, .project-pin-mark svg, .session-pin-btn[aria-pressed="true"] svg, .files-row.expanded .files-row-icon.dir svg {
+  fill: currentColor; fill-opacity: var(--icon-tint, .13);
+}
+[data-theme="dark"] { --icon-tint: .14; }
 
 /* ── Navigation (app toolbar) ────────────────────────────────────── */
 /* The toolbar is a <nav class="toolbar">; .toolbar in live.css overrides

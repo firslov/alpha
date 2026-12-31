@@ -33,7 +33,15 @@ await check('W04 replay read failure preserves history and retries safely',async
  let fail=false;const real=require('fs'),{e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,readFile:async(file,...a)=>{if(fail&&String(file).endsWith('.replay.jsonl'))throw Object.assign(Error('EACCES'),{code:'EACCES'});return real.promises.readFile(file,...a)}}}}});s.store.setActiveLeaf(s.store.getRootId());h.routeEvent(s,{name:'agent:tool-started',payload:{toolName:'bash',toolCallId:'fixture',args:{command:'echo test'}}});h.routeEvent(s,{name:'agent:tool-completed',payload:{toolName:'bash',toolCallId:'fixture',result:'valuable output'}});await h.shutdownHub(undefined,ss);const rp=path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl');assert(fs.readFileSync(rp,'utf8').includes('valuable output'),'setup failed');const restored=await h.createSession(ss,{makeBridge:o=>new Bridge(o)},e.dir,{id:s.id,title:'saved',startedAt:1,replay:[]});fail=true;let error;try{await restored._ensureBridge()}catch(e){error=e}assert(error&&!restored.bridge&&restored._needsRestore,'read failure accepted');assert(fs.readFileSync(rp,'utf8').includes('valuable output'),'failed restore changed source');fail=false;await restored._ensureBridge();await h.updateTitle(req({title:'changed'}),new Res(),restored);await h.shutdownHub(undefined,ss);const after=fs.readFileSync(rp,'utf8');assert(after.includes('valuable output'),'history lost after retry');
 });
 await check('W06 rejected and offline model switches retain confirmed state and report errors',async()=>{
- const {e,A}=acp(),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new A({...o,extra:{command:'fake-acp'}})},e.dir);s.model='old';const r=new Res();await h.setModelEndpoint(req({model:'new',provider:'test'}),r,s);assert(r.statusCode===409&&r.body.includes('does not support model switching'),'unsupported switch not rejected');const u=ui();Object.assign(u.e.context,{refreshModelChip(){},BALANCE_PROVIDERS:new Set(),toast:(...a)=>u.toasts.push(a),t:x=>x,activeSession:u.active,fetch:async()=>({ok:false,status:r.statusCode})});const uiSession={id:s.id,agentInfo:{model:'old',provider:'test',modalities:['image']}};variable('web/js/sse.js','selectModel',u.e.context)(uiSession,'new','test');await tick();assert(uiSession.agentInfo.model==='old'&&s.model==='old'&&uiSession.agentInfo.modalities[0]==='image','failed switch reverted');u.e.context.fetch=async()=>{throw Error('offline')};variable('web/js/sse.js','selectModel',u.e.context)(uiSession,'offline-choice','test');await tick();assert(uiSession.agentInfo.model==='old'&&s.model==='old'&&u.toasts.length===2,'network failure reverted or reported');return{httpStatus:r.statusCode,backend:s.model,displayedAfterNetworkFailure:uiSession.agentInfo.model,errorToasts:u.toasts.length};
+ const {e,A}=acp(),h=hub(e),ss=new Map(),s=await h.createSession(ss,{makeBridge:o=>new A({...o,extra:{command:'fake-acp'}})},e.dir);s.model='old';const r=new Res();await h.setModelEndpoint(req({model:'new',provider:'test'}),r,s);assert(r.statusCode===409&&r.body.includes('does not support model switching'),'unsupported switch not rejected');const u=ui();Object.assign(u.e.context,{refreshModelChip(){},BALANCE_PROVIDERS:new Set(),toast:(...a)=>u.toasts.push(a),t:x=>x,activeSession:u.active,fetch:async()=>({ok:false,status:r.statusCode})});const uiSession={id:s.id,agentInfo:{model:'old',provider:'test',modalities:['image']}};
+ u.active.value=uiSession;
+ const select=variable('web/js/sse.js','selectModel',u.e.context);
+ await select(uiSession,'new','test');
+ assert(uiSession.agentInfo.model==='old'&&s.model==='old'&&uiSession.agentInfo.modalities[0]==='image','failed switch reverted');
+ assert(u.toasts.length===1&&u.toasts[0][1].detail==='HTTP 409','active conversation missing rejection');
+ u.e.context.fetch=async()=>{throw Error('offline')};
+ await select(uiSession,'offline-choice','test');
+ assert(uiSession.agentInfo.model==='old'&&s.model==='old'&&u.toasts.length===2&&u.toasts[1][1].detail==='offline','network failure reverted or reported');return{httpStatus:r.statusCode,backend:s.model,displayedAfterNetworkFailure:uiSession.agentInfo.model,errorToasts:u.toasts.length};
 });
 await check('W07 capture realignment retry preserves current branch after external kernel compaction',async()=>{
  let failLeaf=false;const real=require('fs'),e=env({modules:{'node:fs':{...real,appendFileSync:(file,...a)=>{if(failLeaf)throw Error('ENOSPC');return real.appendFileSync(file,...a)}}}}),Store=e.load('src/history/session-store.ts').SessionStore,file=path.join(e.dir,'tree.jsonl'),store=new Store(file,{create:{cwd:e.dir,sessionId:'aaaaaa'}}),b=new Bridge();b.messages=Array.from({length:12},(_,i)=>[{role:'user',content:'question '+i+' '+ 'x'.repeat(16000)},{role:'assistant',content:'answer '+i+' '+ 'y'.repeat(16000)}]).flat();const capture=e.load('src/history/capture.ts').createCapture(b,()=>store);await capture.flush();const strategy=e.load('src/history/compaction-strategy.ts').createCompactionStrategy(()=>store,()=>capture);const make=e.load(path.join(root,'node_modules/agent-sh/dist/agent/extensions/rolling-history/strategy.js')).makeCompactAdvisor,tokens=()=>JSON.stringify(b.messages).length/4;const advisor=make({iid:'test',store:{append:async()=>{},readRecent:async()=>[]},getMessages:()=>b.messages,replaceMessages:m=>b.messages=m,estimatePromptTokens:tokens,estimateTokens:tokens});store.appendCompaction=async()=>{throw Error('ENOSPC')};await advisor(()=>null,{target:4000,force:true});assert(b.messages.length<24,'fallback did not compact');const beforeLeaf=store.getActiveLeaf();failLeaf=true;let error;try{await capture.flush()}catch(e){error=e}failLeaf=false;const truncatedCapture=capture.length();assert(store.getActiveLeaf()===beforeLeaf&&truncatedCapture===24,'failed realignment mutated capture');await capture.flush();const loaded=new Store(file);assert(error&&JSON.stringify(loaded.buildMessages())===JSON.stringify(b.messages),'retry remained aligned');return{liveMessages:b.messages.length,captureAfterFailedCommit:truncatedCapture,persistedMessages:loaded.buildMessages().length,oldLeafWasRetainedBeforeRetry:!!beforeLeaf,removedQuestionRestored:loaded.buildMessages().some(m=>String(m.content).startsWith('question 1 '))};
@@ -49,6 +57,54 @@ await check('W02 delete cancels a pending lazy backend and drains session files'
 });
 await check('W02 cancelled restore remains retryable if archive itself fails',async()=>{
  let fail=false,release,started,first=true;const gate=new Promise(r=>release=r),ready=new Promise(r=>started=r),real=require('fs'),{e,h,s,ss}=await create({modules:{'node:fs':{...real,promises:{...real.promises,writeFile:async(file,...a)=>{if(fail&&String(file).endsWith('archived.json.tmp'))throw Error('ENOSPC');return real.promises.writeFile(file,...a)}}}}});await h.submit(req({query:'saved'}),new Res(),s);await tick();await s.contextLock;await h.shutdownHub(undefined,ss);const restored=await h.createSession(ss,{makeBridge:o=>{const b=new Bridge(o);if(first){first=false;b.ready=async()=>{started();await gate}}return b}},e.dir,{id:s.id,title:'saved',startedAt:1,replay:[]});const restoring=restored._ensureBridge().catch(e=>e);await ready;fail=true;let error;try{await h.archiveSession(req({id:s.id}),new Res(),ss)}catch(e){error=e}assert(error&&!restored._closing&&!restored._closed&&await restoring,'archive failure stranded session');fail=false;await restored._ensureBridge();release();await tick();assert(restored.bridge.messages.length===1&&ss.get(s.id)===restored,'retry lost live session');
+});
+await check('W03 tagging uses the committed snapshot once; a rejected duplicate cannot take its ID',async()=>{
+ const {h,s}=await create();
+ const snapshot=s.bridge.snapshot.bind(s.bridge);let reads=0;
+ s.bridge.snapshot=async opts=>{if(++reads===2)throw Error('unexpected tagging snapshot');return snapshot(opts)};
+ await h.submit(req({query:'same'}),new Res(),s);await tick();await s.contextLock;
+ assert(reads===1,'tagging must not read a second, potentially different snapshot');
+ const ids=s.store.buildBranchWithIds().entryIds;assert(ids.length===1&&ids[0],'first submission was not saved');
+ s.bridge.snapshot=snapshot;s.bridge.submit=async()=>{throw Error('rejected before append')};
+ await h.submit(req({query:'same'}),new Res(),s);await tick();await s.contextLock;
+ const events=s.replay.map(frame),queries=events.filter(f=>f.meta.name==='agent:query'),tags=events.filter(f=>f.meta.name==='agent:query-tagged');
+ assert(queries.length===2&&queries[0].payload.entryId===ids[0]&&!queries[1].payload.entryId,'failed duplicate stole saved ID');
+ assert(tags.length===1&&tags[0].payload.queryId===queries[0].payload.queryId,'wrong rewind receipt');
+});
+await check('W03 a failed first capture recovers before another identical submission is rejected',async()=>{
+ const {h,s}=await create();
+ const snapshot=s.bridge.snapshot.bind(s.bridge);
+ s.bridge.snapshot=async()=>{throw Error('capture unavailable')};
+ const send=async()=>{const r=new Res();await h.submit(req({query:'same'}),r,s);await tick();await s.contextLock;assert(r.statusCode===200,'not admitted')};
+ await send();assert(s.bridge.messages.length===1&&!s.capture.length(),'first capture unexpectedly settled');
+ const blocked=new Res();await h.submit(req({query:'same'}),blocked,s);
+ assert(blocked.statusCode===409&&s.bridge.messages.length===1&&s.replay.map(frame).filter(f=>f.meta.name==='agent:query').length===1,'failed recovery admitted a new turn');
+ s.bridge.snapshot=snapshot;s.bridge.submit=async()=>{throw Error('provider setup failed')};
+ await send();
+ const ids=s.store.buildBranchWithIds().entryIds,queries=s.replay.map(frame).filter(f=>f.meta.name==='agent:query');
+ assert(ids.length===1&&ids[0]&&queries.length===2&&queries[0].payload.entryId===ids[0]&&!queries[1].payload.entryId,'late capture bound the rejected duplicate');
+});
+await check('W03 transient eviction keeps both pending query bindings across a failed snapshot',async()=>{
+ const {e,h,s}=await create();
+ const emit=(name,payload)=>h.routeEvent(s,{name,payload});
+ s.bridge.messages=[{role:'user',content:'same'},{role:'user',content:'same'}];
+ emit('agent:query',{query:'same',queueId:'a',submittedAt:1000});
+ emit('ui:info',{message:'old transient'});
+ emit('agent:query',{query:'same',queueId:'b',submittedAt:2000});
+ const snapshot=s.bridge.snapshot;s.bridge.snapshot=async()=>{throw Error('temporary failure')};
+ await require('node:assert/strict').rejects(s.capture.flush(),/temporary failure/);
+ await h.tagLastQueryFrame(s);s.bridge.snapshot=snapshot;
+ assert(s._tagPending.length===2,'both queries must await capture before eviction');
+ emit('ui:info',{message:'x'.repeat(65536)});
+ assert(!s.replay.some(f=>f.includes('old transient')),'fixture did not evict transient');
+ await s.capture.flush();const ids=s.store.buildBranchWithIds().entryIds;
+ assert(ids.length===2&&ids[0]!==ids[1],'both saved indices required');
+ await h.tagLastQueryFrame(s);
+ const queries=s.replay.map(frame).filter(f=>f.meta.name==='agent:query');
+ assert(queries.length===2 && queries.every((q,i)=>q.payload.entryId===ids[i]),'lost or misbound query across eviction');
+ const {desktopHistory}=e.load('src/history/desktop-history.ts');
+ const rows=desktopHistory(s.replay,f=>frame(f).meta.name,s.store.getTranscript()).metadata.context;
+ assert(rows.length===2 && rows[0].ts===1000 && rows[1].ts===2000,'lost original submission times');
 });
 await check('W03 duplicate legacy queries receive distinct positional IDs',async()=>{
  const {h,s}=await create();s.bridge.messages=[{role:'user',content:'same'},{role:'assistant',content:'answer'},{role:'user',content:'same'}];await s.capture.flush();const ids=s.store.buildBranchWithIds().entryIds;s.replay=[`id: 1\ndata: ${JSON.stringify({meta:{name:'agent:query'},payload:{query:'same'}})}\n\n`,`id: 2\ndata: ${JSON.stringify({meta:{name:'agent:query'},payload:{query:'same',entryId:ids[2]}})}\n\n`];assert(h.migrateLegacyQueryTags(s),'legacy sequence not migrated');assert(frame(s.replay[0]).payload.entryId===ids[0]&&frame(s.replay[1]).payload.entryId===ids[2],'duplicate matched wrong entry');assert(!h.migrateLegacyQueryTags(s),'migration not idempotent');
@@ -71,6 +127,8 @@ await check('W06 successful HTTP response retains earlier SSE capabilities',asyn
 });
 await check('W06 backend async model-switch errors become HTTP errors',async()=>{
  const {h,s}=await create();s.bridge.execCommand=async()=>{throw Error('switch failed')};const r=new Res();await h.setModelEndpoint(req({model:'new'}),r,s);assert(r.statusCode===500&&r.body.includes('switch failed'),'async failure returned success');
+ const busy=new Res();const pending=h.setModelEndpoint(req({model:'new'}),busy,s);s._hostOperation=true;
+ await pending;assert(busy.statusCode===409,'model changed during a reserved host operation');
 });
 await check('W03 legacy full replay can map entries predating compaction',async()=>{
  const {h,s}=await create();s.bridge.messages=[{role:'user',content:'first'},{role:'assistant',content:'answer'},{role:'user',content:'second'}];await s.capture.flush();const ids=s.store.buildBranchWithIds().entryIds;await s.store.appendCompaction(ids[2]);s.replay=['first','second'].map(query=>`data: ${JSON.stringify({meta:{name:'agent:query'},payload:{query}})}\n\n`);assert(h.migrateLegacyQueryTags(s),'pre-compaction history not migrated');assert(frame(s.replay[0]).payload.entryId===ids[0]&&frame(s.replay[1]).payload.entryId===ids[2],'pre-compaction IDs wrong');

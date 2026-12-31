@@ -3,10 +3,12 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 export interface ApprovalItem { title: string; fields: Array<{ label: string; value: string }> }
-export interface ApprovalPreview { manualOnly?: boolean; title: string; description?: string; items: ApprovalItem[]; scope?: 'once' | 'site' | 'daily7';
+export interface ApprovalPreview { manualOnly?: boolean; requireInteraction?: boolean; title: string; description?: string; items: ApprovalItem[]; scope?: 'once' | 'site' | 'daily7';
   browser?: { action: 'open' | 'click' | 'fill' | 'write' | 'upload' | 'download'; origin: string }; sourceName?: string }
-export type Approve = (preview: ApprovalPreview, signal?: AbortSignal) => Promise<boolean>;
+export type Approve = (preview: ApprovalPreview, signal?: AbortSignal, creationOnly?: boolean) => Promise<boolean>;
+export interface CollaborationGrant { active(): boolean; remember(): void }
 export interface HostAccess {
+  collaboration?: CollaborationGrant;
   catalog(signal?: AbortSignal, view?: 'project'): Promise<unknown>;
   /** Current source/membership only, without synchronizing or enumerating providers. */
   workflowScope?(signal?: AbortSignal): unknown;
@@ -54,7 +56,8 @@ export class HostOperations {
       const operations: PreparedOperation[] = [];
       for (const op of request.operations) { signal?.throwIfAborted(); operations.push(await prepare(op)); }
       const preview: ApprovalPreview = { scope: 'once', title: '确认操作 / Confirm operations', items: operations.map(op => op.preview) };
-      if (!await approve(preview, signal)) return { fingerprint, status: 'denied', results: [] };
+      const creationOnly = request.operations.every((op: Operation) => op.type === 'conversation.create');
+      if (!await approve(preview, signal, creationOnly)) return { fingerprint, status: 'denied', results: [] };
       signal?.throwIfAborted();
       // Revalidate all items before any side effect, and again per operation.
       for (const op of operations) await op.validate();
@@ -92,30 +95,47 @@ export class HostOperations {
 export class ExplicitApprovals {
   private pending = new Map<string, (allowed: boolean, extended?: boolean) => void>();
   constructor(private emit: (name: string, payload: unknown) => void, private timeoutMs = 300_000) {}
-  request(preview: ApprovalPreview, signal?: AbortSignal, desktop?: { application: string; remember(): void }, debugResume?: () => void): Promise<boolean> {
+  // Only the global setting may approve an explicit request automatically.
+  // This is a one-shot decision: never create a grant or settle pending cards.
+  autoApprove = false;
+  private collaborationRequests = new Set<string>();
+  requestCollaboration(preview: ApprovalPreview, grant?: CollaborationGrant, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
+    if (grant?.active()) return Promise.resolve(true);
+    return this.request(preview, signal, grant);
+  }
+  request(preview: ApprovalPreview, signal?: AbortSignal, persistent?: { application: string; remember(): void } | CollaborationGrant, debugResume?: () => void): Promise<boolean> {
+    const desktop = persistent && 'application' in persistent ? persistent : undefined;
+    const collaboration = !!persistent && !desktop;
+    if (signal?.aborted) return Promise.resolve(false);
+    if (this.autoApprove && !preview.requireInteraction) return Promise.resolve(true);
     const requestId = randomUUID(), expiresAt = Date.now() + this.timeoutMs;
     return new Promise(resolve => {
       const finish = (allowed: boolean, extended?: boolean) => {
         if (!this.pending.delete(requestId)) return;
         clearTimeout(timer); signal?.removeEventListener('abort', abort);
         allowed = allowed && Date.now() < expiresAt && !signal?.aborted;
-        if (allowed && extended && debugResume && !desktop) debugResume();
-        if (allowed && extended && desktop) {
-          // Persist before authorizing the first operation. An unsuccessful save
-          // must not silently become a one-time approval.
-          try { desktop.remember(); } catch { allowed = false; }
+        this.collaborationRequests.delete(requestId);
+        if (allowed && extended && debugResume && !persistent) debugResume();
+        if (allowed && extended && persistent) {
+          // Never authorize if saving the chosen scope failed.
+          try { persistent.remember(); } catch { allowed = false; }
         }
-        this.emit('permission:resolved', { requestId, outcome: allowed ? 'approved' : 'denied' });
+        const remembered = allowed && extended && collaboration;
+        this.emit('permission:resolved', { requestId, outcome: allowed ? 'approved' : 'denied', ...(remembered && { collaboration: true }) });
         resolve(allowed);
+        // Other requests already waiting in this bridge share the same grant.
+        // Each still checks its deadline and abort signal before settling.
+        if (remembered) for (const id of [...this.collaborationRequests]) this.pending.get(id)?.(true);
       };
       const abort = () => finish(false);
       const timer = setTimeout(abort, this.timeoutMs);
       this.pending.set(requestId, finish);
+      if (collaboration) this.collaborationRequests.add(requestId);
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) { abort(); return; }
       this.emit('permission:request', { ...preview, kind: 'operation', requestId, expiresAt, durationMs: this.timeoutMs, explicit: true,
-        ...(desktop ? { desktopApplication: desktop.application } : {}), debugResume: !!debugResume });
+        ...(desktop ? { desktopApplication: desktop.application } : {}), debugResume: !!debugResume, collaboration });
     });
   }
   decide(id: string, outcome: string, extended?: boolean): boolean {

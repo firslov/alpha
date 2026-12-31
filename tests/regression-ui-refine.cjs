@@ -16,6 +16,7 @@ function session(){
  const empty=new El(),loading=new El();empty.hidden=true;loading.hidden=false;
  const s={state:{replaying:true,cwd:'/project',contextWindow:128000},streamEl:stream,emptyStateEl:empty,loadingEl:loading,pillEl:new El(),
   clearConversationHistory:method('web/js/session-view.js','clearConversationHistory',e.context),
+  releaseStreamCards:method('web/js/session-view.js','releaseStreamCards',e.context),
   restoreHistoryOnReveal:method('web/js/session-view.js','restoreHistoryOnReveal',e.context)};
  return {e,s,reset:method('web/js/session-view.js','resetForBranchSwitch',e.context),finish:method('web/js/session-view.js','_finishReplayInsert',e.context)};
 }

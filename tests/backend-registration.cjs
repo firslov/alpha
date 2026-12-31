@@ -26,6 +26,26 @@ test('unarchiving publishes backend availability at commit, not before registry 
   }
 });
 
+test('reconnected external sessions ignore events, errors and repeated close from older bridges', async () => {
+  const e=env(), {createSession,shutdownHub}=e.hub(), sessions=new Map();
+  const s=await createSession(sessions,{makeBridge:opts=>new Bridge(opts)},e.dir,undefined,'fixture-chat');
+  try {
+    for (let i=0;i<2;i++) {
+      const old=s.bridge;
+      old.close(); await s._ensureBridge();
+      const live=s.bridge;
+      assert.notEqual(live,old);
+      live.emit('event',{name:'agent:info',payload:{model:'current'}});
+      const before=s.replay.length;
+      old.emit('event',{name:'agent:info',payload:{model:'stale'}});
+      old.emit('error',new Error('late error')); old.close();
+      assert.equal(s.lastAgentInfo.model,'current');
+      assert.equal(s.replay.length,before);
+      assert.equal(s.bridge,live);
+    }
+  } finally { await shutdownHub(undefined,sessions); }
+});
+
 test('ordinary external conversations keep their first successful title on cold reopen, including legacy metadata', async () => {
   const e=env({globals:{Date,setTimeout,clearTimeout,setInterval,clearInterval}}), {startHub}=e.hub();
   const kind='fixture-chat'; let hub,base;

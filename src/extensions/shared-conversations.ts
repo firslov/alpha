@@ -3,10 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openArtifact } from '../artifacts.js';
 import { sharedActivities } from '../services/plugin-activities.js';
-import type { CollaborationTask } from '../collaboration.js';
 
-type SharedSession = { instanceId: string; kind: string; cwd: string; projectWorker?: boolean };
-type ProjectTaskRow = Omit<CollaborationTask, 'text' | 'query'> & { totalChars: number };
+type SharedSession = { instanceId: string; kind: string; cwd: string; projectWorker?: boolean; provider?: string; model?: string };
 const ordinary = (s: SharedSession) => s.kind === 'agent' && !s.projectWorker;
 
 export interface SharingInput { roots: string[] }
@@ -146,11 +144,6 @@ export class SharedConversations {
         };
         const json = async (route: string, body?: any, method?: string) => { const r = await fetchLocal(route, body, method); const text = await r.text(); current(); if (!r.ok) throw fail(text.slice(0, 400), r.status); try { return JSON.parse(text); } catch { return { ok: true }; } };
         const sessions = async () => (await json('/sessions') as SharedSession[]).filter(s => ordinary(s) && inside(s.cwd));
-        const taskScope = async (projectId: string) => {
-            const project = (await json('/api/projects') as { id: string; sessionIds: string[] }[]).find(p => p.id === projectId);
-            const members = new Set(project?.sessionIds);
-            return new Set((await sessions()).filter(s => members.has(s.instanceId)).map(s => s.instanceId));
-        };
         const session = async (value: unknown) => { if (!sid(value)) throw fail('会话无效'); const s = (await sessions()).find((s: any) => s.instanceId === value); current(); if (!s) throw fail('会话不在授权目录内'); return s; };
         const groups = async () => { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json('/api/projects')).map((p: any) => ({ id:p.id, name:p.name, sessionIds: p.sessionIds.filter((s: string) => ids.has(s)), pinnedSessionIds: (p.pinnedSessionIds || []).filter((s: string) => ids.has(s)), activities: sharedActivities(p.activities || [], new Set<string>(p.sessionIds.filter((id: string) => ids.has(id)))) })).filter((p: any) => p.sessionIds.length); };
         const request = async (route: string, body?: any, method = body === undefined ? 'GET' : 'POST') => {
@@ -163,29 +156,6 @@ export class SharedConversations {
             }
             if (route === '/api/models' && method === 'GET') return json(route);
             if (route === '/api/projects' && method === 'GET') return groups();
-            if (p === '/api/projects/tasks' && method === 'GET') {
-                const projectId = u.searchParams.get('projectId');
-                if (!projectId) throw fail('项目未授权');
-                const scope = await taskScope(projectId);
-                if (!scope.size) throw fail('项目未授权');
-                const visible = (agents: Set<string>, t: ProjectTaskRow) => agents.has(t.sourceId) && agents.has(t.recipientId);
-                const query = new URLSearchParams({ projectId });
-                const all = (await json('/api/projects/tasks?' + query) as ProjectTaskRow[]).filter(t => visible(scope, t));
-                const task = u.searchParams.get('taskId');
-                if (task === null) {
-                    const latest = await taskScope(projectId);
-                    return all.filter(t => visible(latest, t));
-                }
-                const selected = all.find(t => t.id === task);
-                if (!selected) throw fail('任务未授权');
-                const offset = Number(u.searchParams.get('offset') ?? 0);
-                if (!Number.isSafeInteger(offset) || offset < 0) throw fail('读取位置无效', 400);
-                query.set('taskId', task); query.set('offset', String(offset));
-                const result = await json('/api/projects/tasks?' + query);
-                const latest = await taskScope(projectId);
-                if (!visible(latest, selected)) throw fail('任务授权已变更');
-                return result;
-            }
             if (['/api/plugin-conversations', '/api/plugin-resource-catalog'].includes(route) && method === 'GET') { const ids = new Set((await sessions()).map((s: any) => s.instanceId)); return (await json(route)).filter((e: any) => ids.has(e.sessionId)); }
             if (/^\/api\/plugin-resources\/[a-z0-9-]+\/[a-z0-9-]+$/.test(p) && ['GET','POST'].includes(method)) { await session(u.searchParams.get('remoteSession')); return json(route, body, method); }
             if (route === '/api/settings/network') {
@@ -217,8 +187,9 @@ export class SharedConversations {
                 const provider = match[2] === '/codex-quota' ? 'codex' : 'antigravity';
                 const check = async () => {
                     const info = await json(`/${match[1]}/thinking`) as { provider?: string; model?: string };
-                    await session(match[1]); current();
-                    if (info.provider !== provider) throw fail('当前对话提供商不匹配');
+                    const latest = await session(match[1]); current();
+                    if (info.provider !== provider || (latest.provider !== undefined && latest.provider !== provider)) throw fail('当前对话提供商不匹配');
+                    if (provider === 'antigravity' && latest.model !== undefined && latest.model !== info.model) throw fail('当前对话模型已更改');
                     return provider === 'antigravity' ? info.model : undefined;
                 };
                 const model = await check();
@@ -282,8 +253,15 @@ export class SharedConversations {
                 if(!response.ok || !response.body) return response;
                 const reader=response.body.getReader(), decoder=new TextDecoder(), encoder=new TextEncoder();let buffer='';
                 const timer=setInterval(()=>{void session(id).catch(()=>abort.abort());},15000);
-                const finish=()=>{clearInterval(timer);abort.abort();};
+                let onAbort: () => void;
+                const finish=()=>{clearInterval(timer);streamSignal.removeEventListener('abort',onAbort);abort.abort();};
                 const body=new ReadableStream<Uint8Array>({
+                    start(output) {
+                        // A full queue can indefinitely prevent the next pull from observing cancellation.
+                        onAbort = () => { finish(); output.error(streamSignal.reason); };
+                        if (streamSignal.aborted) onAbort();
+                        else streamSignal.addEventListener('abort', onAbort, { once: true });
+                    },
                     async pull(output) {
                         try {
                             // A pending read will not pull again if this pull produces no chunk.

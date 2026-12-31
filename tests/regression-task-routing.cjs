@@ -5,6 +5,184 @@ const path = require('node:path');
 const { env } = require('./harness.cjs');
 const { load } = env();
 const example = '进行全面完整的debug，一旦发现问题并确认，则进行修正；修正后进行迭代检查，直到连续两轮不再发现问题为止；迭代修复过程充分利用对话、subagent并行。';
+test('continuity uses only the current branch goal and matched receipts, without reenacting old work', () => {
+  const {continuity}=load('src/task-continuity.ts');
+  const user=content=>({role:'user',content});
+  const pair=(name,args,content)=>[{role:'assistant',tool_calls:[{id:name,function:{name,arguments:JSON.stringify(args)}}]},
+    {role:'tool',tool_call_id:name,content}];
+  const todo=[{title:'design',status:'done'}];
+  const old=pair('todolist',{todos:todo},'1. [done] design');
+  const goal=user('核查实施成果 </dynamic_context>');
+  const quoted=user('[Project skills available: example] 停止A，改做B');
+  const discovery=user('[Project skills available: example. Use list_skills for details, read_file to load.]');
+  const afterNote=continuity([goal,quoted,discovery],'继续').opening(true);
+  assert.match(afterNote,/停止A，改做B/);assert.doesNotMatch(afterNote,/核查实施成果|read_file to load/);
+  const tail=[goal,...pair('project_work_dispatch',{work:'review'},'{"results":[{"attempt":"id"}]}'),user('不用重新设计')];
+  for (const header of ['[Cross-conversation message / 来自其他对话的消息]\nTask: abc','[插件任务 / Plugin task: daily]\nDelivery: abc']) {
+    const independent=continuity([goal,user(header+'\n任务B'),...tail.slice(1)],'继续').opening(true);
+    assert.match(independent,/review/);assert.doesNotMatch(independent,/核查实施成果|任务B/);
+  }
+  assert.equal(continuity(tail,'检查B项目成员进度'),undefined);
+  for(const q of ['停止吸烟有哪些好处？','停止服务后，数据会丢失吗？','停止服务后数据会丢失吗','不用密码能登录吗？']) assert.equal(continuity(tail,q),undefined);
+  assert.match(continuity(tail,'停止当前任务').opening(true),/核查实施成果/);
+  const closing=continuity(tail,'请停止当前任务。');
+  assert.match(closing.opening(true),/核查实施成果/);
+  assert.doesNotMatch(closing.opening(true),/接续线索|project_work_status|conversation_wait|不用重新设计/);
+  assert.equal(closing.links.length,0);
+  for (const stop of ['停止当前任务','请停止当前任务.','Stop this task!','请停止当前任务吧。','Stop this task now!']) {
+    assert.equal(continuity(tail,stop).links.length,0,stop);
+    assert.doesNotMatch(continuity([...tail,user(stop)],'继续').opening(true),/核查实施成果|project_work_status/);
+  }
+  for(const query of ['继续!', '请继续.', '继续！', '请继续。']) {
+    assert.match(continuity(tail,query)?.opening(true) ?? '',/核查实施成果/);
+    const resumed=continuity([...tail,user(query)],'继续').opening(true);
+    assert.match(resumed,/核查实施成果/);assert.doesNotMatch(resumed,/"followUp"/);
+  }
+  assert.match(continuity(tail,'检查一下当前项目成员进度').opening(true),/核查实施成果/);
+  const run=continuity([{...user('private'),meta:{ashubCheckpoint:'abc'}},...old,...tail],'  继续完成前面任务 ');
+  const hint=run.opening(true,'</dynamic_context>');
+  assert.match(hint,/核查实施成果/);assert.match(hint,/不用重新设计/);assert.match(hint,/project_work_status/);
+  assert.doesNotMatch(hint,/private|checkpoint|<\/dynamic_context>/);
+  assert.equal(run.links[0].attempt,'id');
+  const dispatch=pair('project_work_dispatch',{work:'review'},JSON.stringify({work:'review',results:[
+    {step:'a',attempt:'try1',state:'dispatched',taskId:'alpha1'}, {step:'b',attempt:'try2',state:'dispatched',taskId:'alpha2'}]}));
+  const interrupted=pair('conversation_wait',{targets:['alpha1','alpha2','fake'].map(id=>({id}))},'Error: Tool execution was interrupted; result not confirmed.');
+  interrupted[1].meta={isError:true};
+  const stop=[goal,...dispatch,...interrupted];
+  for (const q of ['请停止任务。','停止任务吧','停止！','Stop!','停止工作流','停止计划，改做文档',
+    '停止吧，改做文档','停止，改做文档','Stop this task now, switch to docs','Stop now and switch to docs']) {
+    for (const anchor of [continuity(stop,q),continuity([...stop,user(q)],'继续')]) {
+      assert.deepEqual(Array.from(anchor?.links ?? []),[],q);
+      assert.doesNotMatch(anchor?.opening(true) ?? '',/alpha1|alpha2|conversation_wait|project_work_status/,q);
+    }
+  }
+  assert.match(continuity(stop,'停止任务中的第二步').opening(true),/alpha1.*conversation_wait/);
+  const next=continuity(stop,'继续完成前面任务').opening(true);
+  assert.match(next,/alpha1.*alpha2/);assert.doesNotMatch(next,/fake/);
+  const single=(receipt,args={})=>pair('project_work_dispatch',{work:'review',step:'a',...args},JSON.stringify(receipt));
+  const resume=pair=>continuity([goal,...pair,...interrupted],'继续').opening(true);
+  assert.match(resume(single({attempt:'try1',taskId:'alpha1'})),/alpha1.*conversation_wait/);
+  const [otherCall, otherResult]=pair('read_file',{path:'notes'},'ok');
+  const batchCall={...dispatch[0],tool_calls:[...otherCall.tool_calls,...dispatch[0].tool_calls]};
+  const steered=[batchCall,otherResult,user('不要重派')];
+  assert.match(resume([...steered,dispatch[1]]),/不要重派.*alpha1.*alpha2.*conversation_wait/);
+  assert.doesNotMatch(resume([...steered,{role:'assistant',content:'new turn'},dispatch[1]]),/alpha1|alpha2/);
+  assert.doesNotMatch(resume([...steered,user('新的无关任务'),dispatch[1]]),/alpha1|alpha2/);
+  assert.match(resume(single({taskId:'alpha1'},{attempt:'try1'})),/alpha1.*conversation_wait/);
+  assert.doesNotMatch(resume(single({attempt:'try1',taskId:'alpha1',state:'receipt_pending'})),/alpha1/);
+  assert.doesNotMatch(resume(single({results:[{attempt:'try1',taskId:'alpha1'}]})),/alpha1/);
+  assert.doesNotMatch(resume(single({attempt:'try2',taskId:'alpha1'},{attempt:'try1'})),/alpha1/);
+  const linked=pair('project_work_link',{work:'review',step:'a',attempt:'try1'},'{"taskId":"alpha1"}');
+  const items=Array.from({length:5},(_,i)=>({id:`peer${i}`,requestKey:`request-${i}`,message:'x'.repeat(7000)}));
+  const batch=pair('conversation_send_batch',{items},JSON.stringify({results:items.map(({id,requestKey},i)=>
+    ({id,requestKey,state:i===0?'accepted':'receipt_pending',taskId:`alpha${i+2}`}))}));
+  const reviewed=pair('project_work_review',{work:'review',step:'a',attempt:'try1',detail:true},
+    JSON.stringify({steps:[{id:'a',attempt:'try1',state:'accepted'}]}));
+  assert.match(resume(linked),/alpha1.*conversation_wait/);
+  assert.match(resume(batch),/alpha2.*conversation_wait/);
+  const reused=pair('conversation_send_batch',{items:items.slice(0,2)},JSON.stringify({results:[
+    {id:items[0].id,requestKey:items[0].requestKey,state:'accepted',taskId:'alpha1',taskState:'completed',reused:true},
+    {id:items[1].id,requestKey:items[1].requestKey,state:'accepted',taskId:'alpha2',taskState:'running'}]}));
+  assert.deepEqual(resume(reused).match(/alpha\d/g),['alpha2']);
+  // A retained receipt for an existing task may follow the interrupted wait.
+  const lateReceipt=pair('conversation_send_batch',{items:items.slice(0,2)},JSON.stringify({results:[
+    {id:items[0].id,requestKey:items[0].requestKey,state:'accepted',taskId:'alpha1',taskState:'running',reused:true},
+    {id:items[1].id,requestKey:items[1].requestKey,state:'accepted',taskId:'alpha2',taskState:'running'}]}));
+  const lateSingle=pair('conversation_send',{id:'peer',requestKey:'dispatch_001',message:'review'},
+    JSON.stringify({ok:true,recipientId:'peer',taskId:'alpha1',state:'queued',reused:true}));
+  for(const late of [lateReceipt,lateSingle]) {
+    assert.deepEqual(continuity([goal,...interrupted,...late],'继续').opening(true).match(/alpha\d/g),['alpha1']);
+  }
+  assert.doesNotMatch(continuity([goal,...lateReceipt],'继续').opening(true),/alpha1|alpha2/);
+  const newer=pair('conversation_task',{requestKey:items[1].requestKey},
+    JSON.stringify({taskId:'alpha2',recipientId:items[1].id,state:'running'}));
+  const together=[{role:'assistant',tool_calls:[...lateReceipt[0].tool_calls,...newer[0].tool_calls]},lateReceipt[1],newer[1]];
+  for (const receipts of [[...lateReceipt,...newer],together]) {
+    assert.deepEqual(continuity([goal,...interrupted,...receipts],'继续').opening(true).match(/alpha\d/g),['alpha1']);
+  }
+  assert.deepEqual(continuity([goal,...lateReceipt,...interrupted,...newer],'继续').opening(true).match(/alpha\d/g).sort(),['alpha1','alpha2']);
+  assert.deepEqual(structuredClone(continuity([goal,...reviewed],'下一步')?.links),[{work:'review',attempt:'try1'}]);
+  const work={work:'review',step:'a',attempt:'try2'};
+  const pending=pair('project_work_link',work,'{"state":"receipt_pending"}');
+  assert.doesNotMatch(resume(pending),/alpha1/);
+  const done=pair('project_work_review',{...work,attempt:'try1',taskId:'alpha1',decision:'accepted'},
+    '{"step":"a","attempt":"try1","taskId":"alpha1","decision":"accepted"}');
+  const remaining=continuity([...stop,...done],'继续');
+  const nextStep={work:work.work,step:work.step,round:2};
+  const newest=[pending,pair('project_work_brief',{...nextStep,compact:true},'{"attempt":"try2"}'),
+    pair('project_work_run_local',nextStep,'{"attempt":"try2","state":"local_unconfirmed"}')];
+  assert.deepEqual([remaining.opening(true).match(/alpha\d/g),...newest.map(p=>continuity([goal,...done,...p],'下一步')?.links[0]?.attempt)],
+    [['alpha2'],'try2','try2','try2']);
+  const local=(state,extra={})=>{
+    const p=pair('project_work_run_local',nextStep,'Error: '+JSON.stringify({attempt:'try2',state,...extra}));
+    p[1].meta={tool:{isError:true}};
+    return continuity([goal,...done,...p],'下一步')?.links[0]?.attempt;
+  };
+  for (const state of ['failed','denied','cancelled','not_started','timed_out','unavailable']) assert.equal(local(state),'try2');
+  assert.notEqual(local('completed'),'try2');
+  assert.notEqual(local('failed',{planDeleted:true}),'try2');
+  const recovered=pair('conversation_task',{requestKey:'dispatch_001'},JSON.stringify({taskId:'alpha1',recipientId:'peer',state:'running'}));
+  for (const query of ['继续','继续等待','请继续等。','继续等待，不要重新派发']) {
+    assert.match(continuity([goal,...recovered,...interrupted],query)?.opening(true) ?? '',/alpha1.*conversation_wait/);
+    assert.match(continuity([goal,...interrupted,...recovered],query)?.opening(true) ?? '',/alpha1.*conversation_wait/);
+  }
+  assert.equal(continuity(stop,'继续等待新需求的含义是什么？'),undefined);
+  assert.doesNotMatch(continuity([goal,...recovered],'继续').opening(true),/alpha1/);
+  assert.doesNotMatch(continuity([goal,recovered[0],{...recovered[1],meta:{isError:true}},...interrupted],'继续').opening(true),/alpha1/);
+  // JSON escaping may exceed the normal history scan cap even for a valid single message.
+  const direct=pair('conversation_send',{id:'peer',message:'\u0001'.repeat(8000)},JSON.stringify({ok:true,recipientId:'peer',taskId:'alpha1'}));
+  assert.match(continuity([goal,...direct,...interrupted],'继续').opening(false),/alpha1.*conversation_wait/);
+  assert.doesNotMatch(continuity([goal,...direct,{role:'assistant',tool_calls:[{id:'conversation_wait',function:{name:'conversation_wait'}}]},interrupted[1]],'继续').opening(false),/alpha1/);
+  assert.doesNotMatch(continuity([...stop,user('无关新目标')],'继续').opening(true),/alpha1/);
+  assert.doesNotMatch(continuity([goal,dispatch[0],{...dispatch[1],meta:{isError:true}},...interrupted],'继续').opening(true),/alpha1/);
+  const afterWait=(ids,receipt)=>continuity([...stop,...pair('conversation_wait',{targets:ids.map(id=>({id}))},JSON.stringify(receipt))],'进度如何？').opening(true);
+  const partial=afterWait(['alpha1'],{reason:'settled'});
+  assert.doesNotMatch(partial,/alpha1/);assert.match(partial,/alpha2.*conversation_wait/);
+  const both=['alpha1','alpha2'];
+  const changed=afterWait(both,{reason:'changed',statuses:[{id:'alpha1',terminal:false},{id:'alpha2',terminal:true}]});
+  assert.match(changed,/alpha1.*conversation_wait/);assert.doesNotMatch(changed,/alpha2/);
+  assert.match(afterWait(both,{reason:'timeout',results:[]}),/alpha1.*alpha2/);
+  assert.doesNotMatch(afterWait(both,{reason:'settled'}),/interruptedWait/);
+  const completed=pair('conversation_task',{requestKey:'dispatch_001'},JSON.stringify({taskId:'alpha1',recipientId:'peer',state:'completed'}));
+  assert.equal(continuity([goal,...direct,...interrupted,...completed],'进度如何？'),undefined);
+  const check=pair('conversation_task',{id:'alpha1'},'{"id":"alpha1","terminal":true}');
+  assert.equal(continuity([goal,...direct,...interrupted,...check],'进度如何？'),undefined);
+  const sentAgain=pair('conversation_send',{id:'peer',requestKey:'dispatch_001'},
+    JSON.stringify({ok:true,recipientId:'peer',taskId:'alpha1',state:'cancelled',reused:true}));
+  for (const terminal of [check,completed,sentAgain,reused]) {
+    for (const tail of [[...terminal,...interrupted],[...interrupted,...terminal]]) {
+      const mixed=continuity([goal,...dispatch,...tail],'继续').opening(true);
+      assert.match(mixed,/alpha2.*conversation_wait/);assert.doesNotMatch(mixed,/alpha1/);
+    }
+  }
+  run.record('todolist',[{title:'design',status:'pending'}]);assert.equal(run.hint(true),'');
+  run.record('todolist',[null]);
+  for(let i=0;i<4;i++)run.record('read_file',[]);
+  assert.equal(run.hint(false),'');assert.match(run.hint(true),/偏离提醒/);run.sent();assert.equal(run.hint(true),'');
+  const prior=pair('todolist',{todos:[{title:'stale',status:'in_progress'}]},'1. [in_progress] stale');
+  assert.doesNotMatch(continuity([...tail.slice(0,-1),...prior],'继续').opening(true),/stale|todoReported/);
+  assert.doesNotMatch(continuity([goal,...prior],'不用重新设计').opening(false),/stale/);
+  assert.match(continuity([goal,...prior],'继续').opening(false),/todoReported/);
+  const resumed=continuity([goal,...prior,...old],'resume');
+  assert.doesNotMatch(resumed.opening(true),/stale/);
+  assert.doesNotMatch(continuity([goal,...prior,...pair('todolist',{todos:[]},'empty')],'resume').opening(true),/stale/);
+  resumed.record('todolist',[{title:'design',status:'in_progress'}]);
+  assert.match(resumed.hint(false),/已完成/);
+  assert.equal(continuity(tail,'独立新任务'),undefined);
+  assert.equal(continuity([goal],'下一步'),undefined);
+  assert.equal(continuity(tail,'下一步').links[0].work,'review');
+  assert.equal(continuity([...tail,user('下一步')],'接着来').links[0].work,'review');
+  for(const q of ['接着来','上次的工作继续一下','继续\n先验收','继续一下','接着验证'])
+    assert.deepEqual(continuity(tail,q)?.links,run.links,q);
+  for(const q of ['接着来','上次的工作继续一下','继续\n先验收'])
+    assert.equal(continuity([...tail,user('独立新任务')],q)?.links.length??0,0);
+  assert.equal(continuity([...tail,...Array(4100).fill({role:'assistant',content:'...'} )],'继续').links.length,1);
+  assert.equal(continuity([goal,tail[1],user('继续')],'继续').links.length,0);
+  const failed={tool:{isError:true}};
+  assert.equal(continuity([goal,tail[1],{...tail[2],meta:failed}],'继续').links.length,0);
+  for (const failure of [{meta:failed},{content:'  error: denied'},{content:' [CANCELLED]'}])
+    assert.doesNotMatch(continuity([goal,prior[0],{...prior[1],...failure}],'继续').opening(true),/stale/);
+});
 test('named receipt reminders wait for evidence and consume only a visible, sent hint', () => {
   const { ToolReceipts } = load('src/tool-receipts.ts');
   const turn = new ToolReceipts('只调用一次 read_files');
@@ -102,6 +280,16 @@ test('focused questions converge by evidence and rounds, not number of files', (
   assert.equal(sparse.finish,false);
 });
 
+test('locate evidence counts delivered lines, never just names or a stale version', () => {
+  const { ReadProgress } = load('src/read-progress.ts');
+  const p=new ReadProgress();const text=Array.from({length:9},(_,i)=>`${i+1}\tvalue`).join('\n');
+  p.record('locate_read',{pattern:'*spec*'},JSON.stringify({read:true,path:'spec.md',text}),false);p.sent();
+  p.record('read_file',{path:'spec.md'},text,false);assert.match(p.hint,/Most returned lines/);p.sent();
+  p.record('locate_read',{pattern:'*spec*'},JSON.stringify({read:true,path:'spec.md',text:text.replaceAll('value','new')}),false);
+  assert.equal(p.hint,'');p.sent();
+  p.record('locate_read',{pattern:'*md'},JSON.stringify({read:false,matches:['a.md','b.md']}),false);assert.equal(p.hint,'');
+});
+
 test('batch evidence uses actual content, ordered ranges and explicit defaults, not paths alone', () => {
   const { ReadProgress } = load('src/read-progress.ts');
   const p = new ReadProgress();
@@ -180,6 +368,8 @@ test('batch reads validate before dispatch, preserve order, cap excerpts and pro
 
 const project = ['project_work_plan', 'project_work_dispatch', 'project_work_review'];
 const all = ['todolist', 'workflow_debug', 'workflow_python', ...project];
+const localProject = [...all, 'project_work_run_local'];
+const reviewRequest = '请派出多个subagent，使用gpt-6.3-astra low fast，全面审查本项目，分析是否存在较为重要的功能缺陷或者代码bug，如果论证确实存在则进行修正，如果没有不必过度修改；迭代修正直到连续2轮不再发现bug为止，预算上限20轮。';
 function route(text, tools = all) {
   const { classifyTask, selectTaskRoute } = load('src/task-routing.ts');
   return selectTaskRoute(classifyTask(text), new Set(tools));
@@ -204,13 +394,204 @@ test('only explicit iterative execution gets an iteration route; project and loc
   assert.equal(route(example, []).progress, false);
 });
 
+test('multi-round execution defaults to formal iteration, including read-only local review', () => {
+  const { buildTaskRoutingHint } = load('src/prompts/ashub.ts');
+  for (const text of [reviewRequest, '请全面审查三轮', '请进行三轮 debug 并修复确认的问题，不提交。',
+    '审查是否存在遗漏，连续两次通过为止。', 'Review the code for three rounds using subagents.',
+    '请执行11轮迭代检查', '迭代审查、修复，连续2轮不再发现bug就停止。',
+    '请检查代码如果没有问题不必修改，连续两轮没有问题就结束。']) {
+    const choice = route(text, localProject);
+    assert.equal(choice.kind, 'iteration', text);
+    assert.equal(choice.workflow, 'project_work_plan', text);
+    assert.equal(choice.send, undefined);
+  }
+  const { supportsLocalReviewer } = load('src/task-routing.ts');
+  const branch = {kind:{enum:['subagent']},task:{type:'string'}};
+  const schema = { properties:{ iteration:{}, steps:{items:{properties:{executor:{anyOf:[{properties:branch}]}}}} } };
+  assert.equal(supportsLocalReviewer(schema),false,'text-only local runner cannot inspect files');
+  branch.agent = {enum:['reviewer']};
+  assert.equal(supportsLocalReviewer(schema),true);
+  assert.equal(supportsLocalReviewer(undefined),false);
+  const {taskTurn,selectTaskRoute} = load('src/task-routing.ts');
+  const turn = taskTurn('子代理审查并修复，连续3轮无问题停止，最多50轮');
+  const missing = selectTaskRoute(turn.intent,new Set(['workflow_debug']),turn.requiresReviewLedger);
+  assert.equal(missing.workflow,undefined);
+  assert.match(buildTaskRoutingHint(missing),/缺少.*reviewer/);
+  const unsupported = buildTaskRoutingHint({...route(reviewRequest,localProject),reviewerUnavailable:true});
+  assert.match(unsupported,/升级.*重启/);
+  assert.doesNotMatch(unsupported,/project_work_run_local|project_work_dispatch/);
+  const hint = buildTaskRoutingHint(route(reviewRequest, localProject));
+  assert.match(hint, /project_work_plan.*iteration.*reviewStep.*maxRounds.*confirmations/);
+  assert.match(hint, /只读.*executor.kind="subagent".*agent="reviewer".*结构化结算.*model.*thinking.*fast.*parallel.*1–4/);
+  assert.match(hint, /project_work_run_local.*人工审批.*写权限.*project_work_review.*roundResult/);
+  assert.doesNotMatch(hint, /gpt-6.3-astra|workflow_debug|conversation_send|spawn_agent/);
+  for (const text of [reviewRequest, '请派多个 subagent 做三轮调试。', '调试直到连续两轮通过。']) {
+    assert.equal(route(text, all).workflow, 'project_work_plan', text);
+  }
+  assert.equal(route('连续两轮 debug，不需要项目成员。', localProject).workflow, 'workflow_debug');
+  assert.equal(route('请用 workflow_debug 进行三轮检查', localProject).workflow, 'workflow_debug');
+  const unavailable = route(reviewRequest, ['spawn_agent', 'conversation_send', 'project_work_run_local']);
+  assert.equal(unavailable.workflow, undefined);
+  assert.equal(unavailable.send, undefined);
+  assert.match(buildTaskRoutingHint(unavailable), /工具不可用.*不擅自扩权.*聊天手动循环.*上限/);
+});
+
+test('iteration guards still exclude consultation, refusal, quotations and one-off work', () => {
+  const { taskTurn } = load('src/task-routing.ts');
+  for (const text of ['有一个问题，前面的迭代检查为何未使用工作流，是正常情况吗？',
+    '是否应该执行三轮检查', '请分析是否存在多轮检查的必要性？', '请分析是否有必要进行三轮检查',
+    '请仅核对前面迭代检查的日志', '请检查三轮的调试日志', '拒绝执行三轮审查',
+    '请不要派出多个subagent，迭代修正直到连续2轮不再发现bug为止。', reviewRequest + '先不要执行。',
+    `引用：${reviewRequest}`, `看看这句话：‘${reviewRequest}’`, `上次的请求：\n> ${reviewRequest}`,
+    '请检查多轮对话的界面', '请只做一轮迭代检查', '请审查这个项目一次。']) {
+    assert.equal(taskTurn(text), undefined, text);
+  }
+});
+
+test('explicit consecutive review bounds are checked before a plan is registered, without guessing ambiguous numbers', () => {
+  const {taskTurn}=load('src/task-routing.ts');
+  for(const query of [reviewRequest,'请反复审查直到连续两轮没有问题，最多20轮。',
+    '请派出多子代理全面审查本项目和“另一项目”的对话，分析是否还存在设计缺陷，如果没有不要过度修改，迭代预算20轮，连续两轮无问题则停止。',
+    '请反复审查「登录」模块直到连续两轮没有问题，最多20轮。']) {
+    const turn=taskTurn(query);
+    assert.match(turn.planMismatch({}),/confirmations=2.*maxRounds=20/);
+    assert.match(turn.planMismatch({iteration:{confirmations:1,maxRounds:20}}),/confirmations=2/);
+    assert.match(turn.planMismatch({iteration:{confirmations:2,maxRounds:21}}),/maxRounds=20/);
+    assert.equal(turn.planMismatch({iteration:{confirmations:2,maxRounds:20}}),undefined);
+  }
+  assert.equal(taskTurn('请反复检查，连续两轮通过，最多10轮；另一项最多20轮。').planMismatch({}),undefined);
+  for(const split of ['先反复审查A，A最多3轮。完成后再反复测试B，B连续两轮通过为止。',
+    '先反复审查A，总预算最多3轮。完成后再反复测试B，B连续两轮通过为止。',
+    '先反复审查A，连续两轮通过。第二阶段反复测试B，B最多3轮。']) {
+    const plan={iteration:{confirmations:1,maxRounds:3}};
+    assert.equal(taskTurn(split).planMismatch(plan),undefined,split);
+    assert.equal(taskTurn(split+'最后合计耗时。').planMismatch(plan),undefined,split);
+  }
+  const stages='先反复审查A，连续两轮通过。第二阶段反复测试B，';
+  for(const budget of ['B的总预算最多3轮','B总上限3轮','本阶段合计不超过3轮']) {
+    assert.equal(taskTurn(stages+budget).planMismatch({iteration:{confirmations:2,maxRounds:8}}),undefined,budget);
+  }
+  const onlyB='反复测试B，B连续两轮通过，B的总预算最多3轮。';
+  for(const first of ['先反复审查A。第二阶段','先迭代检查A。完成后再']) {
+    const turn=taskTurn(first+onlyB);
+    assert.equal(turn.planMismatch({iteration:{confirmations:2,maxRounds:8}}),undefined,first);
+    assert.equal(turn.planReceipt,undefined,'a later local budget cannot bind the first plan');
+  }
+  assert.match(taskTurn('先检查依赖，完成后再'+onlyB).planMismatch({}),/confirmations=2.*maxRounds=3/);
+  assert.match(taskTurn('预检完成后再'+reviewRequest).planMismatch({}),/confirmations=2.*maxRounds=20/);
+  for(const shared of ['最多3轮，预检完成后再审查，连续两轮通过。',stages+'两阶段合计不超过3轮。',
+    '先反复审查A，连续两轮通过后再迭代测试B，总预算最多3轮。',
+    '先反复审查A，连续两轮通过后再迭代测试B，合计不超过3轮。']) {
+    assert.match(taskTurn(shared).planMismatch({}),/confirmations=2.*maxRounds=3/,shared);
+  }
+  for(const cap of ['12','十二']) {
+    const turn=taskTurn(stages+`两阶段合计不超过${cap}轮。`);
+    assert.match(turn.planMismatch({iteration:{confirmations:1,maxRounds:20}}),/confirmations=2.*maxRounds=12/,cap);
+    assert.equal(turn.planMismatch({iteration:{confirmations:2,maxRounds:12}}),undefined);
+  }
+  assert.match(taskTurn('请反复审查，连续十一轮通过，预算上限一百轮。').planMismatch({}),/confirmations=11.*maxRounds=100/);
+  for(const cap of ['一两','二三十','一百二','二十轮；另一项最多30'])
+    assert.equal(taskTurn(`请反复审查，连续两轮通过，最多${cap}轮。`).planMismatch({}),undefined,cap);
+  assert.equal(taskTurn("请反复检查 '连续两轮通过，最多10轮' 这个标签。").planMismatch({}),undefined);
+  assert.equal(taskTurn('请审查「子代理」模块，连续两轮通过，最多10轮。').requiresReviewLedger,false);
+  const single=taskTurn(reviewRequest), plan={work:'single',iteration:{reviewStep:'check',confirmations:2,maxRounds:20}};
+  const next={...plan,work:'reset'}, receipt={exitCode:0,content:JSON.stringify({iteration:{...plan.iteration,state:'active',round:1,streak:0}})};
+  single.planReceipt('project_work_plan',plan,{...receipt,isError:true},'p');
+  assert.equal(single.planMismatch(next,'p'),undefined,'failed registration cannot reserve the budget');
+  single.planReceipt('project_work_plan',plan,receipt,'p');
+  assert.equal(single.planMismatch(plan,'p'),undefined,'idempotent registration');
+  assert.match(single.planMismatch(next,'p'),/单阶段/);
+  assert.equal(taskTurn(reviewRequest).planMismatch(next,'p'),undefined,'an independent request has its own budget');
+});
+
+test('a completed review releases only the remaining rounds for an explicitly requested next phase', () => {
+  const {taskTurn}=load('src/task-routing.ts');
+  const query='请派出8个subagent，全面审查和测试本项目，迭代修正直到连续3轮不再发现bug为止，必要时可以重启alpha，预算上限100轮。debug结束后再进行多平台兼容性的检查，迭代检查直至无误。';
+  const turn=taskTurn(query), project='proj';
+  const plan={work:'debug',iteration:{reviewStep:'verify',confirmations:3,maxRounds:100}};
+  const next={work:'compat',iteration:{reviewStep:'check',confirmations:1,maxRounds:92}};
+  const review={work:plan.work,step:'verify',attempt:'ticket',round:8,decision:'accepted',roundResult:{outcome:'met'}};
+  const receipt={step:review.step,attempt:review.attempt,decision:'accepted',iterationState:'completed',completed:true,reviewedRound:8,round:8,streak:3};
+  const ok=data=>({content:JSON.stringify(data),exitCode:0,isError:false});
+  const local=taskTurn('先反复审查A，连续三轮通过，A的总预算最多8轮。第二阶段反复测试B。');
+  const first={...plan,iteration:{...plan.iteration,maxRounds:8}};
+  const second={...next,iteration:{reviewStep:'check',confirmations:1}};
+  assert.ok(local.planMismatch(plan,project),'the first stage is still limited to eight rounds');
+  local.planReceipt('project_work_plan',first,ok({iteration:{...first.iteration,state:'active',round:1,streak:0}}),project);
+  assert.ok(local.planMismatch(second,project),'no launch before settlement');
+  local.workReceipt('project_work_review',review,ok(receipt),project);
+  assert.equal(local.planMismatch(second,project),undefined,'B can use its own default after A spent all eight rounds');
+  local.planReceipt('project_work_plan',second,ok({iteration:{...second.iteration,maxRounds:8,state:'active',round:1,streak:0}}),project);
+  assert.equal(local.planMismatch(second,project),undefined);
+  assert.equal(local.planMismatch({...second,iteration:{...second.iteration,maxRounds:8}},project),undefined,'normalized receipt is also idempotent');
+  assert.ok(local.planMismatch(next,project),'a retry cannot change B’s registered default');
+  const reverse=taskTurn('先反复审查A，总预算最多100轮。完成后再反复测试B，B连续两轮通过为止。');
+  assert.equal(reverse.planMismatch(plan,project),undefined,'B does not set confirmations for A');
+  assert.ok(reverse.planMismatch({...plan,iteration:{...plan.iteration,maxRounds:101}},project));
+  reverse.planReceipt('project_work_plan',plan,ok({iteration:{...plan.iteration,state:'active',round:1,streak:0}}),project);
+  reverse.workReceipt('project_work_review',review,ok(receipt),project);
+  assert.ok(reverse.planMismatch(next,project),'B requires two confirmations');
+  assert.equal(reverse.planMismatch({...next,iteration:{...next.iteration,confirmations:2}},project),undefined);
+  assert.ok(reverse.planMismatch({...next,iteration:{confirmations:2,maxRounds:93}},project));
+  assert.match(turn.planMismatch(next,project),/confirmations=3.*maxRounds=100/);
+  turn.workReceipt('project_work_plan',plan,ok({iteration:{...plan.iteration,state:'active',round:1,streak:0}}),project);
+  for(const bad of [{completed:false},{iterationState:'limited'},{attempt:'stale'},{round:7},{streak:2}]) {
+    turn.workReceipt('project_work_review',review,ok({...receipt,...bad}),project);
+    assert.ok(turn.planMismatch(next,project));
+  }
+  turn.workReceipt('project_work_review',review,ok(receipt),project);
+  turn.workReceipt('project_work_review',review,ok(receipt),project);
+  assert.equal(turn.planMismatch(next,project),undefined);
+  assert.equal(turn.planMismatch(plan,project),undefined,'idempotent original registration');
+  assert.ok(turn.planMismatch(next,'other'));
+  assert.match(turn.planMismatch({...next,iteration:{...next.iteration,maxRounds:93}},project),/92/);
+  assert.ok(turn.planMismatch({...next,iteration:plan.iteration},project),'cannot reset the budget with a new work ID');
+  assert.ok(taskTurn(query).planMismatch(next,project),'a new input does not inherit the completion');
+  assert.equal(taskTurn('预检完成后再'+reviewRequest).workReceipt,undefined,'the preflight is not an iteration');
+  assert.equal(taskTurn(reviewRequest+'完成后再检查兼容性并汇报结果。').workReceipt,undefined);
+  for(const tail of ['检查兼容性并汇报','检查第2轮的报告并汇报','检查三轮调试的日志','检查过去 3 轮调试的日志',
+    '检查过去 3 轮的调试日志','复核最近两轮的报告']) {
+    const single=taskTurn(reviewRequest+'完成后继续'+tail+'。');
+    assert.equal(single.workReceipt,undefined,tail);
+    assert.match(single.planMismatch(next,project),/confirmations=2.*maxRounds=20/);
+  }
+  for(const transition of ['结束后开始','完成后，继续进行','完成后继续','结束后，开展']) {
+    const variant=taskTurn(query.replace('结束后再进行',transition));
+    assert.ok(variant.workReceipt,transition);
+    variant.workReceipt('project_work_plan',plan,ok({iteration:{...plan.iteration,state:'active',round:1,streak:0}}),project);
+    assert.ok(variant.planMismatch(next,project));
+    variant.workReceipt('project_work_review',review,ok(receipt),project);
+    assert.equal(variant.planMismatch(next,project),undefined);
+  }
+  const registered=ok({iteration:{...next.iteration,state:'active',round:1,streak:0}});
+  turn.workReceipt('project_work_plan',next,registered,project);
+  assert.equal(turn.planMismatch(next,project),undefined);
+  assert.ok(turn.planMismatch({...next,iteration:{...next.iteration,maxRounds:80}},project),'a retry cannot change its original cap');
+  const final={...review,work:'compat',step:'check',round:2,attempt:'next-ticket',detail:true};
+  turn.workReceipt('project_work_review',final,ok({iteration:{...next.iteration,state:'completed',round:2,streak:1,
+    history:[{round:2,outcome:'met',attempt:final.attempt}]}}),project);
+  assert.match(turn.planMismatch({...next,work:'extra'},project),/已无后续/);
+});
+
+test('a standalone subagent call gets one filtered iteration reminder, never a replay', () => {
+  const { taskTurn } = load('src/task-routing.ts');
+  const turn = taskTurn(reviewRequest);
+  turn.record('spawn_agent', {}, false, []);
+  const prepare = tools => turn.prepare(route(reviewRequest, tools), undefined, true, false);
+  assert.doesNotMatch(prepare(all), /project_work_run_local|gpt-6.3-astra/);
+  assert.doesNotMatch(prepare(['project_work_plan']), /project_work_review|project_work_run_local/);
+  assert.match(prepare(localProject), /偏离提醒.*project_work_plan.*iteration.*project_work_run_local.*人工审批.*project_work_review.*不重发.*上限/);
+  turn.sent();
+  assert.equal(prepare(localProject), '');
+});
+
 test('routing names only the matching visible tools across all tool subsets', () => {
   const { buildTaskRoutingHint } = load('src/prompts/ashub.ts');
-  for (let mask = 0; mask < 2 ** all.length; mask++) {
-    const tools = all.filter((_, index) => mask & (1 << index));
-    for (const text of [example, '请重复复算这些指标，最多三轮。']) {
+  for (let mask = 0; mask < 2 ** localProject.length; mask++) {
+    const tools = localProject.filter((_, index) => mask & (1 << index));
+    for (const text of [example, reviewRequest, '请重复复算这些指标，最多三轮。']) {
       const hint = buildTaskRoutingHint(route(text, tools));
-      for (const name of all) if (!tools.includes(name)) assert.ok(!hint.includes(name), name);
+      for (const name of localProject) if (!tools.includes(name)) assert.ok(!hint.includes(name), name);
       assert.ok(!hint.includes(text));
     }
   }
@@ -295,9 +676,11 @@ test('headcount UI labels are not recipients; named task dependencies require a 
   for (const label of ['让两人协作模式的按钮居中', '让两人分工页面的标题居中']) {
     assert.equal(load('src/task-routing.ts').taskTurn(label), undefined, label);
   }
-  const dependent = '让两人分工，甲生成数据，乙根据甲的结果测试';
-  assert.equal(route(dependent, tools).workflow, 'project_work_plan');
-  assert.equal(route(dependent, tools.slice(-2)).send, undefined);
+  for (const dependent of ['让两人分工，甲生成数据，乙根据甲的结果测试', '让两人分工，甲生成数据，乙拿到甲的结果后再测试']) {
+    assert.equal(route(dependent, tools).workflow, 'project_work_plan', dependent);
+    assert.equal(route(dependent, tools.slice(-2)).send, undefined, dependent);
+    assert.equal(route(dependent, ['conversation_send']).send, undefined, dependent);
+  }
   assert.equal(route('让两人分工，甲检查数据，乙检查图例', tools).send, 'conversation_send_batch');
 });
 

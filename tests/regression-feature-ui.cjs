@@ -63,6 +63,18 @@ test('late GET cannot overwrite POST and duplicate writes are rejected', async (
   write.resolve(response({ ok: true })); await update; pending.resolve(response(snapshot([feature()]))); await old;
   assert.equal(registry.enabled('quick-prompts'), false);
 });
+test('an invalidation during a failed post-write read is still reconciled', async () => {
+  const { FeatureRegistry } = await moduleAt('feature-registry.js');
+  let reads=0;
+  const registry=new FeatureRegistry(definitions,{request:async (_,options)=>{
+    if(options.method) return response({ok:true});
+    if(++reads===1){await registry.refresh();return response({},503);}
+    return response(snapshot([feature('quick-prompts',false)]));
+  }});
+  registry.apply(snapshot([feature()]));
+  await registry.setEnabled('quick-prompts',false);
+  assert.equal(reads,2);assert.equal(registry.enabled('quick-prompts'),false);
+});
 test('single-flight bundled import cannot reopen a feature disabled while loading', async () => {
   const { FeatureRegistry } = await moduleAt('feature-registry.js');
   const pending = deferred(); let calls = 0;
@@ -165,13 +177,13 @@ test('disabled balance feature drops late results and keeps the model chip usabl
   const view = context.create({ sessions: new Map([['fixture', session]]), refreshModelChip: () => rendered++ });
   const payload = amount => ({ ok: true, json: async () => ({ is_available: true, balance_infos: [{ currency: 'USD', total_balance: amount }] }) });
   const first = view.refreshProviderBalance('deepseek'); requests[0].resolve(payload('10')); await first;
-  assert.match(session.balanceEl._balanceLabel, /10/);
+  assert.match(view.getCachedProviderBalance('deepseek'), /10/);
   const pending = view.refreshProviderBalance('deepseek'); enabled = false; listeners[0]();
-  assert.equal(session.balanceEl._balanceLabel, ''); requests[1].resolve(payload('999')); await pending;
-  assert.equal(session.balanceEl._balanceLabel, ''); const count = requests.length; await view.refreshProviderBalance('deepseek'); assert.equal(requests.length, count);
+  assert.equal(view.getCachedProviderBalance('deepseek'), ''); requests[1].resolve(payload('999')); await pending;
+  assert.equal(view.getCachedProviderBalance('deepseek'), ''); const count = requests.length; await view.refreshProviderBalance('deepseek'); assert.equal(requests.length, count);
   assert.ok(rendered >= 2); enabled = true; listeners[0]();
   const fresh = requests.find((item, index) => index >= count && item.url.includes('deepseek')); assert.ok(fresh); fresh.resolve(payload('2'));
-  await new Promise(resolve => setImmediate(resolve)); assert.match(session.balanceEl._balanceLabel, /2/);
+  await new Promise(resolve => setImmediate(resolve)); assert.match(view.getCachedProviderBalance('deepseek'), /2/);
 });
 
 
@@ -245,11 +257,11 @@ for (const reason of ['configuration', 'epoch']) test(`host ${reason} invalidati
   const hostChanged = events.get('ash:host-state-changed'); assert.equal(typeof hostChanged, 'function');
   hostChanged({ detail: { reason: 'invalidation', domains: ['projects'] } }); assert.equal(requests.length, 2);
   hostChanged({ detail: { reason, epoch: reason === 'epoch' ? 'new-host' : 'same-host', domains: reason === 'epoch' ? ['sessions','projects','network','extensions','configuration'] : ['configuration'] } });
-  assert.equal(session.balanceEl._balanceLabel, '');
+  assert.equal(view.getCachedProviderBalance('deepseek'), '');
   const fresh = requests.find((request, index) => index >= 2 && request.url.includes('deepseek')); assert.ok(fresh);
   fresh.resolve(payload('2')); await new Promise(setImmediate);
   requests[1].resolve(payload('999')); await pending;
-  assert.match(session.balanceEl._balanceLabel, /2/); assert.doesNotMatch(session.balanceEl._balanceLabel, /999/);
+  assert.match(view.getCachedProviderBalance('deepseek'), /2/); assert.doesNotMatch(view.getCachedProviderBalance('deepseek'), /999/);
 });
 
 test('dynamic plugin resources retain bound package identity and reject unbound UI', async () => {
@@ -279,6 +291,6 @@ test('overlapping balance reads from two chats cannot roll back their shared mod
   if (requests.length > 1) requests[0](response('99.00'));
   await first;
   balance.syncAllBalanceChips();
-  for (const chat of chats.values()) assert.equal(chat.balanceEl._balanceLabel,'💰 $2.00');
+  for (const chat of chats.values()) assert.equal(balance.getCachedProviderBalance(chat.agentInfo.provider),'$2.00');
   assert.equal(requests.length,1);
 });

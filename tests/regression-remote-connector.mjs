@@ -36,6 +36,20 @@ test('local enrollment preserves chunked UTF-8 and rejects oversized byte payloa
   assert.equal(JSON.parse(saved).deviceName, body.deviceName);
   assert.deepEqual(JSON.parse(saved).roots, [fs.realpathSync(project)]);
   assert.equal(await handle([Buffer.from(JSON.stringify({ ...body, note: '中'.repeat(6000) }))]), 413);
+  let signal,release;
+  remoteTransport.fetch=async (_url,options)=>{
+    signal=options.signal;
+    return new Promise((resolve,reject)=>{
+      release=()=>resolve(Response.json({protocol:1,deviceId:'late',deviceToken:'late'}));
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+    });
+  };
+  const pending=handle([bytes]);await waitFor(()=>signal);
+  const disconnect=Object.assign(Readable.from([]),{method:'POST',url:'/api/mobile/disconnect',headers:{'x-ashub-local':'1'}});
+  await connector.handle(disconnect,{writeHead:code=>assert.equal(code,200),end(){}});
+  const cancelled=signal.aborted;release();assert.equal(await pending,409);
+  assert.equal(cancelled,true,'disconnect cancels the in-flight enrollment');
+  assert.equal(JSON.parse(saved).enabled,false);assert.equal(connector.isBusy(),false);
 });
 
 test('gateway revocation cancels local authorization still in progress', async t => {
@@ -194,17 +208,15 @@ function adapterFixture(t) {
   fs.mkdirSync(shared); fs.mkdirSync(privateDir);
   const connector = new RemoteConnector({ dataDir: dir });
   connector.config = { deviceId: 'desktop', deviceToken: 'secret', username: 'alice', deviceName: 'Desktop', roots: [fs.realpathSync(shared)] };
-  let members = ['aaaaaa', 'bbbbbb', 'cccccc'];
+  const members = ['aaaaaa', 'bbbbbb', 'cccccc'];
   const chats = [{ instanceId: 'aaaaaa', kind: 'agent', cwd: shared }, { instanceId: 'bbbbbb', kind: 'agent', cwd: shared }, { instanceId: 'cccccc', kind: 'agent', cwd: privateDir }];
-  const tasks = [{ id: 'shared-task', sourceId: 'aaaaaa', recipientId: 'bbbbbb', state: 'completed' }, { id: 'private-task', sourceId: 'cccccc', recipientId: 'aaaaaa', state: 'completed' }];
   connector.local = async route => {
     if (route === '/sessions') return chats;
     if (route === '/api/projects') return [{ id: 'project', name: 'Mixed project', sessionIds: members }, { id: 'private', name: 'Secret', sessionIds: ['cccccc'] }];
-    const params = new URL(route, 'http://local').searchParams;
-    return params.has('taskId') ? { ...tasks[0], text: 'shared output 🟡', nextOffset: 16, hasMore: false } : tasks;
+    assert.fail('Unexpected route: '+route);
   };
   t.after(() => { connector.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  return { connector, dir, shared, privateDir, chats, members: next => { members = next; } };
+  return { connector, shared, privateDir };
 }
 test('native tasks require sharing, confirmation and a unique operation receipt', async t => {
   const {connector} = adapterFixture(t), local = connector.local;
@@ -224,19 +236,11 @@ test('native tasks require sharing, confirmation and a unique operation receipt'
   assert.equal(calls.length,2);
   assert.doesNotMatch(JSON.stringify(connector.entries),/private note/);
 });
-test('remote groups and task receipts expose only shared conversations on both sides', async t => {
+test('remote groups expose only shared conversations and no project task access', async t => {
   const { connector } = adapterFixture(t);
   assert.deepEqual(await connector.execute('project-groups', {}), [{ id: 'project', name: 'Mixed project', sessionIds: ['aaaaaa', 'bbbbbb'], pinnedSessionIds: [] }]);
-  assert.deepEqual((await connector.execute('project-tasks', { projectId: 'project' })).map(t => t.id), ['shared-task']);
-  assert.equal((await connector.execute('project-tasks', { projectId: 'project', taskId: 'shared-task' })).text, 'shared output 🟡');
-  await assert.rejects(connector.execute('project-tasks', { projectId: 'project', taskId: 'private-task' }), e => e.status === 403);
-  await assert.rejects(connector.execute('project-tasks', { projectId: 'private' }), e => e.status === 403);
-  await assert.rejects(connector.execute('project-tasks', { projectId: 'project', taskId: 'shared-task', offset: -1 }), e => e.status === 400);
-});
-test('remote task pages recheck membership after reading output', async t => {
-  const f = adapterFixture(t), original = f.connector.local;
-  f.connector.local = async route => { const result = await original(route); if (route.includes('taskId=')) f.members(['aaaaaa']); return result; };
-  await assert.rejects(f.connector.execute('project-tasks', { projectId: 'project', taskId: 'shared-task' }), e => e.status === 403);
+  assert.equal((await connector.execute('capabilities', {})).tasks,undefined);
+  await assert.rejects(connector.execute('project-tasks', {projectId:'project'}));
 });
 test('group responses cannot outlive desktop revocation', async t => {
   const { connector } = adapterFixture(t), original = connector.local;
@@ -324,6 +328,14 @@ test('remote thinking reads stay available while running but writes require idle
   assert.equal(writes.length,0);
   assert.equal((await connector.execute('set-thinking',args)).level,'max');
   assert.deepEqual(writes,[{route:'/abcdef/thinking',body:{model:args.model,provider:args.provider,level:'max'}}]);
+  assert.equal((await connector.execute('capabilities',{})).codexFast,true);
+  const fast={session:'abcdef',model:'gpt-5.4',provider:'codex',codexFast:false};
+  for(const invalid of [{...fast,level:'low'},{...fast,codexFast:'false'},{...fast,provider:'deepseek'}])
+    await assert.rejects(connector.execute('set-thinking',invalid),e=>e.status===400);
+  running=true;await assert.rejects(connector.execute('set-thinking',fast),e=>e.status===409);
+  running=false;assert.equal(writes.length,1);
+  await connector.execute('set-thinking',fast);
+  assert.deepEqual(writes[1],{route:'/abcdef/thinking',body:{model:fast.model,provider:'codex',codexFast:false}});
 });
 
 test('queue editing is scoped to authorized sessions and uploaded image references', async t => {
@@ -342,6 +354,16 @@ test('queue editing is scoped to authorized sessions and uploaded image referenc
  assert.equal(effects.length,2,'foreign image must not be submitted');
  await connector.execute('submit',{session:'abcdef',requestId:'submit-owned-image',query:'test',images:[{id:'abcdef_img_a_b',mimeType:'image/png'}]});
  await waitFor(()=>effects.length===3);assert.equal(effects[2].body.images[0].id,'abcdef_img_a_b');
+ const retry=id=>connector.execute('submit',{session:'abcdef',requestId:'submit-owned-image',query:'test',images:[{mimeType:'image/png',id}]});
+ const original=await connector.execute('request-status',{requestId:'submit-owned-image'});
+ assert.equal((await retry('abcdef_img_a_b')).digest,original.digest,'object property order is not an image change');
+ await assert.rejects(retry('abcdef_img_a_c'),e=>e.status===409);
+ assert.equal(effects.length,3);
+ const raw={session:'abcdef',requestId:'submit-inline-image',query:'test',images:[{mimeType:'image/png',data:'AQ=='}]};
+ const receipt=await connector.execute('submit',raw);
+ assert.equal((await connector.execute('submit',{...raw,images:[{data:'AQ==',mimeType:'image/png'}]})).digest,receipt.digest);
+ await assert.rejects(connector.execute('submit',{...raw,images:[{data:'Ag==',mimeType:'image/png'}]}),e=>e.status===409);
+ assert.equal(effects.length,4);
 });
 
 test('remote delivery mode is validated, forwarded and part of retry identity',async t=>{

@@ -179,7 +179,9 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
   await assert.rejects(access.execute(request('busy-after-01','conversation.archive',{id}),async()=>{instances[1].isProcessing=()=>true;return true;}),/busy/);
   instances[1].isProcessing=()=>false;
   for (const type of ['archive','delete']) await assert.rejects(access.execute(request('self-'+type+'-01','conversation.'+type,{id:from.instanceId}),async()=>true),/requesting conversation/);
-  await assert.rejects(access.execute({idempotencyKey:'duplicate-target-01',operations:[{type:'conversation.update',input:{id,title:'One'}},{type:'conversation.delete',input:{id}}]},async()=>{throw Error('duplicate target must not reach approval');}),/one operation/);
+  for (const [n,second] of [id,` ${id}\t`].entries()) {
+   await assert.rejects(access.execute({idempotencyKey:`duplicate-target-${n+1}`,operations:[{type:'conversation.update',input:{id,title:'One'}},{type:'conversation.delete',input:{id:second}}]},async()=>{throw Error('duplicate target must not reach approval');}),/one operation/);
+  }
   // Hold the actual model mutation in flight; HTTP mutations and another host plan cannot race it.
   let unblockModel,modelEntered;
   const waitModel=new Promise(r=>unblockModel=r),enteredModel=new Promise(r=>modelEntered=r);
@@ -300,6 +302,17 @@ const assert=require('node:assert/strict'),{once}=require('node:events');
   try {await assertPending('pending-delete');}
   finally {release.resolve();assert.equal((await deleting).status,200);writeHook=null;}
   assert(!(await access.catalog()).conversations.some(c=>c.id===pendingId));
+  const plain=path.join(e.dir,'workspace'),exact=plain+'\u00a0';fs.mkdirSync(plain);fs.mkdirSync(exact);
+  const named=(await api('/api/projects',{action:'create',name:'Exact',cwd:exact})).find(g=>g.name==='Exact');
+  const locations=[];
+  const created=await access.execute(request('exact-root-01','conversation.create',{...input,projectId:named.id}),async preview=>{
+   locations.push(preview.items[0].fields.find(f=>f.label.includes('Directory')).value);return true;
+  });
+  assert.equal(created.status,'completed',created.error);
+  assert.equal(created.results[0].cwd,exact,'member must not start in a different, trimmed directory');
+  assert.deepEqual(locations,[exact]);
+  assert.equal((await api('/sessions')).find(s=>s.instanceId===created.results[0].instanceId).cwd,exact);
+  console.log('PASS project member uses the exact root for approval and execution');
   console.log('PASS pending HTTP mutations: commands, title commits and deletion intent block host operations; busy status clears on success/failure');
   console.log('PASS existing conversation operations: approval, stale/busy guards, model/thinking/VPN, concurrent mutations, detach, archive/restore, deletion and cancellation');
   console.log('PASS host operation integration: authorization, project root, model, reasoning, VPN, persistent instructions, independent creation and idempotency');

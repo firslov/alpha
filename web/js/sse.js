@@ -1,26 +1,29 @@
 import "./conversation-presentation.js";
 import { conversationEntries } from "./extensions/entry-state.js";
 import { getSession, pinnedIds } from "./store.js";
-import { syncQuota, invalidateQuota, invalidateSessionQuota } from './extensions/codex-quota.js';
+import { syncQuota, invalidateQuota, invalidateSessionQuota, cachedQuotaWindows } from './extensions/codex-quota.js';
+import { mountTelemetry } from './composer-telemetry.js';
 import { BALANCE_PROVIDERS, createProviderBalanceUI } from './extensions/provider-balance.js';
 import { directoryLabels } from './directory-labels.js';
 import { presentApproval, formatApprovalTime, showApprovalResult } from './approval-labels.js';
 import { appendApprovalPreview } from "./approval-preview.js";
 import { findQueued, attachQueueEdit, updateQueuedBox } from "./queued-messages.js";
-import { loadThinking, saveThinking, thinkingChoices, thinkingLabel } from "./thinking-control.js";
-import { refreshActivity } from "./stream/activity.js";
+import { loadThinking, saveThinking, saveCodexFast, thinkingChoices, thinkingLabel } from "./thinking-control.js";
+import { refreshActivity, activityFrameTime } from "./stream/activity.js";
 import { readSwarmOutcome } from "./stream/swarm-result.js";
 import { displayModel, reasoningLabel } from "./reasoning.js";
-import { escape, stripAnsi, mdToHtml, highlightWithin, renderMathIn, blockToText, fmtNum } from "./utils.js";
-import { setBusy } from "./state.js";
+import { pickerSnapshot, discoverModels, modelRetryKey } from './model-catalog.js';
+import { escape, stripAnsi, highlightWithin, renderMathIn, blockToText, fmtNum } from "./utils.js";
+import { setBusy, homeDir } from "./state.js";
 import { effect } from "../vendor/signals-core.js";
 import { t, lang } from "./i18n.js";
+import { icon as glyph } from './icons.js';
 import { toast } from "./toast.js";
 import { maybeScroll, forceScrollBottom } from "./stream/scroll.js";
 import { append, appendAfterPending, appendToGroup, bumpToolCount, insertStreamNode, closeToolGroup, refreshToolSummaries } from "./stream/tool-group.js";
 import {
-  renderUsage, hideUsage, renderTurnSep, renderErrorCard,
-  renderDiffBlock, renderToolBody, buildToolRow, renderSubagentCancellation,
+  renderTurnSep, renderErrorCard,
+  renderDiffBlock, renderToolBody, buildToolRow, createSubagentBlock, renderSubagentCancellation, finishToolRow,
 } from "./stream/renderers.js";
 import {
   showThinking, hideThinking,
@@ -29,12 +32,12 @@ import {
   updateRequestStatus,
 } from "./stream/thinking.js";
 import {
-  appendReplyChunk, fillFinalReply, closeReply, cancelReply, hasReply,
-  sawLiveSegment, startNewSegment, addReplyCopyBtn,
+  appendReplyChunk, fillFinalReply, closeReply, cancelReply,
+  sawLiveSegment, startNewSegment,
 } from "./stream/reply.js";
 import {
   appendLiveOutputChunk, finalizeLiveOutput,
-  absorbAsToolBody, trackToolRow,
+  absorbAsToolBody, trackToolRow, ensureStepInspector,
 } from "./stream/live-output.js";
 import { createUserBox } from "./actions.js";
 import { updateSessionTitle, setSessionStatus } from "./sidebar.js";
@@ -131,6 +134,8 @@ const renderTask = (line, p) => {
   const notices = [];
   if (p.pendingSteers > 0) notices.push(zh ? `${p.pendingSteers} 条补充待消费` : `${p.pendingSteers} pending steer(s)`);
   if (p.undelivered > 0) notices.push(zh ? `${p.undelivered} 条补充未消费` : `${p.undelivered} undelivered steer(s)`);
+  const notice = line.closest('.subagent-block')?.querySelector('.subagent-notice');
+  if (notice) notice.title = notice.textContent = notices.join(' · ');
   if (notices.length) {
     const warning = document.createElement('span');
     warning.textContent = ` · ${notices.join(' · ')}`;
@@ -145,7 +150,7 @@ const linkTask = (sv, block, p) => {
   const line = document.createElement('div');
   line.className = 'subagent-task';
   line.textContent = p.nativeTaskId;
-  block.querySelector('.subagent-head').after(line);
+  block.querySelector('.subagent-meta').appendChild(line);
   block._taskKey = key;
   active.set(key, line);
   if (early.has(key)) {
@@ -181,7 +186,6 @@ import { activeSession, activeSessionId, startupReady, globalConnState, sessions
 const conn = document.getElementById("conn");
 const dot = document.querySelector(".live-dot");
 const instanceLabel = document.getElementById("instance");
-const spinnerEl = document.getElementById("spinner");
 const pageLoader = document.getElementById("page-loader");
 const loaderBar = document.getElementById("page-loader-bar");
 const loaderBarFill = document.getElementById("page-loader-bar-fill");
@@ -199,27 +203,29 @@ export const hidePageLoader = () => {
 };
 
 // Optional provider balance UI uses the shared host feature lifecycle.
-const { syncAllBalanceChips, refreshProviderBalance } = createProviderBalanceUI({
+const { syncAllBalanceChips, refreshProviderBalance, getCachedProviderBalance } = createProviderBalanceUI({
   sessions, invalidateQuota, refreshModelChip: session => refreshModelChip(session),
 });
-
-// On session switch, sync chips and usage-strip toggle.
-effect(() => {
-  activeSession.value;
-  syncAllBalanceChips();
-  const s = activeSession.peek();
-  const btn = document.getElementById("usage-strip-toggle");
-  if (btn && s?.usageStripEl) {
-    btn.classList.toggle("collapsed", s.usageStripEl.classList.contains("collapsed"));
-  }
-});
+const composerModelBtn = document.querySelector('#form .composer-model-btn');
+const composerPrefs = document.querySelector('.chat-wrap');
+const titleLocation = document.getElementById('session-cwd-meta');
+const telemetry = mountTelemetry(activeSession, getCachedProviderBalance, () => hideModelDropdown());
+const renderUsage = session => {
+  if (session === activeSession.peek()) telemetry.paint(session);
+};
+export const hideUsage = session => {
+  if (session !== activeSession.peek()) return;
+  hideModelDropdown();
+  telemetry.close();
+  telemetry.paint(session);
+};
 
 const retryConnection = document.getElementById("connection-retry");
 
 /** @param {typeof globalConnState.value} cs */
 const renderConnectionStatus = (cs) => {
   if (conn) switch (cs) {
-    case "connected":     conn.textContent = ""; break;
+    case "connected":     conn.textContent = t("conn.connected"); break;
     case "connecting":    conn.textContent = t("connecting"); break;
     case "reconnecting":  conn.textContent = t("reconnecting"); break;
     case "failed":        conn.textContent = t("conn.failed"); break;
@@ -261,12 +267,10 @@ export const renderInstanceLabel = () => {
   instanceLabel.textContent = [ai?.name, tag].filter(Boolean).join(" ");
 };
 
-// On active-session switch, chrome catches up to the new session's state.
+// Track session switches; event-driven label updates read the session without subscribing.
 effect(() => {
-  const s = activeSession.value;
+  activeSession.value;
   renderInstanceLabel();
-  const busy = !!s?.state?.isProcessing;
-  if (spinnerEl) spinnerEl.hidden = !busy;
 });
 
 export const REPLAY_FLUSH_DELAY = 12;  // ms
@@ -303,17 +307,6 @@ const openConfigPanel = () => {
   document.getElementById("config-toggle")?.click();
 };
 
-// Resubmit a query through the composer: fill the textarea and go
-// through the form's own submit path (same as pressing Enter).
-const retryLastQuery = (query) => {
-  const form = document.getElementById("form");
-  const input = document.getElementById("query");
-  if (!form || !input || !query) return;
-  input.value = query;
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  form.requestSubmit();
-};
-
 // Measure a permission card's diff preview and toggle the clipped state.
 // Must run when the card has layout — during replay the card sits in a
 // DocumentFragment (scrollHeight 0), and a hidden view has no layout
@@ -342,36 +335,6 @@ document.addEventListener("visibilitychange", () => {
   for (const card of el.querySelectorAll(".permission-card")) measureDiffClip(card);
 });
 
-const SA_ICONS = { plan: "✦", explore: "◈", review: "◆", research: "⚗", implement: "⚒" };
-
-// Build a subagent block (head + collapsible body + result area). Used by
-// the agent:tool-started interception (sync launches) and by
-// subagent:started (swarm/async launches that have no launch tool call).
-const createSubagentBlock = (session, type, taskText) => {
-  const icon = SA_ICONS[type] || "⟡";
-  const block = document.createElement("div");
-  block.className = "subagent-block";
-  block.innerHTML =
-    `<div class="subagent-head">` +
-      `<span class="subagent-type-badge">${escape(type)}</span>` +
-      `<span class="subagent-icon">${icon}</span>` +
-      `<span class="subagent-label">${escape(String(taskText).slice(0, 80))}</span>` +
-      `<span class="subagent-tools-count"></span>` +
-      `<span class="subagent-spinner"></span>` +
-    `</div>` +
-    `<div class="subagent-body" hidden></div>` +
-    `<div class="subagent-result" hidden></div>`;
-  block.querySelector(".subagent-head")?.addEventListener("click", () => {
-    // Mark manual toggles so subagent:done won't force-expand later.
-    block.dataset.userToggled = "1";
-    const body = block.querySelector(".subagent-body");
-    const result = block.querySelector(".subagent-result");
-    if (body && body.children.length > 0) body.hidden = !body.hidden;
-    if (result && body && !body.hidden) result.hidden = false;
-  });
-  return block;
-};
-
 // Handlers run with `this` bound to the owning SessionView.
 export const handlers = {
   "agent:providers:changed"() {
@@ -383,29 +346,36 @@ export const handlers = {
     if (p?.name === "web-renderer") return;
     // A confirmed identity supersedes pending model-switch HTTP responses.
     // Thinking-only updates must not cancel an unrelated model selection.
-    if ((p?.model && p.model !== this.agentInfo.model) || (p?.provider && p.provider !== this.agentInfo.provider)) {
-      this._modelRequestSeq = (this._modelRequestSeq ?? 0) + 1;
-    }
-    const thinkingChanged = !!(p?.model || p?.provider) || typeof p?.thinkingLevel === "string"
+    const identityChanged = !!((p?.model && p.model !== this.agentInfo.model) || (p?.provider && p.provider !== this.agentInfo.provider));
+    if (identityChanged) this._modelRequestSeq = (this._modelRequestSeq ?? 0) + 1;
+    const thinkingChanged = identityChanged || typeof p?.codexFast === 'boolean' || typeof p?.thinkingLevel === "string"
       || typeof p?.thinkingSupported === "boolean" || Array.isArray(p?.thinkingLevels);
     // Live confirmation wins over older HTTP snapshots, including A → B → A
     // model changes where checking the final identity alone is insufficient.
     if (thinkingChanged) this._thinkingRequestSeq = (this._thinkingRequestSeq || 0) + 1;
+    const ack = this._thinkingAck;
+    if (ack) {
+      if (identityChanged || this.state.replaying) delete this._thinkingAck;
+      else if (p?.[ack.field] === ack.value) ack.confirmed = true;
+      else if (ack.confirmed && typeof p?.[ack.field] === typeof ack.value) delete this._thinkingAck;
+    }
     const previousProvider = this.agentInfo.provider;
     if (p?.name) this.agentInfo.name = p.name;
     if (p?.model) this.agentInfo.model = p.model;
     if (p?.provider) this.agentInfo.provider = p.provider;
     if (typeof p?.thinkingLevel === "string") this.agentInfo.thinkingLevel = p.thinkingLevel;
+    if (typeof p?.codexFast === 'boolean') this.agentInfo.codexFast = p.codexFast;
+    else if (identityChanged || Array.isArray(p?.thinkingLevels)) this.agentInfo.codexFast = undefined;
     if (typeof p?.thinkingSupported === "boolean") this.agentInfo.thinkingSupported = p.thinkingSupported;
     if (Array.isArray(p?.thinkingLevels)) this.agentInfo.thinkingLevels = p.thinkingLevels;
-    else if (p?.model) this.agentInfo.thinkingLevels = undefined;
+    else if (identityChanged) this.agentInfo.thinkingLevels = undefined;
     if (p?.thinkingDefault !== undefined) this.agentInfo.thinkingDefault = p.thinkingDefault;
     if (Array.isArray(p?.modalities)) this.agentInfo.modalities = p.modalities;
     else if (p?.model) this.agentInfo.modalities = [];
     // Update image upload button visibility for the active session.
     if (this === activeSession.peek()) {
       const btn = document.getElementById("vision-indicator");
-      if (btn) btn.hidden = !this.agentInfo.modalities?.includes("image");
+      if (btn) btn.hidden = !!(this.projectWorker || this.projectWorkerPending || this.backendUnavailable) || !this.agentInfo.modalities?.includes("image");
     }
     if (typeof p?.contextWindow === "number" && p.contextWindow > 0) {
       this.state.contextWindow = p.contextWindow;
@@ -433,6 +403,7 @@ export const handlers = {
       document.dispatchEvent(new CustomEvent("ash:cwd-change", { detail: { sessionId: this.id } }));
     }
     refreshCwdChip(this);
+    if (previous !== this.state.cwd && !this.state.replaying) void refreshGitBranch(this);
     if (this === activeSession.peek()) refreshFilesIfOpen();
   },
 
@@ -486,19 +457,28 @@ export const handlers = {
     finalizeLiveOutput(this);
     startNewSegment(this);
     const queryText = p?.query ?? "";
-    // Track last query here too (not just composer.js) so error-card
-    // retry works after reconnect/replay as well.
-    if (queryText) this.state.lastQuery = queryText;
     const images = Array.isArray(p?.images) ? p.images : null;
+    // Only consumed queries own a retry. An optimistic send may be queued,
+    // withdrawn or rejected while this turn is still running.
+    if (p?.command !== true) {
+      this.state.lastQuery = queryText;
+      // Reposting an assignment as ordinary chat loses the host task binding.
+      const bound = /^\[(?:Cross-conversation message \/ 来自其他对话的消息\]\nTask: |插件任务 \/ Plugin task: [^\n]*\]\nDelivery: |Task (?:notification|supplement) \/ )/.test(queryText);
+      this.state.retryQuery = bound || p?.previewOnly ? null : { query: queryText, images: images ?? [] };
+    }
     // Match optimistic boxes: first by data-queued (replay), then by
     // _queryText (composer.js live path).  During replay the boxes live
     // in the replay fragment rather than streamEl.
     const pendRoot = (this.state.replaying && this._replayFrag) || this.streamEl;
-    const matched = findQueued(pendRoot, p);
+    const matched = !p?.previewOnly && findQueued(pendRoot, p);
     // Slash commands (payload.command === true) are not conversation
     // turns: don't bump the turn counter, and pass turn=null so
     // createUserBox renders no rewind/fork actions for them (contract G).
     const isCommand = p?.command === true;
+    // Steering gets its own message number for rewind, not a new task list.
+    if (!isCommand && p?.steering === true && this._todoBlock?._todoTurn === this.state.currentTurn) {
+      this._todoBlock._todoTurn++;
+    }
     if (matched) {
       if (!isCommand) {
         this.state.currentTurn++;
@@ -507,6 +487,7 @@ export const handlers = {
         if (p?.entryId) matched.dataset.entryId = p.entryId;
       }
       // The authoritative consumed payload wins over a stale optimistic/edit view.
+      matched._recoverQueueEdit?.(queryText);
       matched._queryText = queryText;
       const text = matched.querySelector('.q-text'); if (text) text.textContent = queryText;
       matched.classList.remove("pending", "queue-editing");
@@ -516,8 +497,6 @@ export const handlers = {
       delete matched.dataset.queueHeading;
       delete matched.dataset.queued;
       delete matched.dataset.queueId;
-      delete matched.dataset.withdrawing;
-      matched.querySelector(".queue-edit")?.remove();
       matched.querySelector(".queue-status")?.remove();
       delete matched.dataset.delivery;
       {
@@ -527,19 +506,21 @@ export const handlers = {
         if (sep?.classList.contains('turn-sep')) sep.remove();
         matched.remove();
         append(this, matched);
-        renderTurnSep(this, meta?.ts, matched);
+        renderTurnSep(this, matched._ts ?? p?.submittedAt ?? meta?.ts, matched);
       }
       return;
     }
     if (!isCommand) this.state.currentTurn++;
-    const box = createUserBox(queryText, images, meta?.ts, isCommand ? null : this.state.currentTurn);
+    const sentAt = p?.submittedAt ?? meta?.ts;
+    const box = createUserBox(p?.previewOnly ? queryText + '…' : queryText, images, sentAt,
+      isCommand || p?.previewOnly ? null : this.state.currentTurn);
     if (!isCommand) {
       box.dataset.turn = String(this.state.currentTurn);
       if (p?.queryId) box.dataset.queryId = p.queryId;
       if (p?.entryId) box.dataset.entryId = p.entryId;
     }
     append(this, box);
-    renderTurnSep(this, meta?.ts, box);
+    renderTurnSep(this, sentAt, box);
   },
 
   // Match the exact query frame, including identical or failed turns.
@@ -549,9 +530,11 @@ export const handlers = {
     const entryId = p?.entryId;
     const queryId = p?.queryId;
     if (!entryId || !queryId) return;
-    const root = (this.state.replaying && this._replayFrag) || this.streamEl;
-    for (const b of root?.querySelectorAll(".agent-box[data-turn]:not([data-entry-id])") ?? []) {
-      if (b.dataset.queryId === queryId) { b.dataset.entryId = entryId; break; }
+    // Live receipts can arrive between batches, after the question has mounted.
+    for (const root of [this._replayFrag, this.streamEl]) {
+      for (const b of root?.querySelectorAll(".agent-box[data-turn]:not([data-entry-id])") ?? []) {
+        if (b.dataset.queryId === queryId) { b.dataset.entryId = entryId; return; }
+      }
     }
   },
 
@@ -566,9 +549,9 @@ export const handlers = {
   "agent:queued-done"(p) {
     if (!p?.dropped) return;
     const pendRoot = (this.state.replaying && this._replayFrag) || this.streamEl;
-    const matched = findQueued(pendRoot, p, false);
+    const matched = findQueued(pendRoot, p, !!p.submissionId);
     if (!matched) return;
-    if (matched.dataset.withdrawing) return;
+    matched._recoverQueueEdit?.();
     const prev = matched.previousElementSibling;
     matched.remove();
     if (prev?.classList?.contains("turn-sep")) prev.remove();
@@ -602,6 +585,12 @@ export const handlers = {
   },
 
   "agent:request-status"(p) {
+    // Bounded history can omit processing-start. Its status snapshot precedes
+    // the replay sentinel that tells us whether the session is still busy.
+    if (this._historyReplay && !this._replayWireDone && !this.state.isProcessing) {
+      this.state.replayRequest = p;
+      return;
+    }
     updateRequestStatus(this, p);
   },
 
@@ -641,10 +630,11 @@ export const handlers = {
     finalizeLiveOutput(this);
     renderUsage(this);
     settleTodoBlock(this);
-    if (this.usageStripEl) this.usageStripEl.hidden = false;
     setBusy(this, false);
-    if (!this.state.replaying) setSessionStatus(this.id, "");
-    document.dispatchEvent(new CustomEvent("sse:processing-change", { detail: { sessionId: this.id } }));
+    if (!this.state.replaying) {
+      setSessionStatus(this.id, "");
+      document.dispatchEvent(new CustomEvent("sse:processing-change", { detail: { sessionId: this.id } }));
+    }
     this._subagent = null;
     if (!this.state.replaying && this.streamEl) compactReasoning(this.streamEl);
     this.scheduleReplayFlush();
@@ -655,7 +645,8 @@ export const handlers = {
     if (!this.state.replaying) refreshGitBranch(this);
     // processing-done also closes canceled/failed turns. Only normal completion
     // should announce a ready reply; the next explicit start resets this flag.
-    if (!this.state.replaying && !this.state.suppressCompletionNotification) {
+    // The DOM may finish before or after the wire sentinel. Only the wire distinguishes live frames.
+    if ((this._replayWireDone ?? !this.state.replaying) && !this.state.suppressCompletionNotification) {
       sendSystemNotification(t("notify.done.title"), sessionLabel(this));
     }
   },
@@ -703,13 +694,15 @@ export const handlers = {
       btn.addEventListener("click", openConfigPanel);
       actions.push(btn);
     }
-    const lastQuery = this.state.lastQuery;
-    if (lastQuery) {
+    const retry = this.state.retryQuery;
+    if (retry?.query || retry?.images.length) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "err-card-toggle";
       btn.textContent = t("error.retry");
-      btn.addEventListener("click", () => retryLastQuery(lastQuery));
+      btn.addEventListener("click", () => document.dispatchEvent(new CustomEvent('ash:retry-query', {
+        detail: { session: this, ...retry },
+      })));
       actions.push(btn);
     }
     if (actions.length) {
@@ -732,7 +725,8 @@ export const handlers = {
   // Saved queries don't increment the live turn counter. Retire the old
   // plan at that boundary, but keep same-turn progress updates in place.
   "hub:compaction-gap"(p) {
-    if (p?.query && this._todoBlock) {
+    if (p?.query) this.state.retryQuery = null;
+    if (p?.query && p.steering !== true && this._todoBlock) {
       settleTodoBlock(this);
       this._todoBlock._todoTurn = null;
     }
@@ -826,15 +820,18 @@ export const handlers = {
       const pendingLabel = isCustomRun ? p.rawInput.role ?? p.rawInput.profile?.name : undefined;
       const input = p.rawInput ?? {};
       const batch = native && Array.isArray(input.tasks);
-      const type = native ? (batch ? `spawn_agent × ${input.tasks.length}` : input.resume ? `resume #${input.resume}` : input.agent ?? p.name)
+      const type = native ? (batch ? t('subagent.parallel') : input.resume ? `resume #${input.resume}` : input.agent ?? t('subagents'))
         : isCustomRun ? (typeof pendingLabel === "string" ? pendingLabel.slice(0, 60) : t("subagents")) : SUBAGENT_TOOL_NAMES[p.name];
-      const taskText = batch ? input.tasks.map(item => item?.agent).join(" · ") : input.task ?? p.name;
-      const block = createSubagentBlock(this, type, taskText);
+      const taskText = batch ? t('subagent.batch', { n: input.tasks.length }) + (input.background ? ` · ${t('subagent.background')}` : '')
+        : input.task ?? p.name;
+      const block = createSubagentBlock(type, taskText, batch);
       block._nativeLaunch = native;
       block._batchLaunch = batch;
+      if (batch) block._batchPrompts = input.tasks.map(item => item?.task);
       // Remember the launch call id so agent:tool-completed can tell the
       // subagent tool's own completion apart from nested/parallel tools.
       block.dataset.callId = p?.toolCallId ?? "";
+      block.dataset.toolName = p.name;
       insertStreamNode(this, block);
       this._subagent = block;
       this._subagentBlock = block;
@@ -847,6 +844,8 @@ export const handlers = {
     finalizeThinking(this);
     startNewSegment(this);
     const row = buildToolRow(p);
+    const startedAt = activityFrameTime(this);
+    if (startedAt != null) row.dataset.startedAt = String(startedAt);
     // Nested subagent tool (`${subagentId}-tool-${n}`): route the row into
     // its owning block's body — parallel launches each get their own rows.
     // _subagent stays the fallback for id-less frames.
@@ -868,6 +867,7 @@ export const handlers = {
       bumpToolCount(this);
       this._turnProgress?.start(row, p);
     }
+    if (row._commandBar && row.parentNode) ensureStepInspector(row);
     trackToolRow(this, row);
   },
 
@@ -878,18 +878,17 @@ export const handlers = {
     // the only place swarm results survive a branch rebuild, whose
     // synthesized replay contains no swarm/subagent frames at all.
     if (id) {
-      const root = (this.state.replaying && this._replayFrag) || this.streamEl;
-      const swarmBlock = [...(root?.querySelectorAll(".subagent-swarm") ?? [])]
-        .find((b) => b._swarmCallId === id);
+      const findSwarm = root => Array.from(root?.querySelectorAll(".subagent-swarm") ?? []).find(b => b._swarmCallId === id);
+      const swarmBlock = findSwarm(this._replayFrag) ?? findSwarm(this.streamEl);
       if (swarmBlock) {
-        const result = swarmBlock.querySelector(".subagent-result");
+        // Child results precede the aggregate in DOM order.
+        const result = Array.from(swarmBlock.children).find(el => el.classList.contains('subagent-result'));
         const text = typeof p?.rawOutput === "string" ? p.rawOutput : "";
         if (result && text.trim()) {
           result.hidden = false;
           const rendered = renderToolBody(text.split("\n"));
           if (rendered) result.appendChild(rendered);
         }
-        this._pendingSwarmCalls?.delete(id);
         return;
       }
       // Branch-rebuild / truncated-replay fallback: no swarm block exists
@@ -962,6 +961,13 @@ export const handlers = {
       const outcome = globalThis.AsHubConversationPresentation.diagnosticState(p);
       const cancelled = outcome === "cancelled" || launchBlock.classList.contains("subagent-cancelled");
       const failed = outcome === "failed";
+      // Rejected launches may never produce child rows. Keep the task text
+      // accessible inside the disclosure, not in the list or a second summary.
+      if (launchBlock._batchPrompts) {
+        if (failed || cancelled) launchBlock.querySelector('.subagent-prompt').textContent = launchBlock._batchPrompts
+          .map((text, i) => typeof text === 'string' && text ? `${i + 1}. ${text}` : '').filter(Boolean).join('\n\n');
+        delete launchBlock._batchPrompts;
+      }
       // No linked lifecycle means a rebuilt historical call or a launch
       // rejected before subagent:started. Its tool result is terminal.
       // A linked background launch can finish its tool while still running.
@@ -1022,33 +1028,13 @@ export const handlers = {
     row.classList.add(outcome === "failed" ? "err" : outcome === "ended" ? "ok" : outcome);
     this._turnProgress?.end(row, p, outcome);
     try {
-      const summary = p?.resultDisplay?.summary ?? "";
-      const mark = outcome === "cancelled" ? `■ ${t("subagent.cancelled")}`
-        : outcome === "partial" ? `◐ ${t(p.degraded === "budget" ? "subagent.partial.budget" : "subagent.partial.iterations")}`
-        : outcome !== "failed" ? "✓" : Number.isFinite(p?.exitCode) && p.exitCode !== 0 ? `✗ exit ${p.exitCode}` : "✗";
-      const tail = document.createElement("span");
-      tail.className = "tool-mark";
-      tail.textContent = (summary ? ` ${summary} ` : "  ") + mark;
-      row.appendChild(tail);
-
-      if (!absorbAsToolBody(this, id)) {
-        const body = p?.resultDisplay?.body;
-        if (body?.kind === "lines" && Array.isArray(body.lines) && body.lines.length) {
-          const block = renderToolBody(body.lines);
-          row.parentNode.insertBefore(block, row.nextSibling);
-        } else if (body?.kind === "diff" && body.diff) {
-          let preview = row.previousElementSibling;
-          while (preview && !preview.classList.contains("diff-preview")) {
-            preview = preview.previousElementSibling;
-          }
-          if (preview) {
-            preview.classList.remove("diff-preview");
-            row.parentNode.insertBefore(preview, row.nextSibling);
-          } else {
-            const block = renderDiffBlock(body.diff, body.filePath);
-            row.parentNode.insertBefore(block, row.nextSibling);
-          }
-        }
+      finishToolRow(row, p, outcome, activityFrameTime(this));
+      const streamed = absorbAsToolBody(this, id);
+      const body = p.resultDisplay?.body;
+      if (!streamed && body?.kind === 'lines' && Array.isArray(body.lines) && body.lines.length) {
+        ensureStepInspector(row).appendChild(renderToolBody(body.lines));
+      } else if (body?.kind === 'diff' && body.diff) {
+        ensureStepInspector(row).appendChild(renderDiffBlock(body.diff, body.filePath));
       }
     } finally {
       // Includes the activity refresh: count new diffs once, and still
@@ -1082,7 +1068,7 @@ export const handlers = {
     card.setAttribute("aria-live", "assertive");
 
     // Shield icon SVG
-    const shieldIcon = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2s7 4 7 10v5.5a1 1 0 0 1-.6.9l-6.4 3-6.4-3a1 1 0 0 1-.6-.9V12c0-6 7-10 7-10z"/><line x1="12" y1="8" x2="12" y2="13"/><circle cx="12" cy="15.5" r="0.8" fill="currentColor" stroke="none"/></svg>`;
+    const shieldIcon = glyph('shield', {size: 'std', duotone: true});
 
     card.innerHTML =
       `<div class="permission-left-bar"></div>` +
@@ -1090,7 +1076,7 @@ export const handlers = {
         `<div class="permission-head">` +
           `<span class="permission-icon">${shieldIcon}</span>` +
           `<span class="permission-label">${escape(title)}</span>` +
-
+          `<span class="permission-countdown" role="timer" aria-live="off"><span class="perm-count-text"></span></span>` +
         `</div>` +
         (filePath || description ? `<div class="permission-body">` +
           (filePath ? `<div class="permission-path">${escape(filePath)}</div>` : "") +
@@ -1099,26 +1085,26 @@ export const handlers = {
         `<div class="permission-actions">` +
           `<div class="permission-actions-left">` +
             `<button class="permission-btn deny">` +
-              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="7" y1="7" x2="17" y2="17"/><line x1="17" y1="7" x2="7" y2="17"/></svg>` +
+              glyph('close') +
               `<span>${escape(t("permission.deny"))}</span>` +
             `</button>` +
           `</div>` +
           `<div class="permission-actions-right">` +
-            `<span class="permission-countdown" role="timer" aria-live="off"><span class="perm-count-text"></span></span>` +
             `<span class="permission-timeout-note">${escape(t("permission.timeout_note"))}</span>` +
             `<button class="permission-btn approve-all" title="${escape(t("permission.approve_all_hint"))}">` +
-              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 13 10 18 19 6"/><polyline points="5 13 10 18 19 6" opacity="0.4" transform="translate(-3,-2)"/></svg>` +
+              glyph('checks') +
               `<span>${escape(t("permission.approve_all"))}</span>` +
             `</button>` +
             `<button class="permission-btn approve">` +
-              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 13 10 18 19 6"/></svg>` +
+              glyph('check') +
               `<span>${escape(t("permission.approve"))}</span>` +
             `</button>` +
           `</div>` +
         `</div>` +
       `</div>`;
 
-    if ((p?.kind === 'file-write' && p.manualOnly === true) || (p?.explicit && !p.desktopApplication && p.debugResume !== true) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
+    const collaboration = p?.explicit === true && p.collaboration === true;
+    if ((p?.kind === 'file-write' && p.manualOnly === true) || (p?.explicit && !p.desktopApplication && p.debugResume !== true && !collaboration) || p?.acpExtendedOption === null) card.querySelector('.approve-all')?.remove();
     if (p?.requiresDesktop && p.acpExtendedOption !== undefined) card.querySelector('.approve')?.remove();
     if (Array.isArray(p?.items)) appendApprovalPreview(card.querySelector('.permission-main'), p.items);
 
@@ -1181,9 +1167,11 @@ export const handlers = {
     // Countdown
     const countText = card.querySelector(".perm-count-text");
     const expiresAt = p?.expiresAt ?? Date.now() + 30_000;
+    const initialSeconds = Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
     const updateClock = () => {
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       if (countText) countText.textContent = formatApprovalTime(remaining);
+      card.style.setProperty('--remaining', `${Math.min(100, remaining * 100 / initialSeconds)}%`);
       card.classList.toggle("countdown-urgent", remaining <= 10);
       return remaining;
     };
@@ -1212,7 +1200,10 @@ export const handlers = {
     let deciding = false;
     const decide = async (outcome, sessionWide) => {
       if (!card.isConnected || deciding || card.classList.contains("decided")) return;
+      if (expiresAt <= Date.now()) { tick(); return; }
       deciding = true;
+      // A confirmation applies to one attempt, even if it fails before the timer fires.
+      if (confirmTimer) disarmApproveAll();
       card.querySelectorAll(".permission-btn").forEach(b => b.disabled = true);
       try {
         const response = await fetch("/api/permission/decide", {
@@ -1243,10 +1234,11 @@ export const handlers = {
     card.querySelector(".deny")?.addEventListener("click", () => decide("denied", false));
     card.querySelector(".approve")?.addEventListener("click", () => decide("approved", false));
     approveAllBtn?.addEventListener("click", () => {
-      if (approveAllBtn.classList.contains("confirming")) {
+      if (collaboration || approveAllBtn.classList.contains("confirming")) {
         decide("approved", true);
         return;
       }
+      if (expiresAt <= Date.now()) { tick(); return; }
       approveAllBtn.classList.add("confirming");
       relabel();
       confirmTimer = setTimeout(disarmApproveAll, 3000);
@@ -1274,17 +1266,22 @@ export const handlers = {
   },
 
   "permission:resolved"(p) {
-    const root = (this.state.replaying && this._replayFrag) || this.streamEl;
-    const card = root?.querySelector(`.permission-card[data-request-id="${CSS.escape(String(p?.requestId ?? ""))}"]`);
+    const selector = `.permission-card[data-request-id="${CSS.escape(String(p?.requestId ?? ""))}"]`;
+    const card = this._replayFrag?.querySelector(selector) ?? this.streamEl?.querySelector(selector);
     if (!card) return;
     card.dataset.hostOutcome = p.outcome;
     showApprovalResult(card, p.outcome);
+    if (p.collaboration === true && p.outcome === 'approved') {
+      const status = card.querySelector('.permission-status');
+      status.dataset.i18n = 'approval.collaboration';
+      status.textContent = t('approval.collaboration');
+    }
   },
 
   "permission:request-cleanup"() {
     // Mark stale permission cards as handled (when tool finishes); keep them as audit trail
-    if (this.streamEl) {
-      for (const card of this.streamEl.querySelectorAll(".permission-card")) {
+    for (const root of [this._replayFrag, this.streamEl]) {
+      for (const card of root?.querySelectorAll(".permission-card") ?? []) {
         if (card.classList.contains("decided")) continue;
         clearInterval(card._timer);
         card._disarm?.();
@@ -1324,7 +1321,11 @@ export const handlers = {
   "hub:replay-done"(p) {
     // The processing-start can be outside a bounded reconnect window. The
     // host snapshots actual activity at the boundary; don't invent a turn.
-    if (this._historyReplay && typeof p?.activity === 'boolean') setBusy(this, p.activity);
+    if (this._historyReplay && typeof p?.activity === 'boolean') {
+      setBusy(this, p.activity);
+      if (p.activity && this.state.replayRequest) updateRequestStatus(this, this.state.replayRequest);
+    }
+    delete this.state.replayRequest;
     this._replayWireDone = true;
     if (this.state.replaying) this.exitReplayMode();
   },
@@ -1357,42 +1358,63 @@ export const handlers = {
     const saId = p?.subagentId;
     if (!saId) return;
     saMaps(this);
-    if (this._saBlocksBySaId.has(saId)) return;
+    const previous = this._saBlocksBySaId.get(saId);
+    // Replays can reuse a child ID before the previous launch's final frame.
+    // Only distinct, explicit launch IDs can disambiguate these starts.
+    for (let row = previous; row; row = row._priorChild) {
+      const launchId = row._launchCallId || row.dataset.callId;
+      if (!launchId || !p.toolCallId || launchId === p.toolCallId) return;
+    }
     const key = taskKey(p.taskEpoch, p.nativeTaskId);
     if (key && (this._nativeTasks?.active.has(key) || this._nativeTasks?.recent.has(key))) return;
+    const bind = block => {
+      block._saId = saId;
+      if (previous) block._priorChild = previous;
+      this._saBlocksBySaId.set(saId, block);
+      linkTask(this, block, p);
+    };
     // A swarm owns its own child block. New frames identify the launch tool;
     // only old replay frames need the launch-order fallback.
     if (!p.swarmId) {
       const block = p.toolCallId ? this._saBlocksByCallId.get(p.toolCallId)
         : [...this._saBlocksByCallId.values()].find(launch => !launch._nativeLaunch && !launch._saId && !launch.classList.contains("subagent-failed"));
       if (block && !block._batchLaunch && !block._saId) {
-        block._saId = saId;
-        this._saBlocksBySaId.set(saId, block);
-        linkTask(this, block, p);
+        bind(block);
         const badge = block.querySelector(".subagent-type-badge");
-        if (badge && typeof p.label === "string" && p.label) badge.textContent = p.label;
+        if (badge && typeof p.label === "string" && p.label) badge.title = badge.textContent = p.label;
         return;
       }
     }
     // Swarm / async launches have no launch tool call, hence no block —
     // create one from the event itself, or this subagent's inner tools
     // would spill into the main stream as a flat tool-group.
-    const block = createSubagentBlock(this, typeof p?.label === "string" && p.label ? p.label : p?.type ?? "explore", p?.task ?? "");
-    block._saId = saId;
-    linkTask(this, block, p);
+    const block = createSubagentBlock(typeof p?.label === "string" && p.label ? p.label : p?.type ?? "explore", p?.task ?? "");
+    if (!p.swarmId && p.toolCallId) block._launchCallId = p.toolCallId;
     // Background children route by id; untagged thinking stays on the parent.
-    this._saBlocksBySaId.set(saId, block);
+    bind(block);
     // Nest into the owning swarm's body — only when the payload names a
     // swarm (backend tags every swarm item).  Non-swarm async launches go
     // to the stream directly; a latest-swarm fallback would mis-nest them.
     const swarmBlock = p?.swarmId ? this._swarms?.get(p.swarmId) : null;
     const swarmBody = swarmBlock?.querySelector(".subagent-body");
     if (swarmBody) {
-      swarmBody.hidden = false;
+      if (!swarmBlock.dataset.userToggled) swarmBody.hidden = false;
       swarmBody.appendChild(block);
     } else {
       insertStreamNode(this, block);
     }
+  },
+
+  // Live only. A phase never creates a block or reopens a settled run.
+  "subagent:phase"(p) {
+    const block = this._saBlocksBySaId?.get(p?.subagentId);
+    const el = block?.querySelector('.subagent-phase');
+    if (!el || !block.querySelector('.subagent-spinner')) return;
+    const phase = p.phase;
+    if (!['queued','waiting','thinking','streaming','retrying','clear'].includes(phase)) return;
+    el.dataset.phase = phase;
+    el.textContent = phase === 'clear' ? '' : t(`subagent.${phase}`);
+    el.title = phase === 'retrying' ? String(p.reason ?? '') : '';
   },
 
   "subagent:done"(p) {
@@ -1401,7 +1423,19 @@ export const handlers = {
     // single-slot pointers remain the fallback for no-id frames.
     const saId = p?.subagentId ?? "";
     let block = this._saBlocksBySaId?.get(saId);
-    if (!block && p?.toolCallId) {
+    let newer;
+    while (block && p?.toolCallId) {
+      const launchId = block._launchCallId || block.dataset.callId;
+      if (!launchId || launchId === p.toolCallId) break;
+      newer = block;
+      block = block._priorChild;
+    }
+    if (block) {
+      if (newer) newer._priorChild = block._priorChild;
+      else if (block._priorChild) this._saBlocksBySaId.set(saId, block._priorChild);
+      else this._saBlocksBySaId.delete(saId);
+      delete block._priorChild;
+    } else if (p?.toolCallId) {
       const launch = this._saBlocksByCallId?.get(p.toolCallId);
       if (launch && (!saId || launch._saId === saId)) block = launch;
     }
@@ -1412,9 +1446,15 @@ export const handlers = {
       this._nativeTasks.active.delete(block._taskKey);
       rememberTask(this._nativeTasks.recent, block._taskKey, linked);
       // Native completion may arrive just after this host diagnostic.
-      if (!linked.dataset.status || taskRunning(linked.dataset)) linked.textContent = '';
+      if (!linked.dataset.status || taskRunning(linked.dataset)) {
+        linked.textContent = '';
+        const notice = block.querySelector('.subagent-notice');
+        if (notice) notice.title = notice.textContent = '';
+      }
     }
+    const meta = block.querySelector('.subagent-meta');
     const head = block.querySelector(".subagent-head");
+    head?.querySelector('.subagent-phase')?.remove();
     const spinner = head?.querySelector(".subagent-spinner");
     if (spinner) spinner.remove();
     const icon = head?.querySelector(".subagent-icon");
@@ -1434,6 +1474,12 @@ export const handlers = {
     }
     head?.classList.add("subagent-done");
     if (err) block.classList.add("subagent-failed");
+    if (err && head && p?.timedOut === true) {
+      const timeout = document.createElement('span');
+      timeout.className = 'subagent-degraded';
+      timeout.textContent = t('subagent.timeout');
+      head.appendChild(timeout);
+    }
     if (degraded && head) {
       const badge = document.createElement("span");
       badge.className = "subagent-degraded";
@@ -1444,27 +1490,37 @@ export const handlers = {
         const tk = document.createElement("span");
         tk.className = "subagent-tokens-used";
         tk.textContent = `↯ ${fmtNum(used)} tk`;
-        head.appendChild(tk);
+        meta.appendChild(tk);
       }
     }
     const usage = p?.usage;
-    if (head && Number.isFinite(usage?.requests) && usage.requests > 0 && !head.querySelector('.subagent-usage-badge')) {
+    const elapsed = globalThis.AsHubConversationPresentation.formatStepDuration(usage?.elapsedMs);
+    if (elapsed) head.querySelector('.subagent-elapsed').textContent = elapsed;
+    if (meta && Number.isFinite(usage?.requests) && usage.requests > 0 && !meta.querySelector('.subagent-usage-badge')) {
       const badge = document.createElement('span');
       badge.className = 'subagent-usage-badge';
       const estimated = usage.estimatedRequests > 0 ? '≈' : '';
-      const seconds = `${(usage.elapsedMs / 1000).toFixed(1)} s`;
-      badge.textContent = `${usage.requests}× · ↑${estimated}${fmtNum(usage.input)} ↓${fmtNum(usage.output)} · ${seconds}`;
+      badge.textContent = `${usage.requests}× · ↑${estimated}${fmtNum(usage.input)} ↓${fmtNum(usage.output)}${elapsed ? ` · ${elapsed}` : ''}`;
       badge.title = `${t('subagent.usage')} · ${t('subagent.cachedInput')}: ${fmtNum(usage.cached)}${estimated ? ` · ${t('subagent.usageEstimated')}` : ''}`;
-      head.appendChild(badge);
+      const timing = p.timing;
+      if (Number.isFinite(usage.clientAttempts)) badge.title += `\n${t('subagent.attempts')}: ${usage.clientAttempts}`;
+      if (timing) {
+        if (Number.isFinite(timing.queueMs)) badge.title += ` · ${t('subagent.queued')}: ${timing.queueMs} ms`;
+        for (const [key, ms] of [['firstByte', timing.avgFirstByteMs], ['firstChunk', timing.avgFirstChunkMs]]) {
+          if (Number.isFinite(ms)) badge.title += `\n${t('subagent.' + key)}: ${ms} ms`;
+        }
+        if (timing.retries > 0) badge.title += `\n${t('subagent.retrying')}: ${timing.retries}× · ${timing.retryMs} ms · ${timing.lastRetry}`;
+      }
+      meta.appendChild(badge);
     }
     // A resume ID points to a retained checkpoint. Older success frames may
     // lack a resumable flag, but failed or cancelled runs never offer one.
     const badgeId = p?.resumeId || saId || block._saId || "";
-    if (!cancelled && !err && p?.resumable !== false && badgeId && head && !head.querySelector(".subagent-id")) {
+    if (!cancelled && !err && p?.resumable !== false && badgeId && meta && !meta.querySelector(".subagent-id")) {
       const badge = document.createElement("span");
       badge.className = "subagent-id";
       badge.textContent = `#${badgeId}`;
-      head.appendChild(badge);
+      meta.appendChild(badge);
     }
     if (err) {
       const result = block.querySelector(".subagent-result");
@@ -1473,13 +1529,8 @@ export const handlers = {
         el.style.color = "var(--error)";
         el.textContent = `${t("subagent.failed")}: ${err.slice(0, 200)}`;
         result.appendChild(el);
+        result.hidden = false;
       }
-    }
-    // Auto-expand the result area (not the tool body — that stays collapsed
-    // behind the counter) only if the user hasn't toggled manually.
-    if (!block.dataset.userToggled) {
-      const result = block.querySelector(".subagent-result");
-      if (result && result.children.length > 0) result.hidden = false;
     }
     // _subagentBlock survives for the async path where _subagent gets nulled.
     // Release only the saId link and the _subagent slot so later main-agent
@@ -1488,7 +1539,6 @@ export const handlers = {
     // agent:tool-completed arrives AFTER done and needs them to append the
     // result (it self-cleans the callId entry when it finalizes the block).
     refreshActivity(block);
-    if (saId) this._saBlocksBySaId?.delete(saId);
     if (this._subagent === block) this._subagent = null;
   },
 
@@ -1522,9 +1572,10 @@ export const handlers = {
     // Per-item subagent blocks are nested into the body by subagent:started —
     // click toggles the whole swarm open/closed.
     block.querySelector(".subagent-head")?.addEventListener("click", () => {
-      block.dataset.userToggled = "1";
       const body = block.querySelector(".subagent-body");
-      if (body && body.children.length > 0) body.hidden = !body.hidden;
+      if (!body?.children.length) return;
+      block.dataset.userToggled = "1";
+      body.hidden = !body.hidden;
     });
     insertStreamNode(this, block);
     swarms(this).set(swarmId, block);
@@ -1617,7 +1668,7 @@ export const onReplayDone = (session, { preserveScroll = false } = {}) => {
   // Replay may finish after the user switches to a different conversation.
   if (activeSession.peek() === session) {
     const btn = document.getElementById("vision-indicator");
-    if (btn) btn.hidden = !session.agentInfo?.modalities?.includes("image");
+    if (btn) btn.hidden = !!(session.projectWorker || session.projectWorkerPending || session.backendUnavailable) || !session.agentInfo?.modalities?.includes("image");
   }
 };
 
@@ -1635,51 +1686,49 @@ export const seedSessionInfo = (session, info) => {
   if (info.cwd && !session.state.cwd) session.state.cwd = info.cwd;
   if (info.model && !session.agentInfo.model) session.agentInfo.model = info.model;
   if (info.provider && !session.agentInfo.provider) session.agentInfo.provider = info.provider;
-  if (session.usageStripEl) session.usageStripEl.hidden = false;
   refreshModelChip(session);
   refreshCwdChip(session);
   refreshGitBranch(session);
 };
 
 const refreshModelChip = (session) => {
-  if (!session?.modelEl) return;
-  const wrap = session.modelEl.closest(".chat-wrap");
-  session.modelEl.hidden = wrap?.dataset.uiUsageModelShow !== 'true';
+  if (session !== activeSession.peek() || !composerModelBtn) return;
+  const btn = composerModelBtn;
+  btn.hidden = !session || composerPrefs?.dataset.uiUsageModelShow === 'false';
   syncQuota(session);
-  if (session.modelEl.hidden) return;
-  if (session.kind && session.kind !== "agent") {
-    const label = getSession(session.id)?.backendLabel || (session.kind === 'antigravity' ? t('new.antigravity') : session.kind);
-    session.modelEl.textContent = label;
-    session.modelEl.title = session.kind === 'antigravity' ? t('antigravity.owns.session') : label;
-    session.modelEl.disabled = true;
-    session.modelEl.hidden = false;
+  telemetry.paint(session);
+  if (btn.hidden) {
+    if (_dropdownOwner || _pendingModelMenu) hideModelDropdown();
     return;
   }
-  const ai = session.agentInfo;
-  const showThink = ai?.thinkingSupported && ai?.thinkingLevel && ai.thinkingLevel !== "off" && ai.thinkingLevel !== "default";
-  const modelLabel = ai?.model && ai?.provider ? `${displayModel(ai.model, ai.provider)}@${ai.provider}` : ai?.model;
-  const modelText = [modelLabel, showThink ? `[${(Array.isArray(ai.thinkingLevels) ? thinkingLabel(ai.thinkingLevel) : reasoningLabel(ai.thinkingLevel, ai.provider))}]` : ""].filter(Boolean).join(" ");
-
-  // Combined model + balance
-  const balanceText = session.modelEl?._balanceLabel ?? "";
-  const text = [modelText || t("model.choose"), balanceText].filter(Boolean).join(" · ");
-  session.modelEl.title = text; // Keep the full label available when the chip is truncated.
-  session.modelEl.textContent = text;
-  session.modelEl.disabled = !!(session.backendUnavailable || session._backendSwitchPending);
-  session.modelEl.hidden = false;
-
-  // Guard on the chip element itself, not the session: resync() rebuilds
-  // the shell, so the chip is a fresh node that must be re-bound, while
-  // re-running refreshModelChip on the same chip stays a no-op.
-  if (session.modelPickerEl && !session.modelEl._pickerBound) {
-    session.modelEl._pickerBound = true;
-    session.modelEl.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      if (session.kind && session.kind !== 'agent') return;
-      toggleModelDropdown(session);
-    });
-  }
+  const external = !!session.kind && session.kind !== 'agent';
+  const ai = session.agentInfo ?? {};
+  const name = external ? getSession(session.id)?.backendLabel || (session.kind === 'antigravity' ? t('new.antigravity') : session.kind)
+    : ai.model ? displayModel(ai.model, ai.provider) : t('model.choose');
+  const effort = !external && ai.thinkingSupported && ai.thinkingLevel && !['off','default'].includes(ai.thinkingLevel)
+    ? (Array.isArray(ai.thinkingLevels) ? thinkingLabel(ai.thinkingLevel) : reasoningLabel(ai.thinkingLevel, ai.provider)) : '';
+  const fast = !external && !!ai.codexFast;
+  btn.querySelector('.cm-fast').hidden = !fast;
+  btn.querySelector('.cm-name').textContent = name;
+  const level = btn.querySelector('.cm-effort');
+  level.textContent = effort;
+  level.hidden = !effort;
+  btn.querySelector('.cm-chev').hidden = external;
+  const full = name + (!external && ai.model && ai.provider ? `@${ai.provider}` : '') + (effort ? ` [${effort}]` : '');
+  btn.title = [fast && 'Fast', full, !external && getCachedProviderBalance(ai.provider),
+    session.kind === 'antigravity' && t('antigravity.owns.session')].filter(Boolean).join(' · ');
+  btn.setAttribute('aria-label', btn.title);
+  btn.disabled = external || !!(session.backendUnavailable || session._backendSwitchPending);
+  if (_dropdownOwner === session) updateModelDropdownSelection(_sharedDropdown, session);
 };
+
+composerModelBtn?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const session = activeSession.peek();
+  if (!session || composerModelBtn.disabled || composerModelBtn.hidden) return;
+  telemetry.close();
+  toggleModelDropdown(session);
+});
 
 // ── Model picker dropdown ───────────────────────────────────────────
 
@@ -1730,7 +1779,6 @@ let _sharedDropdown = null;
 let _dropdownOwner = null;    // session the open dropdown is anchored to
 let _dropdownAnchor = null;   // chip node the open dropdown was positioned on
 let _pendingModelMenu = null;
-let _dropdownObserver = null; // MutationObserver watching for anchor removal
 let _stopBackendVisibility = null;
 let _switchBackends = new Map();
 let _switchBackendRead;
@@ -1808,16 +1856,25 @@ const renderSwitchBackends = (dropdown, session, backends) => {
   if (focused) dropdown.querySelector('.model-search-input')?.focus({preventScroll:true});
 };
 
+document.addEventListener('ash:project-model-catalog', event => {
+  if (!integrationCatalogRead) setModelCache(event.detail);
+});
 let integrationCatalogRead = null;
+// Retire the UI-side wait too. A discarded request must not block the
+// next generation when a provider changes while discovery is pending.
+document.addEventListener('ash:models-changed', () => { integrationCatalogRead = null; });
 const reloadIntegrationCatalog = async (generation, retry) => {
+  // A pending opening handles its own snapshot failure, including dismissal.
+  const owner = _dropdownOwner;
   try {
-    const response = await fetch(retry ? '/api/models?refresh=1' : '/api/models', {cache:'no-store'});
-    if (response.ok && setModelCache(await response.json(), generation)) return;
+    if (setModelCache(await discoverModels(retry), generation)) return;
   } catch { /* Keep the previous catalog and allow another retry. */ }
-  if (generation === _modelCacheGeneration) toast(t('model.list.failed'), {type:'error'});
+  if (owner && owner === _dropdownOwner && generation === _modelCacheGeneration) toast(t('model.list.failed'), {type:'error'});
 };
 
 const refreshPickerCatalog = (generation, retry = false) => {
+  if (generation !== _modelCacheGeneration) return;
+  if (integrationCatalogRead) return integrationCatalogRead;
   const read = integrationCatalogRead = reloadIntegrationCatalog(generation, retry);
   read.then(() => {
     if (integrationCatalogRead !== read) return;
@@ -1830,13 +1887,13 @@ const refreshPickerCatalog = (generation, retry = false) => {
       void refreshThinkingDropdown(_dropdownOwner);
     }
   });
+  return read;
 };
 
 const refreshPickerBackends = async event => {
   if (event.detail?.domains && !event.detail.domains.includes('extensions')) return;
   const generation = invalidateModelCache();
   document.dispatchEvent(new CustomEvent('ash:models-changed'));
-  integrationCatalogRead = null;
   if (_pendingModelMenu || _dropdownOwner) refreshPickerCatalog(generation);
   if (_pendingModelMenu) { _pendingModelMenu.refreshBackends?.(); return; }
   const session = _dropdownOwner, dropdown = _sharedDropdown;
@@ -1857,7 +1914,7 @@ const openBackend = async (session, targetKind) => {
   const detail = { id: session.id };
   if (!document.dispatchEvent(new CustomEvent("ash:prepare-backend-switch", { detail, cancelable: true }))) return;
   session._backendSwitchPending = true;
-  session.modelEl.disabled = true;
+  composerModelBtn.disabled = true;
   document.dispatchEvent(new CustomEvent("ash:busy-change"));
   hideModelDropdown();
   try {
@@ -1892,10 +1949,6 @@ const hideModelDropdown = () => {
   _dropdownOwner = null;
   if (_dropdownAnchor) _dropdownAnchor.ariaExpanded = "false";
   _dropdownAnchor = null;
-  if (_dropdownObserver) {
-    _dropdownObserver.disconnect();
-    _dropdownObserver = null;
-  }
   if (!dd) return;
   dd.hidden = true;
   if (dd._closeHandler) {
@@ -1919,7 +1972,7 @@ const getSharedDropdown = () => {
     // before the outside-click listener sees that now-detached target.
     ev.stopPropagation();
     const session = _dropdownOwner;
-    if (!session || session.backendUnavailable || session._modelSelectionPending || session._thinkingPending) return;
+    if (!session || session.backendUnavailable || selectionLocked(session)) return;
     const backend = ev.target.closest(".model-backend:not([hidden])");
     if (backend) { void openBackend(session, backend.dataset.backend); return; }
     if (ev.target.closest('.model-antigravity-retry')) {
@@ -1928,31 +1981,35 @@ const getSharedDropdown = () => {
     }
     if (ev.target.closest(".model-thinking-retry")) { void refreshThinkingDropdown(session); return; }
     const effort = ev.target.closest(".model-thinking-option");
-    if (effort) {
-      const pending = saveThinking(session, effort.dataset.level);
+    const fast = ev.target.closest('.model-fast input');
+    if (effort || fast) {
+      const pending = fast ? saveCodexFast(session, fast.checked) : saveThinking(session, effort.dataset.level);
       renderThinkingDropdown(session);
       try { await pending; }
-      catch (err) { toast(t("model.thinking.failed"), { type: "error", detail: String(err?.message ?? err) }); }
-      finally {
+      catch (err) {
+        if (activeSession.peek() === session) toast(t(fast ? 'model.fast.failed' : 'model.thinking.failed'), { type: "error", detail: String(err?.message ?? err) });
+      } finally {
         if (_dropdownOwner === session) {
           renderThinkingDropdown(session);
           if (document.activeElement === document.body) {
-            _sharedDropdown.querySelector(`.model-thinking-option[data-level="${effort.dataset.level}"]`)?.focus();
+            _sharedDropdown.querySelector(fast ? '.model-fast input' : `.model-thinking-option[data-level="${effort.dataset.level}"]`)?.focus();
           }
         }
       }
       return;
     }
     const opt = ev.target.closest(".model-option");
-    if (!opt) return;
+    if (!opt || opt.disabled) return;
     const modelId = opt.dataset.model, provider = opt.dataset.provider;
     if (!modelId) return;
     session._modelSelectionPending = true;
-    dd.querySelectorAll(".model-option[data-model]").forEach(el => { el.disabled = true; });
+    updateModelDropdownSelection(dd, session);
+    document.dispatchEvent(new CustomEvent('ash:model-pending'));
     renderThinkingDropdown(session, "loading");
     try { await selectModel(session, modelId, provider); }
     finally {
       session._modelSelectionPending = false;
+      document.dispatchEvent(new CustomEvent('ash:model-pending'));
       if (_dropdownOwner === session) {
         updateModelDropdownSelection(dd, session);
         await refreshThinkingDropdown(session);
@@ -1968,12 +2025,9 @@ const getSharedDropdown = () => {
   return dd;
 };
 
-// Hide the dropdown when the active session changes or its tab closes —
-// the chip it is anchored to is gone, so the menu would float orphaned.
-effect(() => {
-  const sid = activeSessionId.value;
-  const owner = _dropdownOwner ?? _pendingModelMenu?.session;
-  if (owner && owner.id !== sid) hideModelDropdown();
+// The shared button moves with the workspace; do not leave a detached menu.
+window.addEventListener('resize', () => {
+  if (_dropdownOwner || _pendingModelMenu) hideModelDropdown();
 });
 
 const renderAgentAntigravity = (dropdown, catalog) => {
@@ -1984,8 +2038,10 @@ const renderAgentAntigravity = (dropdown, catalog) => {
   // Promote only a verified CLI family; selection still reflects the active chat.
   const current = models.findIndex(m => m.id === provider.defaultModel);
   if (current > 0) models.unshift(...models.splice(current, 1));
+  const retry = modelRetryKey(provider?.unavailableCode);
   const content = provider?.unavailable
-    ? `<button type="button" class="model-thinking-retry model-antigravity-retry" data-i18n="antigravity.models.retry">${escapeAttr(t('antigravity.models.retry'))}</button>`
+    ? `<button type="button" class="model-thinking-retry model-antigravity-retry" data-i18n="${retry}">${escapeAttr(t(retry))}</button>` +
+      (provider.cachedModelIds ?? []).map(id => `<button type="button" class="model-option" disabled data-stale data-model="${escapeAttr(id)}">${escapeAttr(displayModel(id, provider.name))}<small>${escapeAttr(t('model.unavailable'))}</small></button>`).join('')
     : models.map((m, index) =>
         `<button type="button" class="model-option" data-provider="antigravity" data-model="${escapeAttr(m.id)}">` +
           escapeAttr(displayModel(m.id, provider.name)) +
@@ -2003,7 +2059,7 @@ const buildModelDropdown = (dropdown, catalog) => {
   dropdown.innerHTML =
     `<div class="model-dropdown-search">` +
       `<div class="model-search-wrap">` +
-        `<svg class="model-search-icon" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="6" cy="6" r="4.5"/><line x1="9.5" y1="9.5" x2="13" y2="13"/></svg>` +
+        glyph('search', {className: 'model-search-icon'}) +
         `<input type="text" class="model-search-input" data-i18n-placeholder="search.models" data-i18n-aria="search.models" placeholder="${escapeAttr(t("search.models"))}" aria-label="${escapeAttr(t("search.models"))}" autocomplete="off">` +
       `</div>` +
     `</div>` +
@@ -2047,12 +2103,29 @@ const buildModelDropdown = (dropdown, catalog) => {
 
 // Selection state (current-provider badge + selected option) updates in
 // place on every open — no rebuild.
+const selectionLocked = session => !!(session.state?.isSubmitting || session._thinkingPending || session._modelSelectionPending);
 const updateModelDropdownSelection = (dropdown, session) => {
   const currentModel = session.agentInfo?.model;
   const currentProvider = session.agentInfo?.provider;
+  const disabled = selectionLocked(session);
+  const fast = dropdown.querySelector('.model-fast input');
+  if (fast) fast.disabled = disabled || !!session.state?.isProcessing;
+  dropdown.querySelectorAll('.model-thinking-option, .model-backend').forEach(opt => { opt.disabled = disabled; });
   dropdown.querySelectorAll(".model-group").forEach((group) => {
     const isCurrent = group.dataset.provider === currentProvider;
     const head = group.querySelector(".model-group-head");
+    const provider = group.dataset.provider;
+    const windows = cachedQuotaWindows(provider === 'codex' ? `codex:${session.id}` : provider,
+      isCurrent ? currentModel : group.querySelector('.model-option')?.dataset.model);
+    const detail = getCachedProviderBalance(provider) || windows.split(' · ')[0];
+    const usage = head?.querySelector('.model-group-usage');
+    if (head && detail) {
+      const note = usage || document.createElement('span');
+      note.className = 'model-group-usage';
+      note.textContent = detail;
+      note.title = windows || detail;
+      if (!usage) head.append(note);
+    } else usage?.remove();
     const badge = head?.querySelector(".model-group-badge");
     if (isCurrent && head && !badge) {
       const span = document.createElement("span");
@@ -2064,7 +2137,7 @@ const updateModelDropdownSelection = (dropdown, session) => {
     }
     const locked = !!session.state?.isProcessing && (currentProvider === 'antigravity' || group.dataset.provider === 'antigravity');
     group.querySelectorAll(".model-option").forEach((opt) => {
-      opt.disabled = !!session._modelSelectionPending || locked;
+      opt.disabled = opt.hasAttribute('data-stale') || disabled || locked;
       if (locked) opt.title = t('model.switch.busy');
       else opt.removeAttribute('title');
       const selected = isCurrent && opt.dataset.model === currentModel;
@@ -2091,9 +2164,17 @@ const renderThinkingDropdown = (session, state = "ready") => {
     root.innerHTML += `<button type="button" class="model-thinking-retry">${escapeAttr(t("model.thinking.retry"))}</button>`;
     return;
   }
-  if (!choices.length) { root.innerHTML += `<p class="model-thinking-note">${escapeAttr(t("model.thinking.unavailable"))}</p>`; return; }
-  const disabled = session._thinkingPending || session._modelSelectionPending;
-  root.innerHTML += `<div class="model-thinking-options" role="group" aria-label="${escapeAttr(t("model.thinking.title"))}">${choices.map(level => `<button type="button" class="model-thinking-option" data-level="${escapeAttr(level)}" aria-pressed="${level === session.agentInfo.thinkingLevel}" ${disabled ? "disabled" : ""}>${escapeAttr(thinkingLabel(level))}</button>`).join("")}</div>`;
+  const disabled = selectionLocked(session);
+  const fast = session.agentInfo.codexFast;
+  root.innerHTML += choices.length
+    ? `<div class="model-thinking-options" role="group" aria-label="${escapeAttr(t("model.thinking.title"))}">${choices.map(level => `<button type="button" class="model-thinking-option" data-level="${escapeAttr(level)}" aria-pressed="${level === session.agentInfo.thinkingLevel}" ${disabled ? "disabled" : ""}>${escapeAttr(thinkingLabel(level))}</button>`).join("")}</div>`
+    : `<p class="model-thinking-note">${escapeAttr(t("model.thinking.unavailable"))}</p>`;
+  if (typeof fast === 'boolean') {
+    root.innerHTML += `<label class="model-fast" title="${escapeAttr(t('model.fast.scope'))}">
+      <strong>Fast</strong><span>${escapeAttr(t('model.fast.hint'))}</span>
+      <input type="checkbox" role="switch" ${fast ? 'checked' : ''} ${disabled || session.state.isProcessing ? 'disabled' : ''}>
+    </label>`;
+  }
   if (focusedLevel && !disabled && choices.includes(focusedLevel)) {
     root.querySelector(`.model-thinking-option[data-level="${focusedLevel}"]`)?.focus();
   }
@@ -2136,7 +2217,7 @@ const toggleModelDropdown = async (session) => {
   const needsRefresh = !_allModelsCache || (
     _allModelsCache.providers?.some((p) => p.name === "openrouter" && (p.models?.length || 0) <= 1)
   );
-  const anchor = session.modelEl;
+  const anchor = composerModelBtn;
   const controller = new AbortController();
   let backends;
   {
@@ -2152,52 +2233,50 @@ const toggleModelDropdown = async (session) => {
     // Chromium may change activeElement without firing focusin in an unfocused window.
     const openingFocus = document.activeElement;
     const current = () => !controller.signal.aborted && document.activeElement === openingFocus &&
-      activeSession.peek() === session && anchor === session.modelEl && anchor?.isConnected;
+      activeSession.peek() === session && anchor === composerModelBtn && anchor?.isConnected;
     const dismissOutside = ev => {
       if (ev.target !== anchor) hideModelDropdown();
     };
     document.addEventListener("click", dismissOutside, {signal:controller.signal});
     document.addEventListener("focusin", dismissOutside, {signal:controller.signal, capture:true});
     document.addEventListener("keydown", ev => {
-      if (ev.key === "Escape") hideModelDropdown();
-    }, {signal:controller.signal});
+      if (ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      hideModelDropdown();
+    }, {capture:true, signal:controller.signal});
     try {
-      if (needsRefresh) {
-        try {
-          // Keep the open intent if another session invalidates the catalog, but
-          // never publish a stale response or retry indefinitely.
-          for (let attempt = 0; attempt < 2; attempt++) {
-            const generation = _modelCacheGeneration;
-            let data;
-            try {
-              const r = await fetch("/api/models", {signal:controller.signal, headers: {Prefer: 'respond-async'}});
-              if (!r.ok) throw new Error(`HTTP ${r.status}`);
-              data = await r.json();
-            } catch (error) {
-              if (generation === _modelCacheGeneration) throw error;
-            }
+      // Both a cache hit and a fresh snapshot can be invalidated while the
+      // integrations read is pending. Share one retry across both waits.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const generation = _modelCacheGeneration;
+        let failed = false;
+        if (needsRefresh || attempt) {
+          try {
+            const data = await pickerSnapshot(controller.signal);
             if (!current()) return;
-            if (generation === _modelCacheGeneration) {
-              if (!setModelCache(data, generation)) throw new Error("Invalid model catalog");
-              break;
-            }
-            if (_allModelsCache) break;
+            failed = !setModelCache(data, generation);
+          } catch {
+            if (!current()) return;
+            failed = true;
           }
-          if (!_allModelsCache) throw new Error("Model catalog changed while loading");
-        } catch {
-          if (!current()) return;
-          toast(t("model.list.failed"), { type: "error" });
+          // If already stale, run the retry in parallel with the backend read.
+          if (generation !== _modelCacheGeneration && !_allModelsCache && attempt === 0) continue;
         }
+        if (pendingBackends) {
+          let read;
+          do {
+            read = pendingBackends;
+            backends = await read;
+            if (!current()) return;
+          } while (read !== pendingBackends);
+        } else backends = new Map();
+        if (!current()) return;
+        const invalidated = generation !== _modelCacheGeneration;
+        if (invalidated && !_allModelsCache && attempt === 0) continue;
+        if (!_allModelsCache || (failed && !invalidated)) toast(t("model.list.failed"), {type:"error"});
+        break;
       }
-      if (pendingBackends) {
-        let read;
-        do {
-          read = pendingBackends;
-          backends = await read;
-          if (!current()) return;
-        } while (read !== pendingBackends);
-      } else backends = new Map();
-      if (!current()) return;
     } finally {
       if (_pendingModelMenu?.controller === controller) _pendingModelMenu = null;
       controller.abort();
@@ -2207,7 +2286,7 @@ const toggleModelDropdown = async (session) => {
   // The fetch above yields — the user may have switched sessions (or closed
   // this tab) while it was in flight.  Bail out instead of opening the
   // dropdown anchored to a detached/off-viewport chip and stealing focus.
-  if (activeSession.peek() !== session || !session.modelEl?.isConnected || session.backendUnavailable) return;
+  if (activeSession.peek() !== session || !composerModelBtn?.isConnected || session.backendUnavailable) return;
 
   const catalog = _allModelsCache ?? emptyModelCatalog;
   if (!catalog.providers.some(provider => provider.models.length || provider.name === 'antigravity') && !(backends.size && canSwitchBackend(session))) return;
@@ -2225,8 +2304,8 @@ const toggleModelDropdown = async (session) => {
 
   // Position dropdown above the model chip — the chip may have been
   // replaced by resync() while the dropdown was closed.
-  if (!session.modelEl?.isConnected) return;
-  const chipRect = session.modelEl.getBoundingClientRect();
+  if (!composerModelBtn?.isConnected) return;
+  const chipRect = composerModelBtn.getBoundingClientRect();
   const width = Math.min(360, window.innerWidth - 24);
   dropdown.style.width = `${width}px`;
   dropdown.style.left = `${Math.max(12, Math.min(chipRect.left, window.innerWidth - width - 12))}px`;
@@ -2237,26 +2316,15 @@ const toggleModelDropdown = async (session) => {
 
   dropdown.hidden = false;
   _dropdownOwner = session;
-  _dropdownAnchor = session.modelEl;
+  _dropdownAnchor = composerModelBtn;
   _dropdownAnchor.ariaExpanded = "true";
   _stopBackendVisibility = effect(() => updateBackendVisibility(dropdown, session));
   searchInput?.focus({preventScroll:true});
   void refreshThinkingDropdown(session);
   if (catalog.localModelsRefreshAt <= Date.now() && !integrationCatalogRead) refreshPickerCatalog(_modelCacheGeneration);
 
-  // resync() (rewind, session-view refresh) rebuilds the shell and swaps
-  // the chip node without changing activeSessionId, so the effect above
-  // never fires and the dropdown would stay open over a detached anchor.
-  // Watch for the anchor leaving the DOM and hide when it does — the
-  // observer only lives while the dropdown is open, and each callback is
-  // a single isConnected check.
-  _dropdownObserver = new MutationObserver(() => {
-    if (_dropdownAnchor && !_dropdownAnchor.isConnected) hideModelDropdown();
-  });
-  _dropdownObserver.observe(document.body, { childList: true, subtree: true });
-
   const close = (e) => {
-    if (!dropdown.contains(e.target) && e.target !== session.modelEl) {
+    if (!dropdown.contains(e.target) && e.target !== composerModelBtn) {
       hideModelDropdown();
     }
   };
@@ -2283,7 +2351,7 @@ const selectModel = (session, modelId, provider) => {
       session.agentInfo.modalities = undefined;
       session.agentInfo.thinkingLevels = undefined;
       session.agentInfo.thinkingSupported = false;
-      if (provider && !BALANCE_PROVIDERS.has(provider) && session.modelEl) session.modelEl._balanceLabel = "";
+      session.agentInfo.codexFast = undefined;
       refreshModelChip(session);
       if (activeSession.peek() === session) {
         const btn = document.getElementById("vision-indicator");
@@ -2292,24 +2360,33 @@ const selectModel = (session, modelId, provider) => {
       }
     }
   }).catch(err => {
-    if (seq !== session._modelRequestSeq) return;
+    if (seq !== session._modelRequestSeq || activeSession.peek() !== session) return;
     toast(t("model.switch.failed"), { type: "error", detail: String(err?.message ?? err) });
   });
 };
 
 const escapeAttr = (s) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-const refreshCwdChip = (session) => {
-  if (!session?.cwdEl) return;
-  const wrap = session.cwdEl.closest(".chat-wrap");
-  if (wrap?.dataset.uiUsageCwdShow !== "true") { session._cwdText = ""; refreshLocationChip(session); return; }
-  const cwd = session.state?.cwd ?? "";
-  if (!cwd) { session._cwdText = ""; refreshLocationChip(session); return; }
-  if (session._cwdPath === cwd) return;
-  const base = directoryLabels([cwd]).get(cwd) ?? cwd;
-  session._cwdText = base;
-  session._cwdPath = cwd;
-  refreshLocationChip(session);
+const refreshCwdChip = session => {
+  if (session !== activeSession.peek() || !titleLocation) return;
+  const cwd = session?.state?.cwd || (session && getSession(session.id)?.cwd) || '';
+  if (session && session._cwdPath !== cwd) {
+    session._cwdPath = cwd;
+    session._branchText = '';
+  }
+  const branch = composerPrefs?.dataset.uiUsageGitBranch !== 'false' && session?._branchText;
+  const home = homeDir.peek();
+  const label = /^[A-Za-z]:[\\/]|^\\\\/.test(cwd) ? directoryLabels([cwd]).get(cwd)
+    : home && (cwd === home || cwd.startsWith(home + '/')) ? '~' + cwd.slice(home.length) : cwd;
+  titleLocation.textContent = label;
+  if (branch) {
+    const ref = document.createElement('span');
+    ref.className = 'cwd-branch';
+    ref.textContent = branch;
+    titleLocation.append(' · ', ref);
+  }
+  titleLocation.title = [cwd, branch].filter(Boolean).join(' · ');
+  titleLocation.hidden = !cwd || composerPrefs?.dataset.uiUsageCwdShow === 'false';
 };
 
 // Per-session git-branch cache.  seedSessionInfo and onReplayDone both fire
@@ -2321,21 +2398,14 @@ const GIT_BRANCH_CACHE_MAX = 50;
 const _gitBranchCache = new Map(); // sessionId -> { text, ts, inflight }
 
 const refreshGitBranch = async (session, { force = false } = {}) => {
-  if (!session?.branchEl || !session.id) return;
-  const wrap = session.branchEl.closest(".chat-wrap");
-  if (wrap?.dataset.uiUsageGitBranch === "false") { session._branchText = ""; refreshLocationChip(session); return; }
+  if (!session?.id || session !== activeSession.peek() || titleLocation?.hidden || composerPrefs?.dataset.uiUsageGitBranch === 'false') return;
+  const cwd = session._cwdPath;
   const cached = _gitBranchCache.get(session.id);
-  if (cached?.inflight) {
-    // A fetch for this session is already in flight (seed + replay-done
-    // racing on the same open) — reuse it instead of a second request.
-    await cached.inflight;
+  if (cached && cached.cwd === cwd && (cached.inflight || (!force && Date.now() - cached.ts < GIT_BRANCH_TTL_MS))) {
+    if (cached.inflight) await cached.inflight;
+    if (_gitBranchCache.get(session.id) !== cached || session._cwdPath !== cwd) return;
     session._branchText = cached.text;
-    refreshLocationChip(session);
-    return;
-  }
-  if (!force && cached && Date.now() - cached.ts < GIT_BRANCH_TTL_MS) {
-    session._branchText = cached.text;
-    refreshLocationChip(session);
+    refreshCwdChip(session);
     return;
   }
   const inflight = (async () => {
@@ -2346,7 +2416,7 @@ const refreshGitBranch = async (session, { force = false } = {}) => {
       return branch || "";
     } catch { return ""; }
   })();
-  const entry = { text: "", ts: Date.now(), inflight };
+  const entry = { cwd, text: "", ts: Date.now(), inflight };
   if (_gitBranchCache.size >= GIT_BRANCH_CACHE_MAX) {
     _gitBranchCache.delete(_gitBranchCache.keys().next().value);
   }
@@ -2355,33 +2425,33 @@ const refreshGitBranch = async (session, { force = false } = {}) => {
   entry.text = text;
   entry.ts = Date.now();
   entry.inflight = null;
+  if (_gitBranchCache.get(session.id) !== entry || session._cwdPath !== cwd) return;
   session._branchText = text;
-  refreshLocationChip(session);
+  refreshCwdChip(session);
 };
 
-const refreshLocationChip = (session) => {
-  if (!session?.cwdEl) return;
-  const text = [session._cwdText, session._branchText].filter(Boolean).join(" · ");
-  if (text) {
-    session.cwdEl.textContent = text;
-    session.cwdEl.title = session._cwdPath ?? "";
-    session.cwdEl.hidden = false;
-  } else {
-    session.cwdEl.hidden = true;
+// The rail is shared; never attach a listener closed over a former owner.
+let railOwner;
+const syncRail = session => {
+  if (railOwner !== session) {
+    railOwner = session;
+    hideModelDropdown();
+    telemetry.close();
   }
+  refreshModelChip(session);
+  refreshCwdChip(session);
+  void refreshGitBranch(session);
 };
-
-
-// Global usage strip toggle on the input row.
-document.getElementById("usage-strip-toggle")?.addEventListener("click", () => {
-  const s = activeSession.peek();
-  if (!s?.usageStripEl) return;
-  s.usageStripEl.classList.toggle("collapsed");
-  const btn = document.getElementById("usage-strip-toggle");
-  if (btn) btn.classList.toggle("collapsed", s.usageStripEl.classList.contains("collapsed"));
+effect(() => { homeDir.value; syncRail(activeSession.value); });
+if (composerPrefs) new MutationObserver(() => syncRail(activeSession.peek())).observe(composerPrefs, {
+  attributeFilter: ['data-ui-usage-model-show','data-ui-usage-cwd-show','data-ui-usage-git-branch','data-ui-usage-cache-show']
+});
+document.addEventListener('codex-quota-change', () => {
+  telemetry.paint(activeSession.peek());
+  if (_dropdownOwner) updateModelDropdownSelection(_sharedDropdown, _dropdownOwner);
 });
 
 document.addEventListener("langchange", () => {
   document.querySelectorAll(".permission-card").forEach(card => card._relabelPermission?.());
-  for (const session of sessions.values()) refreshModelChip(session);
+  refreshModelChip(activeSession.peek());
 });

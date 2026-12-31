@@ -5,6 +5,7 @@
  * - Attaches "#" autocomplete to the input
  */
 import { t } from "./i18n.js";
+import { icon } from './icons.js';
 import { toast } from "./toast.js";
 import { attachAutocomplete } from "./autocomplete.js";
 import { featureEnabled } from './extensions/feature-state.js';
@@ -133,13 +134,13 @@ const renderList = () => {
     const editBtn = document.createElement("button");
     editBtn.className = "p-icon-btn";
     editBtn.title = t("prompts.edit");
-    editBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5a1.65 1.65 0 1 1 2.33 2.33l-8.16 8.16-3.67.84.84-3.67 8.16-8.16z"/></svg>`;
+    editBtn.innerHTML = icon('edit');
     editBtn.addEventListener("click", () => startEdit(p.id));
 
     const delBtn = document.createElement("button");
     delBtn.className = "p-icon-btn danger";
     delBtn.title = t("prompts.delete");
-    delBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><line x1="3" y1="3" x2="11" y2="11"/><line x1="11" y1="3" x2="3" y2="11"/></svg>`;
+    delBtn.innerHTML = icon('close');
     delBtn.addEventListener("click", () => deletePrompt(p.id));
 
     actions.appendChild(editBtn);

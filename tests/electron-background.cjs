@@ -156,11 +156,13 @@ app.whenReady().then(async () => {
     await js(`document.activeElement.click()`);
     await wait(() => !migrationEnabled);
     await js(`document.getElementById('plugins-close').click()`);
-    target = { plugin: 'unavailable-sharing', resource: 'settings' };
-    openFromTray();
-    await wait(() => js(`!document.getElementById('plugins-overlay').hidden`));
-    assert.equal(await chosenOpen(), false);
-    await js(`document.getElementById('plugins-close').click()`);
+    for (const missing of [undefined, { plugin: 'unavailable-sharing', resource: 'settings' }]) {
+      target = missing;
+      openFromTray();
+      await wait(() => js(`!document.getElementById('plugins-overlay').hidden`));
+      assert.equal(await chosenOpen(), false);
+      await js(`document.getElementById('plugins-close').click()`);
+    }
     await js(`import('/js/extensions/feature-state.js').then(m => m.refreshFeatures())`);
     addedPublisher = true;
     pendingCatalogs = [];

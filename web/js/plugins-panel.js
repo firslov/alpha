@@ -2,6 +2,7 @@ import { mountFeatureControls } from './extensions/feature-controls.js';
 import { features, refreshFeatures } from './extensions/feature-state.js';
 import { initPluginInstall } from './plugin-install.js';
 import { t } from './i18n.js';
+import { icon } from './icons.js';
 import { registerPanel } from './panel-manager.js';
 const panel = document.getElementById('plugins-overlay');
 const list = document.getElementById('plugins-list');
@@ -59,9 +60,15 @@ function render(plugins, restorable = []) {
     : null;
   list.replaceChildren();
   // Older hosts can still include internal components in the inventory.
-  const userPlugins = plugins.filter(plugin => !plugin.builtin);
+  const userPlugins = plugins.filter(plugin => !plugin.builtin && !plugin.appManaged);
   if (!userPlugins.length) list.append(node('p', 'p-empty', t('plugins.empty')));
-  for (const plugin of userPlugins) {
+  let group;
+  for (const plugin of userPlugins.sort((a,b) => Number(!!b.bundled) - Number(!!a.bundled))) {
+    const category = plugin.bundled ? 'plugins.bundledGroup' : 'plugins.installedGroup';
+    if (category !== group) {
+      list.append(node('h3', 'p-section', t(category)));
+      group = category;
+    }
     const item = node('section', 'plugin-item');
     const head = node('div', 'plugin-heading plugin-card-heading');
     const identity = node('div', 'plugin-identity');
@@ -118,7 +125,8 @@ function render(plugins, restorable = []) {
     if (plugin.compatibilityError) summary.textContent = plugin.compatibilityError;
     if (plugin.bundled) {
       const hasSummary = scoped ? !!summary.textContent : sessions.length || plugin.compatibilityError;
-      summary.textContent = hasSummary ? `${t('plugins.includedSource')} · ${summary.textContent}` : t('plugins.includedSource');
+      const origin = t('plugins.includedSource');
+      summary.textContent = hasSummary ? `${origin} · ${summary.textContent}` : origin;
     }
     item.append(head);
     if (source.textContent) item.append(source);
@@ -167,6 +175,9 @@ async function syncOpenCatalog() {
     const { plugins, restorable = [] } = await request();
     if (panel.hidden || saving || read !== catalogRead || view !== generation) return;
     if (JSON.stringify([plugins, restorable]) !== renderedCatalog) render(plugins, restorable);
+    // A successful host sync supersedes an older panel load, not vice versa.
+    // Leave that load usable if this background request fails.
+    if (refresh.disabled) { ++generation; refresh.disabled = false; message.textContent = ''; }
   } catch { /* Keep the last catalog; manual refresh and reconnect can retry. */ }
 }
 function finishSaving() {
@@ -228,7 +239,10 @@ function pluginApprovalControl(plugin) {
   else if (plugin.manifest?.id === 'ashub-desktop-control' && plugin.packageName === plugin.manifest.id) hint.textContent = t('plugins.desktopConsent');
   if (permissions.length) {
     const declared = node('details', 'permission-declared');
-    declared.append(node('summary', '', t('plugins.declared')), node('span', '', permissions.join(' ')));
+    const summary = node('summary', '');
+    summary.innerHTML = icon('shield', {duotone:true});
+    summary.append(t('plugins.declared'));
+    declared.append(summary, node('span', '', permissions.join(' ')));
     section.append(declared);
   }
   hint.id = `plugin-approval-${plugin.id}`;
@@ -455,7 +469,7 @@ function pluginEditor(plugin, trigger) {
     if (state.busy || !ready()) return;
     let config;
     try { config = parse(); } catch { notify('plugins.invalidJson'); return; }
-    state.busy = true; notify('plugins.saving');
+    state.busy = true; state.confirmReload = false; notify('plugins.saving');
     try {
       const result = await request({ method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: plugin.id, namespace: state.loadedNamespace, config, revision: state.revision }) }, '/api/plugins/config');
       state.revision = result.revision; state.text = state.savedText = JSON.stringify(result.config, null, 2);

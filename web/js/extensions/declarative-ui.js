@@ -91,15 +91,18 @@ export function mountDeclarativeUI(feature, { menuHost, panelHost, projectResour
           const feedback = node('p', 'plugins-message'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
           let confirmReload = false;
           const paint = (state, editedField) => {
+            if (editedField !== undefined) confirmReload = false;
             for (const { id, control, type } of formControls) {
               control.disabled = state.busy || !state.ready;
-              if (state.ready) { if (type === 'boolean') control.checked = state.values[id] === true; else if (!(type === 'number' && editedField === id) && control.value !== String(state.values[id] ?? '')) control.value = String(state.values[id] ?? ''); }
+              if (!state.ready || (type === 'number' && (editedField === id || Number.isNaN(state.values[id])))) continue;
+              if (type === 'boolean') control.checked = state.values[id] === true;
+              else if (control.value !== String(state.values[id] ?? '')) control.value = String(state.values[id] ?? '');
             }
             reload.disabled = state.busy;
             reload.textContent = t(confirmReload ? 'plugins.discardRead' : 'plugins.read');
             save.disabled = state.busy || !state.ready;
             save.textContent = t(state.busy ? 'plugins.saving' : 'plugins.saveConfig');
-            feedback.textContent = state.conflict ? t('plugins.configConflict') : state.error ? `${t('plugins.configFailed')} · ${state.error}` : state.dirty ? t('plugins.unsaved') : state.ready ? t('plugins.configSaved') : t('loading');
+            feedback.textContent = state.error ? `${t('plugins.configFailed')} · ${state.error}` : state.conflict ? t('plugins.configConflict') : state.dirty ? t('plugins.unsaved') : state.ready ? t('plugins.configSaved') : t('loading');
           };
           controller = new PluginConfigForm({ pluginId: feature.pluginId, namespace: component.namespace, allowedNamespaces: feature.configNamespaces, fields: component.fields, changed: paint });
           reload.addEventListener('click', () => {
@@ -108,7 +111,7 @@ export function mountDeclarativeUI(feature, { menuHost, panelHost, projectResour
           });
           save.addEventListener('click', () => {
             confirmReload = false;
-            void controller.save().catch(error => { if (!controller.error) { controller.error = error.message; paint(controller); } });
+            void controller.save().catch(() => {});
           });
           actions.append(reload, save); group.append(actions, feedback);
           void controller.load().catch(() => {});

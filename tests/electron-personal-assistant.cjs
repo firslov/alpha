@@ -52,8 +52,10 @@ app.whenReady().then(async () => {
     })()`);
 
     await js('(async()=>{localStorage.setItem("ash.lang","zh");(await import("/js/i18n.js")).setLang("zh")})()');
-    await wait('!!document.querySelector(".conversation-entry-open")');
-    await wait('!document.querySelector(".extension-menu") || document.querySelector(".extension-menu").hidden===true');
+    await wait('!!document.querySelector(\'.conversation-entry-open[title="个人助手"]\')');
+    // Other built-ins can own visible toolbar buttons. Check every panel of this feature only.
+    const ownMenu = `.extension-menu[id^="extension-${feature.id.length}-${feature.id}-panel-"]`;
+    await wait(`[...document.querySelectorAll(${JSON.stringify(ownMenu)})].every(button => button.hidden)`);
     const expandOrdinary = expanded => js(`(() => {
       const toggle = document.querySelector('#ordinary-toggle');
       if (toggle.getAttribute('aria-expanded') !== '${expanded}') toggle.click();

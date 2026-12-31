@@ -37,10 +37,12 @@ const path=require('node:path'),assert=require('node:assert/strict');
    const first=[...phases][0];flushDiagnostics(first);renderThinkingContent(first.thinking,first.thinking._source);
    const replies=[...$('messages').querySelectorAll('.reply')];
    return {order:[...$('messages').children].filter(n=>n.matches('.detail,.reply')).map(n=>n.matches('.detail')?'summary':'reply'),
-    sameNode:replies[0]===original,texts:replies.map(fixtureReplyText),
+    sameNode:replies[0]===original,texts:[replies[0].textContent.trim(),fixtureReplyText(replies[1])],
+    actions:replies.map(r=>r.querySelectorAll(':scope > .reply-actions').length),
     paragraphs:first.thinking.querySelectorAll('p').length,summaries:[...first.thinking.querySelectorAll('strong')].map(n=>n.textContent)};
   });
   assert.deepEqual(order.order,['summary','reply','summary','reply']);assert(order.sameNode&&order.paragraphs===2);
+  assert.deepEqual(order.actions,[0,1], 'only the final reply should have actions');
   assert.deepEqual(order.texts,['Opening complete','After tool.']);assert.deepEqual(order.summaries,['First summary','Second summary']);
   console.log('PASS remote interleaved summaries preserve intact answers, replay deduplication and subsequent tool order');
   for(const replyEvent of ['agent:response-chunk','agent:response-segment']) {

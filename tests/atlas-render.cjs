@@ -33,7 +33,7 @@ app.whenReady().then(async()=>{
     win.setContentSize(1100,760);
     assert.deepEqual(await run(`(()=>{const root=document.documentElement;root.dataset.theme='light';return ['dark','blue','light','dark','blue'].map(()=>{document.querySelector('#theme-toggle').click();return localStorage.getItem('ash-theme')})})()`),['dark','blue','light','dark','blue']);
     await new Promise((resolve,reject)=>{wc.once('did-finish-load',resolve);wc.reload()});
-    assert.deepEqual(await run(`[document.documentElement.dataset.theme,getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()]`),['blue','#3457cb']);
+    assert.deepEqual(await run(`[document.documentElement.dataset.theme,getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()]`),['blue','#2e4fc0']);
     await run(`document.querySelector('#config-toggle').click()`);
     await new Promise(r=>setTimeout(r,450));
     assert.ok(await run(`document.querySelector('#config-overlay').getBoundingClientRect().width>0`));
@@ -70,9 +70,11 @@ app.whenReady().then(async()=>{
       await new Promise(r=>setTimeout(r,250));
       const metrics=await run(`['#ordinary-label','.projects-head > span','#sessions .session-title','.project-chat-name'].map(s=>{const e=document.querySelector(s), c=getComputedStyle(e);const r=document.createRange();r.selectNodeContents(e);return [c.fontSize,c.fontWeight,Math.round(r.getBoundingClientRect().left)]})`);
       const shadows=await run(`(()=>{const link=document.querySelector('#sessions li > a'),row=link.parentElement;row.classList.add('current');const values=[row,link,document.querySelector('.project-chat.current')].map(el=>getComputedStyle(el).boxShadow);row.classList.remove('current');return values;})()`);
-      assert.deepEqual(shadows,['none','none','none']);
+      assert.match(shadows[0],/inset/);
+      assert.equal(shadows[1],'none');
+      assert.equal(shadows[2],shadows[0],'selected project and standalone rows share one elevation');
       console.log(theme,metrics);
-      assert.deepEqual(metrics[0],metrics[1]); assert.equal(metrics[2][0],metrics[3][0]); assert.ok(Math.abs(metrics[2][2]-metrics[3][2])<=1);
+      assert.deepEqual(metrics[0],metrics[1]); assert.equal(metrics[2][0],metrics[3][0]); assert.equal(metrics[3][2]-metrics[2][2],15,'selected project chat retains its nested indent');
       if(process.env.ATLAS_PREVIEW) fs.writeFileSync(path.join(process.env.ATLAS_PREVIEW,`sidebar-${theme}.png`),(await wc.capturePage({x:0,y:0,width:260,height:530})).resize({width:325}).toPNG());
     }
     // Exercise typography without touching real conversations or calling a model.
@@ -87,7 +89,7 @@ app.whenReady().then(async()=>{
         clipped:el('li:nth-child(2) .session-title').scrollWidth>el('li:nth-child(2) .session-title').clientWidth,
         time:el('.session-time').getBoundingClientRect().right<=el('.sidebar').getBoundingClientRect().right,
         hierarchy:parseFloat(css('h1').fontSize)>parseFloat(css('h2').fontSize),
-        row:css('td').verticalAlign==='top', code:css('pre code').fontVariantLigatures==='none',
+        row:css('td').verticalAlign==='top', code:css('pre code').fontVariantLigatures==='none' && css('pre code').fontFeatureSettings.includes('"liga" 0'),
         overflow:el('article').scrollWidth<=el('article').clientWidth};})()`);
       console.log(theme,checks); assert.ok(Object.values(checks).every(Boolean));
     }

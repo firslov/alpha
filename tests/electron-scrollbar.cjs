@@ -52,6 +52,11 @@ app.whenReady().then(async()=>{
   await run(`(()=>{const b=document.querySelector('.conversation-nav-tick[aria-current]');b.focus();b.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));})()`);await wait(100);
   const end=await run(`(()=>{const rail=document.querySelector('.conversation-nav'),b=rail.lastElementChild,r=rail.getBoundingClientRect(),p=b.getBoundingClientRect();return {active:b.getAttribute('aria-current'),visible:p.top>=r.top&&p.bottom<=r.bottom,focused:document.activeElement===b};})()`);
   assert.deepEqual(end,{active:'true',visible:true,focused:true});
+  await run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}))`);await wait(80);
+  assert.deepEqual(await run(`[document.activeElement.title,document.activeElement.tabIndex,document.activeElement.getAttribute('aria-current')]`),['第 204 条消息',0,'true']);
+  await run(`document.getElementById('${id}').scrollTop=0`);await wait(80);
+  assert.equal(await run(`document.querySelector('.conversation-nav-tick[aria-current]').title`),'第 1 条消息');
+  console.log('PASS bottom-clamped keyboard navigation and return to manual scrolling',client);
   await run(`document.querySelectorAll('.conversation-nav-tick')[100].click();document.activeElement.blur()`);await wait(80);
   await run(`document.getElementById('fixture').style.height='140px'`);await wait(100);
   const resized=await run(`(()=>{const rail=document.querySelector('.conversation-nav'),b=rail.querySelector('[aria-current]'),r=rail.getBoundingClientRect(),p=b.getBoundingClientRect();return p.top>=r.top&&p.bottom<=r.bottom;})()`);
@@ -170,6 +175,32 @@ app.whenReady().then(async()=>{
    assert.deepEqual(await visible(),[shownCount]);
    console.log('PASS hidden desktop session updates do not leak markers into the active rail');
   }
+  // An earlier page can arrive after a jump to a short message at the bottom.
+  const jump=await run(`(async()=>{
+    const el=scrollFixture, rail=document.querySelector('.conversation-nav'), group=el.querySelector('.${group}');
+    const settle=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+    const active=()=>rail.querySelector('[aria-current]'), bottom=()=>el.scrollHeight-el.scrollTop-el.clientHeight<=2;
+    const target=el.querySelector(':scope > article:last-of-type');
+    el.append(target.cloneNode(true));await settle();
+    const marker=rail.lastElementChild.previousElementSibling;
+    marker.focus();marker.click();await settle();
+    const top=()=>target.getBoundingClientRect().top, before=top();
+    const initial=bottom()&&active()===marker;
+    const earlier=group.firstElementChild.cloneNode(true);earlier.dataset.historyId='earlier';
+    group.prepend(earlier);el.scrollTop+=top()-before;await settle();
+    const anchored=bottom()&&Math.abs(top()-before)<2&&marker===rail.children[5]&&document.activeElement===marker;
+    const retained=active()===marker&&marker.tabIndex===0&&rail.querySelectorAll('[aria-current]').length===1;
+    el.scrollTop=0;await settle();const away=active()===rail.firstElementChild;
+    el.scrollTop=el.scrollHeight;await settle();const back=active()===rail.lastElementChild;
+    marker.click();await settle();el.append(target.cloneNode(true));el.scrollTop=el.scrollHeight;await settle();
+    const appended=active()===rail.lastElementChild;
+    const next=rail.lastElementChild.previousElementSibling;next.click();await settle();
+    el.lastElementChild.previousElementSibling.remove();await settle();
+    const removed=!next.isConnected&&active()===rail.lastElementChild;
+    return {initial,anchored,retained,away,back,appended,removed};
+  })()`);
+  console.log('Clamped jump and earlier history',client,JSON.stringify(jump));
+  for(const [key,ok] of Object.entries(jump))if(!ok)reviewIssues.push(client+': clamped jump '+key);
   await run(`document.getElementById('fixture').remove()`);await wait(80);
  }
  assert.deepEqual(reviewIssues,[]);

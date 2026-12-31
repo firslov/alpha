@@ -48,9 +48,10 @@ function setup(options = {}) {
   const e=env({modules:{
     './network-settings.js':{networkPolicy:{value:null,peek:()=>null},loadNetworkPolicy:async()=>{},saveNetworkPolicy:async()=>{}},
     './toast.js':{toast(){}},
+    '../i18n.js':{t:key=>key},
     './store.js':{setSessions:v=>{snapshots.push(v);if(options.liveSessions){allSessions.value=v;effects.forEach(fn=>fn());}},allSessions},
     './session-manager.js':{activeSessionId,spaEnabled:()=>options.spa || false,openTabs:{peek:()=>options.tabs || []},closeTab:async id=>{closed.push(id);if(activeSessionId.value===id)activeSessionId.value='';},sessions:new Map()},
-    '../vendor/signals-core.js':{signal:value=>({value,peek(){return this.value;}}),effect:fn=>{effects.push(fn);fn();}}, './i18n.js':options.i18n ?? {t:key=>key},
+    '../vendor/signals-core.js':{signal:value=>({value,peek(){return this.value;}}),effect:fn=>{effects.push(fn);fn();return ()=>effects.splice(effects.indexOf(fn),1);}}, './i18n.js':{t:key=>key},
   }, globals:{document,window,Option:class extends Node{constructor(text,value){super('option');this.textContent=text;this.value=value;}},AbortSignal:options.AbortSignal ?? AbortSignal,location:{pathname:options.pathname||'/'},localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,val)=>storage.set(key,val)},fetch:async(url,opts)=>{
     if (url === '/sessions') return {ok:true,json:async()=>options.sessionList ? options.sessionList(opts) : []};
     if (url === '/api/projects/workspaces') return {ok:true,json:async()=>options.workspaces ? options.workspaces(opts) : {}};
@@ -62,10 +63,11 @@ function setup(options = {}) {
     }
     calls.push({url,body:opts?.body?JSON.parse(opts.body):null});
     if (options.fetch) return options.fetch(url, opts);
+    if (fail && url==='/api/projects/session') return {ok:false,status:400,json:async()=>({error:'Fixture rejection'})};
     return {ok:!fail,json:async()=>[project]};
   }}});
   if (options.presentation) e.load('web/js/conversation-presentation.js');
-  const mod=e.load('web/js/projects.js','export const audit={refresh,edit,taskHistory,newProjectChat,deleteProjectChat,pollStatus};');
+  const mod=e.load('web/js/projects.js','export const audit={refresh,edit,newProjectChat,deleteProjectChat,pollStatus};');
   return {mod,root,body,calls,roleReads,events,closed,snapshots,project,window,activeSessionId,allSessions,document,storage,
     render:()=>effects.forEach(fn=>fn()),fail:()=>fail=true};
 }
@@ -84,6 +86,8 @@ test('project picker preserves hidden and archived selections and sends only mem
  const [name,cwd,search,a,b]=inputs;assert.equal(a.checked,true);assert.equal(b.checked,false);
  search.value='Beta';search.dispatchEvent({type:'input'});assert.equal(a.parentNode.hidden,true);
  b.checked=true;b.dispatchEvent({type:'change'});name.value='Renamed';
+ s.mod.sidebarProjects.value=[{...s.project,sessionIds:['archived']}];s.render();
+ assert(!a.checked&&b.checked,'host move should update only the untouched checkbox');
  form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
  assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',name:'Renamed',add:['b'],remove:[]});
  assert.equal(dialog.open,false);
@@ -130,6 +134,74 @@ test('failed save keeps the editor and selected values available for retry',asyn
  assert.equal(dialog.open,true);assert.equal(inputs[0].value,'Draft');assert.equal(inputs[0].disabled,false);
  assert(form.children.some(n=>n.textContent==='projects.saveFailed'));
 });
+test('a lost project creation receipt leaves the dialog closable without submitting a second create',async()=>{
+ for(const reply of [()=>{throw TypeError('offline');},()=>({ok:true,json:async()=>{throw SyntaxError('truncated');}}),()=>({ok:true,json:async()=>({})}),()=>({ok:false,status:502})]){
+  let writes=0;
+  const s=setup({fetch:async(_,opts)=>{if(opts?.method==='POST'){writes++;return reply();}return {ok:true,json:async()=>[]};}});
+  s.mod.audit.edit(null);
+  const dialog=s.body.children.at(-1),form=dialog.children[0],inputs=form.querySelectorAll('input');
+  inputs[0].value='Draft';inputs[1].value='/workspace';
+  const submit=()=>form.dispatchEvent({type:'submit',preventDefault(){}});
+  submit();await tick();submit();await tick();
+  assert.equal(writes,1);assert.equal(form.querySelectorAll('.project-error')[0].textContent,'projects.writeUnconfirmed');
+  dialog.dispatchEvent({type:'cancel',preventDefault(){assert.fail('cannot dismiss dialog');}});
+ }
+});
+for(const action of ['edit','members','delete']) test(`lost ${action} receipt cannot replay the old project editor`,async()=>{
+ const writes=[];
+ const s=setup({fetch:async(_,opts)=>{
+  if(opts?.method!=='POST')return {ok:true,json:async()=>[]};
+  writes.push(JSON.parse(opts.body).action);
+  return {ok:true,status:200,json:async()=>JSON.parse('[{"id":')};
+ }});
+ s.mod.audit.edit(s.project);
+ const dialog=s.body.children.at(-1),form=dialog.children[0],inputs=form.querySelectorAll('input');
+ if(action==='edit')inputs[0].value='First rename';
+ if(action==='members'){inputs[4].checked=true;inputs[4].dispatchEvent({type:'change'});}
+ const remove=form.querySelectorAll('.project-delete')[0];
+ if(action==='delete')remove.dispatchEvent({type:'click'});
+ const send=()=>action==='delete'?remove.dispatchEvent({type:'click'}):form.dispatchEvent({type:'submit',preventDefault(){}});
+ send();await tick();send();await tick();
+ assert.deepEqual(writes,[action]);assert(dialog.open&&inputs[0].disabled&&remove.disabled);
+ assert.equal(form.querySelectorAll('.project-error')[0].textContent,'projects.writeUnconfirmed');
+ dialog.dispatchEvent({type:'cancel',preventDefault(){assert.fail('cannot dismiss dialog');}});
+});
+test('an explicit project edit rejection allows correction and a snapshot envelope on retry',async()=>{
+ const names=[];
+ const s=setup({fetch:async(_,opts)=>{
+  names.push(JSON.parse(opts.body).name);
+  return names.length===1?{ok:false,status:400}:{ok:true,json:async()=>({projects:[{...s.project,name:'Corrected'}]})};
+ }});
+ s.mod.audit.edit(s.project);
+ const dialog=s.body.children.at(-1),form=dialog.children[0],name=form.querySelectorAll('input')[0];
+ const send=()=>form.dispatchEvent({type:'submit',preventDefault(){}});
+ name.value='Invalid';send();await tick();assert(dialog.open&&!name.disabled);
+ name.value='Corrected';send();await tick();assert(!dialog.open);assert.deepEqual(names,['Invalid','Corrected']);
+});
+test('a stalled project write releases the dialog without replaying an unconfirmed change',async()=>{
+ for(const action of ['edit','createChat','archive','delete']){
+  const deadlines=new Map();let held,writes=0;
+  const s=setup({AbortSignal:{any:AbortSignal.any,timeout(ms){const c=new AbortController();deadlines.set(c.signal,c);return c.signal;}},
+   fetch:async(url,opts)=>{
+    if(!['POST','DELETE'].includes(opts.method))return {ok:true,json:async()=>[]};
+    writes++;held=opts.signal;
+    const stall=()=>new Promise((_,reject)=>held?.addEventListener('abort',()=>reject(held.reason),{once:true}));
+    return action==='edit'?{ok:true,json:stall}:action==='archive'?{ok:false,json:stall}:stall();
+   }});
+  if(action==='edit')s.mod.audit.edit(s.project);
+  else if(action==='createChat')s.mod.audit.newProjectChat(s.project);
+  else s.mod.audit.deleteProjectChat({instanceId:'a'},s.project);
+  const dialog=s.body.children.at(-1),form=dialog.children[0];
+  const option=form.querySelectorAll('input').find(n=>n.value===action);
+  if(option){option.checked=true;option.dispatchEvent({type:'change'});}
+  const send=()=>action==='edit'?form.dispatchEvent({type:'submit',preventDefault(){}}):form.lastChild.dispatchEvent({type:'click'});
+  const canExit=()=>{let blocked=false;dialog.dispatchEvent({type:'cancel',preventDefault(){blocked=true;}});return !blocked;};
+  send();await tick();assert(!canExit());assert(deadlines.has(held),action+' needs a deadline independent of sidebar invalidation');
+  deadlines.get(held).abort(new DOMException('Timed out','TimeoutError'));await tick();
+  assert(dialog.open&&canExit());assert.equal(form.querySelectorAll('.project-error')[0].textContent,'projects.writeUnconfirmed');
+  send();await tick();assert.equal(writes,1);
+ }
+});
 test('project modal contains keyboard shortcuts so Escape cannot cancel the active turn',()=>{
  const s=setup();s.mod.audit.edit(s.project);const dialog=s.body.children.at(-1);
  let stopped=false;dialog.dispatchEvent({type:'keydown',key:'Escape',stopPropagation(){stopped=true;}});
@@ -169,155 +241,8 @@ test('successful create cannot be overwritten by an older pending list response'
  assert(s.root.children.some(n=>n.className==='project-group'));
 });
 
-test('history updates the same focused summary from matching pages, not errors or unknown states',async()=>{
- const task={id:'task',sourceId:'a',recipientId:'b',message:'Review',state:'queued',totalChars:0};
- const pages=[null,{id:'other',state:'completed'}, {id:'task',state:'running'},
-   {id:'task'}, {id:'task',state:'future-state'}, {id:'task',state:'completed'}];
- let offset=0;
- const s=setup({fetch:async url=>{
-   if(!url.includes('&taskId='))return {ok:true,json:async()=>[task]};
-   const page=pages.shift();
-   if(!page)return {ok:false,json:async()=>({error:'Offline'})};
-   return {ok:true,json:async()=>({...page,text:'x',nextOffset:page.id===task.id?++offset:1,hasMore:pages.length>0})};
- }});
- s.mod.audit.taskHistory(s.project);await tick();
- const card=s.body.children.at(-1).querySelectorAll('details')[0];
- const title=card.querySelectorAll('summary')[0],more=card.querySelectorAll('button')[0];
- const download=card.querySelectorAll('a').find(n=>n.href.endsWith('&download=1'));
- card.open=true;title.focus();assert.equal(download.hidden,true);
- for(const state of ['queued','queued','running','running','running','completed']){
-   const start=offset;more.dispatchEvent({type:'click'});await tick();
-   assert(s.calls.at(-1).url.endsWith('&offset='+start));
-   assert.equal(title.textContent,'projects.task.'+state+' · Review');
-   assert.equal(card.querySelectorAll('summary')[0],title);assert.equal(s.document.activeElement,title);assert(card.open);
-   assert.equal(card.querySelectorAll('pre')[0].textContent,'x'.repeat(offset));
-   assert.equal(download.hidden,offset===0);assert.equal(more.disabled,false);
- }
- assert.equal(more.hidden,true);assert.equal(s.calls.length,7);
-});
-
-for(const state of ['cancelled','interrupted'])test(`history shows ${state} only on the current dialog generation`,async()=>{
- let release;
- const task={id:'task',sourceId:'a',recipientId:'b',message:'Review',state:'running'};
- const s=setup({fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? new Promise(resolve=>release=()=>resolve({id:task.id,state,text:'Partial',nextOffset:7,hasMore:false})) : [task]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const dialog=s.body.children.at(-1),card=()=>dialog.querySelectorAll('details')[0];
- const start=async()=>{card().querySelectorAll('button')[0].dispatchEvent({type:'click'});await tick();};
- const refresh=async()=>{dialog.querySelectorAll('button').find(n=>n.textContent==='projects.refresh').dispatchEvent({type:'click'});await tick();};
- const title=node=>node.querySelectorAll('summary')[0].textContent;
- const old=card();await start();await refresh();release();await tick();
- assert.equal(title(old),'projects.task.running · Review');assert.equal(title(card()),title(old));
- await start();release();await tick();assert.equal(title(card()),`projects.task.${state} · Review`);
- await refresh();const closed=card();await start();dialog.close();release();await tick();
- assert.equal(title(closed),'projects.task.running · Review');
-});
-
-test('history reconciles replaced, withdrawn and newly submitted deliveries with the matching task page',async()=>{
- const report=summary=>({summary,artifacts:[],unresolved:[]});
- const task={id:'task',sourceId:'a',recipientId:'b',state:'running',message:'Check',delivery:report('Draft')};
- const pages=[{delivery:report('Corrected')},{},{delivery:null},{state:'completed',delivery:report('Final')}];
- const s=setup({fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? {id:task.id,state:'running',...pages.shift(),text:'x',nextOffset:4-pages.length,hasMore:!!pages.length} : [task]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const card=s.body.children.at(-1).querySelectorAll('details')[0],more=card.querySelectorAll('button')[0];
- for(const expected of ['Corrected','Corrected',null,'Final']){
-   more.dispatchEvent({type:'click'});await tick();
-   const sections=card.querySelectorAll('.project-task-delivery');
-   assert.deepEqual(sections.map(section=>section.querySelectorAll('pre')[0].textContent),expected?[expected]:[]);
- }
- assert.equal(card.querySelectorAll('summary')[0].textContent,'projects.task.completed · Check');
- assert.equal(card.children.find(n=>n.tagName==='PRE').textContent,'xxxx');
-});
-
-test('project history renders a structured delivery once without suppressing transcript download',async()=>{
- const summary=JSON.stringify({checks:[{criterion:1,outcome:'unverified',observation:'Needs a device',evidence:''}]});
- const delivery={summary,artifacts:[],unresolved:['No mobile test']};
- const s=setup({presentation:true,i18n:{t:key=>key,lang:{value:'en'}},fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? {id:'one',state:'completed',delivery,text:summary+'\n',nextOffset:summary.length+1,hasMore:false}
-   : [{id:'one',sourceId:'a',recipientId:'b',message:'Check',state:'completed',delivery,totalChars:summary.length}]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const card=s.body.children.at(-1).querySelectorAll('details')[0];
- card.querySelectorAll('button')[0].dispatchEvent({type:'click'});await tick();
- assert.deepEqual(card.querySelectorAll('.delivery-observation').map(n=>n.textContent),['Needs a device']);
- assert.equal(card.querySelectorAll('.delivery-original')[0].lastChild.textContent,summary);
- assert.equal(card.querySelectorAll('.delivery-outcome')[0].textContent,'Unverified');
- assert.equal(card.children.find(n=>n.tagName==='PRE').hidden,true,'same summary is already in the disclosure');
- assert.equal(card.querySelectorAll('a').find(n=>n.href.endsWith('&download=1')).hidden,false);
-});
-
-test('failed collaboration shows its error alongside every page of partial output',async()=>{
- const pages=[
-   {state:'failed',text:'Partial answer\n',error:'Provider unavailable',nextOffset:15,hasMore:true},
-   {state:'failed',text:'Last fragment',error:'Provider unavailable',nextOffset:28,hasMore:false},
- ];
- const s=setup({fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? pages.shift()
-   : [{id:'task',sourceId:'a',recipientId:'b',message:'Review',state:'failed'}]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const dialog=s.body.children.at(-1),card=dialog.querySelectorAll('details')[0];
- const result=card.querySelectorAll('pre')[0],error=card.querySelectorAll('p').find(n=>n.className==='project-error');
- const more=card.querySelectorAll('button')[0];
- more.dispatchEvent({type:'click'});await tick();
- assert.equal(result.textContent,'Partial answer\n');
- assert.equal(error.textContent,'Provider unavailable','partial output must not hide the failure reason');
- assert.equal(more.hidden,false);
- more.dispatchEvent({type:'click'});await tick();
- assert.equal(result.textContent,'Partial answer\nLast fragment','diagnostics must not contaminate paginated output');
- assert.equal(error.textContent,'Provider unavailable');assert.equal(more.hidden,true);
- assert(s.calls.at(-1).url.endsWith('&offset=15'));
-});
-
-for (const text of ['', 'Chat transcript']) test(`external task history displays delivery ${text ? 'alongside transcript' : 'without transcript'}`,async()=>{
- const delivery={summary:'Review finished\n<em>Member report</em>',
-   artifacts:[{label:'<img src=x>',path:'javascript:alert(1)'},{label:'Report',path:'/private/report.txt'}],
-   unresolved:['Second check still pending']};
- const i18n=env({modules:{'../vendor/signals-core.js':{signal:value=>({value})}},
-   globals:{document:{documentElement:new El(),readyState:'loading',addEventListener(){}}}}).load('web/js/i18n.js');
- const s=setup({i18n,fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? {state:'completed',text,nextOffset:text.length,hasMore:false}
-   : [{id:'external-task',sourceId:'a',recipientId:'b',message:'Review',state:'completed',totalChars:text.length,delivery}]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const card=s.body.children.at(-1).querySelectorAll('details')[0];
- card.open=true;
- card.children.find(n=>n.tagName==='BUTTON').dispatchEvent({type:'click'});await tick();
- const section=card.querySelectorAll('.project-task-delivery')[0];
- assert.deepEqual(section.querySelectorAll('strong').map(n=>n.textContent),[
-   'Member-reported delivery','References (not verified)','Unresolved issues']);
- assert.equal(section.querySelectorAll('pre')[0].textContent,delivery.summary);
- const [references,unresolved]=section.querySelectorAll('ul');
- // The mock stores direct text separately from the path and copy controls.
- assert.deepEqual(references.children.map(n=>n.textContent),['<img src=x>: ','Report: ']);
- for(const [i,item] of references.children.entries()){
-   assert.deepEqual(item.querySelectorAll('code').map(n=>n.textContent),[delivery.artifacts[i].path]);
-   assert.deepEqual(item.querySelectorAll('button').map(n=>n.textContent),['Copy path']);
- }
- assert.deepEqual(unresolved.children.map(n=>n.textContent),delivery.unresolved);
- assert.equal(section.querySelectorAll('a,img,em').length,0,'delivery must render as literal text');
- const result=card.children.find(n=>n.tagName==='PRE');
- assert.equal(result.textContent,text,'empty transcript must not report no output when a delivery exists');
- assert.equal(result.hidden,!text);
- const download=card.querySelectorAll('a').find(n=>n.href.endsWith('&download=1'));
- assert.equal(download.textContent,'Download task transcript');
- assert.equal(download.hidden,!text);
- assert.deepEqual(s.calls.map(c=>c.url),[
-   '/api/projects/tasks?projectId=project','/api/projects/tasks?projectId=project&taskId=external-task&offset=0']);
-});
-
-test('failed collaboration without output keeps the diagnostic separate from the result',async()=>{
- const s=setup({fetch:async url=>({ok:true,json:async()=>url.includes('&taskId=')
-   ? {state:'failed',text:'',error:'Provider unavailable',nextOffset:0,hasMore:false}
-   : [{id:'task',sourceId:'a',recipientId:'b',message:'Review',state:'failed'}]})});
- s.mod.audit.taskHistory(s.project);await tick();
- const card=s.body.children.at(-1).querySelectorAll('details')[0];
- card.querySelectorAll('button')[0].dispatchEvent({type:'click'});await tick();
- assert.equal(card.querySelectorAll('pre')[0].textContent,'projects.noResult');
- assert.equal(card.querySelectorAll('p').find(n=>n.className==='project-error').textContent,'Provider unavailable');
-});
-
-
 test('project new conversation defaults to shared directory and joins its project in one request', async()=>{
- const s=setup({fetch:async(url)=>({ok:true,json:async()=>url==='/api/projects/session'?{instanceId:'new-chat'}:[]})});
+ const s=setup({fetch:async(url)=>({ok:true,json:async()=>url==='/api/projects/session'?{instanceId:'beef01'}:[]})});
  s.mod.audit.newProjectChat(s.project);
  const dialog=s.body.children.at(-1), content=dialog.children[0], inputs=content.querySelectorAll('input');
  assert(!inputs.some(n=>n.name==='cwd')); assert.equal(inputs[2].checked,false);
@@ -500,7 +425,7 @@ test('stale conversation dialog rejects a changed project root before creating a
    if(url==='/api/projects/session') {
      const input=JSON.parse(opts.body);
      if(input.cwd!==undefined && input.cwd!==currentRoot)return {ok:false,json:async()=>({error:'Project directory changed'})};
-     created++;return {ok:true,json:async()=>({instanceId:'new-chat'})};
+     created++;return {ok:true,json:async()=>({instanceId:'beef01'})};
    }
    return {ok:true,json:async()=>[]};
  }});
@@ -551,15 +476,31 @@ test('project editor preserves whitespace changes to the root when adding member
  b.checked=true;b.dispatchEvent({type:'change'});
  cwd.value=' /workspace ';
  form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
- assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',name:'Existing',cwd:' /workspace ',add:['b'],remove:[]});
+ assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',cwd:' /workspace ',add:['b'],remove:[]});
 });
 
-test('project editor still sends an intentionally changed root',async()=>{
- const s=setup();s.mod.audit.edit(s.project);
+test('project editor still sends an intentionally changed root without reverting a concurrent rename',async()=>{
+ const current={id:'project',name:'Existing',cwd:'/workspace',sessionIds:[]};
+ const s=setup({fetch:async(_url,opts)=>{
+  Object.assign(current,JSON.parse(opts.body));
+  return {ok:true,json:async()=>[current]};
+ }});
+ s.mod.audit.edit(s.project);
  const form=s.body.children.at(-1).children[0];
+ current.name='Renamed elsewhere';
  form.querySelectorAll('input')[1].value='/new-root';
  form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
- assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',name:'Existing',cwd:'/new-root',add:[],remove:[]});
+ assert.equal(current.name,'Renamed elsewhere');
+ assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',cwd:'/new-root',add:[],remove:[]});
+});
+
+test('project editor sends explicit rename, root and membership changes together',async()=>{
+ const s=setup();s.mod.audit.edit(s.project);
+ const form=s.body.children.at(-1).children[0], [name,cwd,,a,b]=form.querySelectorAll('input');
+ name.value='Renamed';cwd.value='/new-root';
+ for(const item of [a,b]){item.checked=!item.checked;item.dispatchEvent({type:'change'});}
+ form.dispatchEvent({type:'submit',preventDefault(){}});await tick();
+ assert.deepEqual(s.calls.at(-1).body,{action:'edit',id:'project',name:'Renamed',cwd:'/new-root',add:['b'],remove:['a']});
 });
 
 const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
@@ -587,7 +528,7 @@ for(const [storage,expected] of [[{},[]],[{'ash.project-folded':'["q"]'},['p']],
  });
 }
 
-test('pinned project folds the remainder and summarizes live whole-project status', async()=>{
+test('pinned project keeps whole-project status separate from the folded conversations', async()=>{
  const groups=[{id:'p',name:'Pinned',sessionIds:['a','b','c','d','archived'],pinnedSessionIds:['c','a','archived']}];
  let sessions=[{instanceId:'a',isProcessing:true,queuedCount:2},{instanceId:'b',waitingApproval:true,isProcessing:true},
    {instanceId:'c'},{instanceId:'d',lastTurnError:'Failed',hasUnread:true}].map(s=>({...s,kind:'agent'}));
@@ -601,11 +542,26 @@ test('pinned project folds the remainder and summarizes live whole-project statu
  assert.equal(toggle.querySelectorAll('.project-other-count')[0].textContent,'2');
  assert.match(toggle.getAttribute('aria-label'),/projects.currentInOthers/);
  const metric=()=>toggle.querySelectorAll('.project-other-metric').filter(n=>!n.hidden).map(n=>n.textContent);
- assert.deepEqual(metric(),['projects.attentionCount','projects.runningCount','projects.queuedChats','projects.unreadCount']);
- toggle.focus();sessions=sessions.map(({instanceId,kind})=>({instanceId,kind}));
+ const [project]=s.root.querySelectorAll('.project-summary');
+ const all=['projects.attentionCount','projects.runningCount','projects.queuedChats','projects.unreadCount'];
+ assert.equal(project.title,all.join(' · '));
+ assert.deepEqual(metric(),['projects.attentionCount','projects.unreadCount']);
+ assert.equal(toggle.title,'projects.attentionCount · projects.unreadCount · projects.currentInOthers');
+ toggle.focus();
+ groups[0].pinnedSessionIds=['c','b','d'];await s.mod.audit.refresh();
+ assert.deepEqual(metric(),['projects.runningCount','projects.queuedChats']);
+ assert.equal(toggle.title,'projects.runningCount · projects.queuedChats');
+ groups[0].pinnedSessionIds=['c','a','archived'];await s.mod.audit.refresh();
+ sessions=sessions.map(({instanceId,kind})=>({instanceId,kind,waitingApproval:instanceId==='c',hasUnread:instanceId==='a'}));
  await s.mod.audit.pollStatus();
+ assert.equal(project.title,'projects.attentionCount · projects.unreadCount');
  assert.deepEqual(metric(),[]);
  assert.equal(toggle.querySelectorAll('.project-other-status')[0].hidden,true);
+ assert.equal(toggle.getAttribute('aria-label'),'projects.otherChats · 2 · projects.quiet · projects.currentInOthers');
+ sessions=sessions.map(({instanceId,kind})=>({instanceId,kind}));
+ await s.mod.audit.pollStatus();
+ assert(project.hidden && !project.title);
+ assert.deepEqual(metric(),[]);
  assert.match(toggle.getAttribute('aria-label'),/projects.quiet/);
  assert.equal(s.document.activeElement,toggle);
  assert.deepEqual(visibleLinks(),['/c/','/a/']);
@@ -708,6 +664,13 @@ test('a hidden read from before host invalidation cannot replace the current sea
  assert.equal(s.mod.sidebarProjects.value,newer);assert.equal(newer[0].id,'q');
 });
 
+test('a delayed project poll cannot roll back a newer sidebar title snapshot',async()=>{
+ const old=[{instanceId:'a',title:'before',kind:'agent'}];let release;
+ const s=setup({liveSessions:true,sessions:old,sessionList:()=>new Promise(resolve=>release=()=>resolve(old))});
+ s.mod.showProjects(true);await tick();assert(release);
+ s.allSessions.value=[{...old[0],title:'after'}];s.render();release();await tick();
+ assert.equal(s.allSessions.value[0].title,'after');assert(!s.events.includes('ash:project-sessions-refreshed'));
+});
 for(const action of ['addition','removal']) test(`a delayed project poll cannot roll back a sidebar ${action}`,async()=>{
  const a={instanceId:'a',title:'Alpha',kind:'agent'},b={instanceId:'b',title:'Beta',kind:'agent'};
  const old=action==='removal'?[a,b]:[a],current=action==='removal'?[a]:[a,b];

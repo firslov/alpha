@@ -1,5 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { observeCodexUsage } from './providers/codex-usage.js';
+import type { ChildTiming } from './request-diagnostics.js';
 import { estimateContextTokens, estimateToolTokens } from './history/context-memory.js';
 
 export interface ChildUsage {
@@ -40,6 +41,8 @@ export class SubagentBudget {
   #cached = 0;
   #output = 0;
   #estimated = 0;
+  #pendingInput = 0;
+  #pausedOutput = 0;
   #outputReserved = 0;
   #outputCharged = 0;
   #unreportedOutputAttempts = 0;
@@ -60,8 +63,16 @@ export class SubagentBudget {
     });
   }
 
+  #shareReleased = false;
   releaseShare() {
-    if (this.pool?.members.delete(this)) for (const wake of this.pool.wake) wake();
+    if (this.pool?.members.delete(this)) {
+      this.#shareReleased = true;
+      this.wakePeers();
+    }
+  }
+
+  private wakePeers() {
+    if (this.pool) for (const wake of this.pool.wake) wake();
   }
 
   // Wait before taking a transport slot. A queued sibling may itself need
@@ -91,22 +102,49 @@ export class SubagentBudget {
     }
   }
 
-  private protect(limit: number, used: (member: SubagentBudget) => number, amount: number) {
+  private protect(limit: number, used: (member: SubagentBudget) => number, amount: number,
+      resource: 'requests' | 'input' | 'output') {
     if (!this.pool) return;
     const { root, members, size } = this.pool;
     const share = Math.floor(limit * 0.75 / size);
     let available = limit - used(root);
-    for (const other of members) if (other !== this) available -= Math.max(0, share - used(other));
-    if (amount > limit - used(root)) throw new SubagentBudgetError('insufficient shared capacity');
+    for (const other of members) if (other !== this && !other.#shareReleased) available -= Math.max(0, share - used(other));
+    const shortfall = amount - (limit - used(root));
+    if (shortfall > 0) {
+      // Actual meters may release peer estimates or in-flight output. Wait only
+      // at admission, before a transport slot is taken; never borrow that space.
+      let pending = 0;
+      for (const peer of members) if (peer !== this && peer.#active) {
+        if (resource === 'input') pending += peer.#pendingInput;
+        if (resource === 'output') pending += peer.#outputReserved + peer.#pausedOutput;
+      }
+      const reason = `insufficient shared capacity: ${resource}`;
+      if (pending >= shortfall) throw new PeerReservation(reason);
+      throw new SubagentBudgetError(reason);
+    }
     if (amount > available) throw new PeerReservation('parallel member limit; remaining capacity reserved for peers');
   }
 
   reason(): string | undefined {
-    if (this.pool) return this.pool.root.reason();
-    if (this.#requests >= this.maxRequests) return 'model requests';
-    if (this.#input >= this.maxInput) return 'cumulative input';
-    if (this.#outputCharged >= this.maxOutput) return 'cumulative output';
-    if (this.elapsed() >= this.maxMs) return 'elapsed time';
+    const root = this.pool?.root ?? this;
+    if (root.#requests >= this.maxRequests) return 'model requests';
+    if (root.#input >= this.maxInput) {
+      // shouldStop runs before admission. A peer's outstanding estimate may
+      // fill the pool temporarily; protect() still gates the exact request.
+      let settled = root.#input;
+      if (this.pool) for (const peer of this.pool.members) {
+        if (peer !== this && peer.#active) settled -= peer.#pendingInput;
+      }
+      if (settled >= this.maxInput) return 'cumulative input';
+    }
+    if (root.#outputCharged >= this.maxOutput) {
+      let settled = root.#outputCharged;
+      if (this.pool) for (const peer of this.pool.members) {
+        if (peer !== this && peer.#active) settled -= peer.#pausedOutput;
+      }
+      if (settled >= this.maxOutput) return 'cumulative output';
+    }
+    if (root.elapsed() >= this.maxMs) return 'elapsed time';
   }
 
   check() {
@@ -118,22 +156,26 @@ export class SubagentBudget {
     this.check();
     if (this.#input + input > this.maxInput) throw new SubagentBudgetError('cumulative input including the next request');
     if (this.pool) {
-      this.protect(this.maxRequests, b => b.#requests, 1);
-      this.protect(this.maxInput, b => b.#input, input);
+      this.protect(this.maxRequests, b => b.#requests, 1, 'requests');
+      this.protect(this.maxInput, b => b.#input, input, 'input');
       this.pool.root.reserve(input);
     }
     this.#requests++;
     this.#input += input;
+    // A single ACP turn can have multiple estimates awaiting its final meter.
+    this.#pendingInput += input;
     this.#estimated++;
   }
 
   checkOutput(maximum: number) {
+    // Transport retries skip begin(); queueing and backoff still use shared time.
+    if ((this.pool?.root ?? this).elapsed() >= this.maxMs) throw new SubagentBudgetError('elapsed time');
     // Input may have grown while this admitted request waited for a slot or
     // a retry. Its own reservation is already counted, so equality is safe.
     if (this.#input > this.maxInput) throw new SubagentBudgetError('cumulative input');
     if (maximum > this.maxOutput - this.#outputCharged - this.#outputReserved)
       throw new SubagentBudgetError('cumulative output including the next request');
-    if (this.pool) this.protect(this.maxOutput, b => b.#outputCharged + b.#outputReserved, maximum);
+    if (this.pool) this.protect(this.maxOutput, b => b.#outputCharged + b.#outputReserved, maximum, 'output');
   }
 
   reserveOutput(maximum: number) {
@@ -151,10 +193,17 @@ export class SubagentBudget {
       const known = Number.isSafeInteger(actual) && actual! >= 0;
       this.#outputCharged += known ? actual! : maximum;
       if (!known) this.#unreportedOutputAttempts++;
+      this.wakePeers();
     };
   }
 
-  open() { this.pool?.root.open(); if (++this.#active === 1) this.#start = performance.now(); }
+  open() {
+    this.pool?.root.open();
+    if (++this.#active !== 1) return;
+    // A resume exposes in-flight estimates again, without reclaiming a released share.
+    this.pool?.members.add(this);
+    this.#start = performance.now();
+  }
   close() {
     this.pool?.root.close();
     if (--this.#active !== 0) return;
@@ -166,17 +215,37 @@ export class SubagentBudget {
 
   recordClientAttempt() { this.pool?.root.recordClientAttempt(); this.#clientAttempts++; }
 
-  reconcileInput(adjustment: number, wasEstimated: boolean) {
-    this.pool?.root.reconcileInput(adjustment, wasEstimated);
+  reconcileInput(adjustment: number, wasEstimated: boolean, estimate = this.#pendingInput) {
+    this.pool?.root.reconcileInput(adjustment, wasEstimated, estimate);
     this.#input += adjustment;
-    if (wasEstimated) this.#estimated--;
+    if (wasEstimated) {
+      this.#estimated--;
+      this.#pendingInput -= estimate;
+    }
+    if (adjustment < 0 || wasEstimated) this.wakePeers();
   }
 
-  // A single ACP terminal meter covers its own unmetered tool pauses.
-  reconcilePause(maximum: number) {
-    this.pool?.root.reconcilePause(maximum);
-    this.#outputCharged -= maximum;
-    this.#unreportedOutputAttempts--;
+  // The estimate is still charged, but no future meter can release it.
+  settleEstimate(estimate: number) {
+    this.pool?.root.settleEstimate(estimate);
+    this.#pendingInput -= estimate;
+    this.wakePeers();
+  }
+
+  // The allowance stays charged. Only a clean ACP pause may make a peer wait.
+  pauseOutput(maximum: number) {
+    this.pool?.root.pauseOutput(maximum);
+    this.#pausedOutput += maximum;
+  }
+
+  reconcilePause(maximum: number, metered = true) {
+    this.pool?.root.reconcilePause(maximum, metered);
+    this.#pausedOutput -= maximum;
+    if (metered) {
+      this.#outputCharged -= maximum;
+      this.#unreportedOutputAttempts--;
+    }
+    this.wakePeers();
   }
 
   report(output: number, cached: number) {
@@ -209,15 +278,37 @@ export class SubagentUsage {
   #model?: UsageModel | null;
   get usageModel() { return this.#model ?? undefined; }
   #settleAttempts = new Set<() => void>();
+  #queued?: () => void;
+
+  // Hold output while queued for a transport slot. Otherwise two peers can
+  // both pass admission and the second fails too late to wait for the first.
+  admitAttempt(maximum: number, signal: AbortSignal, begin?: () => void) {
+    if (!Number.isSafeInteger(maximum) || maximum <= 0) throw new SubagentBudgetError('no valid completion allowance');
+    this.releaseQueued();
+    return this.budget.admit(() => {
+      if (this.#ended !== undefined) throw new Error('Subagent usage already finished');
+      this.budget.checkOutput(maximum);
+      begin?.();
+      const release = this.budget.reserveOutput(maximum);
+      const listener = addAbortListener(signal, () => this.releaseQueued());
+      this.#queued = () => { listener[Symbol.dispose](); release(0); };
+    }, signal);
+  }
+
+  releaseQueued() {
+    this.#queued?.();
+    this.#queued = undefined;
+  }
   #unreported = 0;
   #cacheReports = 0;
   get cacheReported() { return this.#cacheReports > 0 && this.#cacheReports + this.#covered === this.#requests; }
   #ended?: number;
-  constructor(readonly budget: SubagentBudget) { budget.open(); }
+  constructor(readonly budget: SubagentBudget, readonly timing?: ChildTiming) { budget.open(); }
 
   finish() {
     if (this.#ended !== undefined) return;
     this.#ended = performance.now();
+    this.releaseQueued();
     // Iterator.return() may be queued behind a provider's outstanding next().
     for (const settle of this.#settleAttempts) settle();
     this.#settleRequest();
@@ -245,6 +336,9 @@ export class SubagentUsage {
   reserveAttempt(maximum: number, signal: AbortSignal | undefined, observed: () => RawUsage | undefined) {
     signal?.throwIfAborted();
     if (this.#ended !== undefined) throw new Error('Subagent usage already finished');
+    // Swap the queue hold for a metered attempt synchronously, rechecking
+    // elapsed time and the actual request cap before any network operation.
+    this.releaseQueued();
     const charge = this.budget.reserveOutput(maximum);
     // Transport retries share one logical request. Only the latest stream
     // can correspond to the kernel sample, but each attempt is charged.
@@ -265,6 +359,7 @@ export class SubagentUsage {
       if (pending && pending === this.#pending && pending.observed === observed) {
         if (cache.group && cache.toolPause && !raw && !signal?.aborted) {
           // Keep one allowance (the largest) until this turn reports its meter.
+          this.budget.pauseOutput(maximum);
           const previous = this.#pauses.get(cache.group)?.find(p => p.cache?.pauseCharge !== undefined)?.cache;
           if (previous?.pauseCharge !== undefined) {
             this.budget.reconcilePause(Math.min(previous.pauseCharge, maximum));
@@ -279,9 +374,13 @@ export class SubagentUsage {
     return settle;
   }
 
+  // Only commit provider metadata once the outer iterator accepts the sample.
+  readonly #accept = new WeakMap<object, () => void>();
+  acceptSample(stream: object) { this.#accept.get(stream)?.(); }
+
   /** Called inside the reserved attempt, before the SDK opens the stream. */
-  async observeResponse<T>(open: () => Promise<AsyncIterable<T>>, codex?: { url: string; sessionId?: string },
-    identity?: { provider?: unknown; model?: unknown }) {
+  async observeResponse<T>(open: () => Promise<AsyncIterable<T>>, codex?: { url: string; sessionId?: string; priorityModel?: string },
+    identity?: { provider?: unknown; model?: unknown; signal?: AbortSignal }) {
     const cache = this.#pending?.cache;
     if (!cache) return open();
     cache.opened = true;
@@ -298,29 +397,36 @@ export class SubagentUsage {
       cache.codex = true;
       if (codex.sessionId) {
         cache.stop = observeCodexUsage(codex.url, codex.sessionId, usage => {
-          cache.hit = cacheCount(usage.input_tokens_details?.cached_tokens);
-          cache.reasoning = cacheCount(usage.output_tokens_details?.reasoning_tokens);
-          cache.cacheWrite = cacheCount(usage.input_tokens_details?.cache_write_tokens);
-        });
+          cache.hit = cacheCount(usage.input_tokens_details?.cached_tokens) ?? cache.hit;
+          cache.reasoning = cacheCount(usage.output_tokens_details?.reasoning_tokens) ?? cache.reasoning;
+          cache.cacheWrite = cacheCount(usage.input_tokens_details?.cache_write_tokens) ?? cache.cacheWrite;
+        }, this.timing?.observe(), codex.priorityModel ? () => codex.priorityModel : undefined);
       }
       return open();
     }
     const stream = await open();
-    let started = false;
+    let started = false, commit: (() => void) | undefined;
     const observed = (async function* () {
       started = true;
       let toolPause = false;
       for await (const chunk of stream) {
+        identity?.signal?.throwIfAborted();
         const finish = (chunk as { choices?: { finish_reason?: string }[] } | null)?.choices?.[0]?.finish_reason;
         if (finish) toolPause = finish === 'tool_calls';
         const group = (chunk as {usageGroup?: unknown} | null)?.usageGroup;
-        if (group && typeof group === 'object') cache.group = group;
         const usage = (chunk as { usage?: { prompt_cache_hit_tokens?: unknown;
           prompt_tokens_details?: { cached_tokens?: unknown } } } | null)?.usage;
         // DeepSeek's native counter takes precedence over OpenAI details.
         const hit = cacheCount(usage?.prompt_cache_hit_tokens) ?? cacheCount(usage?.prompt_tokens_details?.cached_tokens);
-        if (hit !== undefined) cache.hit = hit;
+        if (hit !== undefined || group) {
+          const apply = () => {
+            if (group && typeof group === 'object') cache.group = group;
+            if (hit !== undefined) cache.hit = hit;
+          };
+          if (identity?.signal) commit = apply; else apply();
+        }
         yield chunk;
+        commit = undefined;
       }
       cache.toolPause = toolPause; // Only clean EOF, never a failed or abandoned stream.
     })();
@@ -333,6 +439,7 @@ export class SubagentUsage {
       await stream[Symbol.asyncIterator]().return?.();
       return result;
     };
+    if (identity?.signal) this.#accept.set(observed, () => commit?.());
     return observed;
   }
 
@@ -349,7 +456,7 @@ export class SubagentUsage {
     pending.prompt = reported;
     this.#input += adjustment;
     if (wasEstimated) this.#unreported--;
-    this.budget.reconcileInput(adjustment, wasEstimated);
+    this.budget.reconcileInput(adjustment, wasEstimated, pending.estimate);
   }
 
   #settleRequest(core?: ChildUsage) {
@@ -362,9 +469,10 @@ export class SubagentUsage {
     // A local ACP turn can pause for several kernel tools. Keep estimates
     // until the same in-process turn actually returns its cumulative meter.
     // A cancelled, replaced or unmetered turn remains incomplete.
+    const paused = provider?.group && provider.toolPause && !raw && pending?.prompt === undefined;
     if (pending && provider?.group) {
       const group = provider.group;
-      if (provider.toolPause && !raw && pending.prompt === undefined) {
+      if (paused) {
         const pauses = this.#pauses.get(group) ?? [];
         pauses.push(pending);
         this.#pauses.set(group, pauses);
@@ -373,18 +481,21 @@ export class SubagentUsage {
           this.#input -= pause.estimate;
           this.#unreported--;
           this.#covered++;
-          this.budget.reconcileInput(-pause.estimate, true);
-          if (pause.cache?.pauseCharge !== undefined && cacheCount(raw?.completion_tokens) !== undefined)
-            this.budget.reconcilePause(pause.cache.pauseCharge);
+          this.budget.reconcileInput(-pause.estimate, true, pause.estimate);
+          if (pause.cache?.pauseCharge !== undefined)
+            this.budget.reconcilePause(pause.cache.pauseCharge, cacheCount(raw?.completion_tokens) !== undefined);
         }
         this.#pauses.delete(group);
       }
     }
-    if (!core && !raw && provider?.hit === undefined) return;
     // The kernel fills absent prompt/completion counts with zero. Do not let
     // those placeholders erase observed provider data. Prefer its cache decoder.
     const reported = count(core?.prompt_tokens) || cacheCount(raw?.prompt_tokens);
-    if (pending) this.#reconcilePrompt(pending, reported);
+    if (pending) {
+      this.#reconcilePrompt(pending, reported);
+      if (pending.prompt === undefined && !paused) this.budget.settleEstimate(pending.estimate);
+    }
+    if (!core && !raw && provider?.hit === undefined) return;
     // Neither kernel zero nor a translated Codex zero proves a cache miss.
     const rawHit = cacheCount(raw?.cached_tokens);
     const hit = provider?.hit ?? (cacheCount(core?.cached_tokens) ||

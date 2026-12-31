@@ -49,9 +49,14 @@ const isId = new RegExp(idPattern, 'u');
 const printable = (v: unknown, chars: number): v is string => typeof v === 'string' && v.length <= chars &&
   workflowText(v, 4 * chars) && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v);
 export type PacketRef = Readonly<{ path: string; sha256: string }>;
+export const workflowPathRule = 'Project-relative ASCII path; /-separated names start with a letter, digit or _, then allow letters, digits, _ . -; no node_modules.';
+export function workflowFileName(value: unknown, suffix: '.json' | '.py'): value is string {
+  return typeof value === 'string' && value.length <= 512 && value.endsWith(suffix) &&
+    value.split('/').every(s => /^[A-Za-z0-9_]/u.test(s) && !/[^A-Za-z0-9_.-]/u.test(s) && s !== 'node_modules');
+}
 export const packetSchema = { type: 'object', additionalProperties: false, required: ['path', 'sha256'],
   description: 'Exact project-relative JSON artifact and its independently obtained SHA-256. Up to 64 KiB. Read only after manual approval; never sent as model input by the runner.',
-  properties: { path: { type: 'string', maxLength: 512 }, sha256: { type: 'string', minLength: 64, maxLength: 64, pattern: hex } } };
+  properties: { path: { type: 'string', maxLength: 512, description: `.json file. ${workflowPathRule}` }, sha256: { type: 'string', minLength: 64, maxLength: 64, pattern: hex } } };
 export const checksSchema = { type: 'array', minItems: 1, maxItems: 8, description: 'Exact scalar equality checks on the pinned JSON. Missing/ambiguous evidence is unverified; not a semantic verdict.',
   items: { type: 'object', additionalProperties: false, required: ['id', 'path', 'equals'], properties: {
     id: { type: 'string', pattern: idPattern }, path: { type: 'array', minItems: 1, maxItems: 8,
@@ -59,9 +64,10 @@ export const checksSchema = { type: 'array', minItems: 1, maxItems: 8, descripti
     equals: { anyOf: [{ type: 'string', maxLength: 128 }, { type: 'integer', minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }, { type: 'boolean' }] },
   } } };
 export function packetRef(raw: unknown): PacketRef {
-  if (!workflowRecord(raw) || !workflowKeys(raw, 'path', 'sha256') || typeof raw.path !== 'string' || raw.path.length > 512 ||
-      !raw.path.endsWith('.json') || !raw.path.split('/').every(s => /^[A-Za-z0-9_]/u.test(s) && !/[^A-Za-z0-9_.-]/u.test(s) && s !== 'node_modules') ||
-      typeof raw.sha256 !== 'string' || raw.sha256.length !== 64 || /[^0-9a-f]/u.test(raw.sha256)) throw Error('Expected a project-relative .json packet and its lowercase SHA-256.');
+  if (!workflowRecord(raw) || !workflowKeys(raw, 'path', 'sha256')) throw Error('Expected packet with path and sha256.');
+  if (!workflowFileName(raw.path, '.json')) throw Error(`Invalid packet.path: expected a .json file. ${workflowPathRule}`);
+  if (typeof raw.sha256 !== 'string' || raw.sha256.length !== 64 || /[^0-9a-f]/u.test(raw.sha256))
+    throw Error('Expected packet.sha256: 64 lowercase hexadecimal digits.');
   return { path: raw.path, sha256: raw.sha256 };
 }
 export function prepareEvidenceWorkflow(args: Record<string, unknown>) {

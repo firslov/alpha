@@ -9,7 +9,7 @@ export interface NativeRole {
 }
 export interface NativeSpec {
   agent?: string; task: string; resume?: string; tools?: string[];
-  model?: string; system?: string; thinking?: string; maxSteps?: number;
+  model?: string; system?: string; thinking?: string; fast?: boolean; maxSteps?: number;
   schema?: ToolDefinition['input_schema']; // Host-only; never accepted in spawn_agent input.
 }
 export type NativeRun = typeof runSubagent;
@@ -34,7 +34,7 @@ interface Hooks {
 
 // Compatibility for host callers of subagent:run, not additional model-facing roles.
 export const nativeRole = (type?: string) => type === 'implement' ? 'worker' : type === 'review' ? 'reviewer' : type;
-const specKeys = new Set(['task', 'tools', 'agent', 'resume']);
+const specKeys = new Set(['task', 'tools', 'agent', 'resume', 'thinking', 'fast']);
 function validate(specs: NativeSpec[]) {
   if (specs.length > 16) throw Error('At most 16 parallel tasks.');
   const resumes = new Set<string>();
@@ -43,7 +43,10 @@ function validate(specs: NativeSpec[]) {
         (spec.tools !== undefined && (!Array.isArray(spec.tools) || spec.tools.some(t => typeof t !== 'string'))) ||
         (spec.agent !== undefined && typeof spec.agent !== 'string') ||
         (spec.task !== undefined && typeof spec.task !== 'string') ||
-        (spec.resume !== undefined && (typeof spec.resume !== 'string' || !spec.resume || spec.tools || spec.agent))) throw Error('Invalid spawn_agent task.');
+        (spec.thinking !== undefined && (typeof spec.thinking !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(spec.thinking))) ||
+        (spec.fast !== undefined && typeof spec.fast !== 'boolean') ||
+        (spec.resume !== undefined && (typeof spec.resume !== 'string' || !spec.resume || spec.tools || spec.agent ||
+          spec.thinking !== undefined || spec.fast !== undefined))) throw Error('Invalid spawn_agent task.');
     if (spec.resume && resumes.has(spec.resume)) throw Error('Cannot resume one child twice in a batch.');
     if (spec.resume) resumes.add(spec.resume);
   }
@@ -134,6 +137,13 @@ export async function installNativeAgents(core: AgentShellCore, ctx: ExtensionCo
     if (tool.name !== 'spawn_agent') return;
     if (agent.getTools().some(t => t.name === tool.name)) throw Error('Reserved tool: spawn_agent');
     spawn = tool;
+    const selection = {
+      thinking: { type: 'string', description: 'New task only: explicit effort supported by the current model, e.g. low. Omit to inherit.' },
+      fast: { type: 'boolean', description: 'New task only: Codex priority for this run, only when explicitly requested by the user. Approval per batch unless remembered for this conversation. Resumes use standard speed.' },
+    };
+    const props = tool.input_schema.properties as Record<string, { items?: { properties: object } }>;
+    Object.assign(props, selection);
+    Object.assign(props.tasks!.items!.properties, selection);
     const execute = tool.execute.bind(tool);
     tool.execute = async (args, chunk, context) => {
       try {
@@ -146,6 +156,9 @@ export async function installNativeAgents(core: AgentShellCore, ctx: ExtensionCo
         } else {
           const {background: _, ...single} = args;
           validate([single as unknown as NativeSpec]);
+          // Upstream reconstructs single specs with only its original keys.
+          if (single.thinking !== undefined || single.fast !== undefined)
+            args = { tasks: [single], background: args.background };
         }
         context?.signal?.throwIfAborted();
         return await execute(args, chunk, context);

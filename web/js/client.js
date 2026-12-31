@@ -62,6 +62,7 @@ import "./lifecycle.js";
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
+    if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
     // Panel ESC is handled by panel-manager.js
     // Don't cancel a running turn while the user is editing some other
     // field (rename inputs, config editor, …) — Esc there means "abort

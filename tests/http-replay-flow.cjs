@@ -5,6 +5,11 @@ const { once } = require('node:events');
 const { env, Bridge, fs, path, root } = require('./harness.cjs');
 const { createHash } = require('node:crypto');
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const readReplay = require('./replay-fixture.cjs');
+async function recentRows(base,id) {
+  const events = await readReplay(await fetch(`${base}/events?subs=${id}:recent`));
+  return events.find(e => e.meta.name === 'hub:conversation-history').payload.context;
+}
 
 async function fixture(t, onResponse = () => {}) {
   const e = env();
@@ -101,6 +106,104 @@ async function nativeQueue(t) {
   };
   return {...fixture,bridge,sent,submit,settle};
 }
+
+test('active reconnect shows saved queries once across a compaction, same-text steer and rolling reply', async t=>{
+  const {s,h,submit,settle,bridge,connect,clock,frame}=await nativeQueue(t);
+  const read=async mode=>{
+    const events=await (await connect(mode))(replayEnding);
+    assert.equal(events.at(-1).payload.activity,s.isProcessing);
+    const context=events.find(e=>e.meta.name==='hub:conversation-history').payload.context;
+    const live=name=>events.filter(e=>e.meta.name===name).map(e=>e.payload);
+    return {users:context.filter(r=>r.role==='user'),queries:live('agent:query'),
+      replies:[...context.filter(r=>r.role==='assistant').map(r=>r.text),...live('agent:response-segment').map(p=>p.text)]};
+  };
+  const text='same prompt';clock(11000);await submit(text);
+  const emit=(name,payload)=>h.routeEvent(s,{name,payload});
+  const chunk=value=>emit('agent:response-chunk',{blocks:[{type:'text',text:value}]});
+  const flood=()=>s.replay.push(...Array.from({length:420},()=>frame('agent:usage',{})));
+  flood(); assert.deepEqual((await read('recent')).queries.map(q=>q.query),[text]);
+  clock(22000);await s.capture.flush();
+  const first=(await read('recent'));
+  assert.deepEqual(first.queries,[],'do not resend an opening that is already in the transcript');
+  assert.deepEqual(first.users.map(r=>r.ts),[11000]);
+  bridge.messages.push({role:'user',content:text});emit('agent:steer-submit',{query:text,queueId:'extra'});
+  const steering=await read('recent');
+  assert.deepEqual(steering.queries.map(q=>[q.query,q.steering]),[[text,true]],'same-text steer is not the saved original');
+  chunk('saved reply');emit('agent:tool-started',{name:'read_file',toolCallId:'read'});
+  bridge.messages.push({role:'assistant',content:'saved reply'});
+  clock(33000);await s.capture.flush();
+  const kept=s.capture.getEntryIdAt(1);await s.store.appendCompaction(kept,10000);
+  const view=s.store.buildBranchWithIds();s.capture.resetTo(view.entryIds);bridge.messages=view.messages;
+  flood();chunk('live tail');
+  for(const mode of ['recent','recent&view=mobile-paged','recent']) {
+    const page=await read(mode);
+    assert.deepEqual(page.users.map(r=>[r.text,r.ts]),[[text,11000],[text,22000]]);
+    assert.notEqual(page.users[0].id,page.users[1].id);
+    assert.deepEqual(page.queries,[]);assert.deepEqual(page.replies,['saved reply','live tail']);
+  }
+  bridge.messages.push({role:'assistant',content:'live tail'});await settle();
+  const tags=s.replay.map(f=>JSON.parse(f.split('\ndata: ')[1])).filter(e=>e.meta.name==='agent:query-tagged');
+  assert.deepEqual(Array.from(tags,e=>e.payload.entryId),[first.users[0].id,kept]);
+  assert.equal(tags[1].payload.bindings.at(-1).entryId,s.store.getActiveLeaf(),'final receipt still covers the tail');
+  assert.deepEqual((await read('recent')).replies,['saved reply','live tail']);
+});
+
+test('oversized new query replaces the previous failed turn in the active replay fallback',async t=>{
+  const {s,h,submit,bridge,connect,settle}=await nativeQueue(t);
+  s.isProcessing=true;h.routeEvent(s,{name:'agent:query',payload:{query:'previous failed request'}});
+  h.routeEvent(s,{name:'agent:error',payload:{message:'not captured'}});s.isProcessing=false;
+  const long='current '+'𠮷'.repeat(26000);await submit(long);
+  assert.equal(bridge.messages.at(-1).content,long);
+  const events=await (await connect('recent'))(replayEnding);
+  const queries=events.filter(e=>e.meta.name==='agent:query');assert.equal(queries.length,1);
+  assert(queries[0].payload.query.startsWith('current '),'must not resurrect the previous query');
+  assert(long.startsWith(queries[0].payload.query) && queries[0].payload.query.length<=2048);
+  assert(!/[\uD800-\uDBFF]$/.test(queries[0].payload.query));
+  assert.equal(queries[0].payload.previewOnly,true,'a truncated query is not a retry payload');
+  h.routeEvent(s,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'uncommitted answer'}]}});
+  await settle(Error('interrupted'));
+  const interrupted=await (await connect('recent'))(replayEnding);
+  assert.deepEqual(interrupted.filter(e=>e.meta.name==='agent:response-segment').map(e=>e.payload.text),['uncommitted answer']);
+  assert.equal(interrupted.filter(e=>e.meta.name==='agent:error').length,1);
+});
+
+test('a stamped saved answer is not repeated when a large query or a long tool gap exceeds the proof window',async t=>{
+  const {s,h,submit,settle,bridge,connect,frame}=await nativeQueue(t);
+  for(const query of ['𠮷'.repeat(26000),'ordinary']) {
+    await submit(query);
+    if(query==='ordinary')s.replay.push(...Array(2500).fill(frame('agent:usage',{})));
+    const chunk=text=>h.routeEvent(s,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text}]}});
+    chunk('saved');h.routeEvent(s,{name:'agent:tool-started',payload:{toolCallId:'lookup',name:'read_file'}});
+    bridge.messages.push({role:'assistant',content:'saved'});await s.capture.flush();
+    chunk('saved'); // Identical bytes at a different offset are a live continuation.
+    for (const mode of ['recent','recent&view=mobile-paged']) {
+      const events=await (await connect(mode))(replayEnding);
+      assert.equal(events.find(e=>e.meta.name==='hub:conversation-history').payload.context.at(-1).text,'saved');
+      assert.deepEqual(events.filter(e=>e.meta.name==='agent:response-segment').map(e=>[e.meta.timeline.offset,e.payload.text]),[[5,'saved']]);
+    }
+    bridge.messages.push({role:'assistant',content:'saved'});await settle();
+  }
+});
+
+test('native queue: a cross-midnight wait keeps admission time through rebuild and history pagination',async t=>{
+  const {h,s,id,base,clock,submit,settle,bridge,connect}=await nativeQueue(t);
+  const sent=Date.UTC(2026,11,30,14,56,57,968), started=sent+6252158;
+  clock(sent-1000);await submit('first');clock(sent);await submit('queued');
+  clock(started);await settle();bridge.drainQueue();await tick();
+  clock(started+146000);await settle();
+  const event=s.replay.map(f=>JSON.parse(f.split('\ndata: ')[1])).find(e=>e.meta.name==='agent:query'&&e.payload.query==='queued');
+  assert.equal(event.meta.ts,started,'event still marks dispatch');
+  assert.equal(event.payload.submittedAt,sent);
+  const rows=async()=> (await (await connect('recent'))(replayEnding)).find(e=>e.meta.name==='hub:conversation-history').payload;
+  assert.equal((await rows()).context.find(m=>m.text==='queued').ts,sent);
+  const {messages,entryIds}=s.store.buildBranchWithIds();
+  await h.rebuildReplay(s,messages,entryIds);
+  assert.equal((await rows()).context.find(m=>m.text==='queued').ts,sent);
+  await s.store.appendMessages(Array.from({length:24},()=>({role:'assistant',content:'later'})));
+  const page=await fetch(`${base}/${id}/conversation-history?before=${encodeURIComponent((await rows()).before)}`);
+  assert.equal(page.status,200);
+  assert.equal((await page.json()).messages.find(m=>m.text==='queued').ts,sent);
+});
 
 test('native queue: a profile switch rejects input before recording a turn, then accepts exactly once',async t=>{
   const {s,id,bridge,post,load,submit,settle,sent}=await nativeQueue(t);
@@ -336,7 +439,13 @@ test('stop then rewind preserves earlier replies and does not put their rebuilt 
   const target=s.store.getActiveLeaf();
   assert.notEqual(target,before);
   assert.equal(s.store.getEntry(target).message.content,'withdraw this exact prompt');
-  const undo=await post(`/${id}/context/rewind-to-turn`,{entryId:target});
+  // Rebuild from the sanitized snapshot captured before publishing the leaf.
+  const snapshot=bridge.snapshot.bind(bridge);
+  bridge.snapshot=async()=>{
+    if(s.store.getActiveLeaf()===before)throw Error('snapshot unavailable after commit');
+    return snapshot();
+  };
+  const undo=await post(`/${id}/context/rewind-to-turn`,{entryId:target}).finally(()=>{bridge.snapshot=snapshot;});
   assert.equal(undo.status,200);
   assert.equal((await undo.json()).stats.leafId,before);
   const wire=await desktop(replayEnding);
@@ -660,7 +769,7 @@ test('desktop recent history bounds tool-heavy replay and pages original text th
   const ids=await s.store.appendMessages([...rows,...Array(23_542).fill({role:'tool',content:'tool journal entry'})]);
   const frame=(name,payload)=>h.sseFrame({source:id,name,ts:1},payload);
   const oldestReplay=frame('agent:query',{query:'visible-0'});
-  h.routeEvent(s,{name:'permission:request',payload:{requestId:'approval-outside-window',action:'Review fixture'}});
+  h.routeEvent(s,{name:'permission:request',payload:{requestId:'approval-outside-window',action:'Review\u2028fixture\u2029terms'}});
   const pendingFrame=s.pendingPermissions.get('approval-outside-window').replayFrame;
   const tools=Array.from({length:23_542},(_,i)=>frame('agent:tool-started',{toolCallId:'tool-'+i,name:'fixture'}));
   s.replay=[oldestReplay,pendingFrame,...tools.slice(0,-400),
@@ -837,16 +946,15 @@ test('a restored compacted branch archives original turns without context-drop p
     assert.equal(res.status,200,await res.text());
   };
   await post('/api/sessions/unarchive',{id:s.id});
-  const exported=await fetch(`${base}/${s.id}/export`);
-  assert.equal(exported.status,200);
-  assert.deepEqual(await exported.json(),{messages:[...earlier,...kept]},'expand copied checkpoint sources without dropped or detached rows');
+  assert.deepEqual((await recentRows(base,s.id)).map(({role,text})=>({role,text})),expected.messages,
+    'expand copied checkpoint sources without dropped or detached rows');
   const missing=await fetch(`${base}/api/sessions/archived/${s.id}/history`);
   assert.equal(missing.status,404);await missing.text();
   await post('/api/sessions/archive',{id:s.id});
   assert.deepEqual(await getArchive(),expected,'restore then rearchive keeps the same transcript');
 });
 
-test('export and rebuilt history include visible content parts only, leaving original records intact', async t => {
+test('paged and rebuilt history include visible content parts only, leaving original records intact', async t => {
   const {s,id,base,post,connect}=await queueReplayFixture(t);
   const photo={type:'image_url',image_url:{url:'data:image/png;base64,AA=='}};
   const query={role:'user',content:[{type:'text',text:'Caption'},photo]};
@@ -857,8 +965,10 @@ test('export and rebuilt history include visible content parts only, leaving ori
   const [,,cut]=s.store.getHistoryEntries();
   const rewind=await post(`/${id}/context/rewind-to-turn`,{entryId:cut.id});
   assert.equal(rewind.status,200,await rewind.text());
-  const exported=await fetch(`${base}/${id}/export`);
-  assert.deepEqual(await exported.json(),{messages:[query,{role:'assistant',content:[{type:'text',text:'First line'},{type:'text',text:'Second line'}]}]});
+  const rows=await recentRows(base,id);
+  assert.deepEqual(rows.map(r=>[r.role,r.text.trim()]),[['user','Caption'],['assistant','First line Second line']]);
+  assert.doesNotMatch(JSON.stringify(rows),/non-visible|internal/);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.store.getHistoryEntries()[0].message)),query);
   assert.deepEqual(JSON.parse(JSON.stringify(s.store.getHistoryEntries()[1].message)),answer);
   const events=await (await connect('all'))(replayEnding);
   const segments=events.filter(e=>e.meta.name==='agent:response-segment');
@@ -887,8 +997,7 @@ test('cold replay of a copied checkpoint without a drop placeholder preserves th
   const original=fs.readFileSync(journal);
   const hub=h.startHub(opts);t.after(()=>hub.shutdown());await once(hub.server,'listening');
   const base=`http://127.0.0.1:${hub.server.address().port}`;
-  const exported=await fetch(`${base}/${s.id}/export`);
-  assert.deepEqual(await exported.json(),{messages:rows});
+  assert.deepEqual((await recentRows(base,s.id)).map(({role,text})=>({role,content:text})),rows);
   const archived=await fetch(base+'/api/sessions/archive',{method:'POST',body:JSON.stringify({id:s.id})});
   assert.equal(archived.status,200,await archived.text());
   const history=await fetch(`${base}/api/sessions/archived/${s.id}/history`);
@@ -936,8 +1045,8 @@ test('upgraded archive expands a copied checkpoint previously persisted as an or
   save([copy,quote]);await check([...original.map(({role,content:text})=>({role,text})),query,tail]);
 });
 
-test('export follows original turns through compaction, cold recovery and rewind without persisting the live tail', async t => {
-  const e=env(),h=e.hub(),sessions=new Map();
+test('history follows original turns through compaction, cold recovery and rewind without persisting the live tail', async t => {
+  const e=env(),h=e.load('src/hub.ts','export const historyAudit={createSession,shutdownHub,startHub,owners:_replayOwners};').historyAudit,sessions=new Map();
   const {emptyMemory}=e.load('src/history/context-memory.ts');
   let bridge;
   const opts={host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>(bridge=new Bridge(o))};
@@ -962,25 +1071,28 @@ test('export follows original turns through compaction, cold recovery and rewind
   const hub=h.startHub(opts);
   t.after(()=>hub.shutdown());await once(hub.server,'listening');
   const base=`http://127.0.0.1:${hub.server.address().port}/${s.id}`;
-  const exported=async messages=>{
-    const res=await fetch(base+'/export');assert.equal(res.status,200);
-    assert.deepEqual(await res.json(),{messages});
+  const checkHistory=async messages=>{
+    const rows=await recentRows(new URL(base).origin,s.id);
+    assert.deepEqual(rows.map(r=>r.text.trim()),messages.map(m=>Array.isArray(m.content)?m.content[0].text:m.content));
+    const entries=h.owners.get(s.id).store.getHistoryEntries();
+    assert.deepEqual(JSON.parse(JSON.stringify(entries.map(entry=>entry.message))),messages);
   };
-  await exported([...earlier,...kept,...later]);
+  await checkHistory([...earlier,...kept,...later]);
   assert.equal(bridge.messages[0].meta.ashubCheckpoint,checkpoint);
   const tail={role:'user',content:'An uncaptured question'};
   bridge.messages.push(tail);
-  await exported([...earlier,...kept,...later,tail]);
-  assert(fs.readFileSync(journal).equals(original),'export must not flush or rewrite the journal');
+  await checkHistory([...earlier,...kept,...later]);
+  assert.equal(bridge.messages.at(-1),tail,'reading history must not discard the uncaptured tail');
+  assert(fs.readFileSync(journal).equals(original),'opening history must not flush or rewrite the journal');
   for(const [entryId,expected] of [[cut,[...earlier,...kept]],[keptId,earlier]]){
     const res=await fetch(base+'/context/rewind-to-turn',{method:'POST',body:JSON.stringify({entryId})});
     assert.equal(res.status,200,await res.text());
-    await exported(expected);
+    await checkHistory(expected);
   }
 });
 
 test('cold journal recovery and rewind keep model context out of chat text without reactivating detached paths', {timeout:12000}, async t => {
-  const e=env(),h=e.hub(),sessions=new Map();
+  const e=env(),h=e.load('src/hub.ts','export const historyAudit={createSession,shutdownHub,startHub,owners:_replayOwners};').historyAudit,sessions=new Map();
   const opts={host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)};
   const s=await h.createSession(sessions,opts,e.dir);
   const wrap=text=>`<query_context>Fixture workspace context</query_context>\n\n${text}`;
@@ -1003,41 +1115,19 @@ test('cold journal recovery and rewind keep model context out of chat text witho
   const hub=h.startHub(opts);
   t.after(()=>hub.shutdown());await once(hub.server,'listening');
   const base=`http://127.0.0.1:${hub.server.address().port}`;
-  const getExport=async()=>{
-    const response=await fetch(`${base}/${s.id}/export`);
-    assert.equal(response.status,200);return response.json();
-  };
   const queries=async()=>{
-    const abort=new AbortController();
-    const response=await fetch(`${base}/events?subs=${s.id}:all`,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(5000)])});
-    const reader=response.body.getReader(),decoder=new TextDecoder();
-    let pending='';const result=[];
-    try {
-      for (;;) {
-        const {value,done}=await reader.read();assert(!done,'SSE ended before replay-done');
-        pending+=decoder.decode(value,{stream:true});
-        let index;
-        while((index=pending.indexOf('\n\n'))>=0){
-          const frame=pending.slice(0,index);pending=pending.slice(index+2);
-          const line=frame.split('\n').find(line=>line.startsWith('data: '));if(!line)continue;
-          const {meta,payload}=JSON.parse(line.slice(6));
-          if(meta.name==='agent:query') {
-            const {query,images,entryId}=payload;
-            result.push({query,entryId,...(images?{images}:{})});
-          }
-          if(meta.name==='hub:replay-done') return result;
-        }
-      }
-    } finally { abort.abort();await reader.cancel().catch(()=>{}); }
+    const events=await readReplay(await fetch(`${base}/events?subs=${s.id}:all`,{signal:AbortSignal.timeout(5000)}));
+    return events.filter(e=>e.meta.name==='agent:query').map(({payload:{query,images,entryId}})=>({query,entryId,...(images?{images}:{})}));
   };
-  assert.equal((await getExport()).messages[2].content,firstContent);
   const cold=await queries();
+  const saved=()=>h.owners.get(s.id).store.getHistoryEntries();
+  assert.equal(saved()[2].message.content,firstContent);
   const rewind=entryId=>fetch(`${base}/${s.id}/context/rewind-to-turn`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({entryId})});
   assert.equal((await rewind(detached)).status,409);
   assert(fs.readFileSync(tree).equals(original),'read-only projection and stale requests do not rewrite the journal');
   const undone=await rewind(cut);
   assert.equal(undone.status,200);assert.equal((await undone.json()).stats.leafId,keptLeaf);
-  assert.deepEqual((await getExport()).messages[0].content,otherContent);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved()[0].message.content)),otherContent);
   const after=await queries();
   const journal=fs.readFileSync(tree,'utf8');
   assert.equal(journal,original.toString('utf8')+JSON.stringify({type:'leaf',leafId:keptLeaf})+'\n','rewind persists only the leaf change');
@@ -1188,6 +1278,18 @@ test('desktop and mobile live streams and reconnect replay keep child cancellati
   await Promise.all([check(desktopReplay,undefined),check(mobileReplay,true)]);
 });
 
+test('a rebuilt mobile window counts a tagged steering message with its original turn',async t=>{
+  const {s,h,connect}=await fixture(t);
+  const ids=Array.from({length:14},(_,i)=>`row-${i}`);
+  const messages=ids.map(()=>({role:'user',content:'same prompt'}));
+  s.replay=ids.map((entryId,i)=>h.sseFrame({name:'agent:query',source:s.id,ts:i},{entryId,query:'same prompt',steering:i===2}));
+  await h.rebuildReplay(s,messages,ids);
+  const mobile=await connect('mobile-branch');await mobile.until(events=>events.some(replayEnding));
+  const queries=mobile.events.filter(e=>e.meta.name==='agent:query').map(e=>e.payload);
+  assert.deepEqual(queries.map(p=>p.entryId),ids.slice(1));
+  assert.deepEqual(queries.filter(p=>p.steering).map(p=>p.entryId),[ids[2]]);
+});
+
 test('branch replay retains child outcomes for the same history entry and tool call', async t => {
   const f=await fixture(t);
   const route=(name,payload)=>f.h.routeEvent(f.s,{name,payload});
@@ -1283,6 +1385,31 @@ test('a branch rebuild retains an active child only with its retained launch and
   assert.equal(mobile.events[doneIndex].payload.cancelled,true);
   await f.h.rebuildReplay(f.s,messages,ids);
   assert.equal(decode().find(event=>event.meta.name==='agent:tool-completed').payload.cancelled,true);
+});
+
+test('branch rebuild restores only running batch children with retained tasks and never replaces the aggregate', async t => {
+  const f=await fixture(t), route=(name,payload)=>f.h.routeEvent(f.s,{name,payload});
+  const toolCallId='batch', tasks=['done','kept','same','same','removed'].map(task=>({task}));
+  route('agent:query',{query:'batch',entryId:'turn'});
+  route('agent:tool-started',{toolCallId,name:'spawn_agent',rawInput:{tasks}});
+  tasks.forEach(({task},i)=>route('subagent:started',{toolCallId,task,subagentId:task==='same'?'same'+i:task}));
+  route('subagent:done',{toolCallId,subagentId:'done',cancelled:true});
+  route('agent:tool-completed',{toolCallId,exitCode:0});
+  const messages=[{role:'user',content:'batch'},
+    {role:'assistant',content:null,tool_calls:[{id:toolCallId,function:{name:'spawn_agent',arguments:JSON.stringify({tasks:tasks.slice(0,4)})}}]},
+    {role:'tool',tool_call_id:toolCallId,content:'Started background tasks'}];
+  const check=async expected=>{
+    await f.h.rebuildReplay(f.s,messages,['turn','call','result']);
+    const events=Array.from(f.s.replay,line=>JSON.parse(line.split('\n').find(part=>part.startsWith('data: ')).slice(6)));
+    assert.deepEqual(events.filter(e=>e.meta.name==='subagent:started').map(e=>e.payload.subagentId),expected);
+    assert.equal(events.find(e=>e.meta.name==='agent:tool-completed').payload.exitCode,0);
+  };
+  await check(['kept','same2','same3']);
+  // Neither of two identical prompts uniquely identifies the retained child.
+  messages[1].tool_calls[0].function.arguments=JSON.stringify({tasks:tasks.slice(0,3)});
+  await check(['kept']);
+  route('subagent:done',{toolCallId,subagentId:'kept',cancelled:true});
+  await check([]);
 });
 
 test('branch replacement during queued history follows its original snapshot without mixing branches', async t => {

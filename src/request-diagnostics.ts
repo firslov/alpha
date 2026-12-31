@@ -6,17 +6,49 @@ export interface RequestDiagnostic {
   requestId: string;
   phase: RequestPhase;
   elapsedMs: number;
+  transport?: 'chromium' | 'undici';
+  /** Handoff to the transport, not a socket write or connection duration. */
+  dispatchMs?: number;
+  /** Other observed Codex fetches awaiting headers at start, not socket count. */
+  pendingHeaders?: number;
+  headersMs?: number;
+  /** Undici request:bodySent, not server acknowledgement. */
+  bodySentMs?: number;
+  alpn?: 'h2' | 'http/1.1';
+  /** Selected policy only. System/PAC and NO_PROXY may choose direct. */
+  networkPolicy?: 'default' | 'direct';
+  socketSeen?: boolean;
+  sendHeadersMs?: number;
   firstEventMs?: number;
   firstTextMs?: number;
   firstArgsMs?: number;
   requestBytes?: number;
   responseBytes?: number;
+  inputTokens?: number;
+  cachedTokens?: number;
+  commonInputItems?: number;
+  previousInputItems?: number;
+  instructionsChanged?: boolean;
+  toolsChanged?: boolean;
+  routeChanged?: boolean;
   status?: number;
   code?: string;
 }
-export type RequestStatus = { phase: "sending" | "waiting" | "retrying" | "clear" };
+export type CompactionPhase = 'compacting' | 'summarizing' | 'checkingContext';
+export const requestPhases = ['sending','slowHeaders','waiting','slowTotal','slowReply','generating','retrying','clear',
+  'compacting','summarizing','checkingContext'] as const;
+export type RequestStatus = { phase: typeof requestPhases[number] };
 const phases = new Set<RequestPhase>(["request", "headers", "streaming", "complete", "error", "cancelled", "unobserved"]);
-const codes = new Set(["ERR_HTTP2_PROTOCOL_ERROR", "ERR_CONNECTION_RESET", "ERR_CONNECTION_CLOSED", "ERR_TIMED_OUT", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "STREAM_ENDED", "HTTP_ERROR", "UPSTREAM_ERROR", "NETWORK_ERROR", "UPSTREAM_HEADERS_TIMEOUT", "UPSTREAM_IDLE_TIMEOUT", "REQUEST_TIMEOUT", "OBSERVATION_LIMIT"]);
+// Preserve transport causes from Node/undici and Electron without recording
+// addresses, proxy URLs or arbitrary exception text.
+const codes = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ERR_NAME_NOT_RESOLVED", "ERR_PROXY_CONNECTION_FAILED", "ERR_TUNNEL_CONNECTION_FAILED",
+  "ERR_HTTP2_PROTOCOL_ERROR", "ERR_CONNECTION_RESET", "ERR_CONNECTION_CLOSED", "ERR_CONNECTION_REFUSED", "ERR_TIMED_OUT",
+  "ERR_SSL_PROTOCOL_ERROR", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "STREAM_ENDED", "HTTP_ERROR", "UPSTREAM_ERROR",
+  "NETWORK_ERROR", "UPSTREAM_HEADERS_TIMEOUT", "UPSTREAM_IDLE_TIMEOUT", "REQUEST_TIMEOUT", "OBSERVATION_LIMIT",
+]);
 export function requestErrorCode(error: unknown): string {
   const err = error as { code?: unknown; message?: unknown; cause?: { code?: unknown } } | null;
   for (const code of [err?.code, err?.cause?.code]) if (typeof code === "string" && codes.has(code)) return code;
@@ -41,15 +73,31 @@ export function requestFailure(error: unknown, signal?: AbortSignal | null): { p
 export function logRequest(directory: string, sessionId: string, attempt: number, event: RequestDiagnostic): void {
   if (!/^[\w-]{1,80}$/.test(sessionId) || !/^[\w-]{1,80}$/.test(event.requestId) || !phases.has(event.phase)) return;
   const row: Record<string, unknown> = { ts: new Date().toISOString(), sessionId, requestId: event.requestId, phase: event.phase };
-  for (const [key, value] of Object.entries({ attempt, elapsedMs: event.elapsedMs, requestBytes: event.requestBytes, responseBytes: event.responseBytes, status: event.status,
-    firstEventMs: event.firstEventMs, firstTextMs: event.firstTextMs, firstArgsMs: event.firstArgsMs })) {
+  if (event.transport === 'chromium' || event.transport === 'undici') row.transport = event.transport;
+  if (event.networkPolicy === 'default' || event.networkPolicy === 'direct') row.networkPolicy = event.networkPolicy;
+  if (event.alpn === 'h2' || event.alpn === 'http/1.1') row.alpn = event.alpn;
+  const pending = event.pendingHeaders;
+  if (pending !== undefined && Number.isSafeInteger(pending) && pending >= 0) row.pendingHeaders = pending;
+  for (const [key, value] of Object.entries({ attempt, elapsedMs: event.elapsedMs, dispatchMs: event.dispatchMs,
+    headersMs: event.headersMs, bodySentMs: event.bodySentMs,
+    requestBytes: event.requestBytes, responseBytes: event.responseBytes, status: event.status,
+    sendHeadersMs: event.sendHeadersMs, firstEventMs: event.firstEventMs, firstTextMs: event.firstTextMs, firstArgsMs: event.firstArgsMs })) {
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) row[key] = Math.round(value);
+  }
+  if (event.phase === 'complete') {
+    for (const field of ['instructionsChanged','toolsChanged','routeChanged','socketSeen'] as const) {
+      if (typeof event[field] === 'boolean') row[field] = event[field];
+    }
+    for (const field of ['commonInputItems','previousInputItems','inputTokens','cachedTokens'] as const) {
+      const n = event[field];
+      if (n !== undefined && Number.isSafeInteger(n) && n >= 0) row[field] = n;
+    }
   }
   if (event.code && codes.has(event.code)) row.code = event.code;
   appendDiagnostic(directory, 'requests.jsonl', row);
 }
 
-function appendDiagnostic(directory: string, name: 'requests.jsonl' | 'model-timing.jsonl', row: Record<string, unknown>) {
+function appendDiagnostic(directory: string, name: 'requests.jsonl' | 'model-timing.jsonl' | 'child-timing.jsonl', row: Record<string, unknown>) {
   try {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const file = path.join(directory, name);
@@ -59,6 +107,110 @@ function appendDiagnostic(directory: string, name: 'requests.jsonl' | 'model-tim
     }
     fs.appendFileSync(file, JSON.stringify(row) + "\n", { mode: 0o600 });
   } catch { /* Diagnostics must never interrupt a model request. */ }
+}
+
+type ChildAttempt = { queued: number; started?: number; ended?: number; firstChunkMs?: number;
+  firstByteMs?: number; code?: string; status?: number; retry?: string; outcome?: string };
+
+// One serial stream per child. Keep only the current attempt, not a transcript.
+// The retry owner decides whether to back off after the iterator has unwound.
+export class ChildTiming {
+  private active?: ChildAttempt;
+  private timer?: ReturnType<typeof setTimeout>;
+  private phase = '';
+  private closed = false;
+  private attempts = 0;
+  private totals = { queueMs: 0, retryMs: 0, retries: 0, firstByteMs: 0, bytesSeen: 0, firstChunkMs: 0, chunksSeen: 0, lastRetry: '' };
+  constructor(private directory: string, private sessionId: string, private subagentId: string,
+    private notify: (phase: string, reason?: string) => void, private now = () => performance.now()) {}
+
+  private show(phase: string, reason?: string) {
+    if (this.closed || this.phase === phase) return;
+    this.phase = phase;
+    try { this.notify(phase, reason); } catch { /* Reporting must not change the run. */ }
+  }
+  queue() {
+    if (this.closed) return;
+    this.flush();
+    this.active = { queued: this.now() };
+    this.timer = setTimeout(() => this.show('queued'), 150);
+  }
+  start() {
+    clearTimeout(this.timer);
+    const row = this.active;
+    if (!row) return;
+    row.started = this.now();
+    this.attempts++;
+    this.show('waiting');
+    return row;
+  }
+  // Transport bytes and SDK chunks are different milestones. A provider
+  // without wire observation must not report a fabricated first byte.
+  observe() {
+    const row = this.active;
+    if (!row) return;
+    return (event: RequestDiagnostic) => {
+      if (this.active !== row || row.ended !== undefined) return;
+      if (event.phase === 'streaming') row.firstByteMs ??= event.elapsedMs;
+      if (event.phase === 'error' && event.code && codes.has(event.code)) row.code = event.code;
+      if (event.status !== undefined && Number.isInteger(event.status)) row.status = event.status;
+    };
+  }
+  chunk(row: ChildAttempt, chunk: unknown) {
+    if (this.active !== row || row.started === undefined || row.ended !== undefined) return;
+    row.firstChunkMs ??= this.now() - row.started;
+    const d = (chunk as {choices?: {delta?: Record<string,unknown>}[]} | null)?.choices?.[0]?.delta;
+    if (d?.content || (Array.isArray(d?.tool_calls) && d.tool_calls.length)) this.show('streaming');
+    else if (d?.reasoning_content || d?.reasoning) this.show('thinking');
+  }
+  end(row: ChildAttempt, outcome: 'ended'|'error'|'cancelled'|'closed') {
+    if (this.active !== row) return;
+    row.ended = this.now();
+    row.outcome = outcome;
+    this.show('clear');
+  }
+  retry(message: string) {
+    const row = this.active;
+    if (!row || row.retry) return false;
+    const match = /^\((rate limited|error (\d{3}|network)), retrying in \d+s — attempt \d+(?:\/\d+)?\)$/.exec(message);
+    if (!match && !/^\(context overflow — compacted .* tokens, retrying\)$/.test(message)) return false;
+    const status = match?.[2] ?? (match ? '429' : 'context');
+    // Keep explicit HTTP/context reasons; a generic network retry can be
+    // refined by its wire cause. The raw (allowlisted) code stays on the row.
+    row.retry = status === 'network' && row.code && row.code !== 'HTTP_ERROR' ? row.code : status;
+    this.totals.lastRetry = row.retry;
+    this.totals.retries++;
+    this.show('retrying', row.retry);
+    return true;
+  }
+  private flush() {
+    clearTimeout(this.timer);
+    const row = this.active;
+    if (!row) return;
+    this.active = undefined;
+    const now = this.now(), { started, ended, firstByteMs, firstChunkMs, status, code, retry } = row;
+    const queueMs = (started ?? now) - row.queued;
+    const retryMs = retry && ended !== undefined ? now - ended : 0;
+    this.totals.queueMs += queueMs;
+    this.totals.retryMs += retryMs;
+    if (firstByteMs !== undefined) { this.totals.firstByteMs += firstByteMs; this.totals.bytesSeen++; }
+    if (firstChunkMs !== undefined) { this.totals.firstChunkMs += firstChunkMs; this.totals.chunksSeen++; }
+    if ([this.sessionId,this.subagentId].every(id => /^[\w-]{1,80}$/.test(id)))
+      appendDiagnostic(this.directory, 'child-timing.jsonl', {
+        ts: new Date().toISOString(), sessionId: this.sessionId, subagentId: this.subagentId,
+        attempt: started === undefined ? undefined : this.attempts, outcome: row.outcome ?? (started === undefined ? 'not_sent' : 'interrupted'),
+        queueMs: Math.round(queueMs), firstByteMs, firstChunkMs: firstChunkMs === undefined ? undefined : Math.round(firstChunkMs),
+        streamMs: started === undefined ? undefined : Math.round((ended ?? now) - started), status, code, retry, retryMs: Math.round(retryMs),
+      });
+  }
+  finish() {
+    this.closed = true;
+    this.flush();
+    const t = this.totals;
+    return { queueMs: Math.round(t.queueMs), retries: t.retries, retryMs: Math.round(t.retryMs), lastRetry: t.lastRetry || undefined,
+      avgFirstByteMs: t.bytesSeen ? Math.round(t.firstByteMs/t.bytesSeen) : undefined,
+      avgFirstChunkMs: t.chunksSeen ? Math.round(t.firstChunkMs/t.chunksSeen) : undefined };
+  }
 }
 
 type ActiveTiming = { admittedAt?: number; firstDeltaAt?: number; firstReplyAt?: number; signal?: AbortSignal };
@@ -87,6 +239,7 @@ export class ModelTiming {
     if (text(delta.content) || text(delta.reasoning_content) || text(delta.reasoning) ||
         (Array.isArray(delta.tool_calls) && delta.tool_calls.some(c=>text(c?.function?.name)||text(c?.function?.arguments)))) {
       current.firstDeltaAt=this.clock();
+      return true;
     }
   }
   firstReply() {
@@ -127,14 +280,47 @@ export class RequestMonitor {
   private attempt = 1;
   private phase: RequestStatus["phase"] = "clear";
   private attempts = new Map<string, number>();
-  constructor(private directory: string, private sessionId: string, private publish: (status: RequestStatus) => void) {}
-  private show(phase: RequestStatus["phase"]): void {
+  constructor(private directory: string, private sessionId: string, private publish: (status: RequestStatus) => void,
+    private clock = () => Math.floor(globalThis.performance?.now() ?? Date.now())) {}
+  private alarm?: ReturnType<typeof setTimeout>;
+  private disarm(): void {
+    clearTimeout(this.alarm);
+    this.alarm = undefined;
+  }
+  private requestStart = 0;
+  compaction(phase: CompactionPhase | 'clear'): void {
+    if (!this.active) return;
+    if (phase === 'clear' && this.phase !== 'compacting' && this.phase !== 'summarizing' && this.phase !== 'checkingContext') return;
+    // An overflow can follow a failed attempt whose late frames still arrive.
+    this.current = '';
+    this.show(phase);
+  }
+  private show(phase: RequestStatus["phase"], headerWait = 0): void {
+    this.disarm();
+    // Keep one alarm and an absolute stage deadline. A busy event loop can
+    // deliver the cumulative reminder late, but must not extend the next wait.
+    if (phase === 'sending' || phase === 'waiting' || phase === 'slowTotal') {
+      const cumulative = phase === 'waiting' && headerWait > 0;
+      const delay = cumulative ? 10_000 - headerWait : phase === 'slowTotal' ? headerWait : 10_000;
+      const replyDue = this.requestStart + headerWait + 10_000;
+      const alarm = setTimeout(() => {
+        if (this.alarm !== alarm || !this.active || this.phase !== phase) return;
+        const remaining = cumulative ? replyDue - this.clock() : 0;
+        if (remaining > 0) this.show('slowTotal', remaining);
+        else this.show(phase === 'sending' ? 'slowHeaders' : 'slowReply');
+      }, delay);
+      alarm.unref?.();
+      this.alarm = alarm;
+    }
     if (this.phase === phase) return;
     this.phase = phase;
-    this.publish({ phase });
+    try { this.publish({ phase }); } catch { /* Status is observational. */ }
   }
-  begin(): void { this.active = true; this.current = ""; this.attempt = 1; this.phase = "clear"; }
-  end(): void { this.active = false; this.current = ""; this.phase = "clear"; }
+  begin(): void { this.end(); this.active = true; this.attempt = 1; }
+  end(): void { this.disarm(); this.active = false; this.current = ""; this.phase = "clear"; }
+  generated(): void {
+    if (this.active && this.attempts.has(this.current) && (this.phase === 'waiting' || this.phase === 'slowTotal' || this.phase === 'slowReply')) this.show('generating');
+  }
   output(): void { if (this.active && this.current) this.show("clear"); }
   retry(message: unknown): boolean {
     // Match only the kernel's main-loop retry notice, never arbitrary UI text.
@@ -151,7 +337,9 @@ export class RequestMonitor {
     return () => { this.timers.delete(fn); };
   }
   observe(event: RequestDiagnostic): void {
-    for (const fn of this.timers) fn(event.requestId, event.phase, event.elapsedMs);
+    for (const fn of this.timers) {
+      try { fn(event.requestId, event.phase, event.elapsedMs); } catch { /* Profiling must not prevent timer cleanup. */ }
+    }
     if (event.phase === "request") {
       // Retain an old request's attempt until its asynchronous cancel settles.
       // Bound bookkeeping even if an abandoned response is never consumed.
@@ -160,14 +348,24 @@ export class RequestMonitor {
       if (this.active) this.current = event.requestId;
     }
     logRequest(this.directory, this.sessionId, this.attempts.get(event.requestId) ?? 1, event);
-    if (this.active && this.current === event.requestId) {
-      if (event.phase === "request") this.show("sending");
-      else if (event.phase === "headers") this.show("waiting");
-      else if (event.phase === "complete") { this.show("clear"); this.attempt = 1; this.current = ""; }
+    if (this.active && this.current === event.requestId && this.attempts.has(event.requestId)) {
+      if (event.phase === 'request') {
+        this.requestStart = this.clock();
+        this.show('sending');
+      } else if (event.phase === 'headers' && (this.phase === 'sending' || this.phase === 'slowHeaders')) {
+        const elapsed = Math.max(0, this.clock() - this.requestStart);
+        if (event.status !== undefined && (event.status < 200 || event.status >= 300)) this.show('clear');
+        else if (elapsed >= 10_000 || this.phase === 'slowHeaders') this.show('slowTotal', 10_000);
+        else this.show('waiting', elapsed);
+      } else if (event.phase === "complete") { this.show("clear"); this.attempt = 1; this.current = ""; }
       // An oversized terminal may have completed a tool round. Default the
       // next request to a fresh attempt; an explicit kernel retry notice will
       // still override it. Retain current so that notice remains recognizable.
-      else if (event.phase === "unobserved") this.attempt = 1;
+      else if (event.phase === 'error' || event.phase === 'cancelled' || event.phase === 'unobserved') {
+        this.disarm();
+        if (event.phase === 'unobserved') this.attempt = 1;
+        if (event.phase !== 'error' || this.phase !== 'sending') this.show('clear');
+      }
     }
     if (["complete", "error", "cancelled", "unobserved"].includes(event.phase)) this.attempts.delete(event.requestId);
   }

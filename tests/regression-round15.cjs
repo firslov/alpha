@@ -5,6 +5,13 @@ const tick=()=>new Promise(setImmediate),response=data=>({ok:true,json:async()=>
 const catalog={providers:[{name:'preview',models:[]}]};
 function variable(file,name,ctx){const sf=ts.createSourceFile(file,fs.readFileSync(path.join(root,file),'utf8'),ts.ScriptTarget.Latest,true);let found;function visit(n){if(ts.isVariableDeclaration(n)&&n.name?.text===name)found=n.initializer;ts.forEachChild(n,visit)}visit(sf);assert(found,name);return vm.runInContext('('+found.getText(sf)+')',ctx)}
 function config(){const u=ui();u.e.context.CustomEvent=u.e.context.Event;u.doc.getElementById('config-auto-approve').closest=()=>null;u.modules['./sse.js']={invalidateModelCache(){},getModelCacheGeneration(){},setModelCache(){}};u.e.context.fetch=async url=>response(url==='/api/models'?catalog:{defaultProvider:'preview',providers:{preview:{apiKey:'masked'}},custom:'keep'});const m=u.e.load('web/js/config-panel.js');return{...u,m,el:id=>u.doc.getElementById(id)}}
+function preferences(u){
+ const values=new Map([['ash.default-cwd','/fixture'],['ash.scale','1']]);
+ u.e.context.localStorage={getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
+ u.doc.documentElement.style.fontSize='100%';
+ return {cwd:u.el('config-default-cwd'),scale:u.el('config-scale'),
+  state:()=>[values.get('ash.default-cwd'),values.get('ash.scale'),u.doc.documentElement.style.fontSize].join('|')};
+}
 async function readConfig(e,h){const r=new Res(),done=new Promise(resolve=>r.on('finish',resolve));h.getConfig(r);await done;return r}
 function newSession(){
  const u=ui(),ctx=u.e.context,el=id=>u.doc.getElementById(id),input=el('query'),activeSessionId=signal('');
@@ -37,11 +44,42 @@ function panels(){const u=ui();delete u.modules['./panel-manager.js'];u.e.contex
  });
  for(const value of ['broken','null','[]'])await check('R15 corrupt config '+value+' returns failure',async()=>{const e=env(),h=e.load('src/hub.ts','export const audit={getConfig};').audit;fs.writeFileSync(path.join(e.dir,'settings.json'),value);assert((await readConfig(e,h)).statusCode===500)});
  await check('R15 missing settings still support first run and valid keys stay masked',async()=>{const e=env(),h=e.load('src/hub.ts','export const audit={getConfig};').audit;assert((await readConfig(e,h)).statusCode===200);fs.writeFileSync(path.join(e.dir,'settings.json'),JSON.stringify({providers:{preview:{apiKey:'fixture-only-key'}},custom:'keep'}));const r=await readConfig(e,h);assert(r.statusCode===200&&r.json().custom==='keep'&&!r.body.includes('fixture-only-key'))});
+ await check('R15 failed simple save leaves local preferences untouched until successful retry',async()=>{
+  const u=config(),p=preferences(u);await u.m.setConfigOpen(true);
+  p.cwd.value='/next';p.scale.value='1.2';let finish;
+  u.e.context.fetch=()=>new Promise(resolve=>finish=resolve);
+  const save=u.el('config-save-simple').events.click[0],pending=save(),during=p.state();
+  finish({ok:false,status:409,text:async()=>'conflict'});await pending;
+  assert(during==='/fixture|1|100%'&&p.state()===during,`pending ${during}; rejected ${p.state()}`);
+  assert(p.cwd.value==='/next'&&p.scale.value==='1.2'&&!u.el('config-unsaved').hidden&&!u.el('config-save-simple').disabled);
+  u.e.context.fetch=async()=>response({});await save();
+  assert(p.state()==='/next|1.2|120%'&&!u.el('config-toggle').classList.contains('active'));
+ });
+ await check('R15 picked directory suffix survives dirty check, save, quick create and blank reset',async()=>{
+  const u=config(),p=preferences(u),ctx=u.e.context,picked='/fixture ';
+  ctx.window.electronAPI={pickDirectory:async()=>({cwd:picked})};
+  const getDefault=variable('web/js/sidebar.js','getDefaultCwd',ctx),save=u.el('config-save-simple').events.click[0];
+  await u.m.setConfigOpen(true);assert(u.el('config-unsaved').hidden&&getDefault()==='/fixture');
+  await u.el('config-cwd-pick').events.click[0]();const dirty=!u.el('config-unsaved').hidden;await save();
+  assert(dirty&&getDefault()===picked,`dirty=${dirty}; quick create cwd=${JSON.stringify(getDefault())}`);
+  await u.m.setConfigOpen(true);assert(p.cwd.value===picked&&u.el('config-unsaved').hidden);
+  p.cwd.value='   ';p.cwd.dispatchEvent({type:'input'});assert(!u.el('config-unsaved').hidden);await save();
+  assert(ctx.localStorage.getItem('ash.default-cwd')===null&&getDefault()==='~');
+ });
+ await check('R15 denied local preference writes report errors without applying unstored scale',async()=>{
+  const u=config(),p=preferences(u);await u.m.setConfigOpen(true);
+  u.e.context.localStorage.setItem=()=>{throw Error('storage denied')};p.cwd.value='/next';p.scale.value='1.2';
+  await u.el('config-save-simple').events.click[0]();
+  const errors=u.toasts.filter(([key,opts])=>key==='config.save.failed'&&opts.type==='error');
+  assert(p.state()==='/fixture|1|100%'&&errors.length>0,`stored/visible ${p.state()}; errors ${errors.length}`);
+ });
  await check('R15 old settings save cannot close or replace a reopened draft',async()=>{
-  const u=config();await u.m.setConfigOpen(true);let finish,count=0;u.e.context.fetch=async(url,opts)=>opts?.method==='PUT'?(count++,new Promise(r=>finish=r)):response(url==='/api/models'?catalog:{defaultProvider:'preview',providers:{preview:{apiKey:'masked'}}});
+  const u=config(),p=preferences(u);await u.m.setConfigOpen(true);p.cwd.value='/submitted';p.scale.value='1.2';let finish,count=0;u.e.context.fetch=async(url,opts)=>opts?.method==='PUT'?(count++,new Promise(r=>finish=r)):response(url==='/api/models'?catalog:{defaultProvider:'preview',providers:{preview:{apiKey:'masked'}}});
   const pending=u.el('config-save-simple').events.click[0]();assert(u.el('config-save-simple').disabled&&u.el('config-body-simple').inert);await u.el('config-save-simple').events.click[0]();assert(count===1,'duplicate PUT');
-  await u.m.setConfigOpen(false);await u.m.setConfigOpen(true);u.el('config-editor').value='{"draft":"new draft"}';assert(!u.el('config-body-simple').inert&&u.el('config-save').disabled,'new draft readiness wrong');finish(response({}));await pending;
+  await u.m.setConfigOpen(false);await u.m.setConfigOpen(true);u.el('config-editor').value='{"draft":"new draft"}';assert(!u.el('config-body-simple').inert&&u.el('config-save').disabled,'new draft readiness wrong');
+  p.cwd.value='/new-draft';p.scale.value='0.9';finish(response({}));await pending;
   assert(u.el('config-toggle').classList.contains('active')&&!u.el('config-save').disabled&&JSON.parse(u.el('config-editor').value).draft==='new draft','old save took over current opening');
+  assert(p.cwd.value==='/new-draft'&&p.scale.value==='0.9'&&!u.el('config-unsaved').hidden&&p.state()==='/submitted|1.2|120%','late save must only commit submitted preferences');
  });
  await check('R15 failed settings save retains draft, unlocks retry, success closes owner',async()=>{
   const u=config();await u.m.setConfigOpen(true);u.el('config-mode-tabs').events.click[0]({target:{closest:()=>({dataset:{mode:'advanced'}})}});u.el('config-editor').value='{"custom":"draft"}';let fail=true;u.e.context.fetch=async()=>fail?{ok:false,text:async()=>'offline'}:response({});

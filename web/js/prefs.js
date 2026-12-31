@@ -1,4 +1,4 @@
-import { lang, setLang, t } from "./i18n.js";
+import { lang, scanI18n, setLang, t } from "./i18n.js";
 
 const LS_THEME = "ash-theme";
 const LS_SIDEBAR = "ash.sidebar-collapsed";
@@ -67,6 +67,13 @@ try {
 
 themeToggle?.addEventListener("click", toggleTheme);
 document.addEventListener("langchange", updateThemeLabel);
+// Keep the inactive treatment on the frame, not on messages or modal dialogs.
+const syncWindowFocus = () => {
+  if (document.hasFocus()) delete document.documentElement.dataset.windowInactive;
+  else document.documentElement.dataset.windowInactive = 'true';
+};
+window.addEventListener('focus', syncWindowFocus);
+window.addEventListener('blur', syncWindowFocus);
 const toolLabels = document.getElementById("rail-labels-toggle");
 const showToolLabels = (shown) => {
   if (shown) document.documentElement.dataset.toolLabels = "";
@@ -81,6 +88,13 @@ toolLabels?.addEventListener("click", () => {
 });
 // Detached tabs share the preference; avoid writing it back on a storage event.
 window.addEventListener("storage", (event) => {
+  if (event.key !== LS_THEME && event.key !== LS_TOOL_LABELS && event.key !== null) return;
+  // A local edit can overtake a queued storage event, including clear().
+  if (event.storageArea) {
+    try {
+      if (event.storageArea !== localStorage || localStorage.getItem(event.key ?? LS_TOOL_LABELS) !== event.newValue) return;
+    } catch { return; }
+  }
   if (event.key === LS_THEME && THEMES.includes(event.newValue ?? "")) {
     setTheme(event.newValue, false);
   }
@@ -214,6 +228,18 @@ langToggle?.addEventListener("click", () => {
   setLang(lang.value === "zh" ? "en" : "zh");
 });
 
+document.getElementById('contact-author')?.addEventListener('click', () => {
+  const template = document.getElementById('author-contact-template');
+  const dialog = template.content.querySelector('dialog').cloneNode(true);
+  scanI18n(dialog);
+  // Keep Escape local to the modal, never cancel a running conversation.
+  dialog.addEventListener('keydown', event => event.stopPropagation());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+});
+
 // UI prefs under `asHub.ui.*`. DEFAULT_UI below is the single source of
 // defaults; a tiny inline script in index.html seeds the first-screen-critical
 // subset before first paint (anti-FOUC), and CSS var() fallbacks cover the
@@ -234,6 +260,8 @@ const UI_PREFS = {
   "input.padding-y":          { kind: "var",  prop: "--ui-input-padding-y",             target: ".live-input" },
   "turn.time.show":           { kind: "attr", attr: "data-ui-turn-time-show",           target: ".chat-wrap" },
   "turn.sep.show":            { kind: "attr", attr: "data-ui-turn-sep-show",            target: ".chat-wrap" },
+  // Legacy strip alignment/sticky/total and input.gradient values remain readable;
+  // the unified composer uses a fixed rail and shows totals only in details.
   "usage.align":              { kind: "attr", attr: "data-ui-usage-align",              target: ".chat-wrap" },
   "usage.sticky":             { kind: "attr", attr: "data-ui-usage-sticky",             target: ".chat-wrap" },
   "usage.cwd.show":           { kind: "attr", attr: "data-ui-usage-cwd-show",           target: ".chat-wrap" },

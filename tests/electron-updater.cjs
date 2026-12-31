@@ -86,7 +86,74 @@ app.whenReady().then(async()=>{
  fs.writeFileSync(path.join(os.tmpdir(),'ashub-updater-dark.png'),(await win.webContents.capturePage()).toPNG());
  await run("document.documentElement.dataset.theme='light';new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");
  fs.writeFileSync(path.join(os.tmpdir(),'ashub-updater-light.png'),(await win.webContents.capturePage()).toPNG());
+ await run(`window.savedOpen=electronAPI.openUpdateDownload;
+  electronAPI.openUpdateDownload=async()=>{calls.push('failed open');return {ok:false,error:'Unable to open archive'}};
+  document.querySelector('.update-btn.primary').click()`);
+ assert(await run(`document.querySelector('.update-card-detail').textContent.includes('Unable to open archive')`));
+ await run("electronAPI.openUpdateDownload=savedOpen; document.querySelector('.update-btn.primary').click()");
+ assert.deepEqual(await run('calls'),['failed open','open'],'manual retry opens the existing download without downloading again');
+ const late = await run(`(async()=>{
+  const details=[];
+  electronAPI.dismissDownloadedUpdate=v=>calls.push('dismiss '+v);
+  for (const result of [{ok:false,error:'old failure'},new Error('old rejection'),{ok:true}]) {
+   let finishOpen;
+   electronAPI.openUpdateDownload=()=>new Promise((resolve,reject)=>{
+    finishOpen=()=>result instanceof Error ? reject(result) : resolve(result);
+   });
+   const active='.update-card:not(.update-card-exit)';
+   events.downloaded('1.2.3');document.querySelector(active+' .update-btn.primary').click();
+   events.downloaded('1.2.4','new error');finishOpen();await Promise.resolve();
+   details.push(document.querySelector(active+' .update-card-detail')?.textContent ?? null);
+  }
+  return {details,calls};
+ })()`);
+ assert.deepEqual(late,{details:Array(3).fill('new error'),calls:['failed open','open']},'late open replies must not change a newer download');
+ assert.deepEqual(await run(`(()=>{
+  const card=document.querySelector('.update-card:not(.update-card-exit)');
+  electronAPI.openUpdateDownload=savedOpen;
+  card.querySelector('.update-btn.ghost').click();card.querySelector('.update-btn.primary').click();
+  return calls.slice(2);
+ })()`),['dismiss 1.2.4'],'an exiting card cannot reopen the download');
+ console.log('PASS manual open preserves a newer download after failure, rejection or success');
+ const downloadRace = await run(`(async()=>{
+  const active=()=>document.querySelector('.update-card:not(.update-card-exit)');
+  const states=[];
+  for (const retry of [false,true]) {
+   let late;
+   electronAPI.startUpdateDownload=()=>new Promise((resolve,reject)=>{
+    late=()=>retry ? reject(Error('late error')) : resolve({ok:false,error:'late error'});
+   });
+   events.available('1.2.5');active().querySelector('.primary').click();
+   events.error('network');
+   const finish=late;
+   active().querySelector(retry?'.primary':'.ghost').click();
+   finish();await new Promise(resolve=>setTimeout(resolve,0));
+   states.push(active()?.dataset.state ?? 'closed');
+   if(retry){late();await new Promise(resolve=>setTimeout(resolve,0));states.push(active()?.dataset.state);}
+  }
+  return states;
+ })()`);
+ assert.deepEqual(downloadRace,['closed','downloading','error'],'late download errors cannot undo dismiss or retry');
+ const reloaded = new Promise(resolve=>win.webContents.once('did-finish-load',resolve));
+ win.reload(); await reloaded;
+ await run(`electronAPI.dismissDownloadedUpdate=v=>calls.push('dismiss '+v);
+  electronAPI.quitAndInstall=async()=>({ok:true,manual:true});
+  events.downloaded('1.2.2');document.querySelector('.update-btn.primary').click()`);
+ assert.deepEqual(await run('calls'),['dismiss 1.2.2'],'a manual handoff before mode detection must clear the staged version');
+ console.log('PASS manual install handoff before mode detection dismisses the staged download');
+ assert.deepEqual(await run(`(()=>{
+  events.available('1.2.5');
+  document.querySelector('.update-card:not(.update-card-exit) .ghost').click();
+  return calls;
+ })()`),['dismiss 1.2.2','dismiss 1.2.5'],'Later must retire an undownloaded offer too');
+ const loaded=new Promise(resolve=>win.webContents.once('did-finish-load',resolve));win.reload();await loaded;
+ await run(`resolveMode({manual:false});events.downloaded('1.2.3','installer offline')`);
+ assert.equal(await run("document.querySelector('.update-card-detail').textContent"),'installer offline');
  await run("document.querySelector('.update-btn.primary').click()");
- assert.deepEqual(await run('calls'),['open'],'manual action uses the existing download handler');
+ assert.deepEqual(await run('calls'), ['restart']);
+ await run(`electronAPI.quitAndInstall=()=>new Promise(resolve=>window.completeInstall=resolve);
+  electronAPI.dismissDownloadedUpdate=v=>calls.push('dismiss '+v);
+  document.querySelector('.update-btn.primary').click();events.downloaded('1.2.4');completeInstall({ok:true,manual:true})`);
+ assert.deepEqual(await run('calls'),['restart'],'a late manual reply must not dismiss a newer download');
  console.log(`PASS updater: ${checked} viewport/theme/language/state cases, progress updates and manual download action`);
 }).then(()=>finish(0),failure);

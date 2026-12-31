@@ -50,7 +50,7 @@ test('ZIP install, two real session kernels, host UI confirmation, pause and res
   t.after(() => registry.close()); await registry.start();
   const feature = () => registry.snapshot().features.find(item => item.pluginId === entry.id);
   assert.equal(feature()?.state, 'inactive');
-  assert.equal(resources.size, 0, 'installing the replacement must not activate it');
+  assert(!resources.has('assistant'), 'installing the replacement must not activate it');
   await registry.setPluginEnabled(entry.id, true);
   assert.equal(feature()?.state, 'active');
   const make = async id => {
@@ -58,8 +58,8 @@ test('ZIP install, two real session kernels, host UI confirmation, pause and res
     preparePluginRegistrations(ctx); activateAgent(ctx); preparePluginRegistrations(ctx);
     core.handlers.define('session:current-id', () => id);
     const runtime = new PluginRuntime(file, undefined, undefined, undefined, undefined, (pluginId, keys) => pluginId === entry.id && keys.includes('assistant') && id === 'a'); t.after(() => { runtime.close(); core.kill(); });
-    assert.deepEqual(await runtime.load(ctx), id === 'a' ? ['个人助手'] : []);
-    assert.equal(runtime.status.length, id === 'a' ? 1 : 0);
+    assert.deepEqual(await runtime.load(ctx), id === 'a' ? ['个人助手','项目管理','定时任务'] : ['项目管理','定时任务']);
+    assert.equal(runtime.status.filter(p=>p.id===entry.id).length, id === 'a' ? 1 : 0);
     core.bus.emit('core:extensions-loaded', { names: [] });
     await core.activateBackend();
     return { ctx, core, runtime, tool: name => ctx.agent.getTools().find(t => t.name === name) };

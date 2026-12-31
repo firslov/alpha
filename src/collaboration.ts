@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { unicodeSlice } from "./unicode.js";
 
 // Keep the common wait short enough to reconsider the critical path, but
@@ -16,15 +17,19 @@ export interface TaskDelivery {
   artifacts: Array<{ label: string; path: string }>;
   unresolved: string[];
 }
+// Match the tool schema's maxLength (Unicode code points), bounding work
+// before expanding a string that might contain surrogate pairs.
+function deliveryText(value: unknown, max: number) {
+  return typeof value === 'string' && value.length <= max * 2 && !!value.trim() &&
+    (value.length <= max || [...value].length <= max);
+}
 function parseDelivery(value: unknown): TaskDelivery {
   const v = value as TaskDelivery;
-  if (!v || typeof v !== "object" || Array.isArray(v) ||
-      typeof v.summary !== "string" || !v.summary.trim() || v.summary.length > 2000 ||
+  if (!v || typeof v !== "object" || Array.isArray(v) || !deliveryText(v.summary, 2000) ||
       !Array.isArray(v.artifacts) || v.artifacts.length > 8 ||
-      !Array.from(v.artifacts).every(a => a && typeof a.label === "string" && a.label.trim() && a.label.length <= 120 &&
-        typeof a.path === "string" && a.path.trim() && a.path.length <= 1000) ||
+      !Array.from(v.artifacts).every(a => a && deliveryText(a.label, 120) && deliveryText(a.path, 1000)) ||
       !Array.isArray(v.unresolved) || v.unresolved.length > 8 ||
-      !Array.from(v.unresolved).every(x => typeof x === "string" && x.trim() && x.length <= 300)) {
+      !Array.from(v.unresolved).every(x => deliveryText(x, 300))) {
     throw new Error("Invalid delivery: summary 1–2000 chars, up to 8 artifacts and 8 unresolved items");
   }
   // References are descriptive data, never paths to read or URLs to fetch.
@@ -34,6 +39,24 @@ export type SupplementState = "pending" | "consumed" | "modified" | "dropped" | 
 export interface TaskSupplement {
   requestKey: string; message: string; text: string; queueId: string;
   mode: "queue" | "steer"; state: SupplementState;
+}
+// Scan edited queue entries in display order. Skip the entire body of a
+// recognized supplement: quoted envelopes inside it aren't separate deliveries.
+function intactQueueEntries(query: string, updates: TaskSupplement[]) {
+  const intact = new Set<TaskSupplement>();
+  const headers = updates.map(u => `\n\n${u.text.slice(0, -u.message.length)}`);
+  let pos = 0;
+  while (pos < query.length) {
+    const entry = updates.find(u => query.startsWith(u.text, pos));
+    if (entry) {
+      pos += entry.text.length;
+      if (pos === query.length || headers.some(header => query.startsWith(header, pos))) intact.add(entry);
+    }
+    const next = query.indexOf('\n\n[', pos);
+    if (next < 0) break;
+    pos = next + 2;
+  }
+  return intact;
 }
 const supplementStates = ["pending", "consumed", "modified", "dropped", "rejected", "interrupted", "uncertain"];
 const awaitingReceipt = (state: SupplementState) => state === "pending" || state === "uncertain";
@@ -51,6 +74,13 @@ export interface CollaborationTask {
   startedAt?: number; finishedAt?: number;
   projectId?: string;
   dispatch?: { requestKey: string; projectId: string };
+}
+// Moving both participants does not transfer the task. Legacy receipts may
+// carry a binding only on the dispatch, or have no binding at all.
+export function taskInProject(task: CollaborationTask, project: { id: string; sessionIds: readonly string[] }, members?: ReadonlySet<string>) {
+  const includes = (id: string) => members ? members.has(id) : project.sessionIds.includes(id);
+  return (task.projectId === undefined || task.projectId === project.id) &&
+    (!task.dispatch || task.dispatch.projectId === project.id) && includes(task.sourceId) && includes(task.recipientId);
 }
 export const validDispatchKey = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{8,100}$/.test(value);
@@ -96,7 +126,8 @@ export class CollaborationTasks {
   // processing and tied timestamps without walking the entire source history.
   private taskIdsBySource = new Map<string, Map<string, number>>();
   private sourceSequence = 0;
-  private signalledBySource = new Map<string, Set<string>>(); // includes settled notices for rate limits
+  // Six newest timestamps suffice for the per-minute cap, even after a clock rollback.
+  private signalTimes = new Map<string, number[]>();
   // Live only: on restart every pending notification becomes interrupted.
   private awaitingBySource = new Map<string, Set<string>>();
   private pendingSteersBySource = new Map<string, Set<string>>();
@@ -182,6 +213,14 @@ export class CollaborationTasks {
       }
     }
     this.tasks.set(task.id, task);
+    if (previous?.signals?.length) {
+      // An explicit task replacement removes its notices from the old owner's cap.
+      this.signalTimes.delete(previous.sourceId);
+      for (const id of this.taskIdsBySource.get(previous.sourceId)?.keys() ?? []) {
+        if (id !== task.id) for (const n of this.get(id).signals ?? []) this.recordSignalTime(previous.sourceId, n.createdAt);
+      }
+    }
+    for (const n of task.signals ?? []) this.recordSignalTime(task.sourceId, n.createdAt);
     const recipientIds = this.taskIdsByRecipient.get(task.recipientId) ?? new Map<string, number>();
     recipientIds.set(task.id, order);
     this.taskIdsByRecipient.set(task.recipientId, previous && previous.recipientId !== task.recipientId
@@ -294,7 +333,6 @@ export class CollaborationTasks {
         else index.set(sourceId, new Set([id]));
       } else if (ids?.delete(id) && !ids.size) index.delete(sourceId);
     };
-    include(this.signalledBySource, signals.length > 0);
     include(this.awaitingBySource, signals.some(n => awaitingReceipt(n.state)));
     include(this.pendingSteersBySource, signals.some(pendingSteer));
   }
@@ -308,20 +346,24 @@ export class CollaborationTasks {
     // A task can finish before its sender consumes a notification.
     this.indexSignals(task, task.signals ?? []);
   }
+  private recordSignalTime(sourceId: string, time: number) {
+    const times = this.signalTimes.get(sourceId) ?? [];
+    times.push(time);
+    times.sort((a, b) => b - a);
+    if (times.length > 6) times.pop();
+    this.signalTimes.set(sourceId, times);
+  }
   prepareSignal(id: string, notice: TaskSignal) {
     const task = this.get(id), all = task.signals ?? [];
     if (all.some(n => n.requestKey === notice.requestKey)) throw new Error("Duplicate notification key");
     if (all.length >= 8) throw new Error("Task notification limit reached (8)");
     if (all.some(n => n.state === "pending" || n.state === "uncertain")) throw new Error("A notification is still pending; inspect its receipt");
     if (all.some(n => notice.createdAt - n.createdAt < 60000)) throw new Error("Wait 60 seconds before a different notification");
-    let recent = 0;
-    for (const taskId of this.signalledBySource.get(task.sourceId) ?? []) {
-      for (const n of this.get(taskId).signals ?? []) {
-        if (notice.createdAt - n.createdAt < 60000 && ++recent >= 6) throw new Error("Coordinator notification limit reached (6 per minute)");
-      }
-    }
+    const sixth = this.signalTimes.get(task.sourceId)?.[5];
+    if (sixth !== undefined && notice.createdAt - sixth < 60000) throw new Error("Coordinator notification limit reached (6 per minute)");
     const next = {...task, signals:[...all, notice], revision:(task.revision ?? 0)+1, updatedAt:Date.now()};
     this.saveSignals(task, next);
+    this.recordSignalTime(task.sourceId, notice.createdAt);
   }
   updateSignal(id: string, requestKey: string, patch: Partial<Pick<TaskSignal, "state" | "mode" | "queueId">>) {
     const task=this.get(id), notice=task.signals?.find(n=>n.requestKey===requestKey);
@@ -372,34 +414,40 @@ export class CollaborationTasks {
         for (const n of task.signals ?? []) {
           if (n.state !== "pending" && n.state !== "uncertain") continue;
           const cancelled = name === "agent:cancelled" || (name === "agent:error" && n.mode === "steer");
+          // A direct turn can carry a host prefix. Never match a quoted notice
+          // in another queued item, or count trailing edits as intact delivery.
+          const turn = n.mode === "turn" && name === "agent:query" && !payload?.queueId && typeof payload?.query === "string";
           const match = payload?.queueId === n.queueId || (!payload?.queueId && payload?.query === n.text) ||
-            (n.mode === "turn" && typeof payload?.query === "string" && payload.query.includes(n.text));
+            (turn && payload.query.includes(n.text));
           if (!cancelled && (!match || (name === "agent:queued-done" && !payload?.dropped))) continue;
-          const state = cancelled || payload?.dropped ? "dropped" :
-            typeof payload?.query === "string" && payload.query.includes(n.text) ? "consumed" : "modified";
+          const intact = payload?.query === n.text || (turn && payload.query.endsWith(n.text) && /\s/.test(payload.query.at(-n.text.length - 1)));
+          const state = cancelled || payload?.dropped ? "dropped" : intact ? "consumed" : "modified";
           try { this.updateSignal(task.id,n.requestKey,{state, ...(name === "agent:steer-submit" ? {mode:"steer" as const} : name === "agent:queued-submit" ? {mode:"queue" as const} : {})}); }
           catch(e) { console.error("[collaboration] notification receipt save failed",e); }
         }
       }
     }
     if (name === "agent:steer-submit" || name === "agent:queued-submit" || (name === "agent:queued-done" && payload?.dropped)) {
-      let deliveryInvalidated = false;
       for (const task of this.byRecipient(sessionId)) {
         const updates = (task.supplements ?? []).filter(u => (u.state === "pending" || u.state === "uncertain") && u.queueId === payload?.queueId);
         if (!updates.length) continue;
+        const query = typeof payload?.query === 'string' ? payload.query : '';
+        // A host-composed queue matches byte for byte, even if a later message
+        // quotes an earlier envelope. Only inspect boundaries after an edit.
+        const original = task.queueComposed === true && query === task.query;
+        const queued = updates.filter(u => u.mode === 'queue');
+        const matched = !original && queued.length ? intactQueueEntries(query, queued) : undefined;
         for (const update of updates) {
-          update.state = payload?.dropped ? "dropped" : (typeof payload?.query === "string" &&
-            (update.mode === "queue" ? payload.query.includes(update.text) : payload.query === update.text)) ? "consumed" : "modified";
+          const intact = update.mode === 'queue' ? original || matched?.has(update) : query === update.text;
+          update.state = payload?.dropped ? 'dropped' : intact ? 'consumed' : 'modified';
         }
         // A pre-correction delivery is no longer the final answer to this task.
-        if (!payload?.dropped && task.delivery) {
-          delete task.delivery;
-          deliveryInvalidated = true;
-        }
+        const deliveryInvalidated = !payload?.dropped && task.delivery;
+        if (deliveryInvalidated) delete task.delivery;
         task.revision = (task.revision ?? 0) + 1; task.updatedAt = Date.now();
         try { this.save(task); } catch (e) { console.error("[collaboration] supplement receipt save failed", e); }
+        if (deliveryInvalidated) this.notify(task.id);
       }
-      if (deliveryInvalidated) this.notify();
       if (name === "agent:steer-submit") return; // Never start a second task in the same turn.
     }
     if (name === "agent:queued-submit" || (name === "agent:queued-done" && payload?.dropped)) {
@@ -445,7 +493,7 @@ export class CollaborationTasks {
     const next = { ...task, delivery, revision: (task.revision ?? 0) + 1, updatedAt: Date.now() };
     // Report success only after durable storage; a failed save leaves memory unchanged.
     this.save(next); Object.assign(task, next);
-    this.notify();
+    this.notify(id);
     return { id, submitted: true };
   }
   private status(id: string) {
@@ -498,7 +546,14 @@ export class CollaborationTasks {
       (until === 'any' ? s.changed.length > 0 : s.changed.some(exceptional));
     let deadlineReached = false;
     let snapshot = inspect();
-    if (ms && !ready(snapshot)) {
+    // A notification can be consumed before the post-wake access check. If
+    // nothing is ready anymore, wait out the original deadline, not a new one.
+    let deadline: number | undefined;
+    while (ms && !deadlineReached && !ready(snapshot)) {
+      const now = performance.now();
+      const remaining = deadline === undefined ? ms : Math.ceil(deadline - now);
+      deadline ??= now + ms;
+      if (remaining <= 0) { deadlineReached = true; break; }
       await new Promise<void>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         let unsubscribe: (() => void) | undefined;
@@ -519,7 +574,7 @@ export class CollaborationTasks {
         try {
           unsubscribe = subscribeInvalidation?.(check);
           if (done) { unsubscribe?.(); return; }
-          timer = setTimeout(() => { deadlineReached = true; finish(); }, ms);
+          timer = setTimeout(() => { deadlineReached = true; finish(); }, remaining);
           check();
         } catch (e) { finish(e); }
       });
@@ -527,9 +582,8 @@ export class CollaborationTasks {
     }
     const results = [];
     let resultChars = 0;
-    // If an exception wakes an otherwise quiet batch, put its delivery on
-    // the first page even when several successful reports are large.
-    const changed = until === 'all' && !snapshot.settled
+    // Prioritize exceptions even when the last task is the one that failed.
+    const changed = until === 'all'
       ? [...snapshot.changed.filter(exceptional), ...snapshot.changed.filter(t => !exceptional(t))] : snapshot.changed;
     for (const status of changed) {
       const task = this.get(status.id);
@@ -567,19 +621,6 @@ export class CollaborationTasks {
     if (offset > t.text.length || (offset > 0 && /[\uDC00-\uDFFF]/.test(t.text[offset] ?? "") && /[\uD800-\uDBFF]/.test(t.text[offset - 1]!))) throw new Error("Invalid result offset");
     const text = unicodeSlice(t.text, offset, offset + limit), nextOffset = offset + text.length;
     return { id: t.id, sourceId: t.sourceId, recipientId: t.recipientId, state: t.state, terminal: taskTerminal(t.state), createdAt: t.createdAt, updatedAt: t.updatedAt, timing: taskTiming(t), error: t.error, text, nextOffset, hasMore: nextOffset < t.text.length, totalChars: t.text.length };
-  }
-  async wait(id: string, ms: number, signal?: AbortSignal) {
-    if (!Number.isInteger(ms) || ms < 0 || ms > 30000) throw new Error("waitMs must be 0–30000");
-    signal?.throwIfAborted();
-    if (!ms || taskTerminal(this.get(id).state)) return;
-    await new Promise<void>((resolve, reject) => {
-      const finish = () => { clearTimeout(timer); this.listeners.delete(check); signal?.removeEventListener("abort", abort); resolve(); };
-      const check = () => { if (taskTerminal(this.get(id).state)) finish(); };
-      const abort = () => { finish(); reject(signal?.reason ?? new Error("Cancelled")); };
-      const timer = setTimeout(finish, ms);
-      this.listeners.set(check, new Set([id])); signal?.addEventListener("abort", abort, { once: true });
-    });
-    signal?.throwIfAborted();
   }
   // Task transitions only affect their own watches. Signals and lifecycle
   // invalidations must still reach coordinators waiting on other tasks.

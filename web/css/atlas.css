@@ -1,13 +1,30 @@
 /* Ivory and Graphite inherit their palettes from styles.css. */
 :root[data-theme="blue"] {
   color-scheme: light;
-  --bg: #fafbfe; --bg2: #eef1f7; --bg3: #e4e9f3; --bg4: #d7dfed; --bg-elevated: #fff;
-  --text: #172338; --text-mid: #465670; --text-dim: #596981;
-  --accent: #3457cb; --accent-rgb: 52,87,203; --accent-hover: #2845af;
+  --bg: #f9fafd; --bg2: #eceff6; --bg3: #e1e6f1; --bg4: #d7dfed; --bg-elevated: #fff;
+  --text: #131f33; --text-dim: #354661; --text-mid: #4a5c78; --text-faint: #576883;
+  --accent: #2e4fc0; --accent-rgb: 46,79,192; --accent-hover: #2440a3;
+  --red: #9e3e4b; --red-rgb: 158,62,75; --red-dim: var(--red); --red-light: #ac4756;
+  --green: #366552; --green-rgb: 54,101,82; --green-dim: var(--green); --green-light: #40705d;
+  --cyan: #2e6078; --cyan-rgb: 46,96,120; --cyan-dim: var(--cyan); --cyan-light: #386b82;
+  --purple: #5f4d8c; --purple-rgb: 95,77,140;
+  --amber: #7d5720; --amber-rgb: 125,87,32;
+  --aqua: #2c6564; --aqua-rgb: 44,101,100;
+  --warning: var(--amber); --warning-rgb: var(--amber-rgb);
   --accent-light: #4763ca; --accent-dim: #304ca8; --on-accent: #fff;
-  --text-muted: var(--text-dim); --text-faint: var(--text-dim); --brand-inlay: var(--accent);
+  --text-muted: var(--text-faint); --brand-inlay: var(--accent);
+  --edge-highlight: rgb(255 255 255 / 92%);
   --border-light: rgb(23 35 56 / 8%); --border: rgb(23 35 56 / 12%); --border-mid: rgb(23 35 56 / 19%);
   --shadow-panel-lg: 0 2px 6px rgb(10 22 50 / 5%), 0 16px 48px rgb(10 22 50 / 14%);
+  --surface-inset: #f5f7fc;
+  --popover-bg: rgb(255 255 255 / 97%);
+  --sticky-footer-bg: rgb(249 250 253 / 92%);
+  --switch-track-off: rgb(19 31 51 / 16%);
+  --composer-border: rgb(23 35 56 / 13%);
+  --composer-focus-bg: #ffffff;
+  --composer-focus-border: rgba(var(--accent-rgb), 0.42);
+  --composer-shadow-idle: inset 0 1px 0 var(--edge-highlight), 0 2px 10px -2px rgb(19 31 51 / 4%), 0 1px 2px rgb(19 31 51 / 2.5%);
+  --composer-shadow-focus: inset 0 1px 0 rgb(255 255 255 / 98%), inset 0 0 0 .5px rgba(var(--accent-rgb), .11), 0 8px 24px -8px rgb(19 31 51 / 10%), 0 2px 6px -1px rgba(var(--accent-rgb), .075);
 }
 :root[data-theme] {
   --surface-selected: color-mix(in srgb, var(--accent) 13%, var(--bg-elevated));
@@ -17,38 +34,20 @@
 .title-bar .session-tab, .browser-pane header, .project-dialog, .permission-card, .toast {
   font-family: var(--font-sans); font-size: var(--fs-sm); line-height: 1.5;
 }
-.title-bar .session-tab, .browser-pane button, .project-dialog :is(button,input,select), .permission-card button {
-  border-radius: var(--radius-sm);
-}
-.title-bar .session-tab.active, .permission-head, .project-dialog-head, .browser-pane button[aria-pressed='true'] { font-weight: 550; }
-.project-dialog, .permission-card, .toast { border-radius: var(--radius-md); }
+.browser-pane button, .project-dialog :is(button,input,select), .permission-card button { border-radius: var(--radius-sm); }
+.title-bar .session-tab { font-size: var(--fs-nav); font-weight: 460; }
+.title-bar .session-tab.active { font-weight: 540; }
+.permission-head, .project-dialog-head, .browser-pane button[aria-pressed='true'] { font-weight: 550; }
+.project-dialog, .toast { border-radius: var(--radius-md); }
 .project-dialog { background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg); }
 .project-dialog::backdrop { background: rgb(31 29 24 / 36%); }
 .project-dialog :is(button,input,select):focus-visible, .permission-card button:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .browser-pane button[aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); }
-.usage-strip, .permission-countdown { font-variant-numeric: tabular-nums; }
-.usage-strip { font-size: var(--fs-xs); }
-.usage-strip .codex-quota, .quota-details {
-  --meter: var(--accent);
-  color: var(--text); font: 500 var(--fs-sm)/1.5 var(--font-sans);
-  font-variant-numeric: tabular-nums;
-}
-.usage-strip .codex-quota {
-  display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap;
-  font-size: var(--fs-xs); color: var(--text-mid); padding: 3px 7px;
-  border: none; border-radius: 7px; background: transparent; cursor: pointer;
-}
-.codex-quota::before { content: ''; width: 8px; height: 8px; border: 1.5px solid var(--meter); border-radius: 50%; }
-.usage-strip .codex-quota:hover, .usage-strip .codex-quota:has(+ :popover-open), .quota-details button:hover { background: var(--accent-soft); color: var(--accent); }
-.usage-strip .codex-quota:focus-visible, .quota-details button:focus-visible { outline: 2px solid var(--accent); }
-.quota-details {
-  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
-  width: min(276px, 100vw - 20px); max-height: calc(100dvh - 20px); overflow: auto;
-  white-space: normal; padding: 15px 16px 10px; border: 1px solid var(--border);
-  border-radius: 14px; background: var(--bg-elevated); box-shadow: var(--shadow-panel-lg);
-}
+.permission-countdown { font-variant-numeric: tabular-nums; }
+.quota-details button:hover { background: var(--accent-soft); color: var(--accent); }
+.quota-details button:focus-visible { outline: 2px solid var(--accent); }
 .quota-details header { font-weight: 650; }
 .quota-details section, .quota-details > div > div { margin-top: 14px; }
 .quota-details section > div:first-child, .quota-details > div > div, .quota-details footer { display: flex; align-items: center; justify-content: space-between; }
@@ -56,8 +55,8 @@
 .quota-details small, .quota-details p { color: var(--text-muted); font-size: var(--fs-xs); }
 .quota-track { height: 4px; margin: 6px 0 4px; border-radius: 4px; background: var(--border-light); }
 .quota-track i { display: block; height: 100%; border-radius: inherit; background: var(--meter); }
-.usage-strip .codex-quota[data-level=low], .quota-details [data-level=low] { --meter: var(--red); }
-.usage-strip .codex-quota[data-level=watch], .quota-details [data-level=watch] { --meter: var(--yellow, var(--accent)); }
+.quota-details [data-level=low] { --meter: var(--red); }
+.quota-details [data-level=watch] { --meter: var(--warning); }
 .quota-details footer { margin-top: 13px; padding-top: 8px; border-top: 1px solid var(--border-light); }
 .quota-details footer button { border: 0; background: transparent; color: var(--accent); font: inherit; cursor: pointer; border-radius: 6px; padding: 4px 7px; }
 .no-session-empty {
@@ -68,13 +67,12 @@
   box-shadow: 0 0 0 1px var(--accent-border), 0 12px 36px var(--accent-soft);
 }
 .welcome-hero .stream-empty-logo svg { inline-size: 48px; block-size: 48px; }
-.welcome-hero .welcome-title { font-weight: 650; letter-spacing: -.025em; text-wrap: balance; }
+.welcome-hero .welcome-title:lang(zh) { letter-spacing: -.005em; }
 .welcome-setup:not([hidden]) {
   background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 18px;
   box-shadow: var(--shadow-panel-lg);
 }
-.title-bar .session-tab.active { color: var(--accent); background: var(--bg-elevated); box-shadow: var(--shadow-control); }
-.title-bar .session-tab:not(.active):hover, .rail-tool-menu button:hover { background: var(--accent-soft); color: var(--accent); }
+.rail-tool-menu button:hover { background: var(--accent-soft); color: var(--accent); }
 .rail-tool-menu button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .welcome-setup .config-input:user-invalid { border-color: var(--red); }
 .title-bar button:focus-visible, .welcome-content button:focus-visible, .rail-tool-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }

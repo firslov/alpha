@@ -13,7 +13,7 @@ export interface ReasoningModel {
   reasoningLevels?: readonly string[];
 }
 export interface ReasoningProfile { levels: string[]; format: "effort" | "thinking" | "router" | "compatible"; defaultLevel?: string }
-export interface ThinkingState { model: string; provider: string; level: string; levels: string[]; supported: boolean; defaultLevel?: string }
+export interface ThinkingState { model: string; provider: string; level: string; levels: string[]; supported: boolean; defaultLevel?: string; codexFast?: boolean }
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 // Codex app metadata may include client modes (ultra delegates tasks). Only
@@ -127,7 +127,7 @@ export class SessionThinking {
     if (!Array.isArray(saved)) return;
     for (const item of saved.slice(-128)) {
       if (Array.isArray(item) && item.length === 2 && item.every(v => typeof v === "string")
-        && item[0].length < 512 && /^(default|off|on|none|minimal|low|medium|high|xhigh|max|ultra)$/.test(item[1])) this.selections.set(item[0], item[1]);
+        && item[0].length < 512 && /^[a-zA-Z0-9_.-]{1,64}$/.test(item[1])) this.selections.set(item[0], item[1]);
     }
   }
   restoreState() { return this.selections.size ? [...this.selections] : undefined; }

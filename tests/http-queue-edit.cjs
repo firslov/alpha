@@ -25,6 +25,14 @@ const {once}=require('node:events');
   const a=await api('/sessions',{cwd:e.dir}),b=await api('/sessions',{cwd:e.dir}),sid=a.instanceId;
   await api(`/${sid}/submit`,{query:'active'});
   const image=await api('/api/upload',{sessionId:sid,mimeType:'image/png',data:'aW1hZ2U='});
+  const other=await api('/api/upload',{sessionId:b.instanceId,mimeType:'image/png',data:'b3RoZXI='});
+  const prefix=image.id.slice(0,-1);
+  for(const id of [other.id,prefix]) {
+   const r=await call(`/${sid}/submit`,{query:'invalid ref',images:[{id,mimeType:'image/png'}]});
+   assert.equal(r.status,400,'reject another session or incomplete reference before queuing');
+  }
+  assert.equal((await call('/api/uploads/'+prefix)).status,404);
+  assert.equal((await call('/api/uploads/'+image.id)).status,200);
   const first=await api(`/${sid}/submit`,{query:'same'});
   const second=await api(`/${sid}/submit`,{query:'same',images:[{id:image.id,mimeType:'image/png'}]});
   assert(first.queued&&second.queued);assert.notEqual(first.queueId,second.queueId);
@@ -35,6 +43,7 @@ const {once}=require('node:events');
   assert.equal(withdrawn.query,'same');assert.equal(withdrawn.images[0].id,image.id);
   assert.deepEqual(await api(`/${sid}/queue/withdraw`,{id:second.queueId,requestId:'withdraw-test-request'}),withdrawn,'retry must recover same receipt');
   assert.equal((await call(`/${sid}/queue/withdraw`,{id:second.queueId,requestId:'other-client-request'})).status,409);
+  assert.equal((await call(`/${sid}/queue/withdraw`,{id:first.queueId,requestId:'withdraw-test-request'})).status,409,'one withdrawal request cannot remove two messages');
   assert.equal(bridges[0].isProcessing(),true);assert.equal(bridges[0].queryQueue.length,1);
   assert.deepEqual((await api(`/${sid}/queue`)).map(m=>m.id),[first.queueId]);
   const active=(await api('/sessions')).find(s=>s.instanceId===sid);assert.equal(active.isProcessing,true);assert.equal(active.queuedCount,1);

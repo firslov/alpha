@@ -18,7 +18,12 @@
       if (!visible.startsWith('**') || maskedSrc[offset - 1] === '*') return;
       // Be conservative around raw math and escaped punctuation. Marked masks
       // escapes as ++; desktop math is already extracted before parsing.
-      if (maskedSrc.includes('$') || maskedSrc.includes('++')) return;
+      if (maskedSrc.includes('$')) return;
+      // Compare only the unconsumed suffix with its source. Earlier literal
+      // ++ (e.g. C++) must not disable the next label.
+      for (let i = visible.indexOf('++'); i >= 0; i = visible.indexOf('++', i + 1)) {
+        if (!src.startsWith('++', i)) return;
+      }
       const close = visible.indexOf('**', 2);
       if (close < 3 || visible[close - 1] === '*' || visible[close + 2] === '*') return;
       const text = src.slice(2, close);

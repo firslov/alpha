@@ -16,6 +16,14 @@ export function pluginHost(hasBrowser: boolean) {
 export const PLUGIN_DISABLED = 'ashub.plugins.disabled';
 export const BUNDLED_ENABLED = 'ashub.plugins.bundledEnabled';
 export const BUNDLED_REMOVED = 'ashub.plugins.bundledRemoved';
+export const PROJECT_ID = 'ashub.plugins.projectManagementId';
+const identityKeys = new Map([
+  ['ashub-project-management', PROJECT_ID],
+  ['ashub-scheduled-tasks', 'ashub.plugins.scheduledTasksId'],
+  ['ashub-voice-input', 'ashub.plugins.voiceInputId'],
+]);
+export const managedIdentityKeys = [...identityKeys.values()];
+export const isAppManagedPackage = (id: string) => identityKeys.has(id) || id === 'ashub-browser-automation' || id === 'ashub-image-display';
 const bundledRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../examples/extensions');
 const bundledApps = new Map([
   'project-management', 'browser-automation', 'image-display', 'multi-machine',
@@ -29,10 +37,11 @@ export function includedPackageIds(entry: PluginEntry): string[] {
     .filter((id): id is string => !!id && bundledApps.has(id)))];
 }
 export const bundledPluginId = (name: string) => createHash('sha256').update('ashub-bundled:' + name).digest('hex').slice(0, 24);
+const reserved = new Set([...bundledApps.keys()].map(bundledPluginId));
 const scripts = ['.js', '.mjs', '.ts', '.tsx', '.mts'];
 export interface PluginEntry {
   id: string; name: string; source: string; enabled: boolean; specifier: string;
-  bundled?: boolean; includedApp?: boolean; damagedAppId?: string; description?: string; directoryNames: string[]; configuredSpecs?: string[]; version?: string; configNamespaces?: string[]; packageRoot?: string; packageName?: string;
+  bundled?: boolean; appManaged?: boolean; legacyDisabled?: boolean; includedApp?: boolean; damagedAppId?: string; description?: string; directoryNames: string[]; configuredSpecs?: string[]; version?: string; configNamespaces?: string[]; packageRoot?: string; packageName?: string;
   manifest?: NormalizedPluginManifest; compatibility?: PluginCompatibility; compatibilityError?: string;
   sessionEnabled: boolean; sessionSpecifier?: string; applicationSpecifier?: string;
 }
@@ -138,7 +147,7 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
     }
     // Older installations may still have an explicit or unpacked copy. Never
     // let it register a second provider or override the shipped one.
-    if ([manifest?.id, metadata.packageName, spec, damagedAppId].includes('ashub-kimi-coding-plan')) return;
+    if ([manifest?.id, metadata.packageName, spec].includes('ashub-kimi-coding-plan')) return;
     const id = bundledId ? bundledPluginId(bundledId) : createHash('sha256').update(resolved).digest('hex').slice(0, 24);
     if (!directoryName && !bundledId) explicitIds.set(id, [...(explicitIds.get(id) ?? []), spec]);
     const existing = entries.get(id);
@@ -171,16 +180,65 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
     if (dir && fs.existsSync(path.join(full, 'ashub-plugin.json'))) add(full, entry.name);
     else if (index || (!dir && scripts.some(ext => entry.name.endsWith(ext)))) add(index ?? full, dir ? entry.name : entry.name.replace(/\.[^.]+$/, ''));
   }
-  // A user's installed copy keeps its original identity, toggle and consent.
-  const installed = new Set([...entries.values()].flatMap(includedPackageIds));
+  // Retain installation identity for ledgers, message grants and secrets, never ZIP code.
+  const installed = new Set<string>();
+  const previous = new Map<string, PluginEntry[]>();
+  for (const entry of entries.values()) {
+    for (const id of includedPackageIds(entry)) {
+      installed.add(id);
+      if (!isAppManagedPackage(id)) continue;
+      entries.delete(entry.id);
+      if (identityKeys.has(id)) previous.set(id, [...(previous.get(id) ?? []), entry]);
+    }
+  }
+  const identities = new Set<string>();
+  for (const [id, key] of identityKeys) {
+    const pinned = settings[key];
+    if (pinned === undefined) continue;
+    if (typeof pinned !== 'string' || !/^[a-f0-9]{24}$/.test(pinned) || identities.has(pinned) ||
+        (reserved.has(pinned) && pinned !== bundledPluginId(id))) throw Error(`Invalid built-in identity: ${id}`);
+    identities.add(pinned);
+  }
   for (const [id, name] of bundledApps) {
     const dir = path.join(bundledRoot, name);
-    if (!installed.has(id) && !(settings[BUNDLED_REMOVED] ?? []).includes(id) && fs.existsSync(path.join(dir, 'ashub-plugin.json'))) add(dir, undefined, id);
+    if (isAppManagedPackage(id)) {
+      const shipped = bundledPluginId(id);
+      const key = identityKeys.get(id);
+      const pinned = key && settings[key];
+      const copies = previous.get(id) ?? [];
+      const legacy = copies.find(p => p.id === pinned) ?? (!pinned && copies.length === 1 ? copies[0] : undefined);
+      const ambiguous = !pinned && (copies.length > 1 || !!legacy?.compatibilityError ||
+        !!legacy && (identities.has(legacy.id) || includedPackageIds(legacy).length !== 1));
+      const runtimeId = pinned ?? (ambiguous ? shipped : legacy?.id ?? shipped);
+      entries.delete(runtimeId);
+      add(dir, undefined, id);
+      const entry = entries.get(shipped);
+      if (!entry) continue;
+      entries.delete(shipped);
+      entry.id = runtimeId;
+      entry.appManaged = true;
+      if (key) {
+        const wasEnabled = runtimeId === shipped
+          ? (settings[BUNDLED_ENABLED] ?? []).includes(shipped) && !(settings[BUNDLED_REMOVED] ?? []).includes(id)
+          : legacy ? explicitIds.has(runtimeId) || !legacy.directoryNames.some(n => (settings.disabledExtensions ?? []).includes(n))
+          : (settings[BUNDLED_ENABLED] ?? []).includes(runtimeId);
+        entry.legacyDisabled = !wasEnabled || (settings[PLUGIN_DISABLED] ?? []).includes(runtimeId) ||
+          (settings['ashub.features.disabled'] ?? []).includes('plugin-' + runtimeId);
+      }
+      if (ambiguous || entry.packageName !== id || entry.manifest?.id !== id) {
+        entry.compatibilityError = ambiguous ? `Check duplicate or damaged installations: ${id}` : `Missing built-in package: ${id}`;
+        entry.compatibility = {compatible:false,errors:[entry.compatibilityError]};
+        entry.sessionEnabled = false;
+      }
+      entries.set(runtimeId, entry);
+    } else if (!installed.has(id) && !(settings[BUNDLED_REMOVED] ?? []).includes(id) && fs.existsSync(path.join(dir, 'ashub-plugin.json'))) add(dir, undefined, id);
   }
   for (const entry of entries.values()) {
     if (includedPackageIds(entry).length) entry.includedApp = true;
     entry.configuredSpecs = explicitIds.get(entry.id);
     const explicit = explicitIds.has(entry.id);
+    // Built-ins no longer have a user-facing switch. Never activate ambiguous legacy identities.
+    if (entry.appManaged) { entry.enabled = !entry.compatibilityError; continue; }
     if (entry.bundled) { entry.enabled = (settings[BUNDLED_ENABLED] ?? []).includes(entry.id); continue; }
     entry.enabled = !(settings[PLUGIN_DISABLED] ?? []).includes(entry.id) && (explicit || !entry.directoryNames.some(n => (settings.disabledExtensions ?? []).includes(n)));
   }
@@ -221,6 +279,30 @@ export function pluginCatalog(file: string, host: PluginHostEnvironment = {}): P
   }
   return [...entries.values()];
 }
+// Pin once at Hub startup, never during catalog reads. Removing an obsolete
+// ZIP folder later must not move a service to a different data directory.
+export function pinManagedPlugins(file: string, host: PluginHostEnvironment = {}) {
+  const settings = readPluginSettings(file);
+  if (managedIdentityKeys.every(key => settings[key])) return;
+  const pending = new Map<string, PluginEntry>();
+  for (const entry of pluginCatalog(file, host)) {
+    const key = identityKeys.get(entry.packageName ?? '');
+    if (key && !settings[key] && entry.appManaged && !entry.compatibilityError) pending.set(key, entry);
+  }
+  if (pending.size) updateSettingsFile(file, data => {
+    for (const [key, entry] of pending) {
+      if (data[key] != null) continue;
+      data[key] = entry.id;
+      // First activation can follow removal of the old scheduler directory.
+      // Pin its prior switch with its identity, never infer consent from absence.
+      if (entry.packageName !== 'ashub-scheduled-tasks' || entry.id === bundledPluginId(entry.packageName)) continue;
+      const enabled = new Set<string>(data[BUNDLED_ENABLED] ?? []);
+      if (entry.legacyDisabled) enabled.delete(entry.id); else enabled.add(entry.id);
+      data[BUNDLED_ENABLED] = [...enabled];
+    }
+    return data;
+  });
+}
 // Only an explicit reinstall clears an uninstall marker. The application
 // resources remain read-only, and a manual installation always takes priority.
 export function restorableApps(file: string, catalog?: PluginEntry[], platform: string = process.platform): { id: string; name: string }[] {
@@ -228,7 +310,7 @@ export function restorableApps(file: string, catalog?: PluginEntry[], platform: 
   const present = new Set((catalog ?? pluginCatalog(file, { platform })).flatMap(includedPackageIds));
   return removed.flatMap(id => {
     const folder = bundledApps.get(id);
-    if (!folder || present.has(id)) return [];
+    if (isAppManagedPackage(id) || !folder || present.has(id)) return [];
     try {
       const root = path.join(bundledRoot, folder);
       const manifest = readPluginManifest(root, id);
@@ -238,34 +320,49 @@ export function restorableApps(file: string, catalog?: PluginEntry[], platform: 
     } catch { return []; }
   });
 }
-export function setPluginEnabled(file: string, id: string, enabled: boolean, host?: PluginHostEnvironment): void {
+// Do not normalize unrelated entries during a reversible settings change.
+function toggleFlag(values: string[] = [], id: string, present: boolean) {
+  if (!present) return values.filter(value => value !== id);
+  return values.includes(id) ? values : [...values, id];
+}
+export function setPluginEnabled(file: string, id: string, enabled: boolean, host?: PluginHostEnvironment) {
+  const changes = new Map<string, { before?: string[]; affected: Set<string> }>();
   const catalog = pluginCatalog(file, host);
   const plugin = catalog.find(p => p.id === id);
   if (!plugin) throw new Error('Plugin no longer installed; refresh the list');
   if (enabled && plugin.includedApp && plugin.compatibilityError) throw new Error(plugin.compatibilityError);
   updateSettingsFile(file, data => {
+    if (plugin.appManaged) throw new Error('Built into alpha; cannot toggle this plugin');
+    const writeFlags = (key: string, next: string[]) => {
+      const before: string[] | undefined = data[key];
+      const old = new Set(before), updated = new Set(next);
+      const affected = new Set([...old, ...updated].filter(value => old.has(value) !== updated.has(value)));
+      if (!affected.size) return;
+      changes.set(key, { before, affected });
+      data[key] = next;
+    };
     if (plugin.bundled) {
-      const selected = new Set<string>(data[BUNDLED_ENABLED] ?? []);
-      if (enabled) selected.add(id); else selected.delete(id);
-      data[BUNDLED_ENABLED] = [...selected];
+      writeFlags(BUNDLED_ENABLED, toggleFlag(data[BUNDLED_ENABLED], id, enabled));
       return data;
     }
     if (!enabled && plugin.includedApp) {
       const bundledIds = new Set(includedPackageIds(plugin).map(bundledPluginId));
-      if (data[BUNDLED_ENABLED]) data[BUNDLED_ENABLED] = data[BUNDLED_ENABLED].filter((value: string) => !bundledIds.has(value));
+      if (data[BUNDLED_ENABLED]) writeFlags(BUNDLED_ENABLED, data[BUNDLED_ENABLED].filter((value: string) => !bundledIds.has(value)));
     }
-    const disabled = new Set<string>(data[PLUGIN_DISABLED] ?? []);
-    if (enabled) disabled.delete(id); else disabled.add(id);
+    const disabled = toggleFlag(data[PLUGIN_DISABLED], id, !enabled);
     if (enabled && Array.isArray(data.disabledExtensions)) {
       const removed = new Set(data.disabledExtensions.filter((n: string) => plugin.directoryNames.includes(n)));
       for (const other of catalog) {
-        if (!other.enabled && other.id !== id && other.directoryNames.some(name => removed.has(name))) disabled.add(other.id);
+        if (!other.enabled && other.id !== id && !disabled.includes(other.id) && other.directoryNames.some(name => removed.has(name))) {
+          disabled.push(other.id);
+        }
       }
-      data.disabledExtensions = data.disabledExtensions.filter((n: string) => !removed.has(n));
+      writeFlags('disabledExtensions', data.disabledExtensions.filter((n: string) => !removed.has(n)));
     }
-    data[PLUGIN_DISABLED] = [...disabled];
+    writeFlags(PLUGIN_DISABLED, disabled);
     return data;
   });
+  return changes;
 }
 
 

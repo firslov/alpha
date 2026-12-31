@@ -425,15 +425,16 @@ export function createDebugWorkflowTool<Agent extends ResolvedAgent>(host: Host<
         // Never share it across starts, projects, hosts or unknown write receipts.
         const covered = action === 'resume' && (active.resumeUntil ?? 0) > Date.now();
         delete active.resumeUntil;
-        let grant = false;
+        // Start the window at the user's decision, not after a slow catalog refresh.
+        let grantedUntil: number | undefined;
         if (!covered) {
-          const allowed = host.approveDebug ? await host.approveDebug(preview, signal, () => { grant = true; })
+          const allowed = host.approveDebug ? await host.approveDebug(preview, signal, () => { grantedUntil = Date.now() + 600_000; })
             : await host.approve(preview, signal);
           if (allowed !== true) return result({ state: 'denied' }, true);
+          await validate(active, signal);
         }
-        await validate(active, signal);
         signal.throwIfAborted();
-        if (grant) active.resumeUntil = Date.now() + 600_000;
+        if (grantedUntil !== undefined) active.resumeUntil = grantedUntil;
         if (covered) onChunk?.('已使用本次调试的单次继续授权 / Used one approved resume.\n');
         if (!runId) {
           while (runs.size >= maxRuns) runs.delete(runs.keys().next().value!);

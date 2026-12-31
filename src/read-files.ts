@@ -3,7 +3,7 @@ import { unicodeSlice } from './unicode.js';
 
 // Do not make the model guess which part of the requested range it received.
 // Retain complete numbered lines, except when the very first line is too long.
-function excerpt(text: string): string {
+export function excerpt(text: string): string {
   if (text.length <= 4800) return text;
   const end = text.lastIndexOf('\n', 4800);
   if (end > 0) {
@@ -22,7 +22,7 @@ type Read = (range: Range, signal: AbortSignal) => Promise<{content: unknown; is
 export function readFiles(read: Read): ToolDefinition {
   return {
     name: 'read_files', readOnly: true,
-    description: 'Read 2–5 already located, independent text ranges in parallel, in input order. Not for searching or paging through a file. Default 60 lines, max 120 per range. For a single range, longer text or images use read_file.',
+    description: 'Batch 2–5 known independent text ranges, including specs and source together when paths are known. Parallel, returned in order. No search or paging. Default 60 lines, max 120 each. Single range, long text or images: read_file.',
     input_schema: { type:'object', additionalProperties:false, required:['files'], properties:{files:{type:'array', minItems:2, maxItems:5,
       items:{type:'object', additionalProperties:false, required:['path'], properties:{path:{type:'string',minLength:1,maxLength:4096}, offset:{type:'integer',minimum:1}, limit:{type:'integer',minimum:1,maximum:120}}}}} },
     async execute(args, _, context) {

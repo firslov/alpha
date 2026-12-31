@@ -55,14 +55,17 @@ export class BackendConnections {
                 active();
                 if (!identifier(key) || !adapter || typeof adapter.request !== 'function' || typeof adapter.subscribe !== 'function' || typeof adapter.online !== 'function' || typeof adapter.label !== 'string' || !adapter.label.trim() || adapter.label.length > 160)
                     throw fail('Invalid backend');
-                if (adapter.managementResource !== undefined && !identifier(adapter.managementResource)) throw fail('Invalid management resource');
+                const resource = adapter.managementResource;
+                if (resource !== undefined && !identifier(resource)) throw fail('Invalid management resource');
                 if (adapter.status !== undefined && typeof adapter.status !== 'function') throw fail('Invalid backend status');
+                active(); // Registration metadata getters can synchronously revoke the binding.
                 const id = createHash('sha256').update(plugin + '\0' + key).digest('hex').slice(0, 32);
                 if (this.entries.has(id))
                     throw fail('Backend already registered', 409);
                 const entry: Entry = { id, plugin, adapter, controller: new AbortController() };
                 this.entries.set(id, entry);
-                if (adapter.managementResource) this.owners.set(id, { plugin, resource: adapter.managementResource });
+                if (resource) this.owners.set(id, { plugin, resource });
+                else this.owners.delete(id);
                 const dispose = () => { entry.controller.abort(); if (this.entries.get(id) === entry)
                     this.entries.delete(id); signal.removeEventListener('abort', dispose); };
                 signal.addEventListener('abort', dispose, { once: true });
@@ -72,13 +75,25 @@ export class BackendConnections {
                     current();
                     if (!adapter.online()) throw fail('Backend offline', 503);
                     if (!this.options.open) throw fail('Desktop window unavailable', 501);
-                    await this.options.open(id, adapter.label);
+                    const label = adapter.label;
+                    current(); // Plugin callbacks and getters may dispose their own registration.
+                    await this.options.open(id, label);
                     current();
                 } });
             },
         });
     }
-    list() { return [...this.entries.values()].map(e => ({ id: e.id, label: e.adapter.label, online: e.adapter.online() })); }
+    list() {
+        // Adapter callbacks can synchronously revoke this or another registration.
+        const rows = [];
+        for (const entry of [...this.entries.values()]) {
+            if (entry.controller.signal.aborted) continue;
+            const label = entry.adapter.label;
+            if (!entry.controller.signal.aborted) rows.push({ entry, label, online: entry.adapter.online() });
+        }
+        return rows.filter(({ entry }) => !entry.controller.signal.aborted && this.entries.get(entry.id) === entry)
+            .map(({ entry, label, online }) => ({ id: entry.id, label, online }));
+    }
     async handle(req: IncomingMessage, res: ServerResponse, read: (req: IncomingMessage) => Promise<string>): Promise<boolean> {
         const url = new URL(req.url ?? '/', 'http://localhost');
         if (url.pathname !== '/api/backends' && !url.pathname.startsWith('/api/backends/'))
@@ -107,31 +122,51 @@ export class BackendConnections {
             if (!entry || entry.controller.signal.aborted)
                 throw fail('Backend unavailable', 410);
             cancel = new AbortController();
-            const abort = () => cancel!.abort();
+            const abort = () => {
+                cancel!.abort();
+                // A plugin may ignore its signal; never leave its client waiting.
+                if (!res.headersSent && !res.destroyed && !res.writableEnded) json(410, { error: 'Backend unavailable' });
+            };
             entry.controller.signal.addEventListener('abort', abort, { once: true });
             res.on('close', abort);
             cleanup = () => { entry.controller.signal.removeEventListener('abort', abort); res.removeListener('close', abort); };
             const current = () => { cancel!.signal.throwIfAborted(); if (this.entries.get(entry.id) !== entry)
                 throw fail('Backend changed', 409); };
+            const method = <K extends keyof BackendAdapter>(key: K): BackendAdapter[K] => {
+                const value = entry.adapter[key];
+                current(); // Accessors can revoke the registration before invocation.
+                return value;
+            };
+            const online = method('online').call(entry.adapter);
+            current();
             if (match[2] === 'info' && req.method === 'GET') {
-                json(200, { id: entry.id, label: entry.adapter.label, online: entry.adapter.online(), status: entry.adapter.status?.() ?? (entry.adapter.online() ? 'online' : 'offline') });
+                const label = entry.adapter.label;
+                current();
+                const status = method('status')?.call(entry.adapter) ?? (online ? 'online' : 'offline');
+                current();
+                json(200, { id: entry.id, label, online, status });
                 return true;
             }
-            if (!entry.adapter.online())
+            if (!online)
                 throw fail('远程电脑离线，草稿已保留', 503);
             if (match[2] === 'request' && req.method === 'POST') {
-                const body = JSON.parse(await read(req));
+                const raw = await read(req);
                 current();
-                if (!operations.has(body.op) || !body.args || typeof body.args !== 'object' || Array.isArray(body.args))
+                let body;
+                try { body = JSON.parse(raw); } catch { throw fail('Invalid backend request'); }
+                if (!body || !operations.has(body.op) || !body.args || typeof body.args !== 'object' || Array.isArray(body.args))
                     throw fail('Unsupported backend operation');
                 // Remote clients never gain persistent/local-desktop approval authority.
                 if (body.op === 'permission' && (body.args.sessionWide || body.args.onceOnly === false))
                     throw fail('Only one-time remote approvals are supported', 403);
-                const result = await entry.adapter.request(body.op, body.args, cancel.signal);
+                const result = await method('request').call(entry.adapter, body.op, body.args, cancel.signal);
                 current();
-                if (JSON.stringify(result ?? null).length > 8 * 1024 * 1024)
+                const payload = JSON.stringify(result ?? null);
+                current();
+                if (payload.length > 8 * 1024 * 1024)
                     throw fail('Backend response too large', 413);
-                json(200, result ?? null);
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(payload);
                 return true;
             }
             if (match[2] === 'events' && req.method === 'GET') {
@@ -141,14 +176,20 @@ export class BackendConnections {
                 const viewerId = url.searchParams.get('viewer'), attempt = url.searchParams.get('attempt');
                 const viewer = viewerId && attempt && /^[A-Za-z0-9_-]{36}$/.test(viewerId) && /^[1-9]\d{0,14}$/.test(attempt)
                     ? { id: viewerId, attempt } : undefined;
+                const subscribe = method('subscribe');
                 res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
                 res.write(': connected\n\n');
                 const timer = setInterval(() => { if (!res.destroyed)
                     res.write(': heartbeat\n\n'); }, 15000);
-                const close = () => res.end();
+                // A subscription can still be pending when its first event cancels the stream.
+                const close = () => {
+                    clearInterval(timer);
+                    cleanup();
+                    if (!res.writableEnded && !res.destroyed) res.end();
+                };
                 cancel.signal.addEventListener('abort', close, { once: true });
                 try {
-                    await entry.adapter.subscribe(session, event => {
+                    await subscribe.call(entry.adapter, session, event => {
                         // Adapter callbacks can arrive after cancellation or normal stream completion.
                         if(cancel!.signal.aborted || this.entries.get(entry.id)!==entry || res.destroyed || res.writableEnded)return;
                         const text = JSON.stringify(event); if (text.length > 6 * 1024 * 1024 || res.writableLength > 8 * 1024 * 1024) {
@@ -157,14 +198,15 @@ export class BackendConnections {
                     } res.write('data: ' + text + '\n\n'); }, cancel.signal, viewer);
                 }
                 finally {
-                    clearInterval(timer);
                     cancel.signal.removeEventListener('abort', close);
-                    res.end();
+                    close();
                 }
                 return true;
             }
-            if (match[2] === 'resource' && ['GET', 'HEAD'].includes(req.method ?? '') && entry.adapter.resource) {
-                const data = await entry.adapter.resource({ ...Object.fromEntries(url.searchParams), method: req.method! }, cancel.signal);
+            if (match[2] === 'resource' && ['GET', 'HEAD'].includes(req.method ?? '')) {
+                const resource = method('resource');
+                if (!resource) throw fail('Unsupported backend operation', 405);
+                const data = await resource.call(entry.adapter, { ...Object.fromEntries(url.searchParams), method: req.method! }, cancel.signal);
                 current();
                 if (data.data.byteLength > 32 * 1024 * 1024)
                     throw fail('File exceeds preview limit', 413);
@@ -180,10 +222,14 @@ export class BackendConnections {
             throw fail('Unsupported backend operation', 405);
         }
         catch (e: any) {
+            if (res.destroyed || res.writableEnded) return true;
             if (res.headersSent)
                 res.end();
-            else
-                json(e.status ?? 502, { error: e.name === 'AbortError' ? 'Connection closed' : e.status ? e.message : '后端请求失败，请检查连接' });
+            else {
+                const status = e?.status;
+                const valid = Number.isInteger(status) && status >= 400 && status <= 599;
+                json(valid ? status : 502, { error: e?.name === 'AbortError' ? 'Connection closed' : valid && typeof e.message === 'string' ? e.message : '后端请求失败，请检查连接' });
+            }
             return true;
         }
         finally {

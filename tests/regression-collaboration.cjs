@@ -13,7 +13,17 @@ test('unrelated task completions do not rescan a waiting batch', async t => {
   tasks.status=id=>{reads++;return status(id)};
   const wait=tasks.waitMany(watched,1000,undefined,()=>scans++);
   scans=reads=0;
-  for(let i=0;i<12;i++) tasks.finish(tasks.create('other',`worker${i}`,'read','read').id,'completed');
+  for(let i=0;i<12;i++) {
+    const task=tasks.create('other',`worker${i}`,'read','read');
+    tasks.start(task.id);
+    tasks.deliver(task.id,task.recipientId,{summary:'done',artifacts:[],unresolved:[]});
+    if(i===0){
+      tasks.prepareSupplement(task.id,{requestKey:'new-input',message:'edit',text:'edit',queueId:'update',mode:'steer',state:'pending'});
+      tasks.event(task.recipientId,'agent:steer-submit',{queueId:'update',query:'edit'});
+      assert.equal(task.delivery,undefined);
+    }
+    tasks.finish(task.id,'completed');
+  }
   const unrelated={scans,reads};
   tasks.finish(watched[0].id,'failed');
   const result=await wait;
@@ -291,6 +301,11 @@ test('read-only lookup by original dispatch key retains the sender/project scope
   assert.equal(recovered.list().length,1);
   f.projects.update({action:'members',id:f.project.id,remove:[f.b.id]},()=>true);
   assert.equal((await run(f.a,{requestKey:key})).isError,true);
+  // Both conversations remain participants, but their old receipts did not move.
+  f.projects.update({action:'create',cwd:f.e.dir,name:'New team',add:[f.a.id,f.b.id]},()=>true);
+  assert.equal((await run(f.a,{requestKey:key})).isError,true);
+  assert.equal((await run(f.a,{id:sent.taskId})).isError,true);
+  await assert.rejects(createConversationAccess(f.b.id,runtime).waitTasks([{id:sent.taskId}],0),/outside this project/);
   assert.equal(recovered.list().length,1);
 });
 
@@ -359,13 +374,13 @@ test('queued task output belongs to its own turn; dropped tasks cannot finish th
   const first=await f.access.send(f.b.id,'first');
   f.b.bridge.supportsQueue=true;f.b.bridge.isProcessing=()=>true;f.b.bridge.submit=async()=>({stopReason:'queued'});
   const second=await f.access.send(f.b.id,'second'), dropped=await f.access.send(f.b.id,'third');await tick();
-  assert.equal(f.b.queuedQueries.length,2);
+  assert.equal(f.b.queuedItems.size,2);
   f.routeEvent(f.b,{name:'agent:queued-done',payload:{query:f.tasks.get(dropped.taskId).query,dropped:true}});
   assert.equal(f.b.isProcessing,true,'dropping a queued task must not end the running turn');
   assert.equal(f.tasks.get(dropped.taskId).state,'cancelled');assert.equal(f.tasks.get(first.taskId).state,'running');
   done({stopReason:'done'});await tick();
   f.routeEvent(f.b,{name:'agent:queued-submit',payload:{query:f.tasks.get(second.taskId).query}});
-  assert.equal(f.b.queuedQueries.length,0);
+  assert.equal(f.b.queuedItems.size,0,'legacy events without queue IDs also drain the queue');
   f.routeEvent(f.b,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'SECOND'}]}});
   f.routeEvent(f.b,{name:'agent:queued-done',payload:{}});
   assert.equal(f.tasks.get(second.taskId).text,'SECOND');assert.equal(f.tasks.get(second.taskId).state,'completed');
@@ -388,6 +403,8 @@ test('final errors, cancellation and restart are distinct from completion; membe
   const queued=f.tasks.create(f.a.id,f.b.id,'pending','pending');
   const reload=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));
   assert.equal(reload.get(queued.id).state,'interrupted');
+  f.projects.update({action:'create',cwd:f.e.dir,name:'New team',add:[f.a.id,f.b.id]},()=>true);
+  await assert.rejects(f.access.task(third.taskId),/outside this project/,'unkeyed send still belongs to the original project');
 });
 test('waiting can be cancelled; closing recipient settles receipts; status excludes expired permissions',async t=>{
   const f=await setup(t);f.b.bridge.submit=()=>new Promise(()=>{});
@@ -538,6 +555,14 @@ test('one bounded wave wait replaces multiple progress round trips without hidin
  const deferred=await f.access.waitTasks(blockedResult.cursors,0,undefined,undefined,'all');
  assert.equal(blockedResult.results.length+deferred.results.length,5);
  assert(!deferred.results.some(r=>r.id===issue.id));
+ const last=make();
+ const finalWait=f.access.waitTasks([...earlier,last].map(t=>({id:t.id})),600000,undefined,undefined,'all');
+ f.tasks.finish(last.id,'failed','last member failed');
+ const headPage=await finalWait;
+ assert.equal(headPage.results[0].error,'last member failed');
+ assert.equal(headPage.hasMore,true);
+ const tailPage=await f.access.waitTasks(headPage.cursors,0,undefined,undefined,'all');
+ assert.deepEqual([...headPage.results,...tailPage.results].map(r=>r.id),[last.id,...earlier.map(t=>t.id)]);
  await assert.rejects(f.access.waitTasks([{id:stillQueued.id}],0,undefined,undefined,'invalid'),/until/);
  assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
 });
@@ -593,8 +618,12 @@ test('wait cancels promptly on abort, membership changes, source closure and shu
  controller.abort();await assert.rejects(aborted);
  assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
  const removed=f.access.waitTasks([{id:task.id}]);
+ const guard=new AbortController();
+ const single=f.access.task(task.id,0,30000,guard.signal).catch(e=>e);
  f.projects.update({action:'members',id:f.project.id,remove:[f.b.id]},()=>true);
  await assert.rejects(removed,/outside this project/);
+ guard.abort(); // A pending single wait must already have observed the removal.
+ assert.match((await single).message,/outside this project/);
  assert.equal(f.tasks.listeners.size,0);assert.equal(f.projects.listeners.size,0);
  f.projects.update({action:'members',id:f.project.id,add:[f.b.id]},()=>true);
  const closed=f.access.waitTasks([{id:task.id}]);
@@ -645,8 +674,12 @@ test('attention outside the watched batch is excluded once its member leaves',as
  const watched=f.tasks.create(f.a.id,f.b.id,'watch','watch'), blocker=f.tasks.create(f.a.id,peer.id,'work','work');
  f.tasks.start(blocker.id);
  f.tasks.prepareSignal(blocker.id,{requestKey:'attention-1',message:'issue',text:'issue',queueId:'notice',mode:'steer',state:'pending',createdAt:1000});
+ const list=t.mock.method(f.projects,'list');
  const first=await f.access.waitTasks([{id:watched.id}],0);
  assert.equal(first.reason,'attention');assert.equal(first.attention[0].taskId,blocker.id);
+ assert.equal(list.mock.callCount(),1,'other pending notices share this inspection’s membership read');
+ const guard=new AbortController(),single=f.access.task(watched.id,0,30000,guard.signal);
+ await tick();guard.abort();await assert.rejects(single,{name:'AbortError'},'a different blocker must not end a transcript wait');
  f.projects.update({action:'members',id:f.project.id,remove:[peer.id]},()=>true);
  const next=await f.access.waitTasks(first.cursors,0);
  assert.equal(next.reason,'timeout');assert.equal(next.attention,undefined);
@@ -734,15 +767,39 @@ test('new generic tools forward cancellation, use concise wait by default, and e
  assert.deepEqual(plain(calls[1][1]),value);assert.equal(calls[1][2],controller.signal);
  controller.abort();assert((await wait.execute({targets:[{id:'test'}]},null,{signal:controller.signal})).isError);
  assert((await deliver.execute({id:'test',...value},null,{signal:controller.signal})).isError);assert.equal(calls.length,2);
+ const cursors=[{id:'first',afterRevision:3,afterState:'completed'},{id:'pending',afterRevision:1,afterState:'running'}];
+ const snapshot={reason:'changed',deadlineReached:true,results:[{id:'first'}],cursors,hasMore:false};
+ let response=snapshot;
+ const bounded=conversationTools({...f.access,waitTasks:async(...args)=>{calls.push(args);return response;}},()=>120000)
+   .find(t=>t.name==='conversation_wait');
+ const result=JSON.parse((await bounded.execute({targets:cursors,until:'all'})).content);
+ assert.equal(calls.at(-1)[1],120000);assert.equal(calls.at(-1)[4],'all');
+ assert.equal(result.waitSlice.remainingMs,480000);assert.deepEqual(result.cursors,cursors);
+ assert.deepEqual(result.results,snapshot.results);assert(!result.deadlineReached);
+ for(const waitMs of [0,500,120000]){
+   assert.deepEqual(JSON.parse((await bounded.execute({targets:cursors,waitMs})).content),snapshot);
+   assert.equal(calls.at(-1)[1],waitMs);
+ }
+ for(const reason of ['attention','input','settled','changed','timeout']){
+   response={reason,cursors};const r=JSON.parse((await bounded.execute({targets:cursors})).content);
+   assert.equal(!!r.waitSlice,reason==='timeout');assert.equal(r.reason,reason);
+ }
+ const count=calls.length;
+ for(const waitMs of [-1,1200001,150000.5,'150000'])assert((await bounded.execute({targets:cursors,waitMs})).isError);
+ assert.equal(calls.length,count);
 });
 
 test('large simultaneous deliveries stay below the kernel limit and cursors never skip deferred results',async t=>{
  const f=await setup(t), targets=[], expected=new Map();
  const large={summary:'结'.repeat(2000),artifacts:Array.from({length:8},(_,i)=>({label:String(i)+'件'.repeat(119),path:'p'.repeat(1000)})),unresolved:Array(8).fill('题'.repeat(300))};
+ // JSON Schema maxLength counts code points, not UTF-16 code units.
+ const unicode={summary:'𠀀'.repeat(2000),artifacts:[{label:'📄'.repeat(120),path:'𠀀'.repeat(1000)}],unresolved:['📝'.repeat(300)]};
  for(let i=0;i<16;i++) {
   const task=f.tasks.create(f.a.id,f.b.id,'work'+i,'work'+i);f.tasks.start(task.id);
-  await f.b.bridge.opts.conversationAccess.deliver(task.id,large);f.tasks.finish(task.id,'completed');
-  targets.push({id:task.id});expected.set(task.id,large);
+  const value=i ? large : unicode;
+  if(!i)await assert.rejects(f.b.bridge.opts.conversationAccess.deliver(task.id,{...value,summary:value.summary+'x'}),/Invalid delivery/);
+  await f.b.bridge.opts.conversationAccess.deliver(task.id,value);f.tasks.finish(task.id,'completed');
+  targets.push({id:task.id});expected.set(task.id,value);
  }
  let cursors=targets, pages=0;const seen=new Set();
  for(let n=0;n<17;n++) {
@@ -980,14 +1037,16 @@ test('queue edits followed by supplements remain user inputs, and a foreign comp
 
 test('queued supplements merge in place and preserve identity and consumption after user editing',async t=>{
  const f=await supplementFixture(t,true),original=[...f.b.queuedItems.values()][0];
- f.b.queuedItems.set('other',{id:'other',query:'unrelated'});f.b.queuedQueries.push('unrelated');
+ f.b.queuedItems.set('other',{id:'other',query:'unrelated'});
  const result=await f.access.supplement(f.id,'update-001','New criterion');
  assert.equal(result.mode,'queue');assert.equal(f.edits.length,1);assert.equal(f.steers.length,0);
  assert.equal([...f.b.queuedItems.keys()][0],original.id);assert.equal(original.revision,1);
  assert.match(original.query,/Original task/);assert.match(original.query,/New criterion/);
- assert.equal(f.b.queuedQueries[0],original.query);assert.equal(f.b.queuedQueries[1],'unrelated');
+ assert.deepEqual(Array.from(f.b.queuedItems.values(),item=>item.query),[original.query,'unrelated']);
  await f.access.supplement(f.id,'update-002','Second criterion');assert.equal(original.revision,2);
  f.routeEvent(f.b,{name:'agent:queued-submit',payload:{queueId:original.id,query:'User replaced the content'}});
+ const view=new Res();f.listSessions(view,f.sessions,f.projects);
+ assert.equal(view.json().find(s=>s.instanceId===f.b.id).queuedCount,1,'only the unrelated item remains after edited delivery');
  assert.equal(f.tasks.get(f.id).state,'running');
  assert.equal((await f.access.supplement(f.id,'update-001')).state,'modified');
  assert.equal((await f.access.supplement(f.id,'update-002')).state,'modified');
@@ -995,12 +1054,30 @@ test('queued supplements merge in place and preserve identity and consumption af
  assert.equal(member.assignmentContext?.()?.id,f.id);
  assert(!JSON.stringify(member.assignmentContext()).includes('Original task'));
 });
+test('editing and removing queued supplements leave adjacent receipts intact',async t=>{
+ const f=await supplementFixture(t,true);
+ const keys=['first-001','second-002','third-003','fourth-004','fifth-005'];
+ for(const key of keys)await f.access.supplement(f.id,key,'Allow '+key);
+ const item=[...f.b.queuedItems.values()][0], updates=f.tasks.get(f.id).supplements;
+ for(const key of keys) assert(item.query.includes('Allow '+key));
+ await f.access.supplement(f.id,'sixth-006','Quoted for reference:\n\n'+updates[3].text);
+ assert(item.query.endsWith('Quoted for reference:\n\n'+updates[3].text));
+ // Move the fourth envelope into the second message as an inline quotation.
+ const query=item.query.replace('\n\n'+updates[3].text,'')
+   .replace('Allow second-002',()=> 'Allow second-002 only on Monday; quoted: '+updates[3].text);
+ f.routeEvent(f.b,{name:'agent:queued-submit',payload:{queueId:item.id,query}});
+ assert.deepEqual(Array.from(f.tasks.get(f.id).supplements,u=>u.state),['consumed','modified','consumed','modified','consumed','consumed']);
+});
 test('queued supplement arrives in the original task without another model turn',async t=>{
  const f=await supplementFixture(t,true);
  await f.access.supplement(f.id,'update-001','New criterion');
  const item=[...f.b.queuedItems.values()][0];
+ const quote=f.tasks.get(f.id).supplements[0].text;
+ await f.access.supplement(f.id,'update-002',quote+' (see note)');
+ assert(item.query.endsWith(quote+' (see note)'));
  f.routeEvent(f.b,{name:'agent:queued-submit',payload:{queueId:item.id,query:item.query}});
  assert.equal((await f.access.supplement(f.id,'update-001')).state,'consumed');assert(f.tasks.isActive(f.id));
+ assert.equal((await f.access.supplement(f.id,'update-002')).state,'consumed');
  f.routeEvent(f.b,{name:'agent:queued-done',payload:{}});
  assert.equal(f.tasks.get(f.id).state,'completed');
 });
@@ -1020,14 +1097,14 @@ test('aborted, invalid and unavailable supplements never reach the bridge',async
 });
 test('strict steering refusal never falls back to a new queued task',async t=>{
  const f=await supplementFixture(t);f.b.bridge.steer=()=>false;
- assert.equal((await f.access.supplement(f.id,'update-001','No')).state,'rejected');assert.equal(f.b.queuedItems.size,0);assert.equal(f.b.queuedQueries.length,0);
+ assert.equal((await f.access.supplement(f.id,'update-001','No')).state,'rejected');assert.equal(f.b.queuedItems.size,0);
  f.b.bridge.steer=()=>{throw Error('Must not retry');};
  assert.equal((await f.access.supplement(f.id,'update-001','No')).state,'rejected');
 });
 test('refused queued update restores the original task query and leaves the queue unchanged',async t=>{
  const f=await supplementFixture(t,true),query=f.tasks.get(f.id).query;f.b.bridge.updateQueued=()=>null;
  assert.equal((await f.access.supplement(f.id,'update-001','No')).state,'rejected');
- assert.equal(f.tasks.get(f.id).query,query);assert.equal(f.b.queuedQueries[0],query);
+ assert.equal(f.tasks.get(f.id).query,query);assert.equal(Array.from(f.b.queuedItems.values())[0].query,query);
 });
 test('withdrawal and cancellation settle supplement receipts without completing the active task',async t=>{
  const f=await supplementFixture(t);await f.access.supplement(f.id,'update-001','No');const u=f.steers[0];
@@ -1050,7 +1127,7 @@ test('uncertain dispatch never retries automatically and can later acknowledge c
  const f=await supplementFixture(t);let attempt;
  f.b.bridge.steer=(text,queueId)=>{attempt={text,queueId};throw Error('Transport result unknown');};
  assert.equal((await f.access.supplement(f.id,'update-001','Check')).state,'uncertain');
- assert.deepEqual([f.b.queuedItems.size,f.b.queuedQueries.length],[0,0]);
+ assert.equal(f.b.queuedItems.size,0);
  f.b.bridge.steer=()=>{throw Error('A retry must not send');};
  assert.equal((await f.access.supplement(f.id,'update-001','Check')).state,'uncertain');
  f.routeEvent(f.b,{name:'agent:steer-submit',payload:{queueId:attempt.queueId,query:attempt.text}});
@@ -1069,7 +1146,7 @@ test('synchronous consumption does not recreate the pending UI entry',async t=>{
   f.routeEvent(f.b,{name:'agent:steer-submit',payload:{query:text,queueId}});return true;
  };
  assert.equal((await f.access.supplement(f.id,'update-001','Check')).state,'consumed');
- assert.equal(f.b.queuedItems.size,0);assert.equal(f.b.queuedQueries.length,0);
+ assert.equal(f.b.queuedItems.size,0);
 });
 test('manual edits to a supplemental message are reported separately from exact consumption',async t=>{
  const f=await supplementFixture(t);await f.access.supplement(f.id,'update-001','Original correction');
@@ -1085,10 +1162,18 @@ async function notificationFixture(t,busy=true) {
 }
 test('task notifications steer only to the original coordinator, deduplicate, wake waits and preserve task ownership',async t=>{
  const f=await notificationFixture(t);let returned=false;
+ const guard=new AbortController();
+ const single=f.access.task(f.id,0,30000,guard.signal).catch(err=>err);
  const wait=f.access.waitTasks([{id:f.id}],120000).then(r=>{returned=true;return r});await tick();assert.equal(returned,false);
  const [a,b]=await Promise.all([f.child.signal(f.id,'blocker-001','Need missing input'),f.child.signal(f.id,'blocker-001','Need missing input')]);
  assert.deepEqual(a,b);assert.equal(a.mode,'steer');assert.equal(a.state,'pending');assert.equal(f.notices.length,1);
  const w=await wait;assert.equal(w.reason,'attention');assert.equal(w.results.length,0);assert.equal(w.attention[0].taskId,f.id);
+ await tick();guard.abort(); // A pending blocker must release the single transcript wait too.
+ const page=await single;assert.equal(page.state,'running');assert.equal(page.terminal,false);
+ const transcript=f.e.load('src/conversation-tools.ts').conversationTools(f.access).find(t=>t.name==='conversation_task');
+ const read=async waitMs=>JSON.parse((await transcript.execute({id:f.id,waitMs})).content);
+ assert.equal((await read(0)).reason,undefined,'plain transcript reads are not waits');
+ assert.equal(page.reason,'attention');assert.equal((await read(50)).reason,'attention');
  assert.equal(f.tasks.list().length,1);assert.equal(f.tasks.get(f.id).state,'running');
  const duplicate=await f.child.signal(f.id,'another-key','Need missing input');assert.equal(duplicate.duplicate,true);assert.equal(duplicate.requestKey,'blocker-001');
  await assert.rejects(f.child.signal(f.id,'blocker-001','Different'),/different content/);
@@ -1096,6 +1181,9 @@ test('task notifications steer only to the original coordinator, deduplicate, wa
  const n=f.notices[0];f.routeEvent(f.a,{name:'agent:steer-submit',payload:{query:n.text,queueId:n.queueId}});
  assert.equal((await f.child.signal(f.id,'blocker-001')).state,'consumed');assert.equal(f.tasks.get(f.id).state,'running');
  assert.equal((await f.access.waitTasks(w.cursors,0)).reason,'timeout');
+ const expired=read(12345);
+ const deadline=[...f.e.timers.values()].find(t=>t.ms===12345);assert(deadline);deadline.fn();
+ assert.equal((await expired).reason,'timeout');
  f.tasks.finish(f.id,'completed');const final=await f.access.waitTasks(w.cursors,0);assert.equal(final.results[0].state,'completed');
  assert.equal((await f.child.signal(f.id,'after-end','New issue')).state,'task_ended');
 });
@@ -1120,7 +1208,7 @@ test('notification validation enforces participant, active task, membership, can
  await assert.rejects(f.child.signal(f.id,'blocker-001','No longer same project'),/project/);
 });
 test('notification rejected, uncertain, edited, dropped and restarted receipts never silently resend',async t=>{
- for(const action of ['reject','throw','edit','drop','restart']){
+ for(const action of ['reject','throw','edit','append','drop','restart']){
   const f=await notificationFixture(t);
   if(action==='reject')f.a.bridge.steer=()=>false;
   if(action==='throw')f.a.bridge.steer=()=>{throw Error('ambiguous')};
@@ -1128,11 +1216,13 @@ test('notification rejected, uncertain, edited, dropped and restarted receipts n
   if(action==='reject'){assert.equal(first.state,'rejected');assert.equal(f.a.queuedItems.size,0);}
   if(action==='throw'){
    assert.equal(first.state,'uncertain');
-   assert.deepEqual([f.a.queuedItems.size,f.a.queuedQueries.length],[0,0]);
+   assert.equal(f.a.queuedItems.size,0);
   }
-  if(action==='edit'||action==='drop'){
-   const n=f.notices[0];f.routeEvent(f.a,{name:action==='edit'?'agent:steer-submit':'agent:queued-done',payload:{queueId:n.queueId,query:action==='edit'?'Changed by user':n.text,...(action==='drop'?{dropped:true}:{})}});
-   assert.equal((await f.child.signal(f.id,'blocker-001')).state,action==='edit'?'modified':'dropped');
+  if(['edit','append','drop'].includes(action)){
+   const n=f.notices[0], dropped=action==='drop';
+   const query=action==='edit'?'Changed by user':action==='append'?n.text+' resolved':n.text;
+   f.routeEvent(f.a,{name:dropped?'agent:queued-done':'agent:steer-submit',payload:{queueId:n.queueId,query,dropped}});
+   assert.equal((await f.child.signal(f.id,'blocker-001')).state,dropped?'dropped':'modified');
   }
   if(action==='restart'){const reloaded=new f.CollaborationTasks(path.join(f.e.dir,'tasks'));assert.equal(reloaded.signalReceipt(f.id,'blocker-001').state,'interrupted');}
   const count=f.notices.length;await f.child.signal(f.id,'blocker-001','Issue');assert.equal(f.notices.length,count);
@@ -1201,6 +1291,15 @@ test('quiet waits skip same-source history after restart, notification changes a
  store.updateSignal(other.id,notice.requestKey,{mode:'steer'});
  assert.equal((await inspect()).attention[0].taskId,other.id);
  store.updateSignal(other.id,notice.requestKey,{state:'uncertain'});await quiet();
+ // A notice can be consumed between waking and rechecking a batch. Keep waiting
+ // for the requested task instead of reporting an early timeout.
+ const current=store.create('lead','listener','work','work');
+ const wave=store.waitMany([{id:current.id}],30000,undefined,undefined,undefined,'lead');
+ const brief=store.create('lead','brief','request','request');
+ store.prepareSignal(brief.id,notice);store.wakeSignalWaiters();
+ store.updateSignal(brief.id,notice.requestKey,{state:'consumed'});
+ await tick();store.finish(current.id,'completed');
+ assert.equal((await wave).reason,'changed');
  const pending=store.create('lead','other','request','request');
  store.prepareSignal(pending.id,notice);
  store.finish(pending.id,'completed');assert.equal((await inspect()).attention[0].taskId,pending.id);

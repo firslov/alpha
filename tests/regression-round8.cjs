@@ -48,7 +48,8 @@ await check('Y05 changing cwd within same session reloads project skills',async(
  const u=ui(),a={id:'aaaaaa',state:{cwd:'/projects/A'}};u.active.value=a;u.doc.getElementById('skills-overlay').hidden=true;const calls=[];
  u.e.context.fetch=async(url,opts)=>{calls.push({url,opts});return{ok:true,json:async()=>url.startsWith('/api/skills/installed')?{installed:[{name:url.includes('%2FB')?'only-B':'only-A',path:url.includes('%2FB')?'/projects/B/.agents/skills/only-B':'/projects/A/.agents/skills/only-A'}]}:{skills:[]}}};
  const mod=u.e.load('web/js/skills-panel.js','export const audit={cwd:()=>installedCwd,uninstall};');mod.setSkillsOpen(true);await tick();const originalCalls=calls.length;
- Object.assign(u.e.context,{activeSession:u.active,CustomEvent:class{constructor(type,opts){this.type=type;this.detail=opts?.detail}},refreshCwdChip(){},refreshFilesIfOpen(){}});method('web/js/sse.js','shell:cwd-change',u.e.context).call(a,{cwd:'/projects/B'});await tick();
+ Object.assign(u.e.context,{activeSession:u.active,CustomEvent:class{constructor(type,opts){this.type=type;this.detail=opts?.detail}},refreshCwdChip(){},refreshGitBranch(view){a.branchFor=view.state.cwd;},refreshFilesIfOpen(){}});method('web/js/sse.js','shell:cwd-change',u.e.context).call(a,{cwd:'/projects/B'});await tick();
+ assert(a.branchFor==='/projects/B','branch refresh should use the new directory');
  const sent=await mod.audit.uninstall('only-A',{path:'/projects/A/.agents/skills/only-A',cwd:'/projects/A'});
  assert(a.state.cwd==='/projects/B'&&mod.audit.cwd()==='/projects/B'&&calls.length===originalCalls+2&&sent===false,'regression');return{activeCwd:a.state.cwd,displayedSkillsCwd:mod.audit.cwd(),newRequests:calls.length-originalCalls,oldRowActionSent:sent,listHTML:u.doc.getElementById('skills-installed-list').innerHTML};
 });

@@ -34,7 +34,7 @@ interface HistoryView {
 }
 const evidenceExactPattern = /[a-z0-9]+(?:[-_.:/][a-z0-9]+)*/g;
 const evidenceWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
-const generatedHistorySource = /^\[(?:Cross-conversation message|插件任务|Compacted conversation|Context checkpoint)/u;
+const generatedHistorySource = /^\[(?:alpha self-debug|Cross-conversation message|插件任务|Compacted conversation|Context checkpoint)/u;
 const normalizeEvidenceText = (value: string) => value.normalize('NFKC').toLowerCase();
 const evidenceHitLimit = 24;
 
@@ -260,9 +260,10 @@ export class PluginBackground {
       try { release?.(); } catch { /* The committed state is already authoritative. */ }
     }
   }
-  private currentUsage(pluginId: string): Usage {
-    const day = utcDay(), prior = this.usage.get(pluginId);
-    return prior?.day === day ? copy(prior) : { pluginId, day, calls: 0 };
+  private currentUsage(pluginId: string, day = utcDay()): Usage {
+    const prior = this.usage.get(pluginId);
+    // Keep the latest reservation even if the clock moves back during renewal.
+    return prior && prior.day >= day ? copy(prior) : { pluginId, day, calls: 0 };
   }
   private recordTokens(pluginId: string, day: string, observed: SummaryUsage) {
     const usage = this.usage.get(pluginId);
@@ -399,6 +400,18 @@ export class PluginBackground {
     return plan.grant.id;
   }
   private get(pluginId: string, id: string, signal: AbortSignal) {
+    const grant = this.localGrant(pluginId, id, signal);
+    // Host writers replace the ledger atomically. Check its identity before
+    // serving cached history, not just on the next quota reservation.
+    const expected = this.committed;
+    if (!expected || (expected.stamp && !expected.legacySymlink
+      ? ledgerStamp(fs.lstatSync(this.file, { bigint: true })) !== expected.stamp
+      : this.readLedger(this.file, expected.legacySymlink).snapshot.digest !== expected.digest)) {
+      throw Error('Background ledger no longer matches the committed authorization');
+    }
+    return grant;
+  }
+  private localGrant(pluginId: string, id: string, signal: AbortSignal) {
     this.signal.throwIfAborted(); signal.throwIfAborted(); if (this.fault) throw this.fault;
     const g = this.grants.find(g => g.pluginId === pluginId && g.id === id); if (!g) throw Error('后台授权已撤销或不存在'); return g;
   }
@@ -572,12 +585,26 @@ export class PluginBackground {
       },
       search: (id: string, conversationId: string, query: string) => {
         const g = get(id); if (typeof query !== 'string' || !query.trim() || query.length > 300) throw Error('Invalid history query');
-        const words = query.toLocaleLowerCase().split(/\s+/).slice(0,8);
+        const needle = query.trim().toLowerCase();
+        const words = needle.split(/\s+/).slice(0,8);
         return historyView(g, conversationId).entries.filter(e => readable(g, e)).flatMap(e => {
-          const text = stripContextWrappers(extractText(e.message.content)), lower = text.toLocaleLowerCase();
-          const exact=lower.indexOf(query.trim().toLocaleLowerCase());
-          const at = exact>=0 ? exact : Math.max(0, ...words.map(w => lower.indexOf(w)));
-          return words.some(w => lower.includes(w)) ? [{id:e.id,at:e.timestamp,role:generatedHistorySource.test(text)?'generated':e.message.role,text:unicodeSlice(text,Math.max(0,at-100),Math.max(0,at-100)+800)}] : [];
+          const text = stripContextWrappers(extractText(e.message.content)), lower = text.toLowerCase();
+          const exact = lower.indexOf(needle);
+          const at = exact >= 0 ? exact : Math.max(...words.map(w => lower.indexOf(w)));
+          if (at < 0) return [];
+          // Case expansion (e.g. İ → i + combining dot) shifts offsets in the original.
+          let offset = at;
+          if (lower.length !== text.length) {
+            offset = 0;
+            let folded = 0;
+            for (const ch of text) {
+              folded += ch.toLowerCase().length;
+              if (folded > at) break;
+              offset += ch.length;
+            }
+          }
+          const start = Math.max(0, offset - 100);
+          return [{id:e.id,at:e.timestamp,role:generatedHistorySource.test(text)?'generated':e.message.role,text:unicodeSlice(text,start,start+800)}];
         }).slice(-12);
       },
       read: (id: string, conversationId: string, cursor?: string, limit = 40) => {
@@ -605,7 +632,8 @@ export class PluginBackground {
         const prior=get(id), now=this.runtime.targets().find(t=>t.id===model.id);
         if(prior!==g || (prior.modelRevision??0)!==revision || !now || (selection ? JSON.stringify([now.id,now.cwd])!==JSON.stringify([model.id,model.cwd]) : this.binding(now)!==binding))throw Error('后台模型已切换，本次结果未保存');
         if(now.busy || this.running.has(pluginId))throw Error('后台模型忙碌，稍后重试');
-        const usage = this.currentUsage(pluginId);
+        const day = utcDay(), usage = this.currentUsage(pluginId, day);
+        if (usage.day > day) throw Error('系统时钟早于后台额度记录，请校准时间后重试');
         if (usage.calls >= g.dailyCalls) throw Error('今日后台处理额度已用完');
         const c = new AbortController(), combined = AbortSignal.any([this.signal, signal, c.signal, ...(cancellation ? [cancellation] : [])]);
         combined.throwIfAborted(); this.running.set(pluginId, c);
@@ -631,7 +659,9 @@ export class PluginBackground {
           combined.throwIfAborted();
           if(selection && !(await this.modelOptions(g)).some(m=>m.provider===selection.provider && m.model===selection.model))throw Error('所选后台模型不可用');
           if(selection && JSON.stringify(await this.endpoint(g,selection))!==JSON.stringify(g.backgroundEndpoint))throw Error('后台模型端点已变化，请重新确认');
-          combined.throwIfAborted();const live=get(id), current=this.runtime.targets().find(t=>t.id===model.id);
+          // Settle the already admitted, paid reply. This is not a new read;
+          // local revocation, cancellation and model changes still invalidate it.
+          combined.throwIfAborted();const live=this.localGrant(pluginId,id,signal), current=this.runtime.targets().find(t=>t.id===model.id);
           if(live!==g || (live.modelRevision??0)!==revision || !current || (selection ? JSON.stringify([current.id,current.cwd])!==JSON.stringify([model.id,model.cwd]) : this.binding(current)!==binding)) throw Error('后台模型已切换，本次结果未保存');
           return result;
         }

@@ -11,10 +11,14 @@ const deadline = setTimeout(() => app.exit(1), 30000);
 app.whenReady().then(async () => {
   let hub, win;
   try {
-    let starts = 0;
+    let starts = 0, firstBridge;
     hub = fixture.hub().startHub({
       host: '127.0.0.1', port: 0, webRoot: path.join(root, 'web'),
-      makeBridge: opts => Object.assign(new Bridge(opts), { backendId: 'ash' }),
+      makeBridge: opts => {
+        const bridge = Object.assign(new Bridge(opts), { backendId: 'ash' });
+        firstBridge ??= bridge;
+        return bridge;
+      },
       makeAntigravityBridge: opts => {
         if (++starts === 1) throw Error('Fixture: Google sign-in required');
         return Object.assign(new Bridge(opts), { backendId: 'acp', readOnlyContext: true });
@@ -55,12 +59,26 @@ app.whenReady().then(async () => {
       const state = await js(`[...window.__ash.sessions.values()].map(s=>({id:s.id,kind:s.kind,hasHistory:s.hasHistory,replaying:s.state.replaying}))`);
       throw Error('UI timeout: ' + expression + ' ' + JSON.stringify(state));
     };
+    const identity = {provider:'codex', model:'fast-fixture'};
+    const info = payload => firstBridge.emit('event', {name:'agent:info', payload});
+    info({...identity, codexFast:true});
+    info({...identity, modalities:['text']});
     await win.loadURL(base + '/' + empty.instanceId + '/');
+    const fastIcon = "document.querySelector('#form .cm-fast svg')?.getBoundingClientRect().width > 0";
+    await wait(`window.__ash?.sessions.get('${empty.instanceId}')?.state.replaying === false`);
+    assert(await js(fastIcon), 'Fast is visible on restore before opening the picker');
+    info({...identity, modalities:['text','image']});
+    await wait(`window.__ash.sessions.get('${empty.instanceId}').agentInfo.modalities.includes('image')`);
+    assert(await js(fastIcon), 'same-model capability refresh retains Fast');
+    info({provider:'gemini',model:'gemini-fixture'});
+    await wait(`!(${fastIcon})`);
     await js(`(async () => {
       (await import('/js/i18n.js')).setLang('zh');
       const original = window.fetch;
       const catalog = () => ({providers:[{name:'gemini',models:[{id:'gemini-fixture'}]},
-        window.discoveryFailed ? {name:'antigravity',models:[],unavailable:true} :
+        ...(window.fastFixture ? [{name:'codex',models:[{id:'fast-fixture'}]}] : []),
+        window.discoveryFailed ? {name:'antigravity',models:[],unavailable:true,unavailableCode:window.failureCode || 'login_required',
+          cachedModelIds:window.failureCode ? ['antigravity/gemini-4-hydrogen'] : []} :
           {name:'antigravity',defaultModel:'antigravity/gemini-flash',models:[
             {id:'antigravity/gemini-4-hydrogen',modalities:['text','image'],thinkingLevels:['low','medium','high','xhigh']},
             {id:'antigravity/gemini-flash',modalities:['text','image']}]}]});
@@ -68,7 +86,10 @@ app.whenReady().then(async () => {
       window.fetch = (url, options) => {
         const path = new URL(url.url ?? url, location.href).pathname;
         if (/[/]sa-(types|model|budget|custom)([/]|$)/.test(path)) window.retiredRequests.push(path);
-        if (url === '/api/models?refresh=1') window.discoveryFailed = false;
+        if (url === '/api/models?refresh=1') {
+          if (window.discoveryFailed && !window.failureCode) window.failureCode = 'session_new_timeout';
+          else window.discoveryFailed = false;
+        }
         else if (url !== '/api/models') return original(url, options);
         return Promise.resolve(Response.json(catalog()));
       };
@@ -115,7 +136,7 @@ app.whenReady().then(async () => {
     win.setContentSize(1180, 850);
     await wait('innerWidth === 1180');
 
-    const chip = "document.querySelector('session-view:not([hidden]) .usage-model-balance')";
+    const chip = "document.querySelector('#form .usage-model-balance')";
     const picker = '.model-dropdown:not([hidden])';
     const special = picker + ' .model-antigravity';
     const agentModel = picker + ' [data-provider=antigravity][data-model="antigravity/gemini-flash"]';
@@ -172,7 +193,8 @@ app.whenReady().then(async () => {
       provider.models = [{id:'antigravity-auto'}];
       delete provider.defaultModel;
       window.discoveryFailed = true;
-      pickerModule.setModelCache({...cached, localModelsRefreshAt:0});
+      window.pendingSnapshot = {...cached, localModelsRefreshAt:0};
+      pickerModule.setModelCache(window.pendingSnapshot);
       window.fetch=(url,options)=>url==='/api/models' ? new Promise(resolve=>{
         window.finishCatalog=()=>{window.fetch=original;resolve(original(url,options));};
       }) : original(url,options);
@@ -182,10 +204,27 @@ app.whenReady().then(async () => {
     assert(!await js(shown(retry)), 'pending discovery is not failure');
     await js(`document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}))`);
     await openPicker(empty.instanceId);
-    await js('window.finishCatalog()');
+    await js(`(async()=>{
+      const mod = await import('/js/sse.js');
+      const finishOld = window.finishCatalog;
+      window.finishCatalog = undefined;
+      mod.invalidateModelCache();
+      document.dispatchEvent(new CustomEvent('ash:models-changed'));
+      mod.setModelCache(window.pendingSnapshot);
+      delete window.pendingSnapshot;
+      window.finishOld = finishOld;
+      document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+    })()`);
+    await openPicker(empty.instanceId);
+    assert.equal(await js(`typeof window.finishCatalog`),'function','invalidated in-flight lookup must not block new discovery');
+    await js(`window.finishOld(); window.finishCatalog()`);
     await wait(shown(retry));
     assert.match(await js(`document.querySelector('${retry}').textContent`), /agy acp --login.*重试/);
     assert(!await js(`!!document.querySelector('${picker} [data-provider=antigravity][data-model]')`));
+    await js(`document.querySelector('${retry}').click()`);
+    await wait(`document.querySelector('${retry}')?.textContent.includes('VPN')`);
+    assert.doesNotMatch(await js(`document.querySelector('${retry}').textContent`), /login/);
+    assert(await js(`document.querySelector('${picker} [data-stale]').disabled`));
     await js(`document.querySelector('${retry}').click()`);
     await wait(shown(picker + ' [data-model="antigravity/gemini-4-hydrogen"]'));
     assert(await js(shown(special)));
@@ -308,6 +347,7 @@ app.whenReady().then(async () => {
         if (url === '/${existing.instanceId}/thinking') {
           if (options?.method === 'POST') window.levelRequest = JSON.parse(options.body);
           return Promise.resolve(Response.json({...window.modelRequest, level:window.levelRequest?.level ?? 'default',
+            codexFast: window.modelRequest?.provider === 'codex' ? window.levelRequest?.codexFast ?? false : undefined,
             levels:['low','medium','high','xhigh'], supported:true}));
         }
         return original(url,options);
@@ -326,11 +366,68 @@ app.whenReady().then(async () => {
     await busy(true);
     assert(await js(`document.querySelector('${agentModel}').disabled`),'do not switch transports during a tool pause');
     await js(`document.querySelector('${levels}[data-level=xhigh]').click()`);
-    await wait(`${chip}.textContent.includes('Gemini 4 Hydrogen@antigravity [xhigh]')`);
+    await wait(`${chip}.title.includes('Gemini 4 Hydrogen@antigravity [xhigh]')`);
     assert.deepEqual(await js('window.levelRequest'),{...picked,level:'xhigh'});
     await busy(false);
     await wait(`!document.querySelector('${agentModel}').disabled`);
     console.log('PASS search by family label and switch ordinary model and thinking effort');
+    const fast = picker + ' .model-fast input';
+    assert(!await js(`document.querySelector('${fast}') !== null`));
+    await js(`(async()=>{
+      document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      window.fastFixture=true;
+      (await import('/js/sse.js')).setModelCache(await (await fetch('/api/models')).json());
+    })()`);
+    await openPicker(existing.instanceId);
+    await searchModels('fast-fixture');
+    await wait(shown(picker+' [data-model="fast-fixture"]'));
+    await js(`document.querySelector('${picker} [data-model="fast-fixture"]').click()`);
+    await wait(shown(fast+':enabled'));
+    assert(await js(`(()=>{const el=document.querySelector('${fast}'),r=el.getBoundingClientRect();
+      const row=el.closest('label'), box=row.getBoundingClientRect();
+      return !el.checked && document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===el && row.textContent.includes('额度') &&
+        row.title.includes('本会话') && r.width>r.height && Math.abs(box.right-r.right)<1 &&
+        box.top>=document.querySelector('${picker} .model-thinking-options').getBoundingClientRect().bottom && row.scrollWidth<=row.clientWidth;
+    })()`), 'Fast switch is reachable below effort options, right aligned and discloses quota cost');
+    await busy(true);
+    assert(await js(`document.querySelector('${fast}').disabled`));
+    await busy(false);
+    await js(`(() => {
+      const original = window.fetch, q = document.querySelector('#query');
+      window.unexpectedSubmit = false;
+      window.fetch = (url, options) => {
+        if (String(url).endsWith('/submit')) { window.unexpectedSubmit = true; return Promise.resolve(Response.json({})); }
+        if (String(url).endsWith('/thinking') && options?.method === 'POST') return new Promise(resolve => {
+          window.releaseSave = () => { window.fetch = original; resolve(original(url, options)); };
+        });
+        return original(url, options);
+      };
+      q.value='not yet'; q.dispatchEvent(new Event('input',{bubbles:true}));
+      document.querySelector('${fast}').closest('label').querySelector('strong').click();
+      document.querySelector('#form').requestSubmit();
+    })()`);
+    assert(await js(`!window.unexpectedSubmit && document.querySelector('#send-btn').disabled && document.querySelector('#query').value==='not yet'`));
+    await js('window.releaseSave()');
+    await wait(`${chip}.title.includes('Fast') && (${fastIcon}) && document.querySelector('${fast}').checked`);
+    assert.deepEqual(await js('window.levelRequest'),{provider:'codex',model:'fast-fixture',codexFast:true});
+    assert(await js(`!document.querySelector('#send-btn').disabled && document.querySelector('#query').value==='not yet'`));
+    await js(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => String(url).endsWith('/submit') ? new Promise(resolve => {
+        window.releaseSubmit = () => { window.fetch = original; resolve(Response.json({})); };
+      }) : original(url, options);
+      document.querySelector('#form').requestSubmit();
+    })()`);
+    await wait('!!window.releaseSubmit');
+    const lockedControls = [fast, levels, picker+' .model-option'];
+    for (const selector of lockedControls) {
+      assert(await js(`document.querySelector('${selector}') && !document.querySelector('${selector}:enabled')`), selector);
+    }
+    await js('window.releaseSubmit()');
+    await wait(shown(fast+':enabled'));
+    await js(`document.querySelector('${fast}').click()`);
+    await wait(`!${chip}.title.includes('Fast') && !(${fastIcon}) && !document.querySelector('${fast}').checked`);
+    console.log('PASS Codex Fast toggle, busy lock and model chip');
     assert.equal(starts, 0, 'ordinary selection never starts the independent backend');
     await js("window.restoreModelFetch()");
     assert(!await js(`!!document.querySelector("#sa-toggle,#subagent-panel,#sa-custom")`));

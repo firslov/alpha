@@ -10,7 +10,7 @@ function setup(extra={}){
  return {e,groups,compact,session,addGroup,addThought,document,raf,lang:()=>{language='zh';document.dispatchEvent({type:'langchange'});}};
 }
 function thinkingView(){
- const x=setup({modules:{'./actions.js':{},'./utils.js':{},'./sse.js':{},'./session-manager.js':{resyncSession(){},unsubscribeSession(){},unregisterSession(){},sessionProjectWorker:()=>false},'./state.js':{STATE_DEFAULTS:{replaying:false}},'./i18n.js':{t:x=>x,lang:{value:'en'},scanI18n(){}}},globals:{HTMLElement:Node,customElements:{define(){}}}});
+ const x=setup({modules:{'./actions.js':{},'./utils.js':{},'./sse.js':{hideUsage(){}},'./session-manager.js':{resyncSession(){},unsubscribeSession(){},unregisterSession(){},sessionProjectWorker:()=>false},'./state.js':{STATE_DEFAULTS:{replaying:false}},'./i18n.js':{t:x=>x,lang:{value:'en'},scanI18n(){}}},globals:{HTMLElement:Node,customElements:{define(){}}}});
  x.document.getElementById=()=>({content:{cloneNode(){const shell=new Node(),stream=new Node();stream.className='session-stream';shell.append(stream);return shell;}}});
  const {SessionView}=x.e.load('web/js/session-view.js','export {SessionView};');
  const view=new SessionView();view.id='test';view.initStreamShell();view.enterReplayMode=()=>{view.state.replaying=true;};x.document.append(view);
@@ -26,6 +26,29 @@ function handler(ctx,name){
  return vm.runInContext(`(()=>{${helpers}\nreturn ({${method.getText(sf)}})[${JSON.stringify(name)}]})()`,ctx);
 }
 (async()=>{
+ await check('Stream idle work advances one slot per timeout, yields on low budget and respects cancellation',()=>{
+  const pending=[],seen=[],progress=[];let done=0;
+  const e=env({globals:{Node,requestIdleCallback:fn=>pending.push(fn)}});
+  const {scheduleIdleWork}=e.load('web/js/stream/idle-work.js');
+  function tick(didTimeout,ms){
+   assert(pending.length===1,'expected one idle callback');
+   pending.shift()({didTimeout,timeRemaining:()=>ms});
+  }
+  const items=Array.from({length:5},()=>Object.assign(new Node(),{isConnected:true}));
+  const start=()=>scheduleIdleWork(items,(_,i)=>seen.push(i),{
+   batchSize:4,onProgress:n=>progress.push(n),onComplete:()=>done++
+  });
+  start();items[1].isConnected=false;
+  tick(false,1);assert(!seen.length&&!done,'low budget must yield');
+  for(let n=1;n<=items.length;n++){
+   tick(true,0);assert(progress.at(-1)===n,`timeout ${n}: expected ${n} slots, got ${progress.at(-1)}`);
+  }
+  assert(seen.join()==='0,2,3,4'&&done===1&&!pending.length,'detached slot or completion');
+  seen.length=0;const handle=start();tick(true,0);handle.cancel();tick(true,0);
+  assert(handle.cancelled&&seen.join()==='0'&&done===1&&!pending.length,'cancelled work resumed');
+  seen.length=0;start();tick(false,50);assert(seen.join()==='0,2,3'&&done===1,'normal batch size');
+  tick(false,50);assert(seen.join()==='0,2,3,4'&&done===2&&!pending.length,'normal completion');
+ });
  await check('Stream nested phase remains naturally sized after repeated disclosure changes',()=>{
   const x=setup();for(let i=0;i<2;i++){x.addThought();x.addGroup();x.groups.closeToolGroup(x.session);}x.compact.compactReasoning(x.session.streamEl);
   const phase=x.session.streamEl.querySelector('.reasoning-phase'),head=phase.querySelector('.reasoning-phase-head'),body=phase.querySelector('.reasoning-phase-body');
@@ -77,6 +100,16 @@ function handler(ctx,name){
   const x=thinkingView();x.think.appendThinkingChunk(x.view,'stale');x.view[reset]();x.view.state.replaying=true;
   x.think.finalizeThinking(x.view);x.think.appendThinkingChunk(x.view,'replayed');x.think.finalizeThinking(x.view);x.flush();
   const blocks=x.view.streamEl.querySelectorAll('.thinking-block-inner');assert(blocks.length===1&&blocks[0].textContent==='replayed','old buffered thought leaked into replay');assert(x.view._thinkingRaf===null);
+ });
+ await check('Stream teardown releases pending approval timers in both halves of a replay',()=>{
+  const missing=new Set();
+  for(const reset of ['resetForBranchSwitch','resync','disconnectedCallback']){
+   const {view}=thinkingView();view.state.replaying=true;view._replayFrag=new Node();
+   for(const root of [view.streamEl,view._replayFrag]){
+    const card=new Node();card.className='permission-card';card._disarm=()=>missing.delete(card);root.append(card);missing.add(card);
+   }
+   view[reset]();assert(!missing.size,'stale permission controls after '+reset+': '+missing.size);
+  }
  });
  for(const reset of ['reconnect','resetForBranchSwitch','resync'])await check('Stream '+reset+' rebuilds active async children and clears stale swarm links',()=>{
   const x=thinkingView(),s=x.view,activity=x.e.load('web/js/stream/activity.js');
@@ -196,7 +229,8 @@ function handler(ctx,name){
  await check('Stream completion handler refreshes summaries before any final reply arrives',()=>{
   const x=setup(),group=x.addGroup(),row=group.querySelector('.tool-row');assert(group.classList.contains('collapsed'));
   x.session.streamEl.querySelector=()=>row;
-  Object.assign(x.e.context,{saIdFromToolId:()=>'',refreshActivity(){},refreshToolSummaries:x.groups.refreshToolSummaries,absorbAsToolBody:()=>true,maybeScroll:()=>{},CSS:{escape:x=>x}});
+  Object.assign(x.e.context,{saIdFromToolId:()=>'',refreshActivity(){},refreshToolSummaries:x.groups.refreshToolSummaries,absorbAsToolBody:()=>true,maybeScroll:()=>{},CSS:{escape:x=>x},
+   activityFrameTime:x.e.load('web/js/stream/activity.js').activityFrameTime,finishToolRow:x.e.load('web/js/stream/renderers.js').finishToolRow});
   handler(x.e.context,'agent:tool-completed').call(x.session,{toolCallId:'late-tool',exitCode:1,resultDisplay:{summary:'failed'}});
   assert(row.classList.contains('err')&&group.querySelector('.activity-error')?.textContent.includes('1'),'failure remains hidden until later reply');assert(group.classList.contains('collapsed'));
  });

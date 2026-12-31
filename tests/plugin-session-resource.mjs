@@ -18,7 +18,7 @@ const { PluginInteractions } = await import('../dist/extensions/interactions.js'
 const { ExtensionMessages } = await import('../dist/services/extension-messages.js');
 
 // Invoke the real registered tool without a provider. Only far-future synthetic drafts, no run action.
-test('two live native conversations use the global plugin switch, not file consent or a cached preference', { timeout: 15000 }, async t => {
+test('two live native conversations follow all-conversation approval, not file consent or a cached preference', { timeout: 15000 }, async t => {
   const root = fileURLToPath(new URL('../', import.meta.url));
   fs.cpSync(path.join(root, 'examples/extensions/scheduled-tasks'), path.join(home, 'extensions/scheduled-tasks'), { recursive: true });
   const { startHub } = await import('../dist/hub.js');
@@ -37,9 +37,10 @@ test('two live native conversations use the global plugin switch, not file conse
       'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
     const text = await res.text(); assert.equal(res.status, 200, text); return JSON.parse(text);
   }
-  const plugin = (await api('/api/plugins')).plugins.find(p => p.manifest?.id === 'ashub-scheduled-tasks');
-  assert(plugin);
-  const setAutomatic = value => api('/api/plugins', { id: plugin.id, autoApprove: value }, 'PUT');
+  const feature = (await api('/api/extensions')).features.find(p=>p.name==='定时任务');
+  assert(feature?.pluginId && feature.enabled);
+  const plugin = { id:feature.pluginId };
+  const setAutomatic = value => api('/api/settings/auto-approve', { autoApprove: value, scope:'all' }, 'PUT');
   const rows = async () => (await api(`/api/plugin-resources/${encodeURIComponent(plugin.id)}/tasks`)).view.rows;
   const prompts = [];
   async function session() {
@@ -148,10 +149,9 @@ test('two live native conversations use the global plugin switch, not file conse
   assert.equal((await jobs(a)).length, 2);
   await setAutomatic(false);
   b.setAnswer('hold');
-  const disabled = await hold('disable');
-  await api('/api/plugins', { id: plugin.id, enabled: false }, 'PUT');
-  assert.equal((await disabled.pending).isError, true);
-  assert.equal((await a.create('no-longer-active')).isError, true);
+  const waiting = await hold('shutdown');
+  await hub.shutdown();
+  assert.equal((await waiting.pending).isError, true);
   assert.equal(bridges.size, 2);
 });
 
@@ -195,6 +195,7 @@ test('session creation admits only same-plugin, opted-in ordinary grants; rechec
   assert.equal(issued, undefined);
   revokeBeforeAdmission = false; auto = true;
   await assert.rejects(create({ plan: { autoApproveMessage: false } }), /denied/);
+  assert.equal(lastPreview.requireInteraction,true,'manual-only edits such as reactivating a paused schedule cannot inherit global approval');
   assert.deepEqual(await create({}), { created: true });
   assert.equal(bound.authorization(issued).revoked, false);
   await assert.rejects(create({ fail: true }), /write failed/);

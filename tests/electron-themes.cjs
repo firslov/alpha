@@ -9,8 +9,10 @@ let win, server;
 const timeout = setTimeout(() => app.exit(2), 60000);
 const source = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
 const fixture = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '')
-  .replace('</head>', '<style>*{animation:none!important;transition:none!important}</style></head>');
+  .replace('</head>', '<script src="/vendor/highlight.min.js"></script><style>*{animation:none!important;transition:none!important}</style></head>');
 async function seed() {
+  const {setLang} = await import('/js/i18n.js');
+  setLang('zh');
   document.documentElement.lang = 'zh';
   document.documentElement.style.setProperty('--ui-title-bar-height', '52px');
   document.documentElement.dataset.platform = 'linux';
@@ -21,6 +23,7 @@ async function seed() {
   document.querySelector('#conn').textContent = '';
   document.querySelector('#version-current').textContent = 'v0.21.0';
   document.querySelector('#version-current').classList.remove('checking');
+  Object.assign(document.querySelector('#session-cwd-meta'), {hidden:false,textContent:'~/Desktop/alpha · main'});
   const tabs = document.querySelector('#session-tabs'); tabs.hidden = false;
   tabs.innerHTML = '<button class="session-tab active" role="tab" aria-selected="true">设计与实现</button><button class="session-tab" role="tab" aria-selected="false">资料整理</button>';
   document.querySelector('#ordinary-label').textContent = '普通对话';
@@ -34,21 +37,30 @@ async function seed() {
   wrap.style.opacity = '1';
   Object.assign(wrap.dataset, { uiConversationCenter: 'true', uiMessageGradient: 'false', uiReplyBorderShow: 'false', uiTurnSepShow: 'false', uiTurnTimeShow: 'false', uiUsageAlign: 'left' });
   const view = document.querySelector('#session-view-tpl').content.cloneNode(true);
-  const terminal = wrap.querySelector('.chat-surface'); terminal.insertBefore(view, document.querySelector('#form'));
+  const terminal = wrap.querySelector('.chat-surface'); terminal.insertBefore(view, document.querySelector('.composer-stage'));
   const stream = terminal.querySelector('.session-stream');
   stream.innerHTML = `<div class="agent-box"><div class="turn-time">2026/11/01 14:32</div><div class="agent-text">为 alpha 设计一套更从容的工作界面<br>保留温度 让内容成为主角</div></div>
     <div class="execution-activity"><button class="execution-activity-head"><span class="execution-activity-dot"></span><span class="execution-activity-label">处理完成</span><span class="execution-activity-count">4 次调用</span><span class="execution-activity-toggle">处理详情 ›</span><time class="execution-activity-time">14:32:18</time></button></div>
     <div class="agent-reply"><h2>安静的界面，清晰的思路</h2><p>以暖白与炭灰构建阅读空间，用少量哑金标记<strong>真正值得关注的内容</strong>。每一种状态，都有恰到好处的表达。</p><h3>让协作自然发生</h3><ul><li><strong>项目协作</strong> · 不同职能的对话，在同一项目中有序推进</li><li><strong>移动访问</strong> · 离开电脑，也能跟进任务与查看成果</li><li><strong>专注阅读</strong> · 收起执行细节，保留结论和关键依据</li></ul><pre><code class="hljs language-typescript"><span class="hljs-keyword">const</span> workspace = {\n  theme: <span class="hljs-string">'ivory'</span>,\n  focus: <span class="hljs-string">'what matters'</span>\n};</code></pre><p>设计细节已整理到 <a href="#">工作空间设计说明.md</a>，可直接预览。</p></div>`;
-  const usage = terminal.querySelector('.usage-strip'); usage.hidden = false;
-  usage.innerHTML = '<span class="usage-chip">gpt-6.1-sol</span><span class="usage-chip">高强度思考</span><span class="usage-chip">缓存 96.8%</span><span class="usage-chip">12.4k tokens</span>';
+  const pre = stream.querySelector('pre');
+  const code = pre.querySelector('code');
+  code.textContent += '\n// 阅读代码 · alpha';
+  const {highlightWithin} = await import('/js/utils.js');
+  highlightWithin(stream);
+  if (!pre.querySelector('.code-copy-btn svg.ic-mic') || !code.querySelector('.hljs-keyword')) throw Error('code controls or highlighting unavailable');
+  terminal.querySelector('.composer-model-btn').hidden = false;
+  terminal.querySelector('.cm-name').textContent = 'GPT-6.1 Sol';
+  Object.assign(terminal.querySelector('.cm-effort'), {hidden:false, textContent:'高'});
+  terminal.querySelector('#composer-telemetry-btn').hidden = false;
+  terminal.querySelector('.telemetry-pct').textContent = '19%';
+  terminal.querySelector('.t-fill').style.strokeDasharray = '8 43';
   document.querySelector('#query').placeholder = '继续你的想法…';
   document.querySelector('#query').value = '让我们开始';
   document.querySelector('#query').dataset.uiInputFocusRing = 'false';
   document.querySelector('#send-btn').disabled = false;
   document.querySelector('#vision-indicator').hidden = false;
   document.querySelector('#form').dataset.uiInputGradient = 'false';
-  document.querySelector('#composer-help [data-i18n="composer.shortcuts"]').textContent = '/ 指令 · @ 文件 · # 提示词';
-  document.querySelector('.composer-keyboard').textContent = 'Enter 发送';
+  if (!document.querySelector('#composer-help').hidden || document.querySelector('#form').offsetHeight > 88) throw Error('Idle composer exceeds design height');
   // Drawer uses real primitives; synthetic field values avoid personal settings.
   const panel = document.querySelector('#files-panel');
   panel.innerHTML = '<div class="p-head"><div class="p-heading"><span class="p-title">工作空间</span><span class="p-meta">偏好与连接</span></div><button class="p-icon-btn" aria-label="关闭">×</button></div><div class="p-body"><div class="p-section">模型与思考</div><label class="p-label" for="theme-model">当前模型</label><select class="p-select" id="theme-model"><option>GPT-6.1 Sol</option><option>DeepSeek V4</option></select><div class="p-section">项目名称</div><input class="p-input" value="alpha 体验设计" aria-label="项目名称"><div class="p-section">操作</div><button class="p-btn-primary">保存设置</button><button class="p-btn" disabled>正在同步</button><p class="p-meta">更改将应用于当前工作空间</p></div>';
@@ -77,7 +89,7 @@ app.whenReady().then(async () => {
     if(req.url==='/fixture'){res.setHeader('Content-Type','text/html');res.end(fixture);return;}
     const base=path.join(root,'web'), file=path.resolve(base,'.'+new URL(req.url,'http://localhost').pathname);
     if(!file.startsWith(base+path.sep)){res.writeHead(404);res.end();return;}
-    fs.readFile(file,(e,data)=>{if(e){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'application/octet-stream');res.end(data);});
+    fs.readFile(file,(e,data)=>{if(e){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'application/octet-stream');res.end(data);});
   });
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   win = new BrowserWindow({width:1440,height:960,show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
@@ -85,6 +97,18 @@ app.whenReady().then(async () => {
   win.webContents.debugger.attach('1.3');
   await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
   await run(`(${seed})()`);
+  const typography = await run(`(async()=>{
+    const faces=[];
+    for (const sel of ['body','.agent-reply h2','.agent-reply pre code']) {
+      const node=document.querySelector(sel), style=getComputedStyle(node);
+      const family=style.fontFamily.split(',')[0].replace(/["']/g,'');
+      const loaded=await document.fonts.load(style.fontSize+' "'+family+'"','alpha');
+      faces.push([family,loaded.some(f=>f.status==='loaded')]);
+    }
+    const pre=document.querySelector('.agent-reply pre');
+    return {faces,header:getComputedStyle(pre,'::before').height,body:getComputedStyle(document.querySelector('.agent-reply p')).fontSize};
+  })()`);
+  assert.deepEqual(typography,{faces:[['Inter',true],['Geist',true],['Geist Mono',true]],header:'32px',body:'15px'});
   const debug=win.webContents.debugger;
   await debug.sendCommand('DOM.enable');await debug.sendCommand('CSS.enable');
   const {root:dom}=await debug.sendCommand('DOM.getDocument');
@@ -94,6 +118,24 @@ app.whenReady().then(async () => {
     const result = await run(`(${inspectPalette})()`);
     assert.equal(result.scheme,theme==='blue'?'light':theme); assert(result.send && result.visible,'send icon must stay visible');
     for(const r of result.reports) assert(r.ratio>=4.5,`${theme}: ${r.token} on ${r.surface} contrast ${r.ratio.toFixed(2)} < 4.5`);
+    for (const motion of ['reduce', 'no-preference']) {
+      await debug.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:motion}]});
+      const colors = await run(`(()=>{
+        const marker=(state,property)=>{
+          const row=document.querySelector('.execution-activity').cloneNode(true);
+          row.dataset.state=state;
+          document.querySelector('.session-stream').append(row);
+          const color=getComputedStyle(row.querySelector('.execution-activity-dot'),'::before')[property];
+          row.remove();
+          return color;
+        };
+        return {running:marker('running','${motion==='reduce'?'backgroundColor':'borderTopColor'}'),
+          waiting:marker('waiting','backgroundColor'),accent:getComputedStyle(document.querySelector('.p-btn-primary')).backgroundColor};
+      })()`);
+      assert.equal(colors.running,colors.accent,`${theme}/${motion}: running indicator must follow the accent`);
+      assert.notEqual(colors.waiting,colors.running,`${theme}/${motion}: approval must keep a separate color`);
+    }
+    await debug.sendCommand('Emulation.setEmulatedMedia',{features:[]});
     for(const width of [1440,900,390]) {
       win.setContentSize(width,960);
       await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
@@ -150,7 +192,7 @@ app.whenReady().then(async () => {
       document.querySelector('#files-panel').hidden=true;
       const shell=document.querySelector('.app');shell.style.backgroundColor='rgb(112,112,112)';
       const layer=document.querySelector('.chat-surface'); layer.style.transform='translateZ(0)';
-      const reply=document.createElement('p');reply.textContent='Streaming reply';layer.querySelector('.session-stream').append(reply);
+      const reply=document.createElement('p');reply.className='repaint-probe';reply.textContent='Streaming reply';layer.querySelector('.session-stream').append(reply);
       await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
       const rect=main.getBoundingClientRect();
       const ref=document.createElement('div');ref.style.background='var(--bg2)';main.append(ref);
@@ -162,7 +204,7 @@ app.whenReady().then(async () => {
       const [b,g,r]=image.toBitmap();
       assert([r,g,b].every((v,i)=>Math.abs(v-probe.bg[i])<=3),theme+' Windows canvas corner: '+[r,g,b]+' expected '+probe.bg);
     }
-    await run("document.querySelector('.app').style.removeProperty('background-color'); document.querySelector('.chat-surface').style.removeProperty('transform');document.documentElement.classList.remove('os-win32');document.documentElement.dataset.platform='linux'");
+    await run("document.querySelector('.repaint-probe').remove();document.querySelector('.app').style.removeProperty('background-color'); document.querySelector('.chat-surface').style.removeProperty('transform');document.documentElement.classList.remove('os-win32');document.documentElement.dataset.platform='linux'");
     console.log(`PASS ${theme}: 48 contrast pairs, 3 viewport sizes, focus, preferences, Mac/browser/Windows branding`);
   }
 }).then(()=>finish(0),e=>{console.error(e);finish(1)});

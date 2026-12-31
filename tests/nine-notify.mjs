@@ -61,14 +61,34 @@ test('uncertain, queue and turn notices settle only for their own source, even a
   tasks.event('lead','agent:error',{});
   assert.equal(tasks.signalReceipt(steer,'steer').state,'dropped');
   assert.equal(tasks.signalReceipt(other,'steer').state,'pending');
+  tasks.event('lead','agent:queued-submit',{queueId:'foreign',query:'prefix turn'});
+  assert.equal(tasks.signalReceipt(turn,'turn').state,'pending');
   tasks.event('lead','agent:query',{query:'prefix turn'});
   tasks.event('lead','agent:queued-submit',{queueId:'queue',query:'edited'});
   assert.equal(tasks.signalReceipt(turn,'turn').state,'consumed');
   assert.equal(tasks.signalReceipt(queued,'queue').state,'modified');
+  const appended = make('lead','original','turn');
+  tasks.event('lead','agent:query',{query:'original with edits'});
+  assert.equal(tasks.signalReceipt(appended,'original').state,'modified');
   const get = tasks.get.bind(tasks);
   tasks.get = id => { assert.fail(`settled event revisited ${id}`); };
   tasks.event('lead','agent:cancelled',{});
   tasks.get = get;
+});
+
+test('new notices do not repeatedly scan expired tasks; a clock rollback still enforces the limit', t => {
+  const {tasks}=fixture(t), past=new Set();
+  const send=(i,createdAt)=>{
+    const {id}=tasks.create('lead','worker','work','work');
+    tasks.prepareSignal(id,{...notice(`decision-${i}`),createdAt,state:'consumed'});
+    return id;
+  };
+  for(let i=0;i<6;i++)past.add(send(i,1000));
+  send(6,61000);
+  const get=tasks.get.bind(tasks);let oldReads=0;
+  tasks.get=id=>{if(past.has(id))oldReads++;return get(id);};
+  send(7,61000);assert.equal(oldReads,0);
+  assert.throws(()=>send(8,60000),/6 per minute/);
 });
 
 test('restart interrupts pending notices but preserves coordinator rate limits; replacement forgets old ownership', t => {

@@ -15,6 +15,11 @@ const scenarios = [
   { id: 'fa1102', legacy: true, partial: true },
   { id: 'fa1103', legacy:true },
   { id: 'fa1104' },
+  { id: 'fa1105', lost: 'network' },
+  { id: 'fa1106', lost: 'truncated' },
+  { id: 'fa1107', lost: 'missing-id' },
+  { id: 'fa1108', partial: true, lost: 'truncated' },
+  { id: 'fa1109', partial: true, lost: 'missing-id' },
 ];
 const watchdog = setTimeout(() => { console.error('Project recovery fixture timed out'); app.exit(1); }, 30000);
 
@@ -100,6 +105,9 @@ app.whenReady().then(async () => {
           if (url !== '/api/projects/session') return res;
           const data = await res.clone().json();
           window.createResponses.push({ status: res.status, data });
+          const lost = ${JSON.stringify(scenario.lost)};
+          if (lost === 'network') throw new TypeError('Failed to fetch');
+          if (lost) return new Response(lost === 'truncated' ? '{' : '{}', {status:res.status});
           if (!${!!scenario.legacy}) return res;
           // Model an older Hub's wire response without replacing any other behavior.
           const { kind, ...legacy } = data;
@@ -109,10 +117,22 @@ app.whenReady().then(async () => {
         (await import('/js/projects.js')).showProjects(true);
       })()`);
       await wait(`!!document.querySelector('.project-toggle')`);
-      await js(`document.querySelector('.project-toggle').click();document.querySelector('.project-heading .project-more').click();document.querySelector('.project-group-actions:popover-open .project-new-chat').click()`);
+      await js(`document.querySelector('.project-toggle').click();document.querySelector('.project-heading .project-more').click();document.querySelector('dialog .project-add-conversation').click()`);
       await wait(`!!${selector('input[name=title]')}`);
       await js(`const title = ${selector('input[name=title]')}; title.value='A saved-title fixture'`);
       await js(`${primary}.click();${primary}.click()`);
+      if (scenario.lost) {
+        await wait(`!!${selector('.project-error')}?.textContent || !${dialog}`);
+        assert.equal(await js(`${primary}?.disabled`), true, `${scenario.lost}: creation must stay blocked when the response is unavailable`);
+        assert.match(await js(`${selector('.project-error')}.textContent`), /check the project/i);
+        await js(`${primary}.click()`);
+        assert.deepEqual(await js(`createResponses.map(r=>r.data.instanceId)`), [scenario.id]);
+        assert.equal(await js('location.pathname'), '/');
+        assert.deepEqual(Array.from(projects.list()[0].sessionIds), launches);
+        assert.equal(requests.length,launches.length);
+        console.log('PASS committed creation with unavailable response:',scenario.id,scenario.lost);
+        continue;
+      }
       if (scenario.partial) {
         await wait(`${primary}?.textContent === 'Open created conversation' && !${primary}.disabled`);
         assert.match(await js(`${selector('.project-error')}.textContent`), /Fixture title save failed/);

@@ -21,17 +21,15 @@ function setup(observer={}){
  const openTabs=signal(['aaaa','bbbb','cccc']),activeSessionId=signal('cccc'),allSessions=signal(new Map()),pinnedIds=signal(new Set());
  const switchTo=id=>activeSessionId.value=id;
  const sessionKinds=new Map(),sessions=new Map(['aaaa','bbbb','cccc'].map(id=>[id,{remove(){if(activeSessionId.peek()===id)activeSessionId.value=''}}]));
- Object.assign(e.context,{openTabs,activeSessionId,sessionKinds,sessions,switchTo});
+ Object.assign(e.context,{openTabs,activeSessionId,sessionKinds,sessions,switchTo,removedDuringStartup:undefined});
  const sf=ts.createSourceFile('session-manager.js',fs.readFileSync(path.join(root,'web/js/session-manager.js'),'utf8'),ts.ScriptTarget.Latest,true);
  let initializer;function visit(n){if(ts.isVariableDeclaration(n)&&n.name?.text==='closeTab')initializer=n.initializer.getText(sf);ts.forEachChild(n,visit)}visit(sf);
  const closeTab=vm.runInContext('('+initializer+')',e.context);
  modules['./session-manager.js']={sessionKinds,openTabs,activeSessionId,closeTab,openTab(id){if(!openTabs.peek().includes(id))openTabs.value=[...openTabs.peek(),id];switchTo(id)}};
- const networkPolicy=signal({proxyEnabled:true,sessions:{}}),networkSaves=[];
- modules['./network-settings.js']={networkPolicy,async saveNetworkPolicy(enabled,id){networkSaves.push({enabled,id});const p=structuredClone(networkPolicy.peek());if(enabled===null)delete p.sessions[id];else p.sessions[id]=enabled;networkPolicy.value=p;}};
  modules['./store.js']={allSessions,pinnedIds,getSession:id=>({title:id})};
  modules['./i18n.js']={t:s=>s};modules['./utils.js']={escape:s=>s};modules['./toast.js']={toast(){}};
  e.load('web/js/tabs.js');
- return {networkPolicy,networkSaves,strip,openTabs,activeSessionId,allSessions,closeTab,posts,tab:id=>strip.children.find(c=>c.dataset.sessionId===id),assertSynced(){assert(JSON.stringify(strip.children.map(c=>c.dataset.sessionId))===JSON.stringify(openTabs.peek()),'visible tabs differ from open sessions')}};
+ return {strip,openTabs,activeSessionId,allSessions,closeTab,posts,tab:id=>strip.children.find(c=>c.dataset.sessionId===id),assertSynced(){assert(JSON.stringify(strip.children.map(c=>c.dataset.sessionId))===JSON.stringify(openTabs.peek()),'visible tabs differ from open sessions')}};
 }
 async function recovery({count=20,url=true,missing=false,failed=false,hold=false}={}) {
  const ids=Array.from({length:200},(_,i)=>(4096+i).toString(16));
@@ -66,7 +64,7 @@ async function recovery({count=20,url=true,missing=false,failed=false,hold=false
  Object.assign(modules,{'./toast.js':{toast(){}},'./stream/activity.js':{disposeActivity(){},beginActivityFrame(){},activityEvent(){}},
   './stream/thinking.js':{discardPendingThinking(){}},'./state.js':{},'./i18n.js':{},'./stream/reply.js':{},'./stream/scroll.js':{},
   './stream/renderers.js':{},'./stream/compact.js':{},'./stream/live-output.js':{},'./conversation-history.js':{},
-  './extensions/entry-state.js':{},'./sse.js':{hidePageLoader(){},handlers:{
+  './extensions/entry-state.js':{},'./sse.js':{hidePageLoader(){},hideUsage(){},handlers:{
    'hub:capabilities'(p){this.state.readOnlyContext=p.readOnlyContext;this.backendAvailability.value=p.backendUnavailable??null;},
    'shell:cwd-change'(p){this.state.cwd=p.cwd;},'agent:info'(p){this.agentInfo.model=p.model;},
   },seedSessionInfo(s,i){calls.seeds.push(s.id);s.agentInfo.model||=i.model;s.state.cwd||=i.cwd;if(i.readOnlyContext)s.state.readOnlyContext=true;}}});
@@ -191,16 +189,9 @@ async function recovery({count=20,url=true,missing=false,failed=false,hold=false
   await s.closeTab('bbbb',{backendClosed:true});
   s.assertSynced();assert(!s.strip.querySelector('.session-tab-rename')&&s.tab('aaaa').ariaSelected==='true','closing did not clear rename and select its surviving neighbor');
  });
- await check('TAB proxy toggles only its conversation and resets to global without opening or closing tabs',async()=>{
-  const s=setup();const tab=s.tab('aaaa');
-  assert(tab.children.map(c=>c.className).join(',').includes('session-tab-edit,session-tab-action session-tab-proxy,session-tab-close'),'tab action order');
-  const proxy=tab.children.find(c=>c.className.includes('session-tab-proxy'));
-  proxy.dispatch('click'); await new Promise(r=>setImmediate(r));
-  assert(s.networkPolicy.peek().sessions.aaaa===false && s.networkPolicy.peek().sessions.bbbb===undefined);
-  assert(s.activeSessionId.peek()==='cccc' && s.openTabs.peek().length===3);
-  const updated=s.tab('aaaa').children.find(c=>c.className.includes('session-tab-proxy'));
-  updated.dispatch('contextmenu'); await new Promise(r=>setImmediate(r));
-  assert(s.networkPolicy.peek().sessions.aaaa===undefined);
+ await check('TAB active and background tabs contain only a title and close target',()=>{
+  const s=setup();
+  for(const tab of s.strip.children) assert(tab.children.map(c=>c.className).join(',')==='session-tab-label,session-tab-close','unexpected tab controls');
  });
 
  await check('TAB rapid close plus trailing dblclick never freezes remaining tabs',async()=>{

@@ -91,7 +91,7 @@ test('managed voice uses only the server credential, limits usage across restart
  await tooLong.json();
  assert.equal(attempts, 0);
  const text = await transcribeWithDefault({...audio, signal: new AbortController().signal}, async (url, options) => {
-  assert.equal(url, 'https://ashub.aihao.world/mobile/voice/transcribe');
+  assert.equal(url, 'https://alpha.aihao.world/mobile/voice/transcribe');
   assert.equal(options.credentials, 'omit');
   assert.equal(options.headers.Authorization, undefined);
   assert.deepEqual(JSON.parse(options.body), payload);

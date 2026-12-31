@@ -23,6 +23,7 @@ async function fixture() {
     fetch: async (url, options) => {
       requests.push({ url, options });
       const result = url.endsWith('/capabilities') ? capabilities : replies.length ? await replies.shift() : snapshot;
+      if (typeof result === 'function') return result(options.signal);
       return typeof result === 'number' ? { ok: false, status: result } : { ok: true, status: 200, json: async () => result };
     },
     createEventSource: url => { assert.equal(url, '/api/host/events'); const source = new Source(); sources.push(source); return source; },
@@ -82,6 +83,25 @@ test('an in-flight snapshot older than an invalidation cannot publish stale stat
   assert.equal(f.changes.at(-1).revision, 2); assert.equal(f.snapshotReads(), 3); f.sync.stop();
 });
 
+test('a stalled snapshot body cannot block newer invalidations on a healthy SSE stream', async t => {
+  const f = await fixture(); t.after(() => f.sync.stop());
+  await f.sync.start(); await f.tick();
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  f.replies.push(signal => ({ ok: true, status: 200, json: () => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), {once:true});
+  }) }));
+  f.sources[0].frame('invalidation', { ...version(1), kind: 'projects' }); await f.tick();
+  const signal = f.requests.at(-1).options.signal;
+  f.sources[0].frame('invalidation', { ...version(2), kind: 'sessions' });
+  f.snapshot(version(2)); deadline.abort(new DOMException('timeout', 'TimeoutError')); await settle();
+  timeout.mock.restore();
+  assert(signal.aborted); assert.equal(f.timers.size, 1);
+  await f.tick(); assert.equal(f.sources.length, 1); assert.equal(f.sources[0].closed, false);
+  assert.deepEqual(f.changes.map(change => change.revision), [0,2]);
+  assert.deepEqual(f.changes.at(-1).domains.sort(), ['projects','sessions']);
+});
+
 test('stop closes the stream, aborts reads, and ignores old source and promise callbacks after restart', async () => {
   const f = await fixture(), old = deferred(); f.replies.push(old.promise);
   await f.sync.start(); await f.tick();
@@ -119,6 +139,33 @@ test('terminal EventSource errors rediscover once and page resume creates a new 
   f.sync.stop(); await f.sync.start(); await f.tick(); assert.equal(f.sources.length, 3); f.sync.stop();
 });
 
+
+test('ordinary reconnect reads immediately and ignores a late 404 on the same source', async () => {
+  const f = await fixture(), old = deferred(); f.replies.push(old.promise);
+  await f.sync.start(); const source = f.sources[0];
+  source.open(); await f.tick(); assert.equal(f.snapshotReads(), 1);
+  const signal = f.requests.at(-1).options.signal;
+  source.readyState = 0; source.dispatchEvent(new Event('error'));
+  source.open(); f.snapshot(version(1, 'new')); await f.tick();
+  const readsAfterOpen = f.snapshotReads();
+  old.resolve(404); await settle();
+  assert.deepEqual([readsAfterOpen, f.sync.state.legacy, source.closed], [2, false, false]);
+  assert(signal.aborted); assert.equal(f.sources.length, 1);
+  assert.deepEqual(f.sync.state.applied, { epoch: 'new', revision: 1 });
+  source.frame('invalidation', version(2, 'new')); f.snapshot(version(2, 'new')); await f.tick();
+  assert.equal(f.changes.length, 2); assert.equal(f.sync.state.applied.revision, 2); f.sync.stop();
+});
+
+test('a late legacy response from a closed stream cannot disable its replacement', async () => {
+  const f = await fixture(), old = deferred(); f.replies.push(old.promise);
+  await f.sync.start(); await f.tick(); assert.equal(f.snapshotReads(), 1);
+  f.sources[0].readyState = 2; f.sources[0].dispatchEvent(new Event('error'));
+  await f.tick(); assert.equal(f.sources.length, 2);
+  old.resolve(404); await settle();
+  assert.equal(f.sync.state.legacy, false); assert(!f.sources[1].closed);
+  f.snapshot(version(1, 'new')); await f.tick();
+  assert.equal(f.sync.state.applied.epoch, 'new'); f.sync.stop();
+});
 
 test('a snapshot ahead of delivered events invalidates all domains before delayed frames are ignored', async () => {
   const f = await fixture(); await f.sync.start(); await f.tick();

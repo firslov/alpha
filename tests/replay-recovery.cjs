@@ -38,6 +38,45 @@ async function prepareTaggedRestore(t, makeBridge) {
   return {e,restored,messages,ids,file,saved};
 }
 
+test('journal restore never decodes a whole file and repairs only a torn final record',async()=>{
+  let file,failAfter=Infinity;
+  const io={...fs,readFileSync(name,...args){
+    if(name===file)throw Error('whole-journal read');
+    return fs.readFileSync(name,...args);
+  },readSync(fd,buf,offset,length,pos){
+    // Split even the UTF-8 bytes of one code point across reads.
+    if(failAfter--===0)throw Error('read interrupted');
+    return fs.readSync(fd,buf,offset,Math.min(3,length),pos);
+  }};
+  const e=env({modules:{'node:fs':io}}),Store=e.load('src/history/session-store.ts').SessionStore;
+  file=path.join(e.dir,'journal.jsonl');
+  const s=new Store(file,{create:{sessionId:'abc123',cwd:e.dir}});
+  const [first]=await s.appendMessages([{role:'user',content:'中文😀'}]);
+  fs.appendFileSync(file,'malformed middle\n');
+  await s.appendMessages([{role:'assistant',content:'第二条'}]);
+  const leaf=JSON.stringify({type:'leaf',leafId:first});
+  fs.appendFileSync(file,leaf);
+  const before=fs.readFileSync(file);
+  failAfter=Math.floor(before.length/3)-1;
+  assert.throws(()=>new Store(file),/read interrupted/);
+  assert.deepEqual(fs.readFileSync(file),before);
+  failAfter=Infinity;
+  assert.equal(new Store(file,{readOnly:true}).getActiveLeaf(),first);
+  assert.deepEqual(fs.readFileSync(file),before);
+  const restored=new Store(file);
+  assert.equal(restored.buildMessages()[0].content,'中文😀');
+  assert.equal(restored.buildMessages().length,1);
+  const good=Buffer.concat([before,Buffer.from('\n')]);
+  assert.deepEqual(fs.readFileSync(file),good);
+  for(const suffix of [Buffer.from([123,34,240,159]),Buffer.from('{bad\n')]){
+    fs.appendFileSync(file,suffix);
+    assert.equal(new Store(file,{readOnly:true}).getActiveLeaf(),first);
+    assert.deepEqual(fs.readFileSync(file),Buffer.concat([good,suffix]));
+    assert.equal(new Store(file).getActiveLeaf(),first);
+    assert.deepEqual(fs.readFileSync(file),good);
+  }
+});
+
 test('concurrent tagged cold restore keeps capture aligned with isolated bridge messages',async t=>{
   let bridges=0;
   const {restored:s,messages,ids,file,saved}=await prepareTaggedRestore(t,opts=>{bridges++;return new Bridge(opts);});
@@ -82,12 +121,161 @@ test('a branch changed during synchronous bridge setup is re-read on retry',asyn
   assert(!s.replay.join('').includes('saved answer'));
 });
 
+for(const fork of [true,false]) test(fork ? 'a missing checkpoint cannot bind a prior branch to the new leaf on cold restore' : 'a missing checkpoint cannot bind an old replay after linear growth',async t=>{
+  const {e,restored:s,file,saved}=await prepareTaggedRestore(t,o=>new Bridge(o));
+  const Store=e.load('src/history/session-store.ts').SessionStore;
+  const tree=new Store(file.replace('.replay.jsonl','.jsonl'));
+  if(fork)tree.setActiveLeaf(tree.getRootId());
+  const [leaf]=await tree.appendMessages([{role:'user',content:'active fork'}]);
+  await tree.seal();
+  fs.unlinkSync(file.replace('.replay.jsonl','.replay-state.json'));
+  await s._ensureBridge();
+  const replay=s.replay.join('');
+  assert.match(replay,/active fork/);
+  if(fork)assert.doesNotMatch(replay,/saved question|saved answer/);
+  else assert.match(replay,/saved answer/);
+  assertSavedReplay(file,replay,leaf);
+  const backup=fs.readdirSync(path.dirname(file)).find(name=>name.startsWith(path.basename(file)+'.recovery-'));
+  assert.equal(fs.readFileSync(path.join(path.dirname(file),backup),'utf8'),saved);
+});
+
+test('legacy untagged text cannot prove a repeated last turn is present',async t=>{
+  const {e,restored:s,file}=await prepareTaggedRestore(t,o=>new Bridge(o));
+  const Store=e.load('src/history/session-store.ts').SessionStore;
+  const tree=new Store(file.replace('.replay.jsonl','.jsonl'));
+  await tree.appendMessages([{role:'user',content:'saved question'}]);await tree.seal();
+  fs.unlinkSync(file.replace('.replay.jsonl','.replay-state.json'));
+  fs.writeFileSync(file,frame(10,'agent:query',{query:'saved question'})+frame(11,'agent:response-segment',{text:'saved answer'}));
+  await s._ensureBridge();
+  assert.equal(s.replay.filter(f=>f.includes('"name":"agent:query"')).length,2);
+});
+
+test('a missing checkpoint preserves mixed legacy shell evidence before replacing stale prose',async t=>{
+  const e=env(),h=e.hub(),sessions=new Map(),id='abc123';
+  t.after(()=>h.shutdownHub(undefined,sessions));
+  const s=await h.createSession(sessions,{makeBridge:o=>new Bridge(o)},e.dir,{id,cwd:e.dir,title:'legacy',startedAt:1,replay:[],backendId:'ash'});
+  const file=path.join(e.dir,'hub-sessions',id+'.replay.jsonl');
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  const Store=e.load('src/history/session-store.ts').SessionStore;
+  const tree=new Store(file.replace('.replay.jsonl','.jsonl'),{create:{sessionId:id,cwd:e.dir}});
+  tree.setActiveLeaf(tree.getRootId());await tree.seal();
+  const mixed=frame(10,'shell:command-done',{stdout:'saved command'})+frame(11,'agent:response-segment',{text:'obsolete'});
+  fs.writeFileSync(file,mixed);await s._ensureBridge();
+  assert.doesNotMatch(s.replay.join(''),/obsolete/);
+  const backup=fs.readdirSync(path.dirname(file)).find(name=>name.startsWith(path.basename(file)+'.recovery-'));
+  assert(backup,'mixed shell replay was overwritten without a backup');
+  assert.equal(fs.readFileSync(path.join(path.dirname(file),backup),'utf8'),mixed);
+});
+
 test('restart ignores complete but uncommitted appended events',async t=>{
   const f=await restore(t,{tail:frame(13,'agent:response-segment',{text:'UNCOMMITTED'})});
   assert(!f.s.replay.join('').includes('UNCOMMITTED'));
   assert(f.s.replay.join('').includes('saved answer'));
   assert(!fs.readFileSync(f.file,'utf8').includes('UNCOMMITTED'));
 });
+test('uncommitted tails cannot advance the frame counter',async t=>{
+  const f=await restore(t,{tail:frame(9007199254740992,'agent:response-segment',{text:'discarded'})});
+  assert(Number.isSafeInteger(f.s.lastFrameSeq));
+  assert(!f.s.replay.some(row=>row.includes('discarded')));
+});
+
+for(const [kind,backendId,leaf] of [['external','external',null],['agent','acp','old-root'],['legacy','legacy',undefined]])
+ test(`${backendId} restore verifies its replay without replacing it from a native tree`,async t=>{
+  const e=env(),h=e.hub(),sessions=new Map(),id='abc123';
+  t.after(()=>h.shutdownHub(undefined,sessions));
+  const file=path.join(e.dir,'hub-sessions',id+'.replay.jsonl'),state=file.replace('.replay.jsonl','.replay-state.json');
+  const {ReplayWriter}=e.load('src/history/replay-writer.ts');
+  let fail=false;
+  const writer=new ReplayWriter(file,state,{...fs.promises,rename(from,to){
+    if(fail&&to===state&&fs.readFileSync(file,'utf8')===replacement)throw Error('checkpoint failure');
+    return fs.promises.rename(from,to);
+  }},undefined,false);
+  const saved=frame(10,'agent:query',{query:'saved'}), replacement=frame(99,'agent:query',{query:'uncommitted'});
+  if(leaf===undefined){fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,saved);}
+  else await writer.save([saved],leaf);
+  fail=true;
+  await assert.rejects(writer.save([replacement],leaf??null),/checkpoint failure/);
+  const s=await h.createSession(sessions,{makeBridge:o=>new Bridge(o)},e.dir,{id,kind,backendId,cwd:e.dir,title:'fixture',startedAt:1,replay:[]});
+  const titleSeq=s.lastFrameSeq; // session creation already emitted its title
+  assert(titleSeq>0&&titleSeq<10);
+  await assert.rejects(s._ensureBridge(),/checkpoint does not match/);
+  assert.equal(s.replay.length,0);assert.equal(s.lastFrameSeq,titleSeq);assert(!s.bridge);
+  assert.equal(fs.readFileSync(file,'utf8'),replacement);
+  fs.writeFileSync(file,saved+replacement);
+  await s._ensureBridge();
+  assert.equal(s.replay.join(''),saved);assert.equal(s.lastFrameSeq,10);
+});
+
+test('a failed checkpoint read never publishes unchecked frames, even on retry',async t=>{
+  const {e,restored:s,file,saved}=await prepareTaggedRestore(t,o=>new Bridge(o));
+  fs.appendFileSync(file,frame(13,'agent:response-segment',{text:'uncommitted'}));
+  const state=file.replace('.replay.jsonl','.replay-state.json');
+  fs.renameSync(state,state+'.saved');fs.mkdirSync(state);
+  await assert.rejects(s._ensureBridge(),{code:'EISDIR'});
+  assert.equal(s.replay.length,0);
+  fs.rmdirSync(state);fs.renameSync(state+'.saved',state);
+  await s._ensureBridge();assert.equal(s.replay.join(''),saved);
+});
+
+test('cold archive uses the current branch even if the old replay hash is valid',async()=>{
+  const e=env(),{read}=e.load('src/hub.ts','export const read=readArchivedMessages;');
+  const Store=e.load('src/history/session-store.ts').SessionStore;
+  const base=path.join(e.dir,'hub-sessions','abc123');
+  const s=new Store(base+'.jsonl',{create:{sessionId:'abc123',cwd:e.dir}});
+  const [leaf]=await s.appendMessages([{role:'user',content:'old branch'}]);
+  const old=frame(2,'agent:query',{query:'old branch'});
+  fs.writeFileSync(base+'.replay.jsonl',old);
+  fs.writeFileSync(base+'.replay-state.json',JSON.stringify({leaf,bytes:Buffer.byteLength(old),sha256:createHash('sha256').update(old).digest('hex')}));
+  assert.equal((await read('abc123'))[0].text,'old branch');
+  s.setActiveLeaf(s.getRootId());assert.equal((await read('abc123')).length,0);
+  await s.appendMessages([{role:'user',content:'current branch'}]);
+  assert.equal((await read('abc123'))[0].text,'current branch');
+  const state=base+'.replay-state.json', damaged=JSON.parse(fs.readFileSync(state,'utf8'));
+  delete damaged.leaf;fs.writeFileSync(state,JSON.stringify(damaged));
+  assert.equal((await read('abc123'))[0].text,'current branch');
+  damaged.leaf=null;fs.writeFileSync(state,JSON.stringify(damaged));
+  fs.writeFileSync(base+'.meta.json',JSON.stringify({kind:'agent',backendId:'ash'}));
+  assert.equal((await read('abc123'))[0].text,'current branch');
+  fs.unlinkSync(state);
+  assert.equal((await read('abc123'))[0].text,'current branch','a missing checkpoint must not revive a stale branch');
+  fs.writeFileSync(base+'.meta.json',JSON.stringify({backendId:'ash'}));
+  assert.equal((await read('abc123'))[0].text,'current branch','native backend without kind must still respect the active branch');
+  fs.writeFileSync(state,JSON.stringify(damaged));
+  fs.writeFileSync(base+'.meta.json',JSON.stringify({kind:'agent',backendId:'acp'}));
+  assert.equal((await read('abc123'))[0].text,'old branch');
+  for (const invalid of [{...damaged,leaf:undefined},{...damaged,sha256:'0'.repeat(64)}]) {
+    fs.writeFileSync(state,JSON.stringify(invalid));
+    await assert.rejects(read('abc123'),/Invalid archived replay/);
+  }
+  fs.unlinkSync(state);fs.unlinkSync(base+'.replay.jsonl');
+  assert.equal((await read('abc123')).length,0,'an external archive must not display an unrelated native tree');
+});
+
+test('compacted archive preserves only the interrupted suffix of a matching user turn',async()=>{
+  const e=env(),{read}=e.load('src/hub.ts','export const read=readArchivedMessages;');
+  const Store=e.load('src/history/session-store.ts').SessionStore;
+  const base=path.join(e.dir,'hub-sessions','abc123');
+  const s=new Store(base+'.jsonl',{create:{sessionId:'abc123',cwd:e.dir}});
+  const [,keep]=await s.appendMessages([{role:'user',content:'first'},{role:'user',content:'second'}]);
+  await s.appendCompaction(keep,100);
+  const [entryId]=await s.appendMessages([{role:'user',content:'later'},{role:'assistant',content:'prefix'},{role:'user',content:'last'}]);
+  const {ReplayWriter}=e.load('src/history/replay-writer.ts');
+  const writer=new ReplayWriter(base+'.replay.jsonl',base+'.replay-state.json');
+  for(const [answer,suffix] of [['prefix and more',[' and more']],['prefix',[]],['other',[]]]){
+    await writer.save([frame(1,'hub:compaction-marker',{}),frame(2,'agent:query',{entryId,query:'later'}),
+      frame(3,'agent:response-segment',{text:answer}),frame(4,'agent:cancelled',{}),frame(5,'agent:query',{query:'last'})],s.getActiveLeaf());
+    assert.deepEqual(Array.from(await read('abc123'),m=>m.text),['first','second','later','prefix',...suffix,'last']);
+  }
+});
+
+test('failed open with a damaged header preserves every original byte',()=>{
+  const e=env(),Store=e.load('src/history/session-store.ts').SessionStore,file=path.join(e.dir,'broken.jsonl');
+  for(const text of ['{"type":"session","id":','{"type":"leaf","leafId":"missing"}']){
+    fs.writeFileSync(file,text);assert.throws(()=>new Store(file),/lacks a session header/);
+    assert.equal(fs.readFileSync(file,'utf8'),text);
+  }
+});
+
 test('restart ignores a torn tail and repairs a valid committed prefix',async t=>{
   const f=await restore(t,{tail:'id: 13\ndata: {"meta":'});
   assert(f.s.replay.join('').includes('saved answer'));assert.equal(fs.readFileSync(f.file,'utf8'),f.saved);
@@ -100,6 +288,11 @@ test('mismatched checkpoint preserves evidence and rebuilds the active branch',a
 });
 test('legacy leaf-only checkpoints continue to restore',async t=>{
   const f=await restore(t,{legacy:true});assert(f.s.replay.join('').includes('saved answer'));
+});
+test('a truncated legacy error cannot suppress the recovery of a dangling reply',async t=>{
+  const tail=frame(13,'agent:processing-start',{})+frame(14,'agent:error',{}).slice(0,-3);
+  const {s}=await restore(t,{legacy:true,tail});
+  assert.match(s.replay.at(-1),/"name":"agent:cancelled"/);
 });
 test('a late subagent cancellation survives a complete host restart',async t=>{
   const e=env(),h=e.load('src/hub.ts','export const recoveryAudit={createSession,routeEvent,shutdownHub};').recoveryAudit;
@@ -199,6 +392,92 @@ test('failed checkpoint leaves the prior commit, and Hub retry saves the latest 
   s.replay[1]=replacement;s.replay.push(frame(4,'ui:info',{message:'not saved'}),done);
   h._flushBuf(s.id);const retried=h._writeLocks.get(s.id);assert(retried,'Hub did not schedule a retry');await retried;
   assertSavedReplay(file,a+replacement+done,leaf);
+});
+
+test('unexpected bridge close retries a transient final write and releases the detached replay',async t=>{
+  let fail=true;
+  const e=env({modules:{'node:fs':{...fs,promises:{...fs.promises,async rename(from,to){
+    if(fail && String(to).endsWith('.replay-state.json')) { fail=false; throw Error('storage busy'); }
+    return fs.promises.rename(from,to);
+  }}}}});
+  const h=e.load('src/hub.ts','export const review={createSession,routeEvent,_writeLocks,_writeBufs,_replayOwners,_replayWriters,shutdownHub};').review;
+  const sessions=new Map(),s=await h.createSession(sessions,{makeBridge:o=>new Bridge(o)},e.dir);
+  t.after(()=>h.shutdownHub(undefined,sessions));
+  h.routeEvent(s,{name:'agent:query',payload:{query:'last input'}});
+  const saved=s.replay.join('');
+  s.bridge.close();await h._writeLocks.get(s.id);
+  assert(!sessions.has(s.id) && !fail && s._closed);
+  const retry=e.timers.get(h._writeBufs.get(s.id)?.timer);
+  assert(retry,'detached replay must retry before shutdown');
+  retry.fn();await h._writeLocks.get(s.id);
+  assertSavedReplay(path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl'),saved,s.store.getActiveLeaf());
+  for(const map of [h._writeLocks,h._writeBufs,h._replayOwners,h._replayWriters])assert(!map.has(s.id));
+});
+
+test('shutdown takes over detached replay retries before asking about storage failure',async()=>{
+  const e=env({modules:{'node:fs':{...fs,promises:{...fs.promises,async rename(from,to){
+    if(String(to).endsWith('.replay-state.json'))throw Error('storage busy');
+    return fs.promises.rename(from,to);
+  }}}}});
+  const h=e.load('src/hub.ts','export const review={createSession,routeEvent,_writeLocks,_writeBufs,shutdownHub};').review;
+  const sessions=new Map(),s=await h.createSession(sessions,{makeBridge:o=>new Bridge(o)},e.dir);
+  h.routeEvent(s,{name:'agent:query',payload:{query:'last input'}});
+  s.bridge.close();await h._writeLocks.get(s.id);
+  let timer;
+  const failures=await h.shutdownHub(undefined,sessions,undefined,async()=>{timer=h._writeBufs.get(s.id).timer;return false;});
+  assert(failures.some(error=>/UNSAVED replay/.test(error.message)));
+  assert.equal(timer,null,'retry timer raced the shutdown confirmation');
+});
+
+test('a failed coalesced checkpoint reports once and retries the latest projection',async t=>{
+  let commits=0;
+  const e=env({modules:{'node:fs':{...fs,promises:{...fs.promises,async rename(from,to){
+    if(String(to).endsWith('.replay-state.json') && ++commits===2) throw Error('mock commit failure');
+    return fs.promises.rename(from,to);
+  }}}}});
+  const h=e.load('src/hub.ts','export const review={createSession,persistReplayFile,_flushBuf,_writeLocks,shutdownHub};').review;
+  const sessions=new Map(),s=await h.createSession(sessions,{makeBridge:o=>new Bridge(o)},e.dir);
+  t.after(()=>h.shutdownHub(undefined,sessions));
+  const frames=[frame(1,'agent:query',{query:'one'}),frame(2,'agent:response-segment',{text:'two'}),frame(3,'agent:processing-done',{})];
+  s.replay=[];
+  await Promise.all(frames.map(value=>{s.replay.push(value);return h.persistReplayFile(s.id,s.replay);}));
+  assert.equal(commits,2);
+  assert.equal(s.replay.filter(line=>line.includes('History could not be saved')).length,1);
+  h._flushBuf(s.id);await h._writeLocks.get(s.id);
+  assert.equal(commits,3);
+  assertSavedReplay(path.join(e.dir,'hub-sessions',s.id+'.replay.jsonl'),frames.join(''),s.store.getActiveLeaf());
+});
+
+for (const persistent of [false,true]) test(`archive verifies its closing replay after a ${persistent?'persistent':'temporary'} checkpoint failure`,async t=>{
+  const {req,Res}=require('./harness.cjs');
+  let closing=false, failures=0;
+  const e=env({modules:{'node:fs':{...fs,promises:{...fs.promises,async rename(from,to){
+    if(closing && String(to).endsWith('.replay-state.json') && (persistent || !failures)) {
+      failures++; throw Error('closing checkpoint unavailable');
+    }
+    return fs.promises.rename(from,to);
+  }}}}});
+  const h=e.hub(),sessions=new Map(),opts={makeBridge:o=>new Bridge(o)};
+  const s=await h.createSession(sessions,opts,e.dir),id=s.id;
+  t.after(()=>h.shutdownHub(undefined,sessions));
+  const seal=s.store.seal.bind(s.store);
+  s.store.seal=async()=>{
+    closing=true;h.routeEvent(s,{name:'agent:error',payload:{message:'late terminal frame'}});await seal();
+  };
+  const archive=()=>h.archiveSession(req({id}),new Res(),sessions);
+  if(persistent){
+    await assert.rejects(archive(),/history could not be saved/i);
+    assert(!sessions.has(id)); assert((await h.loadArchivedSessions()).has(id));
+    const blocked=new Res(); await h.unarchiveSession(req({id}),blocked,sessions,opts);
+    assert.equal(blocked.statusCode,500);assert(!sessions.has(id));
+    closing=false;
+  }
+  await archive();assert(failures>0);
+  const file=path.join(e.dir,'hub-sessions',id+'.replay.jsonl');
+  assert.match(s.replay.join(''),/late terminal frame/);
+  assertSavedReplay(file,s.replay.join(''),s.store.getActiveLeaf());
+  const restored=new Res();await h.unarchiveSession(req({id}),restored,sessions,opts);
+  assert.equal(restored.statusCode,200);assert(sessions.has(id));
 });
 
 test('deletion waits for a coalesced replay write and never resurrects history',async t=>{

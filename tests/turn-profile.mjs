@@ -14,7 +14,8 @@ test('concurrent profiles isolate transports, retain only metrics and distinguis
     bus.emit('llm:request',{});
     await new Promise(r=>setImmediate(r));
     channel('alpha:acp:connection').publish({ms:n,reused:false});
-    const request={origin:'https://private.invalid',path:'/secret'};
+    channel('undici:request:create').publish({request:{origin:'http://127.0.0.2'}});
+    const request={origin:n===1?'https://127.private.invalid':'https://private.invalid',path:'/secret'};
     for(const phase of ['create','headers','trailers']) channel('undici:request:'+phase).publish({request});
     emit('agent:usage',{prompt_tokens:10,prompt_cache_hit_tokens:n===1?0:undefined});
     emit('agent:response-chunk',{blocks:[{text:'secret'}]});
@@ -47,6 +48,18 @@ test('failure diagnostics retain status and phase without payloads or masking th
   assert.equal(report.stage,'usage-received');assert.equal(report.http[0].status,200);
   assert.equal(report.http[0].transportError,true);assert.doesNotMatch(JSON.stringify(report),/private|secret/);
   assert.deepEqual(bridge.core.bus.eventNames(),[]);
+});
+test('a delayed failure callback cannot collect events from the next turn',async()=>{
+  const cancel=Error('cancel'),sink=Promise.withResolvers(),entered=Promise.withResolvers();
+  let calls=0;
+  const b=fixture(bus=>{bus.emit('llm:request');if(!calls++)throw cancel;});
+  const first=assert.rejects(profileTurn(b,'first',{onFailure:report=>{entered.resolve(report);return sink.promise;}}),e=>e===cancel);
+  const report=await entered.promise;
+  try {
+    const next=await profileTurn(b,'second');
+    assert.equal(next.report.modelRounds,1);
+    assert.equal(report.modelRounds,1);
+  } finally {sink.resolve();await first;}
 });
 test('guard teardown reentry and preserve cancellation',async()=>{
   const cancel=Error('cancel');

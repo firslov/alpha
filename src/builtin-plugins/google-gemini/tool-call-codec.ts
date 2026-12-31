@@ -11,7 +11,10 @@ const streams = new WeakMap<ReadonlyArray<{ id: string }>, Map<number, number | 
 export const geminiToolCallCodec: ToolCallCodec = {
   decode(chunk, pending, url) {
     if (!official(url)) return;
-    const call = chunk as { index?: number; id?: string; extra_content?: { google?: { thought_signature?: unknown } } };
+    const call = chunk as {
+      index?: number; id?: string; function?: { arguments?: string };
+      extra_content?: { google?: { thought_signature?: unknown } };
+    };
     let slots = streams.get(pending);
     if (!slots) streams.set(pending, slots = new Map());
     const wireIndex = typeof call.index === 'number' && Number.isSafeInteger(call.index) && call.index >= 0 ? call.index : undefined;
@@ -26,7 +29,11 @@ export const geminiToolCallCodec: ToolCallCodec = {
       }
     } else {
       const bound = wireIndex === undefined ? undefined : slots.get(wireIndex);
-      if (bound == null) return null;
+      if (bound == null) {
+        // Dropping arguments can turn a partial call into a call with defaults.
+        if (call.function?.arguments) throw Error('Ambiguous Gemini tool arguments: missing a unique call ID or index.');
+        return null;
+      }
       index = bound;
     }
     const value = call.extra_content?.google?.thought_signature;

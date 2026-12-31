@@ -99,9 +99,20 @@ app.whenReady().then(async () => {
     win.setContentSize(390,780);
     assert.equal(await evaluate('document.documentElement.scrollWidth>innerWidth'),false);
     await evaluate(byName('Cancel')+'.focus()');
-    await enter();
+    await key('keyDown');
     assert.equal(await focused('Review item'),true,'Cancel restores the review trigger');
+    await evaluate(`${byName('Review item')}.addEventListener('keydown',event=>{
+      window.cancelRepeat=event.isTrusted && event.repeat;
+      window.cancelPrevented=event.defaultPrevented;
+    },{once:true})`);
+    await key('keyDown',true);
+    await key('keyUp');
+    assert.equal(await evaluate('window.cancelRepeat'),true,'trusted repeat reached the restored trigger');
+    await wait(`window.cancelPrevented || !!${byName('Confirm')}`);
+    assert.equal(confirmed,0);
     assert.equal(requests.filter(r=>r.confirm).length,0);
+    assert.equal(requests.filter(r=>r.action==='review').length,1,'holding Enter on Cancel must not reopen the preview');
+    assert.equal(await focused('Review item'),true,'Cancel keeps focus until a fresh press');
     await enter();
     await wait('!!'+byName('Confirm'));
     await evaluate(byName('Confirm')+'.focus()');
@@ -110,6 +121,31 @@ app.whenReady().then(async () => {
     assert.equal(confirmed,1);
     assert.equal(requests.filter(r=>r.confirm).length,1);
     console.log('PASS desktop resource preview focus, Enter repeat protection, cancellation, confirmation, and narrow layout');
+    await evaluate(`(async()=>{
+      const {mountResource}=await import('/js/extensions/resource-view.js');
+      const host=document.createElement('div');host.id='recovery';document.body.append(host);
+      const initial={viewKey:'quick-ended-0',actions:[],refresh:false,rows:[{rowId:'one',title:'Synthetic study',
+        status:'Superseded',inlineActions:true,actions:[{id:'restore-work',label:'Restore for review…',values:{id:'one',token:'history-token'}}]}]};
+      window.restoreCount=0;
+      window.closeRecovery=mountResource(host,{pluginId:'fixture'},'restore',{request:body=>{
+        if(!body)return {view:initial};
+        if(body.action==='restore-work' && body.values.token==='history-token')return {confirmation:{id:'restore',preview:{
+          title:'Restore for manual review?',fields:[{label:'Progress',value:'Round 8/50 · 1/3 attempts. Nothing starts.'}]}}};
+        if(body.confirm!=='restore') throw Error('Unexpected action');
+        window.restoreCount++;
+        return {view:{viewKey:'quick-current-0',actions:[],refresh:false,rows:[{rowId:'one',title:'Synthetic study',
+          status:'Awaiting manual review',actions:[],disclosure:{label:'Details',detail:'3 inputs · 1/3 attempts · 0 recoveries'}}]}};
+      }});
+    })()`);
+    await wait(`!!document.querySelector('#recovery [data-resource-action="restore-work"]')`);
+    await evaluate(`document.querySelector('#recovery [data-resource-action="restore-work"]').click()`);
+    await wait(`document.querySelector('#recovery dl')?.textContent.includes('8/50')`);
+    assert.equal(await evaluate('window.restoreCount'),0);
+    await evaluate(`[...document.querySelectorAll('#recovery button')].find(b=>b.textContent==='Confirm').click()`);
+    await wait(`document.querySelector('#recovery').textContent.includes('Awaiting manual review')`);
+    assert.equal(await evaluate(`window.restoreCount===1 && document.documentElement.scrollWidth<=innerWidth`),true);
+    await evaluate(`window.closeRecovery();document.querySelector('#recovery').remove()`);
+    console.log('PASS narrow history recovery preview, confirmation and status transition');
 
     await evaluate(`(async()=>{
       const {mountResource}=await import('/js/extensions/resource-view.js');
@@ -189,7 +225,9 @@ app.whenReady().then(async () => {
       const row=title=>({title,actions:[{id:'review',label:'Review',values:{title}}]});
       const rows=Array.from({length:12},(_,i)=>row('Item '+i));
       const target=()=>[...host.querySelectorAll('article')].find(el=>el.querySelector('h3').textContent==='Item 2').querySelector('summary');
-      let poll, next={actions:[],rows}, unmount;
+      const mode=${JSON.stringify(mode)}, fallback=mode.startsWith('fallback');
+      const actions=fallback?[{id:'page',label:'Next',values:{page:1}}]:[];
+      let poll, next={actions,rows}, unmount;
       const setInterval=window.setInterval;
       try {
         window.setInterval=callback=>{poll=callback;};
@@ -198,7 +236,19 @@ app.whenReady().then(async () => {
       try {
         await new Promise(resolve=>requestAnimationFrame(resolve));
         const previous=target(), content=host.querySelector('.extension-resource');
-        const mode=${JSON.stringify(mode)};
+        if(['same-title','ambiguous','removed'].includes(mode)) {
+          const twin=row('Item 2');
+          const refresh=()=>{poll();return new Promise(resolve=>requestAnimationFrame(resolve));};
+          next={actions:[],rows:mode==='same-title'?[{...twin,rowId:'first'},{...twin,rowId:'second'}]:[twin,twin]};
+          await refresh();
+          const second=()=>host.querySelectorAll('article button')[1];
+          const button=second();
+          button.closest('details').open=true;
+          button.focus();
+          next={...next,rows:mode==='removed'?[twin]:[...next.rows,row('New item')]};
+          await refresh();
+          return !button.isConnected && document.activeElement===(mode==='same-title'?second():content);
+        }
         previous.scrollIntoView({block:'end',behavior:'instant'});
         drawer.scrollBy({top:8,behavior:'instant'});
         if(mode==='hidden') drawer.scrollTo({top:0,behavior:'instant'});
@@ -208,14 +258,20 @@ app.whenReady().then(async () => {
           return rect.top>=clip.top-1 && rect.bottom<=clip.bottom+1;
         };
         previous.focus({preventScroll:true});
+        if(mode==='fallback-away') drawer.scrollBy({top:drawer.clientHeight,behavior:'instant'});
         const before=visible(previous), top=drawer.scrollTop;
         const other=document.querySelector('#other-resource button');
         if(mode==='elsewhere') other.focus({preventScroll:true});
-        next={actions:[],rows:mode==='visible'?[...rows,row('New item')]:[row('New item'),...rows]};
+        next={actions,rows:fallback?rows.filter(item=>item.title!=='Item 2'):
+          mode==='visible'?[...rows,row('New item')]:[row('New item'),...rows]};
         // Sample in the replacement's mutation microtask, before a smooth scroll could reveal it.
         return await new Promise(resolve=>{
           const observer=new MutationObserver(()=>{
             observer.disconnect();
+            if(fallback) {
+              const page=host.querySelector('[data-resource-action="page"]');
+              return resolve({before,focused:document.activeElement===page,visible:visible(page),scrolled:drawer.scrollTop!==top});
+            }
             const replacement=target();
             resolve({before,replaced:replacement!==previous,focused:document.activeElement===(mode==='elsewhere'?other:replacement),
               visible:visible(replacement),scrolled:drawer.scrollTop!==top,closed:!replacement.parentElement.open});
@@ -225,12 +281,20 @@ app.whenReady().then(async () => {
         });
       } finally {unmount();outer.remove();}
     })()`);
+    assert.equal(await pollFocus('same-title'),true,'poll keeps the focused action on its row despite duplicate titles');
+    assert.equal(await pollFocus('ambiguous'),true,'no arbitrary row is focused without a unique identity');
+    assert.equal(await pollFocus('removed'),true,'removing one of two indistinguishable rows cannot transfer focus');
     assert.deepEqual(await pollFocus('displaced'),{before:true,replaced:true,focused:true,visible:true,scrolled:true,closed:true},
       'when a first-page insert pushes More below the drawer edge, the focused replacement is revealed immediately');
     assert.deepEqual(await pollFocus('visible'),{before:true,replaced:true,focused:true,visible:true,scrolled:false,closed:true});
     assert.deepEqual(await pollFocus('hidden'),{before:false,replaced:true,focused:true,visible:false,scrolled:false,closed:true});
     assert.deepEqual(await pollFocus('elsewhere'),{before:true,replaced:true,focused:true,visible:false,scrolled:false,closed:true});
     console.log('PASS poll focus reveals a displaced More summary immediately, without unnecessary scrolling or stealing focus');
+    assert.deepEqual(await pollFocus('fallback-away'),{before:false,focused:true,visible:false,scrolled:false},
+      'removing a row after the user scrolled away preserves the reading position');
+    assert.deepEqual(await pollFocus('fallback'),{before:true,focused:true,visible:true,scrolled:true},
+      'removing a visibly focused row immediately reveals the fallback page action');
+    console.log('PASS polling removes a focused row and reveals the fallback only when focus was visible');
   } catch(error){console.error(error);process.exitCode=1;}
   finally{
     win?.destroy();controller.abort();

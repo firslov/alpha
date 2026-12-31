@@ -45,19 +45,24 @@ test('npm discovery skips an incompatible earlier CLI and a foreign package-mana
   const f = fixture(t);
   const first = f.file('first/node_modules/npm/bin/npm-cli.js');
   const second = f.file('second/node_modules/npm/bin/npm-cli.js');
-  const foreign = f.file('pnpm.cjs'), attempted = [];
-  const runtime = new RuntimeEnvironment({
-    env: { PATH: [path.join(f.root, 'first'), path.join(f.root, 'second')].join(path.delimiter), npm_execpath: foreign },
-    standardDirectories: [],
-    run: async (_file, [cli]) => {
-      attempted.push(cli);
-      if (cli === first) throw Error('incompatible Node');
-      return { stdout: '11.6.0', stderr: '' };
-    },
-  });
-  const result = await runtime.probeNpm();
-  assert(result.ok, result.detail); assert.equal(result.path, second);
-  assert.deepEqual(attempted, [first, second]);
+  const attempted = [];
+  for (const foreign of [f.file('pnpm.cjs'), f.file('pnpm-cli.js')]) {
+    attempted.length = 0;
+    const runtime = new RuntimeEnvironment({
+      env: { PATH: [path.join(f.root, 'first'), path.join(f.root, 'second')].join(path.delimiter), npm_execpath: foreign },
+      standardDirectories: [],
+      run: async (_file, [cli]) => {
+        attempted.push(cli);
+        if (cli === first) throw Error('incompatible Node');
+        return { stdout: '11.6.0', stderr: '' };
+      },
+    });
+    const result = await runtime.probeNpm();
+    assert(result.ok, result.detail); assert.equal(result.path, second);
+    assert.deepEqual(attempted, [first, second]);
+    const override = new RuntimeEnvironment({ env: { ASHUB_NPM_CLI: foreign } });
+    assert.match((await override.probeNpm()).detail, /not a readable npm-cli\.js/);
+  }
 });
 
 test('npm discovery checks its Node engine even when the version command would succeed', async t => {
@@ -149,13 +154,29 @@ test('preserves a venv Python launcher symlink instead of replacing its environm
   const result = await runtime.probePython('>=3.12'); assert(result.ok, result.detail); assert.equal(result.path, launcher); assert.notEqual(result.path, base);
 });
 
+test('macOS framework discovery keeps recent Python versions within its scan limit', async t => {
+  const f = fixture(t), root = 'Library/Frameworks/Python.framework/Versions';
+  for (let minor = 2; minor <= 14; minor++) f.file(`${root}/3.${minor}/bin/python3`);
+  const wanted = path.join(f.root, root, '3.10/bin/python3');
+  const runtime = new RuntimeEnvironment({ platform:'darwin', homedir:f.root, env:{}, standardDirectories:[],
+    run: async file => ({ stdout: JSON.stringify({ version: file.startsWith(f.root + path.sep)
+      ? `${path.basename(path.dirname(path.dirname(file)))}.0` : '3.9.0' }), stderr: '' }),
+  });
+  const result = await runtime.probePython('3.10.x');
+  assert.equal(result.path, wanted, result.detail);
+});
+
 test('discovers a per-user Python.org installation on Windows without inherited PATH', async t => {
-  const f = fixture(t), python = path.join(f.root, 'local/Programs/Python/Python312/python.exe'); f.file('local/Programs/Python/Python312/python.exe');
+  const f = fixture(t);
   const runtime = new RuntimeEnvironment({
     env: { LOCALAPPDATA: path.join(f.root, 'local'), Path: '' }, platform: 'win32', standardDirectories: [],
     run: async file => ({ stdout: JSON.stringify({ version: '3.12.8', executable: file }), stderr: '' }),
   });
-  const result = await runtime.probePython('>=3.12'); assert(result.ok, result.detail); assert.equal(result.path, python);
+  for (const dir of ['Python312', 'Python312-32', 'Python312-arm64']) {
+    const python = f.file(`local/Programs/Python/${dir}/python.exe`);
+    const result = await runtime.probePython('>=3.12'); assert(result.ok, result.detail); assert.equal(result.path, python);
+    fs.unlinkSync(python);
+  }
 });
 
 test('Python uses the active virtual environment before installed global interpreters', async t => {

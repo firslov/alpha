@@ -11,6 +11,37 @@ const event = (name, payload = {}) => `id: fixture\ndata: ${JSON.stringify({meta
 const nameOf = frame => /^id: fixture\ndata: \{"meta":\{"name":"([^"]+)"/.exec(frame)?.[1];
 const markerFrame = id => event('hub:compaction-marker', {checkpointId:id});
 
+test('queued delivery uses submission time across a long gap, not dispatch, edits or a same-text sibling',async t=>{
+  const {store,reopen}=fixture(t);
+  const [first,second,other,immediate]=await store.appendMessages(Array.from({length:4},()=>user('same')));
+  const timed=(name,payload,ts)=>event(`agent:${name}`,payload).replace('},"payload":',`,"ts":${ts}},"payload":`);
+  const queue={queueId:'a',submissionId:'sender'}, sibling={queueId:'b',submissionId:'sender'};
+  const frames=[timed('queued',{...queue,query:'before edit'},1000),timed('queued',sibling,2000),
+    timed('queue-updated',{...queue,query:'same'},3000),...Array(2600).fill(event('agent:usage')),
+    timed('query',{...sibling,entryId:second,steering:true},4000),timed('query',{...queue,queryId:'late'},5000)];
+  const render=()=>desktopHistory(frames,nameOf,reopen().getTranscript()).metadata.context.map(m=>m.ts);
+  assert.equal(render()[1],2000);
+  frames.push(timed('query-tagged',{queryId:'late',entryId:first},5500),
+    timed('queued',{queueId:'c',submissionId:'not-it'},5600),timed('query',{queueId:'c',submissionId:'other',entryId:other},6000),
+    timed('query',{entryId:immediate},7000),...Array(400).fill(event('agent:usage')));
+  assert.deepEqual(render(),[1000,2000,6000,7000]);
+});
+
+test('a sealed orphan reply committed immediately before the next bound query is not replayed twice',async t=>{
+  const {store}=fixture(t);
+  const [,answer,next]=await store.appendMessages([user('old'),reply('final'),user('next')]);
+  const index=store.getTranscript(), ts=index.textEntry(answer).timestamp;
+  const timed=(name,payload,time)=>event(name,payload).replace('},"payload":',`,"ts":${time}},"payload":`);
+  const part=timed('agent:response-segment',{text:'final\n'},ts-8000);
+  const query=timed('agent:query',{entryId:next,query:'next'},ts+1);
+  const render=end=>desktopHistory([...Array(2500).fill(event('agent:usage')),part,timed('agent:processing-done',{},end),query],nameOf,index);
+  assert(render(ts-4).frames.every(f=>f!==part));
+  assert(render(ts+100).frames.includes(part));
+  assert.equal(render(ts-4).metadata.context.find(m=>m.id===answer).ts,ts-8000);
+  const earlier=timed('agent:query',{entryId:next,query:'next'},ts-20);
+  assert.equal(desktopHistory([earlier],nameOf,index).metadata.context.at(-1).ts,ts-20);
+});
+
 test('bounded replay preserves checkpoints across a tool-only gap, but not across older turns, prose or branch resets', () => {
   const older = markerFrame('unrelated'), first = markerFrame('first'), second = markerFrame('second');
   const hugeTool = event('agent:tool-completed', {text: '😀'.repeat(9600)});
@@ -430,6 +461,35 @@ test("overlapping non-leading legacy markers deduplicate without rewriting old l
   assertTranscript(old, [q, a, cut]);
 });
 
+test('a non-leading checkpoint preserves the imported trailing tool result', async t => {
+  const { store, reopen } = fixture(t);
+  const [q, a, , result, cut] = await store.appendMessages([user('original'), reply('early'),
+    {role:'assistant',tool_calls:[{id:'c',function:{name:'read_file',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'c',content:'result'}, user('cut')]);
+  const checkpoint = await compact(store, cut);
+  const source = store.getTranscript();
+  const [fork, , local] = await store.appendMessages([reply('fork'),
+    {role:'assistant',tool_calls:[{id:'f',function:{name:'local',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'f',content:'local result'}, marker(checkpoint)], q);
+  for (const index of [store.getTranscript(), reopen().getTranscript()]) {
+    assertTranscript(index, [q,fork,a]);
+    assert.deepEqual(index.activityBefore(a), {id:local,count:1});
+    assert.deepEqual(index.textEntry(a).activity, index.activityBefore(a));
+    assert.equal(source.activityBefore(a), undefined);
+    assert.deepEqual(index.trailingActivity, {id:result,count:1});
+  }
+  // Source and fork share one result. It must appear only once, under the fork.
+  const [shared,extra,other,boundary] = await store.appendMessages([
+    {role:'tool',content:'shared'}, {role:'tool',content:'source only'}, reply('other'), user('next')], q);
+  const second = await compact(store, boundary);
+  const [branch] = await store.appendMessages([reply('branch'), marker(second)], shared);
+  const view = store.getTranscript();
+  assert.deepEqual(view.activityBefore(branch), {id:shared,count:1});
+  assert.deepEqual(view.activityBefore(other), {id:extra,count:1});
+  assert.equal(view.toolResult(extra).before, undefined);
+  assert.equal(view.toolLink(extra).before, undefined);
+});
+
 test("cursor scopes survive linear appends but not rewinds, forks, or reopen", async t => {
   const { store, reopen } = fixture(t);
   const [q, a] = await store.appendMessages([user("question"), reply("answer")]);
@@ -510,6 +570,7 @@ test('journal tool history stays lazy, pageable, and branch scoped through compa
     assert.equal(newest.records.at(-1).name, 'tool_13');
     const older = historyPage(index,newest.more,true);
     assert.equal(older.more,null);
+    assert([...older.records,...newest.records].every(r=>!r.callId),'reused IDs across history pages cannot claim rich replay rows');
     assert.equal(older.records[0].name,'tool_0');
     assert.equal(older.records[1].imagesOmitted, 1);
     assert.equal(older.records[1].output.text, 'image output');
@@ -548,6 +609,12 @@ test('a proved replay overlap takes the durable route; live, unbound and differe
   const closed = desktopHistory([query,...diagnostic,terminal], nameOf,index);
   assert.equal(closed.frames.filter(f => nameOf(f).startsWith('agent:tool-')).length, 0);
   assert.equal(historyPage(index,closed.metadata.context.at(-1).activity.cursor,true).records[0].output.text,'fixture result');
+  for (const path of ['fixture.txt','another.txt']) {
+    const started = event('agent:tool-started',{name:'read_file',toolCallId:call.id,rawInput:{path}});
+    const frames = desktopHistory([query,started,...diagnostic.slice(1),terminal],nameOf,index).frames;
+    assert.deepEqual(frames.filter(f=>nameOf(f).startsWith('agent:tool-')),
+      path==='fixture.txt'?[]:[started,...diagnostic.slice(1)],'conflicting explicit inputs must keep the diagnostic');
+  }
   const stop = event('agent:cancelled');
   const pending = event('agent:tool-started',{name:'read_file',toolCallId:'unfinished'});
   const interrupted = desktopHistory([query,...diagnostic,pending,stop,terminal],nameOf,index);

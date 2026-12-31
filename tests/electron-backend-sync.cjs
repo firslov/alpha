@@ -6,13 +6,15 @@ const deadline=setTimeout(()=>{console.error('Sync acceptance timeout');app.exit
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 app.whenReady().then(async()=>{
  let server,win;const controller=new AbortController(),streams=[];let deviceState='online',submits=0,receiptCalls=0,failList=false,holdList,releaseList,holdInfo=false,infoWaits=[],releaseSubmit;
- const returns=[],errors=[];
+ const returns=[],errors=[],otherRequests=new Set();
  try{
   const {BackendConnections}=await import('../dist/extensions/backends.js');
   const registry=new BackendConnections({signal:controller.signal,reveal:(...args)=>returns.push(args)});
   const entry=registry.bind('device-plugin',controller.signal).register('office',{
    label:'办公室 Mac · A',managementResource:'connections',status:()=>deviceState,online:()=>deviceState==='online',
-   request:async(op)=>{
+   request:async(op,args)=>{
+    if(op==='submit'&&args.session==='other'){otherRequests.add(args.requestId);return {state:'pending'};}
+    if(op==='request-status'&&otherRequests.has(args.requestId))return {state:'done'};
     if(op==='sessions'){if(failList)throw Object.assign(Error('设备查询暂时失败'),{status:503});if(holdList){holdList=false;return new Promise(r=>releaseList=r);}return [{instanceId:'same',title:'同名对话'},{instanceId:'other',title:'另一个对话'}];}
     if(op==='capabilities')return {};
     if(op==='submit'){submits++;return new Promise(r=>releaseSubmit=()=>r({state:'pending'}));}
@@ -101,13 +103,30 @@ app.whenReady().then(async()=>{
   emit('hub:replay-done');await wait("document.querySelector('#connection').textContent.includes('已同步')");assert(!(await js("document.querySelector('#messages').textContent")).includes('迟到内容'));assert(receiptCalls>0);assert.equal(submits,1);releaseSubmit();await pause(100);assert.equal(submits,1,'resync while submit is in flight cannot duplicate execution');
   // Session switches keep independent image/text drafts; stale queued replay-done cannot ready the new session.
   const previous=latest();await js("document.querySelectorAll('#sessions button')[1].click()");await pause(100);previous.emit({meta:{name:'hub:replay-done'}});await pause(80);assert.equal(await js("document.querySelector('#send').disabled"),true);emit('hub:replay-done');await wait("!document.querySelector('#send').disabled");assert.equal(await js("document.querySelector('#query').value"),'');
+  // The completion belongs to the submitted draft, not a later identical edit.
+  for(const edited of [false,true]){
+   await js(`(()=>{const q=document.querySelector('#query'),type=s=>{q.value=s;q.dispatchEvent(new Event('input'));};type('again');document.querySelector('#composer').requestSubmit();if(${edited}){type('');type('again');}})()`);
+   await wait("document.querySelector('#receipt').hidden && !document.querySelector('#send').disabled");
+   assert.equal(await js("document.querySelector('#query').value"),edited?'again':'','clear only the untouched draft');
+  }
+  assert.equal(otherRequests.size,2);
   await js("document.querySelector('#sessions button').click()");await pause(100);assert.equal(await js("document.querySelector('#query').value"),'保留的草稿');assert.match(await js("document.querySelector('#attachments').textContent"),/draft.png/);emit('hub:replay-done');await wait("document.querySelector('#connection').textContent.includes('已同步')");
   // A real stream ends; automatic reconnect must not duplicate the send.
   const old=latest(),count=streams.length;old.stop();await wait("document.querySelector('#connection').textContent.includes('正在恢复')");await pause(2400);assert(streams.length>count);emit('hub:replay-done');await wait("document.querySelector('#connection').textContent.includes('已同步')");assert.equal(submits,1);
+  emit('agent:query',{query:'仅原会话可见'});emit('agent:info',{model:'original-model'});
+  await wait("document.querySelector('#messages').textContent.includes('仅原会话可见') && document.querySelector('#model').textContent==='original-model'");
   deviceState='unknown';await js("document.querySelector('#refresh').click()");await wait("document.querySelector('#connection').textContent.includes('待确认')");deviceState='offline';await js("document.querySelector('#refresh').click()");await wait("document.querySelector('#connection').textContent.includes('离线')");assert.equal(submits,1);
   holdInfo=true;await js("document.querySelector('#refresh').click()");while(!infoWaits.length)await pause(10);
   await pause(12200);assert.equal(await js("document.querySelector('#connection').textContent"),'执行设备离线');assert.equal(await js("document.querySelector('#sync-retry').hidden"),true,'a pending offline status query is not an active replay');
   holdInfo=false;infoWaits.splice(0).forEach(r=>r());await pause(120);
+  const offlineView=await js(`(()=>{
+   const view=()=>[document.querySelector('#messages').textContent.includes('仅原会话可见'),document.querySelector('#model').textContent];
+   const retained=view();document.querySelector('[data-session-id=same]').click();const reselected=view();
+   document.querySelector('[data-session-id=other]').click();const switched=view();
+   const title=document.querySelector('#title').textContent;document.querySelector('[data-session-id=same]').click();
+   return {retained,reselected,switched,title};
+  })()`);
+  assert.deepEqual(offlineView,{retained:[true,'original-model'],reselected:[true,'original-model'],switched:[false,'选择模型'],title:'另一个对话'},'offline history belongs only to the selected conversation');
   deviceState='online';await js("document.querySelector('#refresh').click()");await pause(150);emit('hub:replay-done');await wait("document.querySelector('#connection').textContent.includes('已同步')");
   failList=true;await js("document.querySelector('#refresh').click()");await wait("document.querySelector('#notice').textContent.includes('设备查询暂时失败')");
   failList=false;await js("document.querySelector('#refresh').click()");await pause(150);emit('hub:replay-done');await wait("document.querySelector('#connection').textContent.includes('已同步') && document.querySelector('#notice').hidden");

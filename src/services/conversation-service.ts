@@ -1,7 +1,7 @@
 import { notifyTaskSource } from "./conversation-signals.js";
 import { supplementTask } from "./conversation-updates.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CollaborationTasks, validDispatchKey, type CollaborationTask } from "../collaboration.js";
+import { CollaborationTasks, taskInProject, validDispatchKey, type CollaborationTask } from "../collaboration.js";
 import type { ConversationAccess } from "../bridges/types.js";
 import { isProjectConversation } from "./project-service.js";
 import type { ProjectStore } from "../projects.js";
@@ -53,15 +53,11 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
     tasks ??= source().collaboration ?? new CollaborationTasks(tasksDirectory);
     return tasks;
   };
-  const participantTask = (id: string) => {
+  const checkTask = (id: string, project = group(), members?: ReadonlySet<string>) => {
     const task = registry().get(id);
     if (task.sourceId !== sourceId && task.recipientId !== sourceId) throw new Error("Task outside this conversation");
+    if (!project || !taskInProject(task, project, members)) throw new Error("Task outside this project");
     return task;
-  };
-  const checkTask = (id: string) => {
-    const task = participantTask(id);
-    const p = group();
-    if (!p?.sessionIds.includes(task.sourceId) || !p.sessionIds.includes(task.recipientId)) throw new Error("Task outside this project");
   };
   const exactDispatch = (taskId:string, recipientId:string, projectId:string, requestKey:string, message:string) => {
     const task=registry().findDispatch(taskId);
@@ -109,8 +105,7 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       const task = taskId !== undefined ? store.get(taskId) : store.findDispatch(dispatchId(sourceId, requestKey!));
       if (!task) return null;
       checkTask(task.id);
-      if (task.sourceId !== sourceId || (task.dispatch && task.dispatch.projectId !== group()?.id) ||
-        (requestKey !== undefined && task.dispatch?.requestKey !== requestKey))
+      if (task.sourceId !== sourceId || (requestKey !== undefined && task.dispatch?.requestKey !== requestKey))
         throw new Error("Dispatch receipt outside this project or sender");
       return dispatchReceipt(task);
     },
@@ -143,23 +138,19 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
     async waitTasks(targets, waitMs = 120000, signal, inputPending, until) {
       // The store validates and copies the same IDs before installing listeners.
       const watched = Array.isArray(targets) ? targets.map(t => t && ({ id: t.id, afterRevision: t.afterRevision, afterState: t.afterState })) : targets;
+      let project: ReturnType<typeof group>, members: Set<string>;
       return registry().waitMany(watched, waitMs, signal, () => {
-        // group() rechecks the source and reads current membership. Share it
-        // only within this synchronous inspection, never across a wake or await.
-        const members = new Set(group()?.sessionIds);
-        for (const target of watched) {
-          const task = participantTask(target.id);
-          if (!members.has(task.sourceId) || !members.has(task.recipientId)) throw new Error("Task outside this project");
-        }
+        // Every inspection refreshes membership before checking both the
+        // watched tasks and any pending notices from outside the batch.
+        project = group(); members = new Set(project?.sessionIds);
+        for (const target of watched) checkTask(target.id, project, members);
       }, check => projects.subscribe(check), sourceId, id => {
-        try { checkTask(id); return true; } catch { return false; }
+        try { checkTask(id, project, members); return true; } catch { return false; }
       }, inputPending, until);
     },
     confirmedDelivery(id) {
-      checkTask(id);
-      const store = registry(), task = store.get(id);
-      if (task.state !== 'running' || store.activeTaskId(sourceId) !== id || task.recipientId !== sourceId ||
-          (task.dispatch && task.dispatch.projectId !== group()?.id) ||
+      const task = checkTask(id);
+      if (task.state !== 'running' || registry().activeTaskId(sourceId) !== id || task.recipientId !== sourceId ||
           task.supplements?.some(u => ['pending','uncertain','interrupted'].includes(u.state))) return;
       return task.delivery;
     },
@@ -168,8 +159,14 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       return registry().deliver(id, sourceId, delivery);
     },
     async task(id, offset = 0, waitMs = 0, signal) {
-      checkTask(id); await registry().wait(id, waitMs, signal); checkTask(id);
-      return registry().page(id, offset);
+      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw new Error("waitMs must be 0–30000");
+      // Release a transcript wait for this task's blocker, never another task's.
+      const waited = waitMs ? await registry().waitMany([{ id }], waitMs, signal, () => checkTask(id),
+        check => projects.subscribe(check), sourceId, taskId => taskId === id) : undefined;
+      signal?.throwIfAborted();
+      checkTask(id);
+      const page = registry().page(id, offset);
+      return waited && !page.terminal ? { ...page, reason: waited.reason } : page;
     },
     list() {
       const p = group();
@@ -206,7 +203,7 @@ export function createConversationAccess(sourceId: string, runtime: Conversation
       return {
         check(id) {
           const s=bound(id);
-          return {busy:!!(s.isProcessing || s.bridge?.isProcessing?.() || s.bridge?.hasBackgroundWork?.() || s._hostOperation || s.queuedItems?.size || s.queuedQueries?.length)};
+          return {busy:!!(s.isProcessing || s.bridge?.isProcessing?.() || s.bridge?.hasBackgroundWork?.() || s._hostOperation || s.queuedItems?.size)};
         },
         taskId(key) { return dispatchId(sourceId,key); },
         receipt({id,message,requestKey}) {

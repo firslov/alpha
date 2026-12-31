@@ -16,6 +16,37 @@ function setup(stream, config={}, wait) {
   guardCodexRetries(client, ()=>assert.fail('double wrapping'));
   return {client, waits, notices, registerCodexEndpoint, guardCodexRetries};
 }
+test('reference projection is wire-only on managed Codex retries, never on external providers', async()=>{
+  const {guardCodexRetries,registerCodexEndpoint}=setup(async function*(){});
+  const url='http://localhost:24567/v1',release=registerCodexEndpoint(url);
+  const messages=Object.freeze([{role:'system',content:'original'}]);
+  const wire=[{role:'system',content:'policy'},{role:'developer',content:'tips',alpha_reference:true}];
+  const observed=[];
+  const client={config:{baseURL:url},async *stream(options){
+    assert.equal(options.alpha_cache_instructions, this.config.baseURL===url ? true : undefined);
+    observed.push(options.messages);if(observed.length===1)throw failure();yield 'ok';
+  }};
+  guardCodexRetries(client,()=>{},{runAttempt(options,codex,validate,open){
+    assert.equal(options.messages,messages);assert(!('alpha_cache_instructions' in options));validate();return open(wire,true);
+  }});
+  try { assert.deepEqual(await collect(client.stream({messages})),['ok']); } finally { release(); }
+  client.config.baseURL='https://example.test/v1';
+  assert.deepEqual(await collect(client.stream({messages})),['ok']);
+  assert.deepEqual(observed,[wire,wire,messages]);
+});
+
+test('cacheInstructions=false preserves the previous projection without the loopback opt-in',async()=>{
+  const {guardCodexRetries,registerCodexEndpoint}=setup(async function*(){},{cacheInstructions:false});
+  const baseURL='http://127.0.0.1:23456/v1',release=registerCodexEndpoint(baseURL);
+  const original=[{role:'system',content:'original'}],wire=[{role:'system',content:'rules'}];
+  const client={config:{baseURL},async *stream(options){
+    assert.equal(options.messages,wire);
+    const body=JSON.stringify({alpha_cache_instructions:true,...options});
+    assert(!body.includes('alpha_cache_instructions'));yield 'ok';
+  }};
+  guardCodexRetries(client,()=>{},{runAttempt(options,codex,validate,open){validate();return open(wire,true)}});
+  try {assert.deepEqual(await collect(client.stream({messages:original})),['ok'])} finally {release()}
+});
 test('Codex retries four times, then succeeds without duplicate chunks', async()=>{
   let calls=0;
   const x=setup(async function*(){assert.equal(this,x.client);if(++calls<5)throw failure();yield 'done';});

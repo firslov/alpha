@@ -73,7 +73,7 @@ app.whenReady().then(async () => {
       (await import('/js/projects.js')).showProjects(true);
       window.manage = id => {
         const bar = $('[data-project-id="' + id + '"]').closest('.project-heading');
-        bar.querySelector('.project-more').click(); bar.querySelector('.project-manage').click();
+        bar.querySelector('.project-more').click();
       };
       window.act = label => [...document.querySelectorAll('.project-roles button')].find(b => b.textContent === label).click();
     })()`);
@@ -102,21 +102,29 @@ app.whenReady().then(async () => {
     await js(`act('撤销写入授权')`);
     assert.equal(await js('document.activeElement.textContent'), '取消');
     await js(`act('取消')`); assert.equal(writes.length, 0);
+    const focus = [await js(`document.activeElement.matches('.project-roles button') && document.activeElement.textContent === '撤销写入授权'`)];
+    await js(`act('删除角色'); act('取消')`); assert.equal(writes.length, 0);
+    focus.push(await js(`document.activeElement.matches('.project-roles button') && document.activeElement.textContent === '删除角色'`));
     await js(`act('撤销写入授权'); act('确认撤销授权')`);
     await wait(`!!$('.project-roles') && !$('.project-role-files')`);
     assert.deepEqual(writes[0], { path: '/api/projects/saved/roles', method: 'PATCH', data: { projectId: 'saved', revision: 'r1', id: 'writer' } });
     assert(!await js(`$('.project-roles').textContent.includes('撤销写入授权')`));
+    focus.push(await js(`document.activeElement === $('.project-roles > summary')`));
     console.log('PASS collapsed instructions and permissions, narrow layout, cancel and immediate write revocation');
     catalog.revision = 'other-window';
     await js(`$('.project-roles details summary').click(); act('删除角色'); act('确认删除角色')`);
     await wait(`$('.project-saved-roles [role=alert]')?.textContent.includes('重新打开')`);
     assert.equal(writes.length, 2); assert.equal(catalog.profiles.length, 1);
+    focus.push(await js(`document.activeElement === $('.project-footer button:not(.project-delete):not(.primary)')`));
     await close(); await js(`i18n.setLang('en')`); await openRoles();
     await js(`act('Delete role'); act('Confirm deletion')`);
     await wait(`!$('.project-roles') && !$('.project-saved-roles').offsetHeight`);
     assert.equal(writes.length, 3); assert.equal(catalog.profiles.length, 0);
     assert.deepEqual(writes.at(-1), { path: '/api/projects/saved/roles', method: 'DELETE', data: { projectId: 'saved', revision: 'other-window', id: 'writer' } });
     assert.ifError(serverError);
+    focus.push(await js(`document.activeElement === $('.project-footer button:not(.project-delete):not(.primary)')`));
+    assert.deepEqual(focus,[true,true,true,true,true],'focus after cancelling revoke/delete, revoking, conflict and final deletion');
+    console.log('PASS role focus on both cancel paths, revoke, conflict and final deletion');
     console.log('PASS stale deletion blocked without retry, fresh explicit confirmation removes last role');
   } finally {
     win?.destroy(); server.closeAllConnections();

@@ -39,11 +39,12 @@ function normalizeBuckets(buckets: unknown[], updatedAt: number) {
     if (!seconds || typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
     const resetAt = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : null;
     if (bucket.reset_time != null && !(resetAt && resetAt > updatedAt)) continue;
-    windows.push({ seconds, remaining: Math.round(remaining * 10000) / 100, resetAt });
+    windows.push({ seconds, remaining, resetAt });
   }
   windows.sort((a,b) => a.seconds - b.seconds || a.remaining - b.remaining);
   return windows.filter((w,i) => !i || windows[i-1].seconds !== w.seconds)
-    .sort((a,b) => a.remaining - b.remaining).slice(0,2).sort((a,b) => a.seconds - b.seconds);
+    .sort((a,b) => a.remaining - b.remaining).slice(0,2).sort((a,b) => a.seconds - b.seconds)
+    .map(w => ({ ...w, remaining: Math.round(w.remaining * 10000) / 100 }));
 }
 
 export const readQuota: NonNullable<IntegrationModule['readQuota']> = async (resolveProxy, signal) => {

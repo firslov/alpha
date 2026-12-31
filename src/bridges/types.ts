@@ -74,6 +74,8 @@ export interface ConversationAccess {
 }
 
 export interface BridgeOpts {
+  /** Development-only host capability. Never provided to a child or a plugin. */
+  selfDebug?: import('../services/self-debug.js').RestartTool;
   /** Host-scoped ESM loader initialization, only for TypeScript plugins. */
   prepareTypeScript?: () => Promise<void>;
   /** Hub-owned identity, stable across lazy restore and application restarts. */
@@ -125,6 +127,7 @@ export type CompactionStrategyHook = (
     toolCallsSettled?(): boolean;
     failClosed?(): void;
     diagnostic?(event: import("../history/compaction-diagnostics.js").CompactionDiagnostic): void;
+    progress?(phase: import('../request-diagnostics.js').CompactionPhase): void;
     contextWindow?(): number;
     contextKey?(): string;
     signal?: AbortSignal;
@@ -171,6 +174,8 @@ export interface Bridge {
   describeBackgroundModel?(selection: BackgroundModelSelection): Promise<BackgroundModelEndpoint | null>;
   backgroundCompleteSpecified?(messages: Array<{ role: string; content: string }>, signal: AbortSignal, selection: BackgroundModelSelection, expectedIdentity?: string, onUsage?: (usage: SummaryUsage) => void): Promise<string>;
 
+  /** Check a live Codex binding without putting account identity in restore state. */
+  matchesCodexAccount?(accountId: string): boolean;
   getRestoreState?(): Record<string, unknown> | undefined;
 
   /** Submit a prompt; resolves at end of turn. */
@@ -193,6 +198,7 @@ export interface Bridge {
 
   /** Set thinking level silently (no echo, no toast). */
   setThinking?(level: string): void;
+  setCodexFast?(enabled: boolean): void;
   getThinking?(): import("../providers/reasoning.js").ThinkingState;
 
   /** Resolve completions for a partial input. Returns suggestions or null if unsupported. */
@@ -211,8 +217,8 @@ export interface Bridge {
   /** Settle open approvals before saving history and closing the session. */
   settlePermissions?(): void;
 
-  /** Called by hub when auto-approve setting changes. */
-  setAutoApprove?(enabled: boolean): void;
+  /** Legacy callers only opted into file operations. Never extend pending requests. */
+  setAutoApprove?(enabled: boolean, scope?: 'files' | 'all'): void;
 
   /** Tear down. */
   close(): void;

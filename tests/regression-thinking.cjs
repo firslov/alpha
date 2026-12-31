@@ -4,6 +4,8 @@ const { env, req, Res, fs, path, root, vm, ts } = require('./harness.cjs');
 const { ui, El } = require('./ui-harness.cjs');
 const plain = v => JSON.parse(JSON.stringify(v));
 const model = (id, provider = 'openai') => ({id,provider});
+// Include the production lock predicate in isolated picker excerpts.
+const pickerLock = source => source.match(/^const selectionLocked = .*;$/m)[0] + '\n';
 
 function thinkingUi() {
   const u=ui(), session=u.active.peek();
@@ -63,6 +65,21 @@ test('model PUT retains live capabilities and unchanged identity/status do not c
   update({model:'gpt-5.1',provider:'openai'});
   finish({ok:true});await fallback;
   assert.equal(session.agentInfo.model,'gpt-5.2');assert.equal(session.agentInfo.thinkingLevels,undefined);
+});
+
+test('Fast survives same-model metadata, but not a model or provider change', () => {
+  const {session,update}=thinkingUi();
+  const identity={provider:'codex',model:'fast-fixture'};
+  update({...identity,codexFast:true});
+  update({...identity,modalities:['image']});
+  assert.equal(session.agentInfo.codexFast,true);
+  update({codexFast:false});
+  assert.equal(session.agentInfo.codexFast,false);
+  for (const change of [{model:'other'},{provider:'other'}]) {
+    update({...identity,codexFast:true});
+    update(change);
+    assert.equal(session.agentInfo.codexFast,undefined);
+  }
 });
 
 test('newer live thinking state supersedes an older GET and notifies the open picker', async () => {
@@ -126,7 +143,9 @@ test('shortcut still loads missing capabilities and submits the next supported l
     if(opts)writes.push(level);
     return {ok:true,json:async()=>({model:'gpt-5.2',provider:'openai',level,levels:['none','low','medium','high','xhigh'],supported:true})};
   };
-  await Promise.all(u.ids.get('query').events.keydown.map(h=>h({key:'Tab',shiftKey:true,preventDefault(){}})));
+  const shortcut=isComposing=>Promise.all(u.ids.get('query').events.keydown.map(h=>h({key:'Tab',shiftKey:true,isComposing,preventDefault(){}})));
+  await shortcut(true);assert.deepEqual(writes,[],'IME navigation does not change thinking');
+  await shortcut(false);
   assert.deepEqual(writes,['xhigh']);assert.equal(session.agentInfo.thinkingLevel,'xhigh');
 });
 
@@ -143,6 +162,34 @@ test('save succeeds when confirmed by SSE, but an older POST cannot overwrite a 
   assert.equal(await second,false);assert.equal(session.agentInfo.thinkingLevel,'medium');
 });
 
+for (const fast of [false,true]) test(`only live ${fast?'Fast':'level'} confirmation can recover a dropped POST`, async () => {
+  const {e,session,control,update}=thinkingUi();
+  const target=fast?{codexFast:true}:{thinkingLevel:'high'};
+  const other=fast?{thinkingLevel:'medium'}:{codexFast:false};
+  const opposite=fast?{codexFast:false}:{thinkingLevel:'low'};
+  const start=()=>fast?control.saveCodexFast(session,true):control.saveThinking(session,'high');
+  const identity={model:'gpt-5.2',provider:'codex',thinkingLevels:['low','medium','high']};
+  update({...identity,...opposite});
+  let finish,drop;
+  e.context.fetch=()=>new Promise((resolve,reject)=>{finish=resolve;drop=()=>reject(new TypeError('connection lost'));});
+  const lost=async (events,confirmed=false)=>{
+    const pending=start();events();drop();
+    if(confirmed)assert.equal(await pending,true);
+    else await assert.rejects(pending,/connection lost/);
+    assert.equal(session._thinkingPending,false);
+  };
+  await lost(()=>{update(target);update(other);},true);
+  await lost(()=>{}); // Already equal before this request, no live acknowledgement.
+  await lost(()=>update(other));
+  await lost(()=>{session.state.replaying=true;update(target);session.state.replaying=false;});
+  await lost(()=>{update(target);update({model:'elsewhere'});update({...identity,...target});});
+  await lost(()=>{update(target);update(opposite);});
+  const rejected=start();update(target);finish({ok:false,status:403,text:async()=>'denied'});
+  await assert.rejects(rejected,/denied/);
+  const interrupted=start();update(target);finish({ok:true,json:async()=>{throw new TypeError('body lost');}});
+  assert.equal(await interrupted,true);
+});
+
 test('live picker refresh preserves keyboard focus without stealing focus from the composer', () => {
   const u=ui(),session=u.active.peek(),rootEl=new El(),oldButton=new El(),newButton=new El();
   oldButton.dataset.level='high';u.doc.activeElement=oldButton;
@@ -153,7 +200,7 @@ test('live picker refresh preserves keyboard focus without stealing focus from t
   const start=source.indexOf('const renderThinkingDropdown ='),end=source.indexOf('\n};',start)+3;
   Object.assign(u.e.context,{_dropdownOwner:session,_sharedDropdown:{querySelector:()=>rootEl},
     thinkingChoices:()=>['default','low','high'],thinkingLabel:s=>s,escapeAttr:String,t:s=>s});
-  vm.runInContext(source.slice(start,end)+'\nglobalThis.renderTestThinking=renderThinkingDropdown;',u.e.context);
+  vm.runInContext(pickerLock(source)+source.slice(start,end)+'\nglobalThis.renderTestThinking=renderThinkingDropdown;',u.e.context);
   u.e.context.renderTestThinking(session);assert.equal(u.doc.activeElement,newButton);
   u.doc.activeElement=u.doc.getElementById('query');
   u.e.context.renderTestThinking(session);assert.equal(u.doc.activeElement,u.doc.getElementById('query'));
@@ -182,8 +229,12 @@ test('subscription choices survive a missing or reduced catalog without leaking 
   const request = { reasoning_effort: 'medium' };
   thinking.apply(request,auto,'medium');
   assert.deepEqual(request,{});
-  const entry = { id:family.id, reasoningLevels:['low','xhigh'] };
+  const entry = { id:family.id, reasoningLevels:['low','xhigh','adaptive','extra-high'] };
   provider.models.push(entry);
+  for (const level of ['adaptive','extra-high']) {
+    thinking.set(family,level);
+    assert.equal(new SessionThinking(thinking.restoreState()).state(family).level,level);
+  }
   thinking.set(family,'xhigh');
   for (const remaining of [['low'], []]) {
     entry.reasoningLevels = remaining;
@@ -366,21 +417,43 @@ test('UI waits for successful saves, rejects stale responses, and blocks duplica
   assert.equal(await loading,false);assert.equal(session.agentInfo.thinkingLevel,'low');
 });
 
-test('picker selection stops the outside-click listener before replacing its target', async () => {
-  const u=ui(), session=u.active.peek(); let stopped=false,saved=false;
+function pickerClick(u, bindings) {
   const source=fs.readFileSync(path.join(root,'web/js/sse.js'),'utf8');
   const start=source.indexOf('const getSharedDropdown =');
   const end=source.indexOf('\n};',start)+3;
-  Object.assign(u.e.context,{
-    _sharedDropdown:null,_dropdownOwner:session,
+  Object.assign(u.e.context,{_sharedDropdown:null,_dropdownOwner:u.active.peek(),activeSession:u.active,
+    toast:(...args)=>u.toasts.push(args),t:s=>s,...bindings});
+  return vm.runInContext(pickerLock(source)+source.slice(start,end)+'\ngetSharedDropdown().events.click[0]',u.e.context);
+}
+
+test('picker selection stops the outside-click listener before replacing its target', async () => {
+  const u=ui(); let stopped=false,saved=false;
+  const click=pickerClick(u,{
     saveThinking:async()=>{saved=true;return true;},
     renderThinkingDropdown:()=>assert(stopped,'target replacement must happen after stopping propagation'),
-    toast(){},t:s=>s,
   });
-  vm.runInContext(source.slice(start,end)+'\nglobalThis.testDropdown=getSharedDropdown();',u.e.context);
   const effort=new El();effort.dataset.level='high';
-  await u.e.context.testDropdown.events.click[0]({stopPropagation(){stopped=true;},target:{closest:selector=>selector==='.model-thinking-option'?effort:null}});
+  await click({stopPropagation(){stopped=true;},target:{closest:selector=>selector==='.model-thinking-option'?effort:null}});
   assert(saved);
+});
+
+for(const action of ['shortcut','thinking','fast','model']) test(`late ${action} failure is shown only in its owning conversation`,async()=>{
+  const u=modelSwitchUi(),{e,session,active,control,toasts}=u;
+  session.agentInfo.codexFast=false;
+  const click=pickerClick(u,{...control,renderThinkingDropdown(){}});
+  if(action==='shortcut')u.composer();
+  const target=action==='fast'?'.model-fast input':'.model-thinking-option';
+  for(const switched of [false,true]){
+    let fail;
+    e.context.fetch=()=>new Promise((resolve,reject)=>{fail=()=>action==='shortcut'?reject(Error('offline')):resolve({ok:false,status:400,text:async()=>'rejected'});});
+    const pending=action==='shortcut'?Promise.all(u.ids.get('query').events.keydown.map(h=>h({key:'Tab',shiftKey:true,preventDefault(){}})))
+      :action==='model'?u.selectModel(session,'gpt-5.1','openai')
+      :click({stopPropagation(){},target:{closest:s=>s===target?{checked:true,dataset:{level:'high'}}:null}});
+    if(switched)active.value={id:'bbbbbb',state:{},agentInfo:{}};
+    fail();await pending;
+    assert(!session._thinkingPending && !session._thinkingCycleLoading);
+    assert.deepEqual(toasts.splice(0).map(([msg])=>msg),switched?[]:[action==='model'?'model.switch.failed':action==='fast'?'model.fast.failed':'model.thinking.failed']);
+  }
 });
 
 
@@ -408,36 +481,45 @@ test('model picker remains actionable before the first model is known and respec
     closest:()=>wrap, addEventListener:(name, listener)=>{if(name==='click') click=listener;}
   }};
   const catalog = new Map();
-  const refresh = vm.runInNewContext('('+chip.initializer.getText(source)+')', {
+  const parts = {};
+  Object.assign(session.modelEl, { setAttribute(){}, querySelector: key => parts[key] ??= {} });
+  const listener = source.statements.find(s => s.getText(source).startsWith('composerModelBtn?.addEventListener'));
+  const refresh = vm.runInNewContext('const refresh='+chip.initializer.getText(source)+';'+listener.getText(source)+';refresh', {
+    activeSession:{peek:()=>session},composerModelBtn:session.modelEl,composerPrefs:wrap,
+    _dropdownOwner:null,_pendingModelMenu:null,telemetry:{paint(){},close(){}},getCachedProviderBalance:()=>'',
     displayModel: env().load('web/js/reasoning.js').displayModel,
     syncQuota:s=>assert.equal(s,session), t:key=>key, getSession:id=>catalog.get(id), toggleModelDropdown:s=>{opened=s;}
   });
   refresh(session);
   assert.equal(session.modelEl.hidden,false);
-  assert.equal(session.modelEl.textContent,'model.choose');
+  assert.equal(parts['.cm-name'].textContent,'model.choose');
   click({stopPropagation(){}});
   assert.equal(opened,session);
   session.agentInfo = {model:'deepseek-flash',provider:'deepseek'};
   refresh(session);
-  assert.equal(session.modelEl.textContent,'deepseek-flash@deepseek');
+  assert.equal(parts['.cm-name'].textContent,'deepseek-flash');
+  assert.equal(session.modelEl.title,'deepseek-flash@deepseek');
   session.agentInfo = { model:'antigravity/gemini-4-hydrogen', provider:'antigravity' };
   refresh(session);
-  assert.equal(session.modelEl.textContent, 'Gemini 4 Hydrogen@antigravity');
+  assert.equal(parts['.cm-name'].textContent, 'Gemini 4 Hydrogen');
+  assert.equal(session.modelEl.title,'Gemini 4 Hydrogen@antigravity');
+  refresh({agentInfo:{model:'stale'}});
+  assert.equal(parts['.cm-name'].textContent, 'Gemini 4 Hydrogen');
   session.kind = 'antigravity';
   opened = null;
   refresh(session);
-  assert.equal(session.modelEl.textContent, 'new.antigravity');
+  assert.equal(parts['.cm-name'].textContent, 'new.antigravity');
   click({ stopPropagation() {} });
   assert.equal(opened, null);
   session.kind='fixture-reviewer';session.id='review';catalog.set('review',{backendLabel:'Fixture Reviewer'});
   refresh(session);
-  assert.equal(session.modelEl.textContent,'Fixture Reviewer');assert.equal(session.modelEl.disabled,true);
+  assert.equal(parts['.cm-name'].textContent,'Fixture Reviewer');assert.equal(session.modelEl.disabled,true);
   wrap.dataset.uiUsageModelShow='false';
   refresh(session);
   assert.equal(session.modelEl.hidden,true);
 });
 
-function pendingPickerFixture() {
+function pendingPickerFixture(integrations) {
   const source = fs.readFileSync(path.join(root, 'web/js/sse.js'), 'utf8');
   const lifecycle = source.slice(source.indexOf('let _sharedDropdown'), source.indexOf('const getSharedDropdown'));
   const toggle = source.slice(source.indexOf('const toggleModelDropdown'), source.indexOf('const selectModel ='));
@@ -449,12 +531,13 @@ function pendingPickerFixture() {
   const requests = [];
   let opened=0, errors=0;
   const context=vm.createContext({
-    document, AbortController, activeSession:{peek:()=>session}, window:{innerWidth:800},
+    document, AbortController, AbortSignal, CustomEvent, activeSession:{peek:()=>session}, get composerModelBtn(){return session.modelEl;}, window:{innerWidth:800},
     getSession:()=>undefined,pinnedIds:{value:new Set()},conversationEntries:{value:[]},
     fetch(url){
-      // The tests hold model catalog responses. The adjacent integration
-      // catalog is available immediately and does not offer external backends.
-      if(url==='/integrations') return Promise.resolve({ok:true,json:async()=>({conversationBackends:[]})});
+      if(url==='/integrations') return Promise.resolve({ok:true,json:async()=>{
+        await integrations;
+        return {conversationBackends:[]};
+      }});
       assert.equal(url,'/api/models');
       return new Promise(resolve=>requests.push(resolve));
     }, toast(){errors++;},t:key=>key,
@@ -463,7 +546,8 @@ function pendingPickerFixture() {
     effect(fn){fn();return ()=>{};},MutationObserver:class{observe(){} disconnect(){}},setTimeout,clearTimeout
   });
   const cache = source.slice(source.indexOf('let _allModelsCache'),source.indexOf('// Build a quick lookup')).replace(/^export /gm,'');
-  const api=vm.runInContext(cache+lifecycle+'\n_sharedDropdown=getSharedDropdown();\n'+toggle+'\n({toggleModelDropdown,hideModelDropdown,invalidateModelCache,getCache:()=>_allModelsCache})',context);
+  const transport = fs.readFileSync(path.join(root, 'web/js/model-catalog.js'), 'utf8').replace(/^export /gm,'');
+  const api=vm.runInContext(transport+cache+lifecycle+'\n_sharedDropdown=getSharedDropdown();\n'+toggle+'\n({toggleModelDropdown,hideModelDropdown,invalidateModelCache,setModelCache,getCache:()=>_allModelsCache})',context);
   const respond=(id='deepseek-flash')=>requests.shift()({ok:true,json:async()=>({providers:[{name:'deepseek',models:[{id}]}]})});
   return {api,session,dropdown,document,requests,respond,opened:()=>opened,errors:()=>errors};
 }
@@ -503,11 +587,11 @@ test('a model change in one chat cannot lock or prematurely unlock another chatâ
   const chats = ['a','b'].map(id => ({id, agentInfo:{}}));
   const pending = new Map();
   Object.assign(u.e.context, {
-    t:key=>key, _sharedDropdown:null, _dropdownOwner:chats[0],
+    t:key=>key, _sharedDropdown:null, _dropdownOwner:chats[0],cachedQuotaWindows:()=>'',getCachedProviderBalance:()=>'',
     renderThinkingDropdown(){}, refreshThinkingDropdown(){},
     selectModel:session => new Promise(resolve => pending.set(session.id, resolve)),
   });
-  const {dd, render} = vm.runInContext(definition('getSharedDropdown') + '\n' + definition('updateModelDropdownSelection') +
+  const {dd, render} = vm.runInContext(pickerLock(source) + definition('getSharedDropdown') + '\n' + definition('updateModelDropdownSelection') +
     '\n({dd:getSharedDropdown(),render:updateModelDropdownSelection})',u.e.context);
   const option = new El(); option.dataset = {model:'test-model', provider:'test-provider'};
   const group = new El(); group.dataset.provider = 'test-provider';
@@ -563,6 +647,48 @@ test('background catalog changes preserve an active picker open but cannot reviv
     await opening;
     assert.equal(f.opened(),cancel ? 0 : 1);
     assert.equal(f.api.getCache()?.providers[0].models[0].id,cancel ? undefined : 'updated');
+  }
+});
+
+for(const cancelled of [true,false]) test(`extension change during picker open reports ${cancelled?'no error after dismissal':'only one catalog error'}`,async()=>{
+  const f=pendingPickerFixture();
+  const opening=f.api.toggleModelDropdown(f.session);
+  f.document.dispatchEvent(new CustomEvent('ash:host-state-changed',{detail:{domains:['extensions']}}));
+  assert.equal(f.requests.length,2); // Opening snapshot and shared discovery.
+  if(cancelled)f.api.hideModelDropdown();
+  const fail=()=>f.requests.shift()({ok:false,status:503});
+  fail();fail();await new Promise(setImmediate);
+  assert.equal(f.requests.length,cancelled?0:1);
+  if(!cancelled)fail();
+  await opening;
+  assert.equal(f.opened(),0);
+  assert.equal(f.errors(),cancelled?0:1);
+});
+
+test('catalog invalidation while waiting for integrations covers both cache hits and fresh reads', async () => {
+  for (const mode of ['fresh','cached','dismissed','replaced','retry spent']) {
+    let release;
+    const f=pendingPickerFixture(new Promise(resolve=>{release=resolve;}));
+    if (mode==='cached') f.api.setModelCache({providers:[{name:'deepseek',models:[{id:'initial'}]}]});
+    const opening=f.api.toggleModelDropdown(f.session);
+    if (mode==='retry spent') {
+      f.api.invalidateModelCache();f.respond('stale');await new Promise(setImmediate);
+    }
+    if (mode!=='cached') f.respond('initial');
+    await new Promise(setImmediate);
+    assert.equal(f.api.getCache().providers[0].models[0].id,'initial');
+    assert.equal(f.opened(),0);
+    f.api.invalidateModelCache();
+    if (mode==='dismissed') f.api.hideModelDropdown();
+    if (mode==='replaced') f.session.modelEl={...f.session.modelEl};
+    release();await new Promise(setImmediate);
+    const reopen=mode==='fresh'||mode==='cached';
+    assert.equal(f.requests.length,Number(reopen),mode);
+    if (reopen) f.respond('latest');
+    await opening;
+    assert.equal(f.opened(),Number(reopen),mode);
+    assert.equal(f.api.getCache()?.providers[0].models[0].id,reopen?'latest':undefined);
+    assert.equal(f.errors(),Number(mode==='retry spent'));
   }
 });
 

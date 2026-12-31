@@ -1,4 +1,5 @@
 import { t } from './i18n.js';
+import { icon } from './icons.js';
 import { registerPanel } from './panel-manager.js';
 import { confirmSidebarAction } from './sidebar.js';
 
@@ -15,6 +16,21 @@ const body = document.getElementById('archive-body');
 const back = document.getElementById('archive-back');
 const preview = document.getElementById('archive-preview');
 const previewTitle = document.getElementById('archive-preview-title');
+const previewMeta = document.getElementById('archive-preview-meta');
+const previewRestore = document.getElementById('archive-preview-restore');
+const previewError = document.getElementById('archive-preview-error');
+function syncPreview() {
+  if (!historyItem || !previewRestore) return;
+  const {id, cwd, archivedAt} = historyItem;
+  const date = new Date(Number(archivedAt));
+  setText(previewMeta, [cwd, date.getTime() > 0 && date.toLocaleString(document.documentElement.lang || undefined)].filter(Boolean).join(' · '));
+  const row = rows.get(id);
+  previewRestore.hidden = !row || row.restore.hidden || row.element.hidden;
+  previewRestore.setAttribute('aria-disabled', String(restoring.has(id)));
+  setText(previewRestore, t(restoring.has(id) ? 'archive.restoring' : 'archive.restore'));
+  setText(previewError, restoreErrors.has(id) ? t('archive.restoreFailed') : '');
+}
+previewRestore?.addEventListener('click', () => { if (historyItem) void restoreSession(historyItem.id); });
 const previewStatus = document.getElementById('archive-preview-status');
 const messages = document.getElementById('archive-messages');
 let historyItem = null, historyRead = null, historyNotice = '', listScroll = 0;
@@ -24,7 +40,7 @@ let loaded = false, loadError = false;
 let readController, readSeq = 0;
 let composing = false;
 const restoring = new Set();
-const restoreErrors = new Set();
+const restoreErrors = new Map(); // session ID → failed archive revision
 const deleteErrors = new Map();
 const rows = new Map();
 const isOpen = () => !panel.hidden;
@@ -48,17 +64,17 @@ function createRow(id) {
   const date = create('time', 'archive-date');
   meta.append(cwd, date);
   link.append(title, meta);
-  const action = (cls, strokes) => {
+  const action = (cls, name) => {
     const b = create('button', `p-btn archive-action ${cls}`);
     b.type = 'button';
-    b.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${strokes}"/></svg>`;
+    b.innerHTML = icon(name);
     const label = create('span', 'archive-action-label');
     b.append(label);
     return [b, label];
   };
-  const [restore, restoreLabel] = action('archive-restore', 'M5.5 2.5 2.5 5.5l3 3M3 5.5h6a4 4 0 0 1 0 8H7');
+  const [restore, restoreLabel] = action('archive-restore', 'restore');
   restore.addEventListener('click', () => void restoreSession(id));
-  const [remove, removeLabel] = action('archive-delete', 'M2.5 4.5h11m-7.5 0V3h4v1.5m2 0-.5 8a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1l-.5-8M6.75 7v3.75M9.25 7v3.75');
+  const [remove, removeLabel] = action('archive-delete', 'trash');
   remove.setAttribute('aria-haspopup', 'dialog');
   const cleanup = create('button', 'p-btn archive-cleanup');
   cleanup.type = 'button';
@@ -152,6 +168,7 @@ function render() {
       else control.removeAttribute('aria-describedby');
     }
   }
+  syncPreview();
   const notice = loadError ? 'archive.loadFailed'
     : !loaded && readController ? 'archive.loading'
     : loaded && !visible ? (query && snapshot.length ? 'archive.noMatch' : 'archive.empty')
@@ -194,6 +211,8 @@ async function readArchive() {
       // Same ID contract as the Hub's session routes; never make arbitrary URLs navigable.
       if (typeof item?.id !== 'string' || !/^[0-9a-f]{4,32}$/i.test(item.id) || unique.has(item.id)) return false;
       unique.add(item.id);
+      // The drawer may have missed the removal while it was closed.
+      if (restoreErrors.has(item.id) && restoreErrors.get(item.id) !== item.revision) restoreErrors.delete(item.id);
       return true;
     });
     loaded = true;
@@ -223,26 +242,35 @@ function nextRowControl(row, remaining, control) {
 async function restoreSession(id) {
   const row = rows.get(id);
   if (!isOpen() || !row || row.element.hidden || restoring.has(id) || row.restore.hidden) return;
+  // The same session may have been archived again by the time the POST settles.
+  const target = snapshot.find(item => item.id === id);
+  if (!target) return;
+  const matches = item => item?.id === id && item.revision === target.revision;
   restoring.add(id);
   restoreErrors.delete(id);
   render();
   try {
     const response = await fetch('/api/sessions/unarchive', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(typeof target.revision === 'string' ? { 'If-Match': `"${target.revision}"` } : {}),
+      },
       body: JSON.stringify({ id }),
     });
+    if (response.status === 412 && snapshot.some(matches)) void readArchive();
     if (!response.ok) throw new Error('Archive restore failed');
   } catch {
     restoring.delete(id);
-    if (snapshot.some(item => item.id === id)) restoreErrors.add(id);
+    if (snapshot.some(matches)) restoreErrors.set(id, target.revision);
     if (isOpen()) render();
     return;
   }
-  snapshot = snapshot.filter(item => item.id !== id);
+  restoring.delete(id);
+  if (matches(historyItem)) exitHistory(document.activeElement === back || preview.contains(document.activeElement));
+  snapshot = snapshot.filter(item => !matches(item));
   restoreErrors.delete(id);
   if (isOpen()) render();
-  restoring.delete(id);
   // The normal list and this drawer both re-read on this event. Starting the
   // new GET invalidates any GET that captured the archive before the POST.
   document.dispatchEvent(new CustomEvent('ash:sessions-changed'));
@@ -373,6 +401,7 @@ function openHistory(id) {
   search.hidden = body.hidden = true;
   back.hidden = preview.hidden = false;
   setText(previewTitle, item.title || t('untitled'));
+  syncPreview();
   preview.scrollTop = 0;
   back.focus();
   void readHistory();

@@ -14,11 +14,12 @@ const streamViewer = crypto.randomUUID();
 let streamAttempt = 0;
 // The backend is immutable per window. Retain only the active session's receipt.
 let parsedReceipt = null;
-const stored = { get: key => { try {
+const stored = { get: (key, unavailable = null) => { try {
         return localStorage.getItem('ash.backend.' + backend + '.' + key);
     }
     catch {
-        return null;
+        if (parsedReceipt?.key === key) parsedReceipt = null;
+        return unavailable;
     } }, set: (key, value) => { try {
         if (parsedReceipt?.key === key)
             parsedReceipt = null;
@@ -174,7 +175,12 @@ function renderSessions() {
     text('title', sessions.find(s => s.instanceId === session)?.title || '选择一个对话');
 }
 $('search').oninput = renderSessions;
-async function refreshCatalog(version, operation, update, warning) {
+// Only timer polls wait for outstanding reads. Explicit refreshes can supersede
+// them; stale completions must not unlock a newer catalog.
+let catalogRead;
+async function refreshCatalog(read, operation, update, warning) {
+    const {version} = read;
+    read.pending++;
     try {
         const value = await rpc(operation);
         if (version !== catalogVersion)
@@ -186,10 +192,11 @@ async function refreshCatalog(version, operation, update, warning) {
     } catch (error) {
         if (version === catalogVersion && warning)
             notice(warning + error.message);
-    }
+    } finally { read.pending--; }
 }
 async function refresh() {
     const version = ++catalogVersion, owner = generation, connection = source;
+    const read = catalogRead = { version, pending: 1 };
     const current = () => version === catalogVersion && owner === generation && connection === source;
     if (session && !source && !hidden() && !invalidated && !['offline','limited'].includes(syncPhase)) {
         if (syncPhase !== 'unknown') syncPhase = 'reconnecting';
@@ -237,9 +244,9 @@ async function refresh() {
             connect();
         // Optional metadata must not delay the list, replay, or each other.
         if (caps.projects)
-            void refreshCatalog(version, 'project-groups', value => { groups = value; }, '项目列表暂未刷新：');
+            void refreshCatalog(read, 'project-groups', value => { groups = value; }, '项目列表暂未刷新：');
         if (caps.pluginResources)
-            void refreshCatalog(version, 'plugin-entries', value => {
+            void refreshCatalog(read, 'plugin-entries', value => {
                 pluginEntries = value.filter(entry => sessions.some(s => s.instanceId === entry?.sessionId));
             });
         controls();
@@ -263,7 +270,7 @@ async function refresh() {
             controls(); syncStatus(); retryConnection();
             connectionNotice = e.message; notice(connectionNotice);
         }
-    }
+    } finally { read.pending--; }
 }
 $('refresh').onclick = () => void refresh();
 $('sync-retry').onclick = () => {
@@ -303,13 +310,14 @@ function closeSessionView() {
 }
 const responseWatermarks = new Map();
 function clearMessages() { responseWatermarks.clear(); turnOutcome = ''; cancelReplyPaint(); reply = null; liveSegment = false; phase = null; owners.clear(); approvals.clear(); $('messages').replaceChildren(); busy = false; modelInfo = {}; $('model').textContent = '选择模型'; $('queue').replaceChildren(); }
-function connect() {
+function connect(sessionChanged = false) {
     const opening = !!session && !hidden() && online;
-    disconnect({ retainWait: true, discardReply: opening });
+    disconnect({ retainWait: true, discardReply: opening || sessionChanged });
+    // Offline content is usable only while viewing its original conversation.
+    if (opening || sessionChanged) clearMessages();
     if (!opening)
         return;
     const g = generation, sid = session;
-    clearMessages();
     syncPhase = 'syncing'; watchSync();
     const stream = new EventSource(base + '/events?session=' + encodeURIComponent(sid) + '&viewer=' + streamViewer + '&attempt=' + ++streamAttempt);
     source = stream;
@@ -330,7 +338,9 @@ function connect() {
         return; disconnect({ retainWait: true }); syncPhase = 'reconnecting'; watchSync(); retryConnection(); };
 }
 function openSession(id) { if (!sessions.some(s => s.instanceId === id))
-    return; composerMedia.cancel(); draft(); disconnect({ discardReply: true }); generation++; closeModal(); session = id; parsedReceipt = null; images = imageDrafts.get(id)?.slice() || []; renderAttachments(); $('query').value = stored.get(id + '.draft') || ''; stored.set('last', id); notice(); renderSessions(); connect(); renderReceipt(); }
+    return;
+    const changed = session !== id;
+    composerMedia.cancel(); draft(); disconnect({ discardReply: true }); generation++; closeModal(); session = id; parsedReceipt = null; images = imageDrafts.get(id)?.slice() || []; renderAttachments(); $('query').value = stored.get(id + '.draft') || ''; stored.set('last', id); notice(); renderSessions(); connect(changed); renderReceipt(); }
 function nearBottom() { const box = $('messages'); return box.scrollHeight - box.scrollTop - box.clientHeight < 100; }
 function drain() {
     frameTimer = null;
@@ -459,10 +469,10 @@ function diagnostic(name, p, dirtyThinking) {
     const id = name.startsWith('subagent:') && p.subagentId ? 'agent:' + p.subagentId
         : p.toolCallId ? 'tool:' + p.toolCallId : p.subagentId ? 'agent:' + p.subagentId : p.swarmId ? 'swarm:' + p.swarmId : null;
     const isThinking = name === 'agent:thinking' || name === 'agent:thinking-chunk';
-    const matched = owners.get(id);
-    const launch = name === 'subagent:done' && p.cancelled === true && p.toolCallId
-        ? p.subagentId ? matched?.launch : owners.get('tool:' + p.toolCallId) : null;
-    const owner = matched ?? launch;
+    const child = id?.startsWith('agent:');
+    const owner = child ? presentation.childLaunch(owners, id, name, p.toolCallId) : owners.get(id);
+    if (child && !owner) return;
+    const launch = name === 'subagent:done' && p.cancelled === true && p.toolCallId ? owner?.launch : null;
     if (!isThinking && owner && !name.endsWith('started')) {
         owner.output.textContent = typeof (p.rawOutput ?? p.text ?? p.output) === 'string' ? (p.rawOutput ?? p.text ?? p.output) : JSON.stringify(p.rawOutput ?? p.output ?? p);
         if (name.endsWith('completed') || name === 'subagent:done') {
@@ -500,9 +510,12 @@ function diagnostic(name, p, dirtyThinking) {
         const details = el('details'), title = presentation.toolDisplayName(p, 'zh'), label = el('summary', title), output = el('pre', JSON.stringify(p.rawInput ?? p.input ?? {}, null, 2));
         details.append(label, output);
         phase.body.append(details);
-        if (id) {
-            const launch = name === 'subagent:started' && p.toolCallId ? owners.get('tool:' + p.toolCallId) : null;
-            owners.set(id, { label, output, title, launch });
+        if (child) {
+            const launch = p.toolCallId ? owners.get('tool:' + p.toolCallId) : null;
+            Object.assign(owner, { label, output, title, launch: launch?.batch ? null : launch });
+        } else if (id) {
+            const batch = p.name === 'spawn_agent' && (p.batchLaunch === true || Array.isArray(p.rawInput?.tasks));
+            owners.set(id, { label, output, title, batch });
         }
     }
 }
@@ -645,8 +658,10 @@ function approval(p) {
     controls();
 }
 const queueRequests = new Map();
-async function queueChange(item, action, query) { const payload = action === 'withdraw' ? { session, id: item.id } : { session, id: item.id, revision: item.revision || 0, action, query }; const key = JSON.stringify(payload); if (!queueRequests.has(key))
-    queueRequests.set(key, crypto.randomUUID()); queueVersion++; try {
+async function queueChange(item, action, query) { const payload = action === 'withdraw' ? { session, id: item.id, revision: item.revision || 0 } : { session, id: item.id, revision: item.revision || 0, action, query }; const key = JSON.stringify(payload); if (!queueRequests.has(key))
+    queueRequests.set(key, crypto.randomUUID());
+    const g = generation, version = ++queueVersion;
+    try {
     const result = await rpc(action === 'withdraw' ? 'queue-withdraw' : 'queue-update', { ...payload, requestId: queueRequests.get(key) });
     queueRequests.delete(key);
     return result;
@@ -654,6 +669,8 @@ async function queueChange(item, action, query) { const payload = action === 'wi
 catch (e) {
     if ([400, 409].includes(e.status))
         queueRequests.delete(key);
+    // The mutation invalidated outstanding reads. Reconcile without resending it.
+    if (g === generation && version === queueVersion) void loadQueue();
     throw e;
 } }
 async function loadQueue() {
@@ -733,14 +750,23 @@ $('upload').onchange = async event => {
         if (owner === session) notice(error.message);
     }
 };
-$('query').oninput = draft;
+// A receipt owns the submitted text only until the first edit. Keep this small
+// marker separate so editing never rewrites a pending multi-megabyte payload.
+function setPending(sid, record = null) {
+    stored.set(sid + '.pending', record ? JSON.stringify(record) : null);
+    stored.set(sid + '.draftOwner', record?.requestId ?? null);
+}
+$('query').oninput = () => {
+    if (session) stored.set(session + '.draftOwner', null);
+    draft();
+};
 $('query').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     $('composer').requestSubmit();
 } };
 function ownsReceipt(record, g) { return g === generation && pending()?.requestId === record.requestId; }
 function renderReceipt() { const receipt = pending(); $('receipt').hidden = !receipt; $('receipt').replaceChildren(); if (receipt) {
-    $('receipt').append(el('span', '正在确认上次发送；请勿重复提交。'), button('检查状态', checkReceipt), button('重试原请求', () => sendReceipt(receipt)), button('结束核对', () => { const sid = session; modal('结束发送核对', [el('p', '请先核对远程历史。结束核对不会撤回已发送的消息，也不会自动重发草稿。'), button('已核对，保留草稿', () => { if(pending()?.requestId!==receipt.requestId)return; stored.set(sid + '.pending', null); closeModal(); renderReceipt(); })]); }));
+    $('receipt').append(el('span', '正在确认上次发送；请勿重复提交。'), button('检查状态', checkReceipt), button('重试原请求', () => sendReceipt(receipt)), button('结束核对', () => { const sid = session; modal('结束发送核对', [el('p', '请先核对远程历史。结束核对不会撤回已发送的消息，也不会自动重发草稿。'), button('已核对，保留草稿', () => { if(pending()?.requestId!==receipt.requestId)return; setPending(sid); closeModal(); renderReceipt(); })]); }));
 } controls(); }
 async function checkReceipt() {
     const record = pending(), g = generation, sid = session;
@@ -757,14 +783,12 @@ async function checkReceipt() {
             return;
         }
         if (result.state === 'done') {
-            if ($('query').value === record.query) {
+            if (stored.get(sid + '.draftOwner') === record.requestId && $('query').value === record.query)
                 $('query').value = '';
-                draft();
-            }
             const sentIds = new Set(record.attachmentIds || []);
             images = images.filter(image => !sentIds.has(image.id));
             draft(); renderAttachments();
-            stored.set(sid + '.pending', null);
+            setPending(sid);
             renderReceipt();
         }
         else
@@ -789,7 +813,7 @@ catch (e) {
         // A retry can be rejected by a new authorization check before it
         // sees the original result. Only a first-attempt rejection settles it.
         if (firstAttempt && [400, 403, 413].includes(e.status))
-            stored.set(sid + '.pending', null);
+            setPending(sid);
         notice(e.message);
     }
 }
@@ -798,8 +822,14 @@ finally {
     if (g === generation)
         renderReceipt();
 } }
-$('composer').onsubmit = async (e) => { e.preventDefault(); if (!ready || !online || pending() || (!$('query').value.trim() && !images.length))
-    return; const record = { session, query: $('query').value, attachmentIds:images.map(image=>image.id), images: images.map(({ data, mimeType }) => ({ data, mimeType })), requestId: crypto.randomUUID(), delivery: busy && capabilities.steering ? $('delivery').value : 'queue' }; stored.set(session + '.pending', JSON.stringify(record)); if (!pending()) {
+$('composer').onsubmit = async (e) => {
+    e.preventDefault();
+    if (!ready || !online || (!$('query').value.trim() && !images.length)) return;
+    // Only a confirmed missing key permits replacing the session's receipt.
+    const prior = stored.get(session + '.pending', false);
+    if (prior === false) notice('无法读取发送凭据，请检查本地存储后重试');
+    if (prior !== null) return;
+    const record = { session, query: $('query').value, attachmentIds:images.map(image=>image.id), images: images.map(({ data, mimeType }) => ({ data, mimeType })), requestId: crypto.randomUUID(), delivery: busy && capabilities.steering ? $('delivery').value : 'queue' }; setPending(session, record); if (pending()?.requestId !== record.requestId) {
     notice('无法保存发送凭据，请释放本地存储后重试');
     return;
 } renderReceipt(); await sendReceipt(record, { firstAttempt: true }); };
@@ -909,18 +939,28 @@ $('settings').onclick = async () => {
                 option.value = id;
                 select.append(option);
             }
-            select.value = value.enabled === null ? 'inherit' : String(value.enabled);
-            select.onchange = async () => { select.disabled = true; try {
-                await rpc('set-session-network', { session: sid, enabled: select.value === 'inherit' ? null : select.value === 'true' });
-            }
-            catch (e) {
-                if (current())
+            const display = ({ enabled }) => { select.value = enabled === null ? 'inherit' : String(enabled); };
+            display(value);
+            select.onchange = async () => {
+                select.disabled = true;
+                try {
+                    const saved = await rpc('set-session-network', { session: sid, enabled: select.value === 'inherit' ? null : select.value === 'true' });
+                    if (current()) display(saved);
+                } catch (e) {
+                    if (!current()) return;
+                    // The write may have committed before the reply was lost. Never resend it.
                     notice(e.message);
-            }
-            finally {
-                if (current())
-                    select.disabled = false;
-            } };
+                    select.selectedIndex = -1;
+                    try {
+                        const actual = await rpc('session-network', { session: sid });
+                        if (current()) display(actual);
+                    } catch {
+                        if (current()) notice(`${e.message} · 无法确认 VPN 设置，请重新打开对话设置`);
+                    }
+                } finally {
+                    if (current()) select.disabled = select.selectedIndex < 0;
+                }
+            };
             label.append(select);
             $('dialog-body').append(label);
         }
@@ -957,7 +997,7 @@ $('settings').onclick = async () => {
             $('dialog-body').append(button('删除对话', async () => { const confirm = modal('删除远程对话', [el('p', '此操作会删除远程电脑上的对话，不能撤销。')]); $('dialog-body').append(button('确认删除', async () => { if (g !== generation || confirm !== modalGeneration)
                 return; requestId ??= crypto.randomUUID(); const result = await rpc('session-delete', { session: sid, confirm: true, requestId }); if (result.state !== 'done')
                 await waitRequest(requestId, g); if (g !== generation)
-                return; stored.set(sid + '.draft', null); imageDrafts.delete(sid); stored.set(sid + '.pending', null); stored.set('last', null); closeSessionView(); await refresh(); })); }));
+                return; stored.set(sid + '.draft', null); imageDrafts.delete(sid); setPending(sid); stored.set('last', null); closeSessionView(); await refresh(); })); }));
         }
     }
     catch (e) {
@@ -970,7 +1010,9 @@ document.addEventListener('visibilitychange', () => { if (hidden()) {
     draft(); ++catalogVersion; disconnect();
 } else void refresh(); });
 window.addEventListener('online', () => { if (!hidden()) void refresh(); });
-const startPoll = () => setInterval(() => { if (!hidden()) void refresh(); }, 15000);
+const startPoll = () => setInterval(() => {
+    if (!hidden() && !(catalogRead?.version === catalogVersion && catalogRead.pending)) void refresh();
+}, 15000);
 let poll = startPoll();
 void refresh();
 window.addEventListener('pageshow', event => { suspended = false; if (event.persisted) {

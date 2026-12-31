@@ -2,8 +2,9 @@ const {env,check,assert,results,ts,vm,fs,path,root}=require('./harness.cjs');
 const {Node}=require('./stream-dom.cjs');
 function fixture(){
  const document=new Node();document.createElement=tag=>new Node(tag);let lang='en';
- const e=env({modules:{'../utils.js':{escape:s=>String(s??'')},'../i18n.js':{t:(k,p)=>lang+':'+k+(p?.n??'')}},globals:{document}});
+ const e=env({modules:{'../utils.js':{escape:s=>String(s??'')},'../i18n.js':{lang:{get value(){return lang}},t:(k,p)=>lang+':'+k+(p?.n??'')}},globals:{document}});
  const activity=e.load('web/js/stream/activity.js'),groups=e.load('web/js/stream/tool-group.js');
+ Object.assign(e.context,{activityFrameTime:activity.activityFrameTime,finishToolRow:e.load('web/js/stream/renderers.js').finishToolRow,ensureStepInspector:e.load('web/js/stream/live-output.js').ensureStepInspector});
  const session={streamEl:new Node(),state:{replaying:true},toolGroup:{},scroll:{stickToBottom:true}};
  document.append(session.streamEl);activity.resetActivity(session);
  const node=(cls,text='')=>{const n=new Node();n.className=cls;n.textContent=text;return n};
@@ -19,12 +20,12 @@ function sseHandler(x,name){
 }
 function completionFixture(){
  const x=fixture();
- const {renderSubagentCancellation}=x.e.load('web/js/stream/renderers.js');
- Object.assign(x.e.context,{refreshActivity:x.activity.refreshActivity,renderSubagentCancellation,renderToolBody:lines=>x.node('tool-body',lines.join('\n')),t:k=>'en:'+k});
+ const {createSubagentBlock,renderSubagentCancellation}=x.e.load('web/js/stream/renderers.js');
+ Object.assign(x.e.context,{refreshActivity:x.activity.refreshActivity,createSubagentBlock,renderSubagentCancellation,renderToolBody:lines=>x.node('tool-body',lines.join('\n')),t:k=>'en:'+k});
  const complete=sseHandler(x,'agent:tool-completed');
  function launch(id){
   const block=x.node('subagent-block'),head=x.node('subagent-head'),spinner=x.node('subagent-spinner'),icon=x.node('subagent-icon','initial'),result=x.node('subagent-result');
-  head.append(icon,spinner);result.hidden=true;block.append(head,result);block.dataset.callId=id;
+  head.append(icon,spinner);result.hidden=true;block.append(head,x.node('subagent-meta'),result);block.dataset.callId=id;
   x.groups.insertStreamNode(x.session,block);(x.session._saBlocksByCallId??=new Map()).set(id,block);
   return {block,head,spinner,icon,result};
  }
@@ -38,7 +39,7 @@ function swarmFixture(){
    this.textContent='';const stack=[this];
    for(const token of html.matchAll(/<\/([\w-]+)>|<([\w-]+)([^>]*)>|([^<]+)/g)){
     if(token[1]){stack.pop();continue;}
-    if(token[2]){const child=new HtmlNode(token[2]);child.className=/class="([^"]*)"/.exec(token[3])?.[1]??'';stack.at(-1).append(child);stack.push(child);}
+    if(token[2]){const child=new HtmlNode(token[2]);child.className=/class="([^"]*)"/.exec(token[3])?.[1]??'';stack.at(-1).append(child);if(!token[3].endsWith('/'))stack.push(child);}
     else if(token[4])stack.at(-1)._text+=token[4];
    }
   }
@@ -69,7 +70,7 @@ function nativeFixture(){
  const x=swarmFixture();
  const sf=ts.createSourceFile('sse.js',fs.readFileSync(path.join(root,'web/js/sse.js'),'utf8'),ts.ScriptTarget.Latest,true);
  for(const stmt of sf.statements)if(ts.isVariableStatement(stmt))for(const decl of stmt.declarationList.declarations){
-  if(['saMaps','saIdFromToolId','SUBAGENT_TOOL_NAMES','SA_ICONS','createSubagentBlock',
+  if(['saMaps','saIdFromToolId','SUBAGENT_TOOL_NAMES',
       'taskKey','nativeTasks','rememberTask','taskRunning','renderTask','linkTask'].includes(decl.name.text))
    x.e.context[decl.name.text]=vm.runInContext('('+decl.initializer.getText(sf)+')',x.e.context);
  }
@@ -90,6 +91,9 @@ function nativeFixture(){
   reply.textContent+=' end**';s.reply.current=null;x.tool();
   assert(root.children[0].querySelectorAll('.tool-row').length===0,'subsequent tool was moved before the reply');
   assert(root.children[1]===reply&&root.children[2].querySelector('.tool-row')&&root.children[3]===pending);
+  if(replaying)x.activity.activityEvent(s,'hub:replay-done');
+  assert(root.children[0].dataset.state==='settled','finalized summary still spinning before the previous reply');
+  assert(root.children[2].dataset.state==='running','new tool should own the live status');
   assert(reply.textContent==='**Start end**','summary insertion changed reply content');
   x.finish();
  });
@@ -140,6 +144,9 @@ function nativeFixture(){
   assert(box.querySelector('.execution-activity-count').textContent==='en:activity.steps100');
   assert(box.querySelector('.execution-activity-changes').textContent==='en:activity.files1');
   box.querySelector('.execution-activity-head').click();
+  assert(box.querySelector('.tool-row.err').parentNode.hidden);
+  assert(!box.querySelector('.execution-activity-failures') && box.querySelectorAll('.tool-row.err').length===1);
+  box.querySelector('.execution-activity-more').click();
   assert(!box.querySelector('.tool-row.err').parentNode.hidden);
  });
  for(const [terminal,label] of [['agent:cancelled','stopped'],['agent:error','interrupted']])await check('Replay preserves '+terminal+' across cleanup and late results',()=>{
@@ -194,6 +201,15 @@ function nativeFixture(){
   assert(x.session.streamEl.children.length===1&&box.querySelectorAll('.thinking-block').length===2);
   assert(!box.querySelector('.execution-activity-body').hidden&&box.dataset.state==='settled','completion changed manual disclosure');
  });
+ await check('The activity preview needs a toggle only above twelve calls',()=>{
+  for(const n of [12,13]){
+   const x=fixture();for(let i=0;i<n;i++)x.tool().classList.add('ok');x.finish();
+   x.box().querySelector('.execution-activity-head').click();
+   const more=x.box().querySelector('.execution-activity-more');
+   assert(more.hidden===(n===12));
+   if(n===13){more.click();assert(!more.hidden);more.click();assert(!more.hidden);}
+  }
+ });
  for(const replaying of [false,true]) await check('One adjacent 31 + 17 call log with an inline preview (replay='+replaying+')',()=>{
   const x=fixture(),s=x.session;s.state.replaying=replaying;s.state.currentTurn=4;
   if(replaying)s._replayFrag=new Node();const root=s._replayFrag||s.streamEl;
@@ -210,11 +226,12 @@ function nativeFixture(){
   assert(box.querySelector('.execution-activity-head')===head&&!box.querySelector('.execution-activity-body').hidden);
   assert(box.querySelectorAll('.tool-group-head').every(n=>n.hidden),'redundant nested disclosure');
   const calls=box.querySelectorAll('.activity-call'),more=box.querySelector('.execution-activity-more');
-  assert(calls.length===48&&calls.filter(n=>!n.hidden).length===5);
+  assert(calls.length===48&&calls.every((n,i)=>n.hidden===(i>=12)));
+  assert(changed.parentNode.hidden&&failed.parentNode.hidden&&diff.parentNode===changed.parentNode);
+  assert(more.textContent==='en:activity.showMore36');more.click();
   assert(!changed.parentNode.hidden&&!failed.parentNode.hidden&&diff.parentNode===changed.parentNode);
-  assert(more.textContent==='en:activity.showMore43');more.click();
   assert(calls.every(n=>!n.hidden)&&calls[0].querySelector('.tool-row')===first[0]&&calls.at(-1).querySelector('.tool-row')===changed);
-  more.click();assert(calls.filter(n=>!n.hidden).length===5);
+  more.click();assert(calls.every((n,i)=>n.hidden===(i>=12)));
  });
  await check('Adjacent work logs never merge distinct turns or merge across a stop or visible approval',()=>{
   for(const boundary of ['query','stop','approval']){
@@ -241,7 +258,8 @@ function nativeFixture(){
   const x=fixture(),row=x.tool();row.classList.add('err');x.groups.refreshToolSummaries(row);x.finish();const box=x.box();
   assert(box.dataset.attention==='false'&&!box.querySelector('.execution-activity-status'));
   assert(box.querySelector('.tool-row.err')===row,'failed attempt lost from details');
-  assert(box.querySelector('.execution-activity-label').textContent==='en:activity.done','intermediate attempt changed final summary');
+  assert(!box.querySelector('.execution-activity-failures') && box.querySelectorAll('.tool-row.err').length===1);
+  assert(!/read|updated|success/i.test(box.querySelector('.execution-activity-label').textContent),'failed attempt reported as successful');
   assert(box.querySelector('.execution-activity-body').hidden&&box.dataset.state==='settled');
  });
  for(const replaying of [false,true])await check('Activity recovered tool attempt stays calm while running and completed (replay='+replaying+')',()=>{
@@ -250,7 +268,7 @@ function nativeFixture(){
   assert(x.box().dataset.state==='running'&&x.box().dataset.attention==='false'&&!x.box().querySelector('.execution-activity-status'));
   const retry=x.tool('read_file');retry.classList.add('ok');x.groups.refreshToolSummaries(retry);
   const reply=x.node('agent-reply','Here is the directory analysis.');x.groups.append(x.session,reply);x.finish();
-  assert(x.box().dataset.state==='settled'&&x.box().querySelector('.execution-activity-label').textContent==='en:activity.done');
+  assert(x.box().dataset.state==='settled'&&x.box().querySelector('.execution-activity-label').textContent==='Read 1 file');
   assert(reply.parentNode===x.session.streamEl&&failed.classList.contains('err')&&retry.classList.contains('ok'));
   x.box().querySelector('.execution-activity-head').click();x.lang();
   assert(!x.box().querySelector('.execution-activity-body').hidden&&x.box().querySelector('.tool-row.err')===failed);
@@ -363,7 +381,7 @@ function nativeFixture(){
  for(const [name,output,failed,partial] of swarmCases)await check('Activity rebuilt swarm preserves '+name,()=>{
   const x=swarmFixture();x.rebuild(output);const box=x.box(),block=x.session.streamEl.querySelector('.subagent-swarm');
   assert(box?.dataset.attention==='false','intermediate swarm state leaked into summary');
-  assert(box.dataset.state==='settled'&&box.querySelector('.execution-activity-label').textContent==='en:activity.done');
+  assert(box.dataset.state==='settled'&&box.querySelector('.execution-activity-label').textContent==='Coordinated 1 task');
   assert(!!block.querySelector('.swarm-failed')===failed&&!!block.querySelector('.swarm-degraded')===partial,'failure or partial detail missing');
   assert(!box.querySelector('.execution-activity-status'),'technical warning leaked into summary');
   assert(block.querySelector('.subagent-result').textContent===output,'original result lost');
@@ -386,7 +404,7 @@ function nativeFixture(){
  for(const items of [['a','b'],undefined])await check('Activity ambiguous legacy swarm stays neutral (items='+!!items+')',()=>{
   const x=swarmFixture(),output=swarmHeader+'2 succeeded, 0 failed, 2 total.\n[1/2] a → ✓ quoted:\n[1/2] a → ~ old partial\n[2/2] b → ✓ done';
   x.rebuild(output,items??null);
-  assert(x.box().dataset.attention==='false'&&x.box().querySelector('.execution-activity-label').textContent==='en:activity.done');
+  assert(x.box().dataset.attention==='false'&&x.box().querySelector('.execution-activity-label').textContent==='Coordinated 1 task');
   assert(x.box().querySelector('.swarm-status').textContent==='en:activity.ended','ambiguous detail guessed as success or partial');
   assert(x.session.streamEl.querySelector('.subagent-result').textContent===output);
  });
@@ -407,6 +425,19 @@ function nativeFixture(){
   x.complete({toolCallId,rawOutput,exitCode:0});
   assert(!launch.querySelector('.subagent-done')&&launch.querySelector('.subagent-result').textContent===rawOutput);
  });
+ await check('Mixed summaries count a batch once without children or count its children, never both',()=>{
+  for(const n of [0,2]){
+   const x=nativeFixture(),toolCallId='mixed';
+   x.start({name:'spawn_agent',toolCallId,rawInput:{tasks:[{agent:'reviewer'},{agent:'reviewer'}]}});
+   x.complete({toolCallId,rawOutput:'receipt',exitCode:0});
+   for(let i=0;i<n;i++){
+    const subagentId='s'+i;x.child({toolCallId,subagentId,type:'reviewer',task:'check'});x.done({subagentId});
+   }
+   for(const name of ['read_file','edit_file','bash'])x.tool(name).classList.add('ok');
+   x.finish();const label=x.box().querySelector('.execution-activity-label').textContent;
+   assert(label===(n?'Coordinated 2 tasks and read 1 file (5 steps total)':'Coordinated 1 task and read 1 file (4 steps total)'),label);
+  }
+ });
  await check('Overlapping continuations settle their own cards and display the retained IDs',()=>{
   const x=nativeFixture();
   for(const [toolCallId,subagentId] of [['held','s1'],['quick','s2']]){
@@ -418,6 +449,20 @@ function nativeFixture(){
   assert(held.querySelector('.subagent-spinner')&&quick.querySelector('.subagent-id')?.textContent==='#s1');
   x.done({toolCallId:'held',subagentId:'s1',resumeId:'s3',resumable:true});
   assert(held.querySelector('.subagent-id')?.textContent==='#s3'&&x.session._saBlocksBySaId.size===0);
+ });
+ await check('Replay keeps a reused child ID bound to each distinct launch until its own settlement',()=>{
+  for(const reversed of [false,true]){
+   const x=nativeFixture(),subagentId='s1',byId=()=>x.session._saBlocksBySaId.get(subagentId);
+   const start=toolCallId=>x.child({subagentId,toolCallId,task:toolCallId});
+   start('old');const old=byId();start('new');const current=byId();
+   assert(old!==current,'new launch discarded');start('new');
+   const done=toolCallId=>x.done({subagentId,toolCallId,cancelled:toolCallId==='new',resumable:false});
+   done(reversed?'new':'old');
+   assert(byId()===(reversed?old:current)&&byId().querySelector('.subagent-spinner'),'wrong launch released');
+   done(reversed?'old':'new');
+   assert(old.querySelector('.subagent-icon').textContent==='✓'&&current.classList.contains('subagent-cancelled'));
+   assert(x.session._saBlocksBySaId.size===0&&x.session.streamEl.querySelectorAll('.subagent-block').length===2);
+  }
  });
  await check('Background resume acknowledgment is not a child success',()=>{
   const x=nativeFixture(),toolCallId='resume';
@@ -537,7 +582,8 @@ function nativeFixture(){
    const x=completionFixture(),a=x.launch('resume-reference');
    a.block._saId='child';x.session._saBlocksBySaId=new Map([['child',a.block]]);
    sseHandler(x,'subagent:done').call(x.session,{subagentId:'child',...outcome});
-   assert(!!a.head.querySelector('.subagent-id')===hasBadge);
+   assert(!a.head.querySelector('.subagent-id'),'resume ID crowded the task title');
+   assert(a.block.querySelector('.subagent-meta').querySelector('.subagent-id')?.textContent===(hasBadge?'#child':undefined));
   }
  });
  await check('Activity completion keeps existing partial and failed lifecycle states',()=>{
@@ -591,7 +637,13 @@ function nativeFixture(){
   assert(x.session.streamEl.querySelectorAll('.thinking').length===1);
   assert(x.session.thinking.el.querySelector('.thinking-status-label').textContent==='en:request.waiting');
   x.lang();assert(x.session.thinking.el.querySelector('.thinking-status-label').textContent==='zh:request.waiting');
+  thinking.updateRequestStatus(x.session,{phase:'slowHeaders'});
+  assert(x.session.thinking.el.querySelector('.thinking-status-label').textContent==='zh:request.slowHeaders');
   const row=x.tool();row.classList.add('ok');
+  for(const phase of ['slowTotal','slowReply','generating','compacting','summarizing','checkingContext']){
+   thinking.updateRequestStatus(x.session,{phase});
+   assert(x.box().querySelector('.execution-activity-label').textContent==='zh:request.'+phase);
+  }
   thinking.updateRequestStatus(x.session,{phase:'retrying'});
   assert(x.session.streamEl.querySelectorAll('.thinking').length===0);
   assert(x.box().querySelector('.execution-activity-label').textContent==='zh:request.retrying');
@@ -605,11 +657,11 @@ function nativeFixture(){
   const box=x.session._replayFrag.querySelector('.execution-activity');assert(box.querySelector('.execution-activity-label').textContent==='en:request.waiting');
   x.finish();x.session.state.isProcessing=false;
   thinking.updateRequestStatus(x.session,{phase:'retrying'});
-  assert(box.querySelector('.execution-activity-label').textContent==='en:activity.done');
+  assert(box.querySelector('.execution-activity-label').textContent==='Read 1 file');
   x.activity.activityEvent(x.session,'agent:processing-start');x.session.state.isProcessing=true;
   thinking.updateRequestStatus(x.session,{phase:'sending'});
   assert(x.session._replayFrag.querySelectorAll('.thinking').length===1);
-  assert(box.querySelector('.execution-activity-label').textContent==='en:activity.done');
+  assert(box.querySelector('.execution-activity-label').textContent==='Read 1 file');
   thinking.hideThinking(x.session);x.activity.resetActivity(x.session);
   thinking.updateRequestStatus(x.session,{phase:'clear'});assert(!x.session.thinking.el);
  });

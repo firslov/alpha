@@ -13,47 +13,71 @@ function node(tag, text = '') {
   return el;
 }
 const amount = value => value === 'unlimited' ? label('不限','Unlimited') : value;
-const level = value => value <= 10 ? 'low' : value <= 30 ? 'watch' : 'normal';
+const alertLevel = value => value <= 10 ? 'hot' : value <= 15 ? 'warn' : 'normal';
+const meterLevel = { hot: 'low', warn: 'watch', normal: 'normal' };
 
-// Quota requests are scoped by conversation, never by a client-supplied profile.
+// Codex credentials are scoped by conversation. Antigravity shares one local
+// account and selects the model's pool only when reading the snapshot.
 function quotaState(provider, session = '') {
   return { provider, session, name: provider === 'codex' ? 'Codex' : 'Antigravity',
     snapshot: null, request: null, timer: null, expires: 0 };
 }
 const quotas = new Map(['codex','antigravity'].map(provider => [provider, quotaState(provider)]));
-const buttons = new Set();
+let activeKey = null;
+function quotaKey(session) {
+  const provider = session?.agentInfo?.provider;
+  if ((provider !== 'codex' && provider !== 'antigravity') || (session.kind && session.kind !== 'agent') || !featureEnabled('provider-balance')) return null;
+  return provider === 'codex' && session.id ? `codex:${session.id}` : provider;
+}
+// Keep the refresh action reachable even on a first read, login error or empty pool.
+export function hasQuota(session) {
+  return quotaKey(session) !== null;
+}
+function currentSnapshot(state) {
+  return state && Date.now() < state.expires ? state.snapshot : null;
+}
 const windowText = rows => rows.map(w => `${period(w.seconds,true)} ${w.remaining}%`).join(' · ');
 function modelRows(data, model) {
   if (!data?.pools) return data?.windows || [];
   const family = model?.toLowerCase().match(/^(?:antigravity\/)?(gemini|claude|gpt)(?:-|$)/)?.[1];
   return family ? data.pools[family] || [] : [];
 }
+// For a conversation-specific badge pass `codex:${session.id}` explicitly.
+// Project-wide callers must never implicitly inherit the active account.
 export function cachedQuotaWindows(provider = 'codex', model = '') {
-  const state = quotas.get(provider);
-  return state?.snapshot?.is_available && featureEnabled('provider-balance') && Date.now() < state.expires
-    ? windowText(modelRows(state.snapshot, model)) : '';
+  const snapshot = currentSnapshot(quotas.get(provider));
+  return snapshot?.is_available && featureEnabled('provider-balance') ? windowText(modelRows(snapshot, model)) : '';
 }
-function paint(button) {
-  const { snapshot: data, expires, request, name } = quotas.get(button.dataset.quota);
-  const snapshot = Date.now() < expires ? data : null;
-  const rows = modelRows(snapshot, button.dataset.model);
-  const text = windowText(rows);
-  const title = label(`${name} 剩余额度`,`${name} remaining quota`);
-  button.textContent = text || (snapshot?.credits != null ? `${amount(snapshot.credits)} Credits` : label('额度','Quota') + (request ? ' …' : ' —'));
-  button.title = title;
-  button.setAttribute('aria-label', `${title} · ${button.textContent}`);
-  button.dataset.level = level(Math.min(100,...rows.map(w => w.remaining)));
-  const panel = button.nextElementSibling;
-  if (!panel?.matches(':popover-open')) return;
-  const content = panel.firstElementChild;
-  content.replaceChildren();
-  const head = node('header',title);
-  content.append(head);
+export function getQuotaAlertLevel(session) {
+  const snapshot = currentSnapshot(quotas.get(quotaKey(session)));
+  if (!snapshot?.is_available) return 'normal';
+  const rows = modelRows(snapshot, session.agentInfo.model);
+  return alertLevel(Math.min(100, ...rows.map(w => w.remaining)));
+}
+
+// Rendering is read-only: a codex-quota-change listener can safely repaint.
+export function renderQuotaSection(container, session) {
+  const key = quotaKey(session);
+  if (!key) {
+    container.replaceChildren();
+    container.removeAttribute('role');
+    container.removeAttribute('aria-label');
+    return;
+  }
+  const state = quotas.get(key);
+  const name = quotas.get(session.agentInfo.provider).name;
+  const snapshot = currentSnapshot(state);
+  const request = state?.request;
+  const rows = modelRows(snapshot, session.agentInfo.model);
+  const content = node('div');
+  container.setAttribute('role','group');
+  container.setAttribute('aria-label',name);
+  content.append(node('header',label(`${name} 剩余额度`,`${name} remaining quota`)));
   if (snapshot?.pools && !rows.length) content.append(node('p',label('未获取当前模型额度','No quota for this model')));
   else if (!snapshot?.is_available) content.append(node('p',request ? label('正在查询…','Checking…') : snapshot?.error === 'login' ? label(`请登录 ${name} 后重试`,`Sign in to ${name} to retry`) : label('暂时无法获取额度','Quota unavailable')));
   for (const w of rows) {
     const section = node('section');
-    section.dataset.level = level(w.remaining);
+    section.dataset.level = meterLevel[alertLevel(w.remaining)];
     const line = node('div',period(w.seconds));
     line.append(node('strong',`${w.remaining}%`));
     const track = node('div'); track.className = 'quota-track';
@@ -69,25 +93,24 @@ function paint(button) {
     const credits = node('div',label('额外 Credits','Extra credits'));
     credits.append(node('b',amount(snapshot.credits))); content.append(credits);
   }
-  const footer = panel.lastElementChild;
-  const time = snapshot?.updatedAt && new Date(snapshot.updatedAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
-  footer.firstChild.textContent = time ? label(`${time} 更新`,`Updated ${time}`) : '';
-  footer.lastChild.textContent = request ? label('刷新中…','Refreshing…') : label('刷新','Refresh');
-  footer.lastChild.disabled = !!request;
-  const r = button.getBoundingClientRect();
-  panel.style.left = `${Math.max(10, Math.min(r.left, innerWidth-panel.offsetWidth-10))}px`;
-  panel.style.top = `${Math.max(10,Math.min(innerHeight-panel.offsetHeight-10,r.top-panel.offsetHeight-8))}px`;
+  const footer = node('footer');
+  const time = snapshot?.updatedAt && new Date(snapshot.updatedAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false});
+  const refresh = node('button', request ? label('刷新中…','Refreshing…') : label('刷新','Refresh'));
+  refresh.type = 'button';
+  refresh.disabled = !!request;
+  refresh.onclick = () => { if (key === activeKey) load(key, true); };
+  footer.append(node('small', time ? label(`${time} 更新`,`Updated ${time}`) : ''), refresh);
+  container.replaceChildren(content, footer);
 }
 function update() {
   document.dispatchEvent(new Event('codex-quota-change'));
-  for (const b of buttons) if (!b.isConnected) buttons.delete(b); else paint(b);
 }
 function load(key, force = false) {
   const state = quotas.get(key);
   if (!state || state.request) return;
   const { provider, session } = state;
-  if (!featureEnabled('provider-balance') || ![...buttons].some(b => b.dataset.quota === key && b.isConnected && b.getClientRects().length)) {
-    if (session && ![...buttons].some(b => b.dataset.quota === key && b.isConnected)) quotas.delete(key);
+  if (!featureEnabled('provider-balance') || key !== activeKey) {
+    if (session) quotas.delete(key);
     if (state.snapshot && state.expires <= Date.now()) { state.snapshot = null; update(); }
     return;
   }
@@ -124,40 +147,16 @@ export function invalidateQuota() {
     state.request?.abort(); state.request = null; clearTimeout(state.timer); state.expires = 0; state.snapshot = null;
     if (state.session) quotas.delete(key);
   }
-  for (const b of buttons) { b.nextElementSibling?.remove(); b.remove(); }
-  buttons.clear();
+  activeKey = null;
   update();
 }
 export function syncQuota(session) {
-  const picker = session.modelEl?.closest?.('.model-picker');
-  if (!picker) return;
-  let button = picker.parentElement.querySelector('.codex-quota');
-  const provider = session.agentInfo?.provider;
-  const enabled = featureEnabled('provider-balance') && quotas.has(provider) && !session.modelEl.hidden && (!session.kind || session.kind === 'agent');
-  if (button && (!enabled || button.dataset.provider !== provider)) {
-    buttons.delete(button); button.nextElementSibling?.remove(); button.remove(); button = null;
-  }
-  if (!enabled) return;
-  const key = provider === 'codex' && session.id ? `codex:${session.id}` : provider;
-  if (!quotas.has(key)) quotas.set(key, quotaState(provider, session.id));
-  if (!button) {
-    button = node('button'); button.type = 'button'; button.className = 'codex-quota';
-    const panel = node('div'); panel.className = 'quota-details'; panel.popover = 'auto';
-    button.dataset.provider = provider;
-    panel.setAttribute('role','group'); panel.setAttribute('aria-label',quotas.get(provider).name);
-    const refresh = node('button'); refresh.type='button'; refresh.onclick=()=>load(button.dataset.quota,true);
-    const footer = node('footer'); footer.append(node('small'),refresh);
-    panel.append(node('div'),footer);
-    button.popoverTargetElement = panel;
-    panel.ontoggle = () => { if (panel.matches(':popover-open')) { load(button.dataset.quota); paint(button); } };
-    picker.after(button,panel);
-  }
-  button.dataset.quota = key;
-  button.dataset.model = session.agentInfo?.model || '';
-  buttons.add(button); paint(button); requestAnimationFrame(()=>load(key));
+  const key = activeKey = quotaKey(session);
+  if (!key) return;
+  if (!quotas.has(key)) quotas.set(key, quotaState(session.agentInfo.provider, session.id));
+  const state = quotas.get(key);
+  if (!state.request && Date.now() >= state.expires) load(key);
 }
 if (typeof window !== 'undefined') {
-  window.addEventListener('focus',()=>{ for (const provider of quotas.keys()) load(provider); });
-  window.addEventListener('resize',update);
-  document.addEventListener('langchange',update);
+  window.addEventListener('focus', () => { if (activeKey) load(activeKey); });
 }

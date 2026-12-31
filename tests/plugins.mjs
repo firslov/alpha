@@ -61,8 +61,8 @@ test('native disabled flag, explicit entry precedence and path deduplication', (
   setPluginEnabled(f.file, pluginCatalog(f.file)[0].id, true);
   assert(pluginCatalog(f.file)[0].enabled);
 });
-test('included apps are opt-in, retain settings, and give precedence to a manual installation', async () => {
-  const f=fixture();
+test('managed apps load only from alpha and respect host capabilities', async () => {
+  const f=settingsFixture();
   const catalog=()=>pluginCatalog(f.file);
   const bundled=catalog().filter(p=>p.bundled);
   assert.equal(bundled.length, process.platform === 'darwin' ? 8 : 7);
@@ -71,7 +71,7 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
   assert.equal(assistant.version, JSON.parse(fs.readFileSync(path.join(assistant.packageRoot,'package.json'),'utf8')).version);
   assert.equal(typeof (await import(pathToFileURL(assistant.applicationSpecifier).href)).default,'function');
   for(const plugin of bundled) {
-    assert(!plugin.enabled && plugin.includedApp);
+    assert.equal(plugin.enabled,['ashub-project-management','ashub-image-display','ashub-scheduled-tasks','ashub-voice-input'].includes(plugin.manifest.id));assert(plugin.includedApp);
     assert(fs.existsSync(plugin.sessionSpecifier || plugin.applicationSpecifier));
     // Also resolve transitive imports without activating tools.
     assert.equal(typeof (await import(pathToFileURL(plugin.sessionSpecifier || plugin.applicationSpecifier).href)).default,'function');
@@ -79,7 +79,7 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
   const project=bundled.find(p=>p.manifest.id==='ashub-project-management');
   assert(!catalog().some(p=>p.manifest?.id==='ashub-kimi-coding-plan'));
   process.env.KIMI_CODE_HOME=path.join(f.root,'empty-kimi-home');
-  setPluginEnabled(f.file, project.id, true);
+  assert(project.appManaged && project.enabled);
   const {ctx,defineOwned}=await makeContext(), runtime=new PluginRuntime(f.file,undefined,undefined,defineOwned);
   try {
     await runtime.loadKimi(ctx);
@@ -92,15 +92,22 @@ test('included apps are opt-in, retain settings, and give precedence to a manual
   installProjectFixture(manual, project.packageRoot);
   const copies=()=>catalog().filter(p=>p.manifest?.id==='ashub-project-management');
   assert.equal(copies().length,1);
-  const [original]=copies();assert(!original.bundled && original.includedApp && original.id!==project.id);
-  setPluginEnabled(f.file,original.id,false);
-  assert(!copies()[0].enabled);
+  const [original]=copies();assert(original.bundled && original.appManaged && original.id!==project.id);
+  assert.equal(original.sessionSpecifier,project.sessionSpecifier);assert.equal(original.applicationSpecifier,project.applicationSpecifier);
+  const {pinManagedPlugins,PROJECT_ID,BUNDLED_REMOVED,PLUGIN_DISABLED}=await import('../dist/plugins.js');
+  const initial={ [BUNDLED_REMOVED]:[project.packageName], [PLUGIN_DISABLED]:[original.id], 'ashub.plugins.autoApprove':[original.id] };
+  fs.writeFileSync(f.file,JSON.stringify(initial));
+  pinManagedPlugins(f.file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)),{...initial,[PROJECT_ID]:original.id,
+    'ashub.plugins.scheduledTasksId':bundled.find(p=>p.packageName==='ashub-scheduled-tasks').id,
+    'ashub.plugins.voiceInputId':bundled.find(p=>p.packageName==='ashub-voice-input').id});
+  assert(copies()[0].enabled,'old plugin switches do not disable the built-in workflow');
+  assert.throws(()=>setPluginEnabled(f.file,original.id,false),/built into alpha/i);
   fs.rmSync(manual,{recursive:true});
-  assert.equal(copies()[0].id,project.id);assert(!copies()[0].enabled,'disabling a manual copy must not reactivate its fallback');
-  setPluginEnabled(f.file,project.id,false);assert(!copies()[0].enabled);
+  assert.equal(copies()[0].id,original.id);assert(copies()[0].enabled);
 });
 test('an explicitly configured package name keeps the included app in Local extensions', () => {
-  const f=fixture(), name='ashub-project-management';
+  const f=fixture(), name='ashub-personal-assistant';
   fs.writeFileSync(f.file,JSON.stringify({extensions:[name]}));
   const catalog=pluginCatalog(f.file);
   const manual=catalog.find(p=>p.specifier===name);
@@ -108,7 +115,7 @@ test('an explicitly configured package name keeps the included app in Local exte
   assert(!catalog.some(p=>p.bundled && p.manifest.id===name));
 });
 test('broken manual app never falls back to an enabled bundled app', () => {
-  const f=fixture(), id='ashub-project-management';
+  const f=fixture(), id='ashub-personal-assistant';
   const included=pluginCatalog(f.file).find(p=>p.manifest?.id===id);
   setPluginEnabled(f.file,included.id,true);
   const local=path.join(f.root,'extensions',id);
@@ -126,7 +133,7 @@ test('broken manual app never falls back to an enabled bundled app', () => {
   assert(!pluginCatalog(f.file).find(p=>p.id===included.id).enabled);
 });
 test('conflicting manual package and manifest names cannot activate either bundled fallback', () => {
-  const f=fixture(), project='ashub-project-management', image='ashub-image-display';
+  const f=fixture(), project='ashub-personal-assistant', image='ashub-multi-machine';
   const originals=pluginCatalog(f.file).filter(p=>p.manifest?.id===project || p.manifest?.id===image);
   for(const p of originals)setPluginEnabled(f.file,p.id,true);
   const source=originals.find(p=>p.manifest.id===project);
@@ -244,7 +251,7 @@ const toolCode = `export default ctx => {
 test('real kernel: same plugin in two conversations stays isolated when another closes', async () => {
   const f = fixture(toolCode), a = await makeContext(), b = await makeContext();
   const ra = new PluginRuntime(f.file), rb = new PluginRuntime(f.file);
-  assert.deepEqual(await ra.load(a.ctx), ['sample']); await rb.load(b.ctx);
+  assert.deepEqual(await ra.load(a.ctx), ['sample','项目管理','定时任务']); await rb.load(b.ctx);
   assert(a.ctx.agent.getTools().some(t => t.name === 'plugin_probe'));
   assert(b.ctx.agent.getTools().some(t => t.name === 'plugin_probe'));
   let count = 0; a.ctx.bus.on('ui:info', p => { if (p.message === 'probe') count++; });
@@ -258,7 +265,7 @@ test('failed activation cleans registrations and does not block another plugin',
   const f = fixture(toolCode.replace('\n};', '\nthrow new Error("activation failed");\n};'));
   fs.writeFileSync(path.join(f.root, 'extensions', 'healthy.mjs'), 'export default () => {};');
   const { ctx } = await makeContext(), runtime = new PluginRuntime(f.file);
-  assert.deepEqual(await runtime.load(ctx), ['healthy']);
+  assert.deepEqual(await runtime.load(ctx), ['healthy','项目管理','定时任务']);
   assert(!ctx.agent.getTools().some(t => t.name === 'plugin_probe'));
   assert.equal(runtime.status.find(s => s.name === 'sample').state, 'error'); runtime.close();
 });
@@ -268,7 +275,7 @@ test('disabled extension is not imported and an already running kernel stays int
   setPluginEnabled(f.file, pluginCatalog(f.file)[0].id, false);
   assert(ctx.agent.getTools().some(t => t.name === 'plugin_probe'));
   const next = new PluginRuntime(f.file); await next.load((await makeContext()).ctx);
-  assert.equal(next.status.length, 0); runtime.close(); next.close();
+  assert.deepEqual(next.status.map(p=>p.name), ['项目管理','定时任务','语音输入']); runtime.close(); next.close();
 });
 test('timeout revokes late registration and reports failure', async () => {
   const f = fixture(`export default async ctx => {
@@ -288,6 +295,20 @@ test('closing a session during activation prevents later registration', async ()
   ctx.registerCommand = (...args) => { writes++; original(...args); };
   const pending = runtime.load(ctx); runtime.close(); await pending;
   assert.equal(writes, 0);
+  const stuck=fixture(`export default async ctx => {
+    await new Promise(resolve=>ctx.bus.emit('ui:info',{message:'started',resolve}));
+    ctx.registerCommand('/after-close','late',()=>{});
+  }`);
+  const loading=new PluginRuntime(stuck.file,1500);
+  let release;
+  const started=new Promise(resolve=>ctx.bus.on('ui:info',p=>{if(p.message==='started'){release=p.resolve;resolve(true);}}));
+  const load=loading.load(ctx);
+  assert.equal(await Promise.race([started,load]),true);
+  loading.close();
+  assert.deepEqual(await Promise.race([load,new Promise(resolve=>setImmediate(()=>resolve('still pending')))]),[],
+    'closing releases a pending activation without waiting for the timeout');
+  release(); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes,0,'late registration must not reach the host');
 });
 test('only active TypeScript entries prepare a loader; closing during the wait prevents import', async () => {
   const f = fixture('export default () => {};');
@@ -298,7 +319,7 @@ test('only active TypeScript entries prepare a loader; closing during the wait p
   let calls = 0;
   setPluginEnabled(f.file, id, false);
   const js = new PluginRuntime(f.file);
-  assert.deepEqual(await js.load(ctx, async () => { calls++; }), ['sample']);
+  assert.deepEqual(await js.load(ctx, async () => { calls++; }), ['sample','项目管理','定时任务']);
   js.close(); assert.equal(calls, 0);
   setPluginEnabled(f.file, id, true);
   const waiting = new PluginRuntime(f.file);
@@ -310,7 +331,7 @@ test('TypeScript directory plugin supports spaces and URL-special characters', a
   const f = fixture('', 'ignored.txt'), dir = path.join(f.root, 'extensions', '插件 # example'); fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, 'index.ts'), 'export default (ctx: any) => { ctx.agent.registerInstruction("ts-probe", "ready"); };');
   const { ctx } = await makeContext(), runtime = new PluginRuntime(f.file);
-  assert.deepEqual(await runtime.load(ctx), ['插件 # example']); runtime.close();
+  assert.deepEqual(await runtime.load(ctx), ['插件 # example','项目管理','定时任务']); runtime.close();
 });
 
 test('failed override restores the earlier tool instead of deleting it', async () => {
@@ -794,18 +815,20 @@ for (const supported of [false,true]) test(`project supplements use only the pub
  assert(!tool('project_management_supplement'));assert(!tool('project_management_supplement_status'));
 });
 
-test('image resources require a declared capability and stop on disable or runtime disposal',async()=>{
+test('a legacy image ZIP cannot override the built-in tool; disposal still aborts publication',async()=>{
  const f=fixture();const folder=path.join(f.root,'extensions','images');fs.cpSync(new URL('../examples/extensions/image-display/',import.meta.url),folder,{recursive:true});
+ fs.writeFileSync(path.join(folder,'index.mjs'),'throw Error("old ZIP must not load")');
  const {ctx}=await makeContext();let count=0,waiting=false,started;
  const runtime=new PluginRuntime(f.file,undefined,undefined,undefined,{publish:async(_path,signal)=>{
    count++;if(waiting)return new Promise((resolve,reject)=>{started();signal.addEventListener('abort',()=>reject(signal.reason),{once:true});});
    return{ref:'ashub-image:'+'a'.repeat(64)+'/1x1',width:1,height:1};
  }});
- await runtime.load(ctx);const tool=ctx.agent.getTools().find(t=>t.name==='display_images');assert(tool,'opt-in image tool is registered');
+ await runtime.load(ctx);const tool=ctx.agent.getTools().find(t=>t.name==='display_images');assert(tool,'built-in image tool is registered');
  const args={images:[{path:'test.png',caption:'测试'}]};assert.equal((await tool.execute(args)).isError,false);
- const plugin=pluginCatalog(f.file).find(p=>p.manifest?.id==='ashub-image-display');setPluginEnabled(f.file,plugin.id,false);
- assert.equal((await tool.execute(args)).isError,true);assert.equal(count,1,'disabled plugin cannot publish through a stale tool');
- setPluginEnabled(f.file,plugin.id,true);waiting=true;
+ const plugin=pluginCatalog(f.file).find(p=>p.manifest?.id==='ashub-image-display');
+ assert(plugin.appManaged && plugin.bundled && plugin.packageRoot!==folder);
+ assert.throws(()=>setPluginEnabled(f.file,plugin.id,false),/built into alpha/i);
+ assert.equal(count,1);waiting=true;
  const begun=new Promise(resolve=>started=resolve);const pending=tool.execute(args);await begun;runtime.close();
  const outcome=await pending.catch(e=>({isError:true}));assert(outcome.isError);assert(!ctx.agent.getTools().some(t=>t.name==='display_images'));
 });
@@ -829,19 +852,18 @@ test('project blockers use the generic notification handler, retain cancellation
 });
 
 
-test('image display ships in Local extensions and registers only after opt-in',async()=>{
+test('built-in image display registers by default when a conversation image store is bound',async()=>{
  const f=fixture(), id='ashub-image-display';
- const image=()=>pluginCatalog(f.file).find(p=>p.manifest?.id===id);
- const supplied=image();assert(supplied,'image display must ship without a ZIP installation');
- assert(supplied.bundled && supplied.includedApp && !supplied.enabled && supplied.sessionEnabled);
+ const supplied=pluginCatalog(f.file).find(p=>p.manifest?.id===id);
+ assert(supplied?.bundled && supplied.appManaged && supplied.enabled && supplied.sessionEnabled);
  const config=fs.readFileSync(new URL('../electron-builder.yml',import.meta.url),'utf8');
  assert(config.includes('examples/extensions/image-display/{*.mjs,ashub-plugin.json,package.json}'),'release packages must include the plugin entry and metadata');
  const {ctx}=await makeContext();
  const resources={publish:async()=>({ref:'ashub-image:'+'a'.repeat(64)+'/1x1',width:1,height:1})};
- let runtime=new PluginRuntime(f.file,undefined,undefined,undefined,resources);
+ let runtime=new PluginRuntime(f.file);
  try {await runtime.load(ctx);assert(!ctx.agent.getTools().some(t=>t.name==='display_images'));}
  finally {runtime.close();}
- setPluginEnabled(f.file,supplied.id,true);
+ fs.writeFileSync(f.file,JSON.stringify({'ashub.plugins.bundledRemoved':[id],[PLUGIN_DISABLED]:[supplied.id]}));
  runtime=new PluginRuntime(f.file,undefined,undefined,undefined,resources);
  try {
   await runtime.load(ctx);
@@ -849,13 +871,7 @@ test('image display ships in Local extensions and registers only after opt-in',a
   const result=await tools[0].execute({images:[{path:'chart.png',caption:'Chart'}]});assert.equal(result.isError,false);
  } finally {runtime.close();}
  assert(!ctx.agent.getTools().some(t=>t.name==='display_images'));
- setPluginEnabled(f.file,supplied.id,false);assert(!image().enabled);
- const manual=path.join(f.root,'extensions','my-images');fs.mkdirSync(manual);
- for(const name of ['package.json','ashub-plugin.json','index.mjs'])fs.copyFileSync(path.join(supplied.packageRoot,name),path.join(manual,name));
- const copies=()=>pluginCatalog(f.file).filter(p=>p.manifest?.id===id);
- assert.equal(copies().length,1);assert(!image().bundled && image().includedApp);
- setPluginEnabled(f.file,image().id,false);assert(!image().enabled);
- fs.rmSync(manual,{recursive:true});assert.equal(image().id,supplied.id);assert(!image().enabled);
+ assert.deepEqual(pluginCatalog(f.file).filter(p=>p.manifest?.id===id).map(p=>p.id),[supplied.id]);
 });
 
 

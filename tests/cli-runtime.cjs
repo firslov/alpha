@@ -68,15 +68,34 @@ test('the package and its lockfile declare the guarded CLI range', () => {
 
 test('the CLI refuses versions outside the engine range before bootstrapping, even for help', t => {
   const run = fixture(t);
-  for (const version of ['22.11.0', '26.0.0', '27.0.0']) {
+  for (const version of ['22.11.0', '26.0.0', '27.0.0', '22.12.0-rc.1', '24.1.0-nightly20250101']) {
+    assert(!satisfies(version, requiredNode));
     assertUnsupported(run({ version }), version);
   }
   assertUnsupported(run({ version: '26.0.0', args: [] }), '26.0.0');
+  assertUnsupported(run({ version: '22.12.0-rc.1', args: [] }), '22.12.0-rc.1');
 });
 
 test('help works without starting a hub or loading network configuration', t => {
   const run = fixture(t);
-  for (const version of ['22.12.0', '24.22.3']) assertHelp(run({ version }));
+  for (const version of ['22.12.0', '24.22.3', '24.1.0+build-1']) {
+    assert(satisfies(version, requiredNode));
+    assertHelp(run({ version }));
+  }
+});
+
+test('missing CLI values and invalid ports never reach startup', t => {
+  const run = fixture(t), version = '22.12.0';
+  for (const args of [['--host','--help'],['--web','-h'],['--port'],['--provider','--model','x'],
+    ['--port','8080bad'],['--port','65536'],['--host',' ']]) {
+    const result = run({ version, args });
+    assert.equal(result.stdout, '', `${args}: ${result.stdout}`);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.doesNotMatch(result.stderr, /alpha-home|bootstrap|hub-loaded/);
+  }
+  assertHelp(run({version,args:['--port','0','--help']}));
+  const ok = run({version,args:['--backend','acp','--cmd','agent-sh-acp --debug','--port','65535']});
+  assert.equal(ok.status,0,ok.stderr);assert.equal(ok.stdout.trim(),'hub started');
 });
 
 test('supported startup keeps Windows and network bootstraps ahead of the hub', t => {

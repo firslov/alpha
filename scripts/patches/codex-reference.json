@@ -1,0 +1,22 @@
+{
+  "files": [
+    {
+      "path": "src/agent/extensions/codex-provider/translate.ts",
+      "hunks": [
+        {
+          "before": "      if (inPreamble) instructions.push(text);",
+          "after": "      // Only the host's explicit second message can opt out of preamble folding.\n      const reference = m.role === \"developer\" && m === req.messages[1] && req.messages[0]?.role === \"system\"\n        && (m as ChatMessage & { alpha_reference?: boolean }).alpha_reference === true;\n      if (inPreamble && !reference) instructions.push(text);"
+        }
+      ]
+    },
+    {
+      "path": "dist/agent/extensions/codex-provider/translate.js",
+      "hunks": [
+        {
+          "before": "            if (inPreamble)\n                instructions.push(text);",
+          "after": "            // Only the host's explicit second message can opt out of preamble folding.\n            const reference = m.role === \"developer\" && m === req.messages[1] && req.messages[0]?.role === \"system\"\n                && m.alpha_reference === true;\n            if (inPreamble && !reference)\n                instructions.push(text);"
+        }
+      ]
+    }
+  ]
+}

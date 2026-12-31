@@ -109,6 +109,7 @@ function downloadGrant({ page, cwd, signal, confirmReceived = async () => false,
         bytes.subarray(0,2048).toString('utf8').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'�');
       const metadata = {name:path.basename(file),bytes:bytes.length,sha256,preview,origin:page.origin,triggerVerified:false};
       const decision = await confirmReceived(metadata, confirmationSignal);
+      clearTimeout(timer); // Consent has settled; staging cleanup is not a new approval.
       if (settled) return;
       confirmationSignal.throwIfAborted();
       if (decision !== true) throw Error('Actual received file was not manually approved; no project file was saved.');

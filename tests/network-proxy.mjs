@@ -48,7 +48,7 @@ test('environment proxy routes Node fetch while preserving loopback access', asy
     });
     assert.deepEqual(await response.json(), { path: '/oauth/token', body: 'grant_type=diagnostic' });
     assert.deepEqual(connections, ['ashub-proxy-test.invalid:80']);
-    for (const host of ['127.0.0.1', 'localhost']) {
+    for (const host of ['127.0.0.1', 'localhost', '[::ffff:127.0.0.1]']) {
       const local = await fetch(`http://${host}:${port}/local`, { signal: AbortSignal.timeout(3000) });
       assert.equal((await local.json()).path, '/local');
     }
@@ -57,6 +57,22 @@ test('environment proxy routes Node fetch while preserving loopback access', asy
     setGlobalDispatcher(previous);
     await dispatcher.destroy();
     for (const socket of sockets) socket.destroy();
+    await Promise.all([new Promise(r => proxy.close(r)), new Promise(r => origin.close(r))]);
+  }
+});
+
+test('a SOCKS environment proxy also keeps mapped loopback requests local', async () => {
+  let connections = 0;
+  const proxy = net.createServer(socket => { connections++; socket.destroy(); });
+  const origin = http.createServer((_req, res) => res.end('local'));
+  const proxyPort = await listen(proxy), port = await listen(origin);
+  const dispatcher = createEnvironmentProxy({ HTTP_PROXY: `socks5://127.0.0.1:${proxyPort}` });
+  try {
+    const r = await fetch(`http://[::ffff:127.0.0.1]:${port}`, { dispatcher, signal: AbortSignal.timeout(3000) });
+    assert.equal(await r.text(), 'local');
+    assert.equal(connections, 0);
+  } finally {
+    await dispatcher.destroy();
     await Promise.all([new Promise(r => proxy.close(r)), new Promise(r => origin.close(r))]);
   }
 });

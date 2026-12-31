@@ -3,7 +3,7 @@
   // Progressive enhancement: retain native scrolling in limited webviews.
   if (typeof ResizeObserver !== 'function' || typeof MutationObserver !== 'function' || typeof requestAnimationFrame !== 'function') return;
   const selector = '.live-wrap .session-stream, #messages';
-  const messageSelector = '.agent-box:not(.pending), .agent-reply, .message.user, .message.reply:not(.task-output)';
+  const messageSelector = '.agent-box:not(.pending), .agent-reply, .message.user, .message.reply';
   const historyGroup = '.conversation-history-messages, .conversation-history-rows, .conversation-history-pinned';
   const historyRow = '.conversation-history-message[data-history-id]:is(.history-user, .history-assistant)';
   const states = new Map();
@@ -43,6 +43,8 @@
     if (!target?.isConnected) return;
     const top = state.el.scrollTop + target.getBoundingClientRect().top - state.el.getBoundingClientRect().top - 16;
     state.el.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    // Several short messages can share the same clamped scroll position.
+    state.jumpTarget = { index, target, top: state.el.scrollTop };
     if (focus) {
       state.buttons[index].focus({ preventScroll: true });
       state.rail.scrollTop = index * 8 + 18 - state.rail.clientHeight / 2;
@@ -104,13 +106,20 @@
           else s.rail.insertBefore(b, cursor);
         }
         if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
+        // Restoring the reading anchor after an earlier page shifts both the
+        // index and scrollTop. Only rebase a jump still at the same tail slot.
+        const jump = s.jumpTarget;
+        if (jump && items.length > s.items.length && items.at(-1) === s.items.at(-1)) {
+          const index = jump.index + items.length - s.items.length;
+          if (items[index] === jump.target) s.jumpTarget = { index, target: jump.target, top: el.scrollTop };
+        }
         s.items = items; s.active = items.indexOf(activeMessage); s.language = '';
       }
       const visible = items.length > 1 && el.scrollHeight > el.clientHeight + 2;
       el.classList.toggle('has-message-nav', visible);
       const wasHidden = s.rail.hidden;
       s.rail.hidden = !visible;
-      if (!visible) continue;
+      if (!visible) { s.jumpTarget = null; continue; }
       const language = zh() ? 'zh' : 'en';
       if (language !== s.language) {
         s.language = language;
@@ -132,7 +141,10 @@
         const mid = Math.ceil((lo + hi) / 2);
         if (items[mid].getBoundingClientRect().top <= line) lo = mid; else hi = mid - 1;
       }
-      const active = el.scrollHeight - el.scrollTop - el.clientHeight <= 2 ? items.length - 1 : lo;
+      const bottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+      const jump = s.jumpTarget;
+      if (jump && (!bottom || jump.top !== el.scrollTop || items[jump.index] !== jump.target)) s.jumpTarget = null;
+      const active = s.jumpTarget?.index ?? (bottom ? items.length - 1 : lo);
       const changed = active !== s.active;
       if (changed) {
         if (s.buttons[s.active]) { s.buttons[s.active].removeAttribute('aria-current'); s.buttons[s.active].tabIndex = -1; }

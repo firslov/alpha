@@ -18,11 +18,37 @@ test('first SSE milestones ignore keepalives and empty deltas without retaining 
   assert.equal(end.firstTextMs,undefined);assert(!JSON.stringify(events).includes('private'));
  } finally {close();}
 });
+test('wire cache diagnostics compare only completed requests within one observer, never log content or digests',async()=>{
+ const events=[], url='https://codex.test/responses';let fail=false;
+ const {e,mod}=fixture(async()=>fail?new Response('',{status:503}):new Response(frame({input_tokens:12,input_tokens_details:{cached_tokens:0}})));
+ const close=mod.observeCodexUsage(url,'a',()=>{},ev=>events.push(ev));
+ const run=async body=>{await (await e.context.fetch(url,{headers:{session_id:'a'},body:typeof body==='string'?body:JSON.stringify(body)})).text();return events.at(-1)};
+ const a={model:'secret',instructions:'secret',input:['secret',2],tools:[{name:'secret'}]};
+ try {
+  const first=await run(a);assert.equal(first.cachedTokens,0);assert.equal(first.inputTokens,12);assert.equal(first.commonInputItems,undefined);
+  fail=true;await run({...a,input:[1]});fail=false;
+  const next=await run({...a,input:['secret',3]});assert.equal(next.previousInputItems,2);assert.equal(next.commonInputItems,1);
+  assert.equal(next.instructionsChanged,false);assert.equal(next.toolsChanged,false);assert.equal(next.routeChanged,false);
+  const change=await run({...a,model:'B',instructions:'B',tools:[],input:['secret',3,4]});
+  assert.equal(change.commonInputItems,2);assert(change.instructionsChanged && change.toolsChanged && change.routeChanged);
+  const cached=text=>({...a,instructions:'',input:[{type:'message',role:'developer',content:[{type:'input_text',text}]},'secret']});
+  await run(cached('secret'));
+  const same=await run({...cached('secret'),input:[...cached('secret').input,3]});
+  assert.equal(same.commonInputItems,2);assert.equal(same.instructionsChanged,false);
+  const changed=await run(cached('secret2'));
+  assert.equal(changed.commonInputItems,0);assert.equal(changed.instructionsChanged,true);
+  for(const body of ['invalid',JSON.stringify({...a,input:['x'.repeat(2100000)]})]){
+   assert.equal((await run(body)).commonInputItems,undefined);assert.equal((await run(a)).commonInputItems,undefined);
+  }
+  assert(!/secret|[a-f0-9]{64}/i.test(JSON.stringify(events)));
+ }finally{close()}
+});
 test('raw Codex diagnostics keep only valid numeric counters and preserve missing versus zero',()=>{
  const {mod}=fixture();
  const clean=mod.usageCounters({input_tokens:10,input_tokens_details:{cached_tokens:0,cache_write_tokens:10,secret:'hidden'},output_tokens:NaN,total_tokens:-1,credential:'hidden'});
  assert.equal(JSON.stringify(clean),'{"input_tokens":10,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":10}}');
  assert.equal(mod.usageCounters({}).input_tokens_details,undefined);
+ for(const reasoning_tokens of [0,1,2]) assert.equal(mod.usageCounters({output_tokens:1,output_tokens_details:{reasoning_tokens}}).output_tokens_details?.reasoning_tokens,reasoning_tokens<=1?reasoning_tokens:undefined);
  assert.equal(mod.usageCounters({input_tokens_details:{cached_tokens:null}}).input_tokens_details,undefined);
  for(const cached_tokens of [11,1.5,Number.MAX_SAFE_INTEGER+1]) assert.equal(mod.usageCounters({input_tokens:10,input_tokens_details:{cached_tokens}}).input_tokens_details,undefined);
 });
@@ -53,11 +79,48 @@ test('transport observation preserves response bytes, isolates sessions and unre
  } finally {closeA();closeB();}
  assert.equal(e.context.fetch,original);
 });
+test('a second terminal in one fetch cannot replace the usage of the completed response',async()=>{
+ const wire=frame({input_tokens:10,input_tokens_details:{cached_tokens:5}})+frame({input_tokens:20});
+ const url='https://codex.test/responses',events=[],samples=[];
+ const {e,mod}=fixture(async()=>new Response(wire));
+ const close=mod.observeCodexUsage(url,'a',u=>samples.push(u.input_tokens),ev=>events.push(ev));
+ try {
+  assert.equal(await (await e.context.fetch(url,{headers:{session_id:'a'}})).text(),wire);
+  assert.deepEqual(events.filter(ev=>ev.phase==='complete').map(ev=>ev.inputTokens),[10]);
+  assert.deepEqual(samples,[10]);
+ } finally {close();}
+});
+test('Fast requires a matching main session, model, Responses body and cache key',async()=>{
+ const url='https://codex.test/responses';
+ const {e,mod}=fixture(async(_,init)=>new Response(init.body));
+ const close=mod.observeCodexUsage(url,'a',()=>{},undefined,()=> 'm');
+ const body={model:'m',prompt_cache_key:'a',input:[]};
+ const send=async(id,raw)=> (await e.context.fetch(url,{method:'POST',headers:{session_id:id},body:raw})).text();
+ try {
+  const raw=JSON.stringify(body);
+  assert.deepEqual(JSON.parse(await send('a',raw)),{...body,service_tier:'priority'});
+  for(const id of ['b','a:subagent:s1','a:compact','a:background']) assert.equal(await send(id,raw),raw);
+  for(const original of ['not JSON',JSON.stringify({...body,model:'other'}),JSON.stringify({...body,prompt_cache_key:'b'})])
+    assert.equal(await send('a',original),original);
+ } finally {close();}
+});
+test('unrelated URLs pass one-shot request headers untouched to fetch',async()=>{
+ const {e,mod}=fixture(async(input,init)=>new Response(new Headers(init.headers).get('x-test')));
+ const close=mod.observeCodexUsage('https://codex.test/responses','a',()=>{});
+ try {
+  for (const [host,id] of [['other','a'],['codex','b'],['codex','a']]) {
+   const headers=[['session_id',id],['x-test','preserved']].values();
+   const res=await e.context.fetch(`https://${host}.test/responses`,{headers});
+   assert.equal(await res.text(),'preserved');
+  }
+ } finally {close();}
+});
 test('duplicate terminal events without usage do not overwrite counters; oversized diagnostics are bounded',()=>{
  const {mod}=fixture(),seen=[];const consume=mod.usageObserver(u=>seen.push(u));
- consume(new TextEncoder().encode(frame({input_tokens:10,input_tokens_details:{cached_tokens:5}})
-   +'data: {"type":"response.done","response":{}}\n\n'));consume();
- assert.equal(seen.length,1);assert.equal(seen[0].input_tokens_details.cached_tokens,5);
+ const usage={input_tokens:10,input_tokens_details:{cached_tokens:5,cache_write_tokens:2},output_tokens_details:{reasoning_tokens:3}};
+ consume(new TextEncoder().encode(frame(usage)+'data: {"type":"response.done","response":{}}\n\n'
+   +'data: {"type":"response.done","response":{"usage":{}}}\n\n'));consume();
+ assert.equal(JSON.stringify(seen),JSON.stringify([usage]));
  const large=mod.usageObserver(()=>assert.fail('oversized event should not be retained'));
  large(new Uint8Array(4*1024*1024+1));large();
 });
@@ -66,7 +129,8 @@ test('large batches and oversized individual events do not hide later completion
  const encoder=new TextEncoder(),limit=4*1024*1024;
  const small='data: '+JSON.stringify({type:'response.output_text.delta',delta:'x'.repeat(1000)})+'\r\n\r\n';
  const large='data: '+JSON.stringify({type:'response.output_text.done',text:'x'.repeat(limit)})+'\r\n\r\n';
- for(const prefix of [small.repeat(4200),large])for(const fragmented of [false,true]){
+ const nested=large.slice(0,-5)+',\r\n: comment {\r\ndata: "item":{"type":"response.completed"}}\r\n\r\n';
+ for(const prefix of [small.repeat(4200),large,nested])for(const fragmented of [false,true]){
   const wire=prefix+frame({input_tokens:10}),events=[],usage=[];
   const bytes=encoder.encode(wire);
   const upstream=new ReadableStream({start(c){
@@ -85,6 +149,35 @@ test('large batches and oversized individual events do not hide later completion
    assert.equal(await response.text(),wire,'the observer must preserve every response byte');
    assert.equal(events.at(-1).phase,'complete');assert.equal(usage[0]?.input_tokens,10);
   }finally{close();}
+ }
+});
+
+for(const exit of ['eof','cancel'])test(`oversized nonterminal preserves ${exit} diagnostics`,async()=>{
+ const url='https://codex.test/responses',events=[];
+ const wire='data: '+JSON.stringify({type:'response.output_text.done',text:'x'.repeat(4*1024*1024)})+'\n\n';
+ const {e,mod}=fixture(async()=>new Response(new ReadableStream({start(c){
+  c.enqueue(new TextEncoder().encode(wire));if(exit==='eof')c.close();
+ }})));
+ const close=mod.observeCodexUsage(url,'a',()=>{},ev=>events.push(ev));
+ try {
+  const reader=(await e.context.fetch(url,{headers:{session_id:'a'}})).body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(),wire);
+  if(exit==='eof'){assert((await reader.read()).done);assert.equal(events.at(-1).code,'STREAM_ENDED');}
+  else {await reader.cancel();assert.equal(events.at(-1).phase,'cancelled');}
+ }finally{close();}
+});
+
+test('a trailing completion cannot settle an oversized or ambiguous terminal',async()=>{
+ const url='https://codex.test/responses',padding='x'.repeat(4*1024*1024);
+ for (const event of [{type:'response.failed',error:{message:padding}},{padding,type:'response.completed'}]) {
+  const wire='data: '+JSON.stringify(event)+'\n\n'+frame({input_tokens:12,input_tokens_details:{cached_tokens:5}});
+  const events=[],usage=[], {e,mod}=fixture(async()=>new Response(wire));
+  const close=mod.observeCodexUsage(url,'a',u=>usage.push(u),ev=>events.push(ev));
+  try {
+   assert.equal(await (await e.context.fetch(url,{headers:{session_id:'a'}})).text(),wire);
+   assert.equal(events.at(-1).phase,'unobserved');assert.equal(events.at(-1).code,'OBSERVATION_LIMIT');
+   assert.deepEqual(usage,[]);
+  } finally {close();}
  }
 });
 
@@ -125,12 +218,12 @@ test('cancelling an observed response cancels upstream consumption',async()=>{
 test('usage display distinguishes unreported, zero and positive cache counts',()=>{
  const e=env({modules:{'../utils.js':{fmtNum:String},'./tool-group.js':{},'../i18n.js':{t:k=>k}}});
  const {renderUsage}=e.load('web/js/stream/renderers.js');
- const session={usageEl:new El(),state:{contextWindow:100,lastUsage:{prompt_tokens:10,prompt_cache_hit_tokens:5,prompt_cache_miss_tokens:5}}};
- renderUsage(session);assert(session.usageEl.innerHTML.includes('50.0%'));
- session.state.lastUsage={prompt_tokens:10,cache_reported:false};renderUsage(session);
- assert(session.usageEl.innerHTML.includes('usage.cache.unknown'));assert(!session.usageEl.innerHTML.includes('0.0%'));
- session.state.lastUsage={prompt_tokens:10,cache_reported:true,prompt_cache_hit_tokens:0,prompt_cache_miss_tokens:10};renderUsage(session);
- assert(session.usageEl.innerHTML.includes('0.0%'));assert(!session.usageEl.innerHTML.includes('usage.cache.unknown'));
+ const session={state:{contextWindow:100,lastUsage:{prompt_tokens:10,prompt_cache_hit_tokens:5,prompt_cache_miss_tokens:5}}};
+ assert.equal(renderUsage(session).cachePercent,50);
+ session.state.lastUsage={prompt_tokens:10,cache_reported:false};
+ assert.equal(renderUsage(session).cacheReported,false);
+ session.state.lastUsage={prompt_tokens:10,cache_reported:true,prompt_cache_hit_tokens:0,prompt_cache_miss_tokens:10};
+ assert.equal(renderUsage(session).cachePercent,0);assert.equal(renderUsage(session).cacheReported,true);
 });
 
 test('desktop quotas share requests by provider and ignore late results after switching or invalidation',async()=>{
@@ -144,54 +237,55 @@ test('desktop quotas share requests by provider and ignore late results after sw
   grouped:pools=>resolve({ok:true,json:()=>({is_available:true,updatedAt:now,windows:[],pools})}),
   reply:(remaining,updatedAt=now,resetAt=null)=>resolve({ok:true,json:()=>({is_available:true,updatedAt,credits:null,windows:[{seconds:604800,remaining,resetAt}]})})
  }));
- const {syncQuota,cachedQuotaWindows,invalidateQuota}=e.load('web/js/extensions/codex-quota.js');
+ const {syncQuota,cachedQuotaWindows,invalidateQuota,getQuotaAlertLevel,renderQuotaSection,hasQuota}=e.load('web/js/extensions/codex-quota.js');
+ const panel = new El();
  function chat(provider,kind='agent',id){
-  const session={id,kind,agentInfo:{provider},modelEl:new El()};
-  const picker={parentElement:{querySelector:()=>session.button?.isConnected?session.button:null},after(button,panel){
-   session.button=button;button.nextElementSibling=panel;button.getClientRects=()=>[{}];panel.matches=()=>false;
-  }};
-  session.modelEl.closest=()=>picker;syncQuota(session);return session;
+  const session={id,kind,agentInfo:{provider}};
+  syncQuota(session);return session;
  }
+ const summary=s=>cachedQuotaWindows(s.id ? 'codex:'+s.id : s.agentInfo.provider,s.agentInfo.model);
+ const status=s=>{renderQuotaSection(panel,s);return panel.children[0].children[1].textContent;};
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
- assert.equal(chat('antigravity','antigravity').button,undefined);
+ assert.equal(hasQuota(chat('antigravity','antigravity')),false);
  const a=chat('codex'),b=chat('antigravity'),c=chat('codex');
  assert.deepEqual(pending.map(p=>p.url),['/api/balance?provider=codex','/api/balance?provider=antigravity']);
  pending[1].reply(76.5);await tick();
  assert.equal(cachedQuotaWindows(),'');assert.equal(cachedQuotaWindows('antigravity'),'7d 76.5%');
- const old=a.button;a.agentInfo.provider='antigravity';syncQuota(a);
- assert(old.removed&&old.nextElementSibling.removed);assert.match(a.button.title,/Antigravity/);
+ renderQuotaSection(panel,a);assert.match(panel.children[0].children[0].textContent,/Codex/);
+ a.agentInfo.provider='antigravity';syncQuota(a);
+ renderQuotaSection(panel,a);assert.match(panel.children[0].children[0].textContent,/Antigravity/);
  pending[0].reply(8);await tick();
- assert.equal(a.button.textContent,'7d 76.5%');assert.equal(b.button.textContent,a.button.textContent);
- assert.equal(c.button.textContent,'7d 8%');assert.equal(cachedQuotaWindows(),'7d 8%');
- b.button.popoverTargetElement.children[1].children[1].onclick();
+ assert.equal(summary(a),'7d 76.5%');assert.equal(summary(b),summary(a));
+ assert.equal(summary(c),'7d 8%');assert.equal(getQuotaAlertLevel(c),'hot');assert.equal(getQuotaAlertLevel(a),'normal');
+ const refresh=panel.children[1].children[1];refresh.onclick();
  assert.equal(pending[2].url,'/api/balance?provider=antigravity&refresh=1');
- const refresh=b.button.popoverTargetElement.children[1].children[1];
  const updated=now;now+=300000;
- assert.equal(a.button.textContent,'Quota …');assert.equal(cachedQuotaWindows('antigravity'),'');
+ assert.equal(status(a),'Checking…');assert.equal(cachedQuotaWindows('antigravity'),'');
  pending[2].reply(99,updated);await tick();
- assert.equal(b.button.textContent,'Quota —');assert.equal(delay,60000);
+ assert.equal(status(b),'Quota unavailable');assert.equal(delay,60000);
  refresh.onclick();pending[3].reply(32,now,now+500);await tick();
- assert.equal(a.button.textContent,'7d 32%');assert.equal(delay,500);
+ assert.equal(summary(a),'7d 32%');assert.equal(delay,500);
  refresh.onclick();now+=500;
- assert.equal(b.button.textContent,'Quota …');
+ assert.equal(status(b),'Checking…');
  pending[4].reply(32,now-500,now);await tick();
- assert.equal(a.button.textContent,'Quota —');assert.equal(delay,60000);
+ assert.equal(status(a),'Quota unavailable');assert.equal(delay,60000);
  refresh.onclick();
  a.agentInfo.model='antigravity/gemini-4-neon';syncQuota(a);
  b.agentInfo.model='antigravity/claude-opus-5-5';syncQuota(b);
  const rows=(h,w)=>[{seconds:18000,remaining:h},{seconds:604800,remaining:w}];
  pending[5].grouped({gemini:rows(49,62),claude:rows(0,7),gpt:rows(0,7)});await tick();
- assert.equal(a.button.textContent,'5h 49% · 7d 62%');assert.equal(b.button.textContent,'5h 0% · 7d 7%');
- a.agentInfo.model='antigravity/gpt-oss';syncQuota(a);assert.equal(a.button.textContent,b.button.textContent);
+ assert.equal(summary(a),'5h 49% · 7d 62%');assert.equal(summary(b),'5h 0% · 7d 7%');
+ a.agentInfo.model='antigravity/gpt-oss';syncQuota(a);assert.equal(summary(a),summary(b));
  assert.equal(cachedQuotaWindows('antigravity','gemini-4-neon'),'5h 49% · 7d 62%');
- a.agentInfo.model='antigravity-auto';syncQuota(a);assert.equal(a.button.textContent,'Quota —');assert.equal(pending.length,6);
+ a.agentInfo.model='antigravity-auto';syncQuota(a);assert.equal(status(a),'No quota for this model');assert.equal(pending.length,6);
  refresh.onclick();
  invalidateQuota();assert(pending[6].signal.aborted);pending[6].reply(99);await tick();
  assert.equal(cachedQuotaWindows('antigravity'),'');assert.equal(cachedQuotaWindows(),'');assert(changes.length>0);
  const x=chat('codex','agent','aaaa'),y=chat('codex','agent','bbbb');
  assert.deepEqual(pending.slice(7).map(p=>p.url),['/api/balance?provider=codex&session=aaaa','/api/balance?provider=codex&session=bbbb']);
  pending[8].reply(27); pending[7].reply(91); await tick();
- assert.equal(x.button.textContent,'7d 91%'); assert.equal(y.button.textContent,'7d 27%');
+ assert.equal(summary(x),'7d 91%'); assert.equal(summary(y),'7d 27%');
+ renderQuotaSection(panel,y);assert.equal(panel.children[0].children[1].children[0].children[0].textContent,'27%');
  assert.equal(cachedQuotaWindows(),'','no implicit profile for project-wide usage');
  invalidateQuota();
 });
@@ -209,6 +303,26 @@ test('request diagnostics measure UTF-8 JSON bytes and phases without inspecting
   assert.equal(events.at(-1).responseBytes,Buffer.byteLength(wire));
   assert(!JSON.stringify(events).includes('私密'));assert(!JSON.stringify(events).includes('SECRET'));
  }finally{close();}
+});
+
+test('pending headers count distinct observed fetches, not streams, retries or unrelated calls',async()=>{
+ const url='https://codex.test/responses',calls=[],events=[];
+ const {e,mod}=fixture(()=>new Promise((resolve,reject)=>calls.push({resolve,reject})));
+ const off=['a','b'].map(id=>mod.observeCodexUsage(url,id,()=>{},ev=>events.push([id,ev])));
+ const send=id=>e.context.fetch(url,{headers:{session_id:id}});
+ try {
+  const unrelated=send('other'),a=send('a'),b=send('b');
+  e.clock(112345);calls[1].resolve(new Response(frame({})));const open=await a;
+  const c=send('a');calls[2].reject(Error('offline'));await assert.rejects(b,/offline/);
+  calls[3].resolve(new Response(frame({})));await (await c).text();
+  const d=send('b');calls[4].resolve(new Response(frame({})));await (await d).text();
+  calls[0].resolve(new Response('ok'));await unrelated;await open.text();
+  const phase=k=>events.filter(([,v])=>v.phase===k).map(([,v])=>v);
+  assert.deepEqual(phase('request').map(v=>v.pendingHeaders),[0,1,1,0]);
+  assert.deepEqual(phase('complete').map(v=>v.headersMs),[0,0,12345]);
+  assert.equal(phase('error')[0].headersMs,undefined);
+  assert.equal(phase('complete').at(-1).pendingHeaders,0);
+ } finally {off.forEach(fn=>fn());}
 });
 
 test('diagnostic callback failures cannot affect usage, stream output or other sessions',async()=>{

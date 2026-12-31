@@ -206,8 +206,10 @@
           canvas.width = Math.ceil(view.width*ratio); canvas.height = Math.ceil(view.height*ratio);
           canvas.style.width = `${view.width}px`; canvas.style.height = `${view.height}px`;
           label.textContent = `${targetPage} / ${pdf.numPages}`;
-          renderTask = page.render({canvasContext:canvas.getContext('2d'),viewport:view,transform:[ratio,0,0,ratio,0,0]});
-          await renderTask.promise; renderTask=null; page.cleanup();
+          try {
+            renderTask = page.render({canvasContext:canvas.getContext('2d'),viewport:view,transform:[ratio,0,0,ratio,0,0]});
+            await renderTask.promise;
+          } finally { renderTask=null; page.cleanup(); }
           // New pages start at the beginning; zoom and viewport resizing keep
           // the reader's position on the same page.
           if (c.current() && rev === revision && displayedPage !== targetPage) {

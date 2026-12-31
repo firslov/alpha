@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 export interface EntryInput { key: string; provider: string; model: string }
 interface Spec { label: string; resource: string; cwd: string; setupResource?: string; description?: string }
-interface Binding { id: string; cwd: string; state: string }
+interface Binding { id: string; cwd: string }
 /** Generic named conversation bindings. Only a host-confirmed resource plan creates one. */
 export class ConversationEntries {
   private specs = new Map<string, {pluginId:string; key:string; spec:Spec; signal:AbortSignal}>();
@@ -57,14 +57,25 @@ export class ConversationEntries {
       return b;
     };
     const work=(async()=>{
-      let b=checkBinding();if(b&&!plan.createsConversation)return b.id;
+      const previous=checkBinding();if(previous&&!plan.createsConversation)return previous.id;
       await this.prepare(pluginId,plan.input);plan.entry.signal.throwIfAborted();if(this.specs.get(plan.key)!==plan.entry)throw Error('Conversation entry changed');
       // Model discovery is asynchronous; a deleted conversation may have been
       // restored while it was pending. Recheck before persisting a replacement.
       checkBinding();fs.mkdirSync(plan.entry.spec.cwd,{recursive:true,mode:0o700});
-      b={id:randomBytes(6).toString('hex'),cwd:fs.realpathSync(plan.entry.spec.cwd),state:'creating'};this.bindings[plan.key]=b;try{this.save();}catch(error){this.fault=error;throw error;}
-      await this.runtime.create(b.id,{...plan.entry.spec,cwd:b.cwd},plan.input);
-      b.state='ready';this.save();this.runtime.changed();plan.entry.signal.throwIfAborted();return b.id;
+      const b={id:randomBytes(6).toString('hex'),cwd:fs.realpathSync(plan.entry.spec.cwd)};
+      this.bindings[plan.key]=b;
+      try { this.save(); } catch(error) { this.fault=error;throw error; }
+      try { await this.runtime.create(b.id,{...plan.entry.spec,cwd:b.cwd},plan.input); }
+      catch(error) {
+        // Metadata/title persistence can fail after publication. Preserve a live
+        // session; only roll back a reservation that never became usable.
+        if(!this.runtime.exists(b.id)) {
+          if(previous)this.bindings[plan.key]=previous;else delete this.bindings[plan.key];
+          try { this.save(); } catch(failure) { this.fault=failure;throw failure; }
+        }
+        this.runtime.changed();throw error;
+      }
+      this.runtime.changed();plan.entry.signal.throwIfAborted();return b.id;
     })();this.pending.set(plan.key,{plan,work});void work.finally(()=>{if(this.pending.get(plan.key)?.work===work)this.pending.delete(plan.key)}).catch(()=>{});return work;
   }
 }

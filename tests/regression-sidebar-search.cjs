@@ -11,10 +11,13 @@ async function inventory(size) {
   list.querySelectorAll=selector=>selector==='li[data-session-id]'||selector==='li'?rows():[];
   list.querySelector=selector=>rows().find(n=>selector.includes(n.dataset.sessionId));
   list.insertBefore=(node,before)=>{list.children=list.children.filter(n=>n!==node);list.children.splice(before?list.children.indexOf(before):list.children.length,0,node);};
-  doc.createElement=()=>{const n=new El();n.scrollIntoView=()=>scrolls.push(n.dataset.sessionId);return n;};
+  doc.createElement=()=>{const n=new El();n.scrollIntoView=()=>scrolls.push(n.dataset.sessionId);
+    n.remove=()=>{El.prototype.remove.call(n);list.children=list.children.filter(child=>child!==n);};
+    n.append=(...nodes)=>nodes.forEach(child=>n.appendChild(typeof child==='string'?Object.assign(new El(),{textContent:child}):child));
+    return n;};
   const all=signal([]);
   Object.assign(modules,{
-    './store.js':{getSession:id=>all.peek().find(s=>s.instanceId===id),allSessions:all,setSessions:v=>{all.value=v;},pinnedIds:signal(new Set())},
+    './store.js':{getSession:id=>all.peek().find(s=>s.instanceId===id),allSessions:all,setSessions:v=>{all.value=v;},bump:()=>{all.value=[...all.peek()];},pinnedIds:signal(new Set())},
     './state.js':{homeDir:signal('/'),headerTopic:signal(''),headerCwd:signal('')},
     './projects.js':{showProjects(){},sidebarProjects:signal([])},'./network-settings.js':{networkPolicy:signal(null)},
     './extensions/entry-state.js':{conversationEntries:signal([])},'./directory-labels.js':{directoryLabels:()=>new Map()},
@@ -27,6 +30,8 @@ async function inventory(size) {
   let release;
   e.context.CSS={escape:id=>id};
   e.context.fetch=async(url,options)=>{
+    if(url==='/100001/pin'&&options?.method==='POST')return {ok:true,json:async()=>({pinned:true})};
+    if(url==='/api/sessions/pinned')return {ok:false,status:500};
     if(url==='/sessions'&&options?.method==='POST'){
       data.unshift({instanceId:'ffffff',title:'new',startedAt:100001});return {ok:true,json:async()=>data[0]};
     }
@@ -42,7 +47,7 @@ async function inventory(size) {
   await tick();
   doc.getElementById('welcome-setup').hidden=true;
   e.load('web/js/no-session.js');
-  return {rows,active,scrolls,data,list,sidebar:modules['./sidebar.js'],lookups:()=>lookups,async create(buttonId){
+  return {delayPins(){const pending=[],orig=e.context.fetch;e.context.fetch=(url,...args)=>url==='/api/sessions/pinned'?new Promise(resolve=>pending.push(pinned=>resolve({ok:true,json:async()=>({pinned})}))):orig(url,...args);return pending;},pins:modules['./store.js'].pinnedIds,rows,active,scrolls,data,list,all,sidebar:modules['./sidebar.js'],lookups:()=>lookups,async create(buttonId){
     doc.getElementById(buttonId).dispatchEvent({type:'click'});await tick();
     assert.equal(active.peek(),'ffffff');assert(release,'expected immediate inventory refresh');
   },async finish(){release();await tick();assert(rows().some(n=>n.dataset.sessionId==='ffffff'));}};
@@ -82,6 +87,44 @@ test('last-row status uses one keyed lookup and follows the mounted ordinary row
 test('deep ordinary rows have no delayed entrance during search',async()=>{
   const s=await inventory(480);assert.equal(s.rows().length,480);
   assert.equal(parseFloat(s.rows().at(-1).style.animationDelay||'0'),0);
+});
+test('an intermediate title pending pins cannot survive a return to the original title',async()=>{
+ const s=await inventory(1),pins=s.delayPins(),original=s.data[0];s.data[0]={...original,title:'intermediate'};
+ const first=s.sidebar.renderSessions();await new Promise(setImmediate);s.data[0]=original;
+ const last=s.sidebar.renderSessions();await new Promise(setImmediate);for(const release of pins.reverse())release([]);
+ await Promise.all([first,last]);assert.equal(s.all.peek()[0].title,original.title);
+});
+test('a confirmed pin survives a failed follow-up read',async()=>{
+ const s=await inventory(2),button=s.rows()[1].children.flatMap(n=>n.children).find(n=>n.className==='session-pin-btn');
+ button.dispatchEvent({type:'click',preventDefault(){},stopPropagation(){}});await new Promise(setImmediate);
+ assert.deepEqual([...s.pins.peek()],['100001']);
+});
+test('a changed pin set is read once during explicit refresh',async()=>{
+ const s=await inventory(2),pins=s.delayPins(),done=s.sidebar.renderSessions(false,{fromCache:true,refreshPinned:true});
+ pins[0](['100001']);await new Promise(setImmediate);assert.equal(pins.length,1);await done;
+});
+test('an unchanged cached refresh does not swallow an outstanding pin update',async()=>{
+ const s=await inventory(2),pins=s.delayPins();
+ const a=s.sidebar.renderSessions(false,{fromCache:true,refreshPinned:true});
+ const b=s.sidebar.renderSessions(false,{fromCache:true});pins[0](['100001']);
+ await new Promise(setImmediate);for(const release of pins.slice(1))release(['100001']);
+ await Promise.all([a,b]);assert.deepEqual([...s.pins.peek()],['100001']);
+});
+test('late pin responses cannot replace a more recent pin set',async()=>{
+ const s=await inventory(2),pins=s.delayPins();
+ const a=s.sidebar.renderSessions(true,{fromCache:true}),b=s.sidebar.renderSessions(true,{fromCache:true});
+ pins[1](['100001']);await b;pins[0](['100000']);await a;assert.deepEqual([...s.pins.peek()],['100001']);
+});
+test('recency-only updates invalidate a pending project poll even with search closed',async()=>{
+ const s=await inventory(2),prior=s.all.peek();
+ s.data[1]={...s.data[1],lastModified:200000};await s.sidebar.renderSessions();
+ assert.equal(s.all.peek()[1].lastModified,200000);assert.notEqual(s.all.peek(),prior);
+ s.data[1]={...s.data[1],startedAt:12345};await s.sidebar.renderSessions();assert.equal(s.all.peek()[1].startedAt,12345);
+});
+test('an accepted project snapshot supersedes a slower sidebar inventory read',async()=>{
+  const s=await inventory(1);await s.create('sidebar-create');
+  await s.sidebar.renderSessions(false,{snapshot:[s.data[0]]});
+  await s.finish();assert.deepEqual(s.rows().map(n=>n.dataset.sessionId),['ffffff']);
 });
 test('new session CTA publishes a refresh without waiting for push or polling',async()=>{
   const s=await inventory(0);await s.create('no-session-cta');await s.finish();assert.deepEqual(s.scrolls,['ffffff']);

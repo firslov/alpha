@@ -1,6 +1,6 @@
 /* Host-owned capture and draft lifecycle. Conversion/providers are registered by plugins. */
 (() => {
-  const microphone = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>';
+  const microphone = '<svg class="ic-cmp" viewBox="0 0 24 24" width="14.5" height="14.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>';
   const types = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
   const appleMobile = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const pcmAvailable = () => !!((globalThis.AudioContext || globalThis.webkitAudioContext) && globalThis.AudioWorkletNode);
@@ -85,7 +85,19 @@
     const current = t => !!t && ticket === t && !disposed && t.owner === owner() && !t.controller.signal.aborted;
     const english = () => /^en(?:-|$)/i.test(document.documentElement.lang);
     const local = (key, values = {}) => (copy[key]?.[english() ? 1 : 0] ?? '').replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ''));
-    const paintStatus = () => { const message = local(statusKey, statusValues); if (status.textContent !== message) status.textContent = message; };
+    const inline = container.id === 'composer-media-slot';
+    const paintStatus = () => {
+      const message = local(statusKey, statusValues);
+      const recording = inline && statusKey === 'recording';
+      if (recording) {
+        const seconds = Number(statusValues.elapsed);
+        const text = `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')} ${english() ? 'Done' : '完成'}`;
+        if (button.textContent !== text) button.textContent = text;
+        button.title = `${message} · ${local('stop')}`;
+      }
+      const detail = recording ? '' : message;
+      if (status.textContent !== detail) status.textContent = detail;
+    };
     const label = (key, values = {}) => { statusKey = key; statusValues = values; paintStatus(); };
     function render() {
       const name = (english() ? descriptor?.labelEn : descriptor?.label) || local('voiceInput');
@@ -100,9 +112,11 @@
       button.setAttribute('aria-label', phase === 'recording' ? local('stop') : name);
       button.setAttribute('aria-pressed', String(phase === 'recording'));
       root.dataset.state = phase; status.setAttribute('aria-live',phase === 'recording' ? 'off' : 'polite'); cancelButton.hidden = phase === 'idle';
-      cancelButton.textContent = local('cancel');
-      paintStatus();
+      cancelButton.title = local('cancel');
+      cancelButton.setAttribute('aria-label', cancelButton.title);
+      cancelButton.textContent = inline ? '×' : cancelButton.title;
       button.innerHTML = phase === 'recording' ? '<span class="composer-media-stop" aria-hidden="true"></span>' : microphone;
+      paintStatus();
     }
     function stopTracks(t) { if (!t) return; t.ending = true; clearInterval(t.clock); clearTimeout(t.stopTimer); t.stream?.getTracks().forEach(track => track.stop()); if(t.audioContext && t.audioContext.state!=='closed')void t.audioContext.close().catch(()=>{}); }
     function cancel(message = '') {
@@ -158,6 +172,9 @@
         const data = await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(voiceError('readFailed'));r.readAsDataURL(blob);});
         if (!current(t)) return;
         t.started = true;
+        // Replace the recorder watchdog. One budget covers both upload and polling.
+        const timeout = 95000, deadline = Date.now() + timeout;
+        t.stopTimer = setTimeout(() => { if (current(t)) cancel('transcriptionTimeout'); }, timeout);
         const receipt = {input:t.input.id, requestId:t.id};
         let result = {state:'pending'}, startError;
         try {
@@ -167,11 +184,13 @@
           // If the acknowledgement was lost, look up this ID without resending audio.
           startError = error;
         }
-        const deadline = Date.now()+95000;
-        while(current(t) && result.state === 'pending') {
-          if(Date.now()>deadline) throw voiceError('transcriptionTimeout');
+        while(current(t)) {
+          // A late reply can run before a delayed timer callback.
+          if(Date.now()>=deadline) throw voiceError('transcriptionTimeout');
+          if(result.state !== 'pending') break;
           await new Promise(resolve=>{const done=()=>{clearTimeout(timer);t.controller.signal.removeEventListener('abort',done);resolve();};const timer=setTimeout(done,700);t.controller.signal.addEventListener('abort',done,{once:true});});
           if(!current(t)) return;
+          if(Date.now()>=deadline) throw voiceError('transcriptionTimeout');
           try {
             result = await request(t.owner, 'status', receipt, t.controller.signal);
             startError = undefined;
@@ -186,6 +205,7 @@
           cancel(knownError(result.errorCode) ? result.errorCode : result.state === 'cancelled' ? 'transcriptionCancelled' : 'transcriptionFailed');
           return;
         }
+        clearTimeout(t.stopTimer);
         insert(t,result.text);
       } catch(e) { if(current(t)) cancel(failure(e, 'transcriptionFailed')); }
     }
@@ -236,7 +256,11 @@
     button.onclick=()=>{if(phase==='recording')finish();else if(phase==='idle')void start();};
     cancelButton.onclick=()=>cancel('cancelled');
     const edit=()=>{revision++;}; const compositionStart=()=>{composing=true;};const compositionEnd=()=>{composing=false;if(ticket?.result!==undefined)insert(ticket,ticket.result);};
-    const submit=()=>cancel();const key=e=>{if(e.key==='Escape'&&ticket){e.preventDefault();cancel('cancelled');}};
+    const submit=()=>cancel();
+    const key=e=>{
+      if(e.key!=='Escape'||!ticket||e.isComposing||e.keyCode===229)return;
+      e.preventDefault();e.stopPropagation();cancel('cancelled');
+    };
     const hide=()=>{if(document.hidden)cancel(ticket?'backgroundCancelled':'');};const leave=()=>cancel();const focus=()=>void refresh();
     input.addEventListener('input',edit);input.addEventListener('compositionstart',compositionStart);input.addEventListener('compositionend',compositionEnd);
     form.addEventListener('submit',submit,true);root.addEventListener('keydown',key);document.addEventListener('visibilitychange',hide);document.addEventListener('langchange',render);window.addEventListener('pagehide',leave);window.addEventListener('focus',focus);

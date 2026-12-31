@@ -36,8 +36,10 @@ for (const [width, locale] of [[300, 'zh'], [1100, 'en']]) {
       if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
         <meta charset="utf-8"><link rel="stylesheet" href="/css/composer.css">
         <style>:root {--bg:white;--text:black;--space-2:8px}</style>
-        <form id="form"><div id="image-previews" class="image-previews"></div>
-        <textarea id="query"></textarea><button id="send-btn"></button></form><div id="composer-help"></div>` });
+        <div class="composer-stage"><form class="live-input" id="form"><div id="composer-help" hidden><span class="composer-notice-text" hidden></span></div>
+        <div id="image-previews" class="image-previews"></div><textarea id="query"></textarea>
+        <div class="composer-rail"><span id="composer-media-slot"></span><button id="composer-telemetry-btn" type="button" hidden></button>
+        <button id="send-btn"></button></div></form></div>` });
       const fixture = fixtures[pathname.slice(4, -3)];
       if (fixture) return route.fulfill({ contentType: 'application/javascript', body: fixture });
       if (!/^\/(js|css|vendor)\/[\w./-]+\.(js|css)$/.test(pathname)) return route.abort();

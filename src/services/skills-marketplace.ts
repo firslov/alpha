@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFile as nodeExecFile } from "node:child_process";
-import { RuntimeEnvironment } from "./runtime-environment.js";
+import { gitVersion, RuntimeEnvironment } from "./runtime-environment.js";
 
 export interface SkillsMarketplaceDependencies {
   settingsPath(): string;
@@ -26,12 +26,30 @@ export function createSkillsMarketplaceService(dependencies: SkillsMarketplaceDe
   const { settingsPath, getSettings, invalidateGlobalSkillsCache } = dependencies;
   const execFile = dependencies.execFile ?? nodeExecFile;
   const runtime = new RuntimeEnvironment();
-  const resolveCommand = dependencies.resolveCommand ?? (command => runtime.resolveCommand(command));
-  const gitExecutable = () => {
-    const executable = resolveCommand('git');
-    if (!executable) throw Error('Git is not available. Install Git or configure its standard installation path.');
-    return executable;
-  };
+  const runGit = (file: string, args: string[], timeout = 5_000) => new Promise<string>((resolve, reject) => {
+    execFile(file, args, { timeout, windowsHide: true }, (err, stdout) => err ? reject(err) : resolve(stdout));
+  });
+  // `config --get` selects the last URL; fetch uses the first. Reject multi-URL origins.
+  async function readOrigin(git: string, dir: string) {
+    const urls = await runGit(git, ['-C', dir, 'config', '--get-all', 'remote.origin.url']);
+    const origin = urls.replace(/\r?\n$/, '');
+    return /[\r\n]/.test(origin) ? '' : origin;
+  }
+  // Try other installations only on read-only requests. Once a checkout starts,
+  // all of its commands must use the same executable and must not be replayed.
+  async function selectGit(repoDir?: string, readOnly = false) {
+    const files = dependencies.resolveCommand ? [dependencies.resolveCommand('git')] : runtime.gitCandidates().candidates;
+    let available = false;
+    for (const file of files) {
+      if (!file) continue;
+      try {
+        if (!readOnly && !gitVersion(await runGit(file, ['--version']))) continue;
+        available = true;
+        return { file, origin: repoDir ? await readOrigin(file, repoDir) : '', available };
+      } catch { /* try the next Git */ }
+    }
+    return { file: undefined, origin: '', available };
+  }
   const homedir = dependencies.homedir ?? (() => os.homedir());
   const now = dependencies.now ?? (() => Date.now());
   const fetch: typeof globalThis.fetch = (...args) => (dependencies.fetch ?? globalThis.fetch)(...args);
@@ -295,15 +313,13 @@ export function createSkillsMarketplaceService(dependencies: SkillsMarketplaceDe
     try {
       const source = JSON.parse(await fs.promises.readFile(path.join(dir, ".ashub-source.json"), "utf-8"));
       if (typeof source.url !== "string" || typeof source.subdir !== "string") return;
-      return skillSourceId(source.url, source.subdir);
+      const marked = skillSourceId(source.url, source.subdir);
+      // A checkout's origin may have changed since its marker was written.
+      if (fs.existsSync(path.join(dir, '.git')) && skillSourceId((await selectGit(dir, true)).origin) !== marked) return;
+      return marked;
     } catch { /* Legacy full-repository installs may only have a git remote. */ }
     if (!fs.existsSync(path.join(dir, ".git"))) return;
-    const origin = await new Promise<string>(resolve => {
-      const executable = resolveCommand('git');
-      if (!executable) { resolve(''); return; }
-      execFile(executable, ["-C", dir, "config", "--get", "remote.origin.url"], { timeout: 5000 }, (err, stdout) => resolve(err ? "" : stdout.trim()));
-    });
-    return skillSourceId(origin);
+    return skillSourceId((await selectGit(dir, true)).origin);
   }
 
   const INSTALLED_SKILLS_CACHE_TTL = 15_000; // 15 seconds
@@ -355,6 +371,7 @@ export function createSkillsMarketplaceService(dependencies: SkillsMarketplaceDe
         names = await fs.promises.readdir(dir);
       } catch { return; } // missing/unreadable dir -> no skills, not an error
       for (const name of names) {
+        if (name.startsWith('.tmp-') && dir === path.join(path.dirname(settingsPath()), 'skills')) continue;
         const skillPath = path.join(dir, name);
         try { if (!(await fs.promises.stat(skillPath)).isDirectory()) continue; } catch { continue; }
         if (await _hasSkillMd(skillPath) && !seen.has(name)) {
@@ -440,75 +457,83 @@ export function createSkillsMarketplaceService(dependencies: SkillsMarketplaceDe
     try {
       await fs.promises.mkdir(skillDir, { recursive: true });
 
-      // Check git availability on first install
-      try {
-        await new Promise<void>((resolve, reject) => {
-          execFile(gitExecutable(), ["--version"], { timeout: 5_000 }, (err) => {
-            err ? reject(err) : resolve();
-          });
-        });
-      } catch {
+      const original = fs.lstatSync(dest, { throwIfNoEntry: false });
+      const present = !!original;
+      if (original?.isSymbolicLink()) throw new Error("refusing to replace a symlink");
+      const marker = path.join(dest, '.ashub-source.json');
+      const expected = JSON.stringify({ url: cloneUrl, subdir: isSparseSkills ? `skills/${skillName}` : "" });
+      const changedSource = () => { res.writeHead(409); res.end("Unknown or changed skill source."); };
+      const sameTarget = (stat?: fs.Stats) => stat?.dev === original?.dev && stat?.ino === original?.ino;
+      const repository = present && !isSparseSkills && fs.existsSync(path.join(dest, '.git'));
+      const { file: git, origin, available } = await selectGit(repository ? dest : undefined);
+      if (!available) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "Git is not available. Please install Git and add it to your PATH." }));
         return;
       }
-
-      if (fs.existsSync(dest) && (await fs.promises.lstat(dest)).isSymbolicLink()) throw new Error("refusing to replace a symlink");
-      if (fs.existsSync(dest)) {
-        let source = "";
-        try { source = (await fs.promises.readFile(path.join(dest, ".ashub-source.json"), "utf-8")); } catch {}
-        const expected = JSON.stringify({ url: cloneUrl, subdir: isSparseSkills ? `skills/${skillName}` : "" });
-        let sameSource = source === expected;
-        if (!source && !isSparseSkills && fs.existsSync(path.join(dest, ".git"))) {
-          const origin = await new Promise<string>((resolve) => {
-            execFile(gitExecutable(), ["-C", dest, "config", "--get", "remote.origin.url"], { timeout: 5000 }, (err, stdout) => resolve(err ? "" : stdout.trim()));
-          });
-          const normalize = (url: string) => url.replace(/^git@([^:]+):/, "https://$1/").replace(/\.git\/?$/, "").replace(/\/$/, "");
-          sameSource = normalize(origin) === normalize(cloneUrl);
-        }
+      if (!git || !sameTarget(fs.lstatSync(dest, { throwIfNoEntry: false }))) return changedSource();
+      if (present) {
+        const source = await fs.promises.readFile(marker, 'utf8').catch(() => '');
+        const normalize = (url: string) => url.replace(/^git@([^:]+):/, "https://$1/").replace(/\.git\/?$/, "").replace(/\/$/, "");
+        const sameSource = isSparseSkills ? source === expected : repository && normalize(origin) === normalize(cloneUrl)
+          && (source === expected || !fs.existsSync(marker));
         if (!sameSource) { res.writeHead(409); res.end("A skill with this name already exists from a different or unknown source."); return; }
       }
-      if (fs.existsSync(dest) && !isSparseSkills) {
-        await new Promise<void>((resolve, reject) => {
-          execFile(gitExecutable(), ["-C", dest, "pull", "--ff-only"], { timeout: 30_000 }, (err) => {
-            err ? reject(err) : resolve();
-          });
-        });
-      } else if (isSparseSkills) {
+      if (present && !isSparseSkills) {
+        // Pin the checked URL, not the mutable `origin` alias. Keep the current
+        // branch's upstream ref (which need not be the default branch).
+        const refs = await runGit(git, ['-C', dest, 'for-each-ref', '--points-at=HEAD',
+          '--format=%(HEAD)%(upstream:remotename) %(upstream:remoteref):%(upstream)', 'refs/heads']);
+        const refspec = /^\*origin (refs\/heads\/[^\s:]+:refs\/remotes\/[^\s:]+)$/m.exec(refs)?.[1];
+        if (!refspec || !sameTarget(fs.lstatSync(dest, { throwIfNoEntry: false }))) return changedSource();
+        await runGit(git, ['-C', dest, 'pull', '--ff-only', '--', origin, refspec], 30_000);
+        const current = await readOrigin(git, dest).catch(() => '');
+        if (current !== origin || !sameTarget(fs.lstatSync(dest, { throwIfNoEntry: false }))) {
+          invalidateSkillCaches();
+          return changedSource();
+        }
+        try {
+          if (!await _hasSkillMd(dest)) throw new Error("skill has no SKILL.md");
+          await fs.promises.writeFile(marker, expected);
+        } finally { invalidateSkillCaches(); }
+      } else {
         const tmpDir = await fs.promises.mkdtemp(path.join(skillDir, `.tmp-${skillName}-`));
-        const runGit = (args: string[]) => new Promise<void>((resolve, reject) => {
-          execFile(gitExecutable(), args, { timeout: 60_000 }, err => err ? reject(err) : resolve());
-        });
         let safeToCleanup = true;
         try {
-          const repo = path.join(tmpDir, "repo");
-          await runGit(["clone", "--depth", "1", "--filter=blob:none", "--sparse", cloneUrl, repo]);
-          await runGit(["-C", repo, "sparse-checkout", "set", `skills/${skillName}`]);
           const staged = path.join(tmpDir, "skill");
-          await fs.promises.cp(path.join(repo, "skills", skillName), staged, { recursive: true });
+          if (isSparseSkills) {
+            const repo = path.join(tmpDir, "repo");
+            await runGit(git, ["clone", "--depth", "1", "--filter=blob:none", "--sparse", cloneUrl, repo], 60_000);
+            await runGit(git, ["-C", repo, "sparse-checkout", "set", `skills/${skillName}`], 60_000);
+            await fs.promises.cp(path.join(repo, "skills", skillName), staged, { recursive: true });
+          } else {
+            await runGit(git, ["clone", "--depth", "1", cloneUrl, staged], 60_000);
+          }
           if (!await _hasSkillMd(staged)) throw new Error("skill has no SKILL.md");
-          await fs.promises.writeFile(path.join(staged, ".ashub-source.json"), JSON.stringify({ url: cloneUrl, subdir: `skills/${skillName}` }));
+          await fs.promises.writeFile(path.join(staged, ".ashub-source.json"), expected);
+          // A concurrent install can finish during the clone. Never back up a
+          // late arrival; for updates, validate the directory we actually moved.
           const backup = path.join(tmpDir, "previous");
-          const existed = fs.existsSync(dest);
-          if (existed) await fs.promises.rename(dest, backup);
-          try { await fs.promises.rename(staged, dest); }
-          catch (err) {
-            if (existed) {
+          if (!sameTarget(fs.lstatSync(dest, { throwIfNoEntry: false }))) return changedSource();
+          if (present) await fs.promises.rename(dest, backup);
+          let committed = false;
+          try {
+            const saved = present ? await fs.promises.lstat(backup) : undefined;
+            if (!saved || (saved.isDirectory() && sameTarget(saved)
+              && await fs.promises.readFile(path.join(backup, '.ashub-source.json'), 'utf8').catch(() => '') === expected)) {
+              await fs.promises.rename(staged, dest);
+              committed = true;
+            }
+          } finally {
+            if (present && !committed) {
               try { await fs.promises.rename(backup, dest); }
               catch { safeToCleanup = false; throw new Error(`Update failed; previous skill retained at ${backup}`); }
             }
-            throw err;
           }
+          if (!committed) return changedSource();
         } finally { if (safeToCleanup) await fs.promises.rm(tmpDir, { recursive: true, force: true }); }
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          execFile(gitExecutable(), ["clone", "--depth", "1", cloneUrl, dest], { timeout: 60_000 }, (err) => {
-            err ? reject(err) : resolve();
-          });
-        });
+        invalidateSkillCaches();
       }
-      if (!isSparseSkills) await fs.promises.writeFile(path.join(dest, ".ashub-source.json"), JSON.stringify({ url: cloneUrl, subdir: "" }));
-      invalidateSkillCaches();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, path: dest, sourceId: skillSourceId(cloneUrl, isSparseSkills ? `skills/${skillName}` : "") }));
     } catch (err) {

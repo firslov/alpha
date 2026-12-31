@@ -11,7 +11,7 @@ The desktop Hub remains authoritative for conversations, files and execution.
    available when switching menus or reopening the panel, including when registration
    completes while the panel is closed. They live only in the current desktop renderer
    memory: save them before quitting or refreshing. Passwords require 12–128 characters.
-4. Open <https://ashub.aihao.world/mobile/> on your phone and sign in to the same account.
+4. Open <https://alpha.aihao.world/mobile/> on your phone and sign in to the same account.
 5. Select a computer and conversation, or create a conversation in an authorized project.
    You may add the page to the home screen through your browser.
 
@@ -104,7 +104,7 @@ and point `/opt/ashub-mobile/current` to that folder. Install the unit files fro
 `deploy/`, create a non-login `ashub-mobile` system user and enable the service.
 The process listens only on 127.0.0.1:3002 and uses `/var/lib/ashub-mobile` for SQLite.
 
-Include `deploy/nginx-mobile.conf` inside the existing `ashub.aihao.world` HTTPS
+Include `deploy/nginx-mobile.conf` inside the existing `alpha.aihao.world` HTTPS
 server block; preserve its other locations. Run `nginx -t` before reload. This
 uses existing TLS and does not change the homepage or mirror service. The proxy
 must overwrite X-Real-IP; do not expose the Node listener directly.
@@ -112,7 +112,7 @@ must overwrite X-Real-IP; do not expose the Node listener directly.
 ```sh
 sudo systemctl enable --now ashub-mobile
 sudo systemctl enable --now ashub-mobile-backup.timer
-curl https://ashub.aihao.world/mobile/health
+curl https://alpha.aihao.world/mobile/health
 sudo systemctl status ashub-mobile
 sudo journalctl -u ashub-mobile --since today
 ```
@@ -131,13 +131,19 @@ Conversation browsing, streaming, text/images, models, cancellation and one-time
 approvals are available. The mobile UI follows the desktop light/dark palette and
 keeps tool/thinking details collapsed, with separate task progress and reply errors.
 Model search includes the desktop's configured Codex models; unknown cache usage
-is shown as unavailable instead of zero.
+is shown as unavailable instead of zero. Tap the usage indicator above the composer
+for input, output, total, cache and context details. An approximate context is
+marked ≈; without a usable context window the compact view shows total tokens
+instead. Usage comes from the existing session stream, not an extra model request.
 
 The model picker also offers the active model's native thinking levels, obtained
 from the desktop rather than a shared preset ladder. Selections sync across clients
 and persist with the desktop conversation. Model and thinking changes are available
 when the conversation is idle and connected; stale model selections are rejected.
-Older connectors retain basic model selection with a desktop upgrade hint.
+Where both the connector and the current Codex model advertise Fast support, the
+picker also offers Fast as an independent per-model setting. It uses more quota
+and is never enabled automatically. Older connectors retain their existing
+level controls or basic model selection with a desktop upgrade hint.
 The searchable model list scrolls independently of the thinking controls, with
 44 px touch targets, wrapped options and layouts for small screens and keyboards.
 
@@ -145,8 +151,7 @@ The conversation picker supports search, status filters and desktop project grou
 With desktop 0.21.2 or newer, project conversations follow the desktop pin order
 and show a subtle pin label. Pin management remains on the desktop; older clients
 keep their existing list order.
-Only authorized group members are shown. Project task receipts and paginated output
-require both source and recipient conversations to be shared. Project management,
+Only authorized group members are shown. Project management,
 isolated worktree creation and provider sign-in remain desktop operations. A worktree
 outside the shared roots is not automatically shared.
 
@@ -157,7 +162,7 @@ Files are streamed without gateway disk storage; the browser handles the downloa
 Paths outside the conversation's working directory are rejected, including symlinks.
 
 Deploy the matching desktop connector and gateway/UI together to enable project
-views, task receipts and file downloads. Capability detection keeps older connectors
+views and file downloads. Capability detection keeps older connectors
 usable for basic chat; refresh after upgrading an online desktop. Terminal, file
 explorer, bulk history management, provider credentials, OS notifications,
 offline history and E2EE are not included.
@@ -206,7 +211,7 @@ retain ordinary conversation access and their existing resource controls.
 
 Project activity hints omit completed or limit-stopped work. With Project Management 0.9.6 and Device Interconnect 0.2.2 or later, expand a project and open **工作流** (协作进度 on older clients) for its shared coordinator's read-only current/ended plans, settled round counts and exact stop reason. Projects with multiple shared coordinators offer a coordinator picker. The **当前计划 / 已结束** filters do not change during sidebar polling. **刷新** updates the selected list and page using the existing read-only browse protocol; the panel does not periodically create browse receipts. Read failures leave the last visible page intact, and losing the shared coordinator or device closes access to its contents. Starting, stopping, deleting and changing automatic continuation remain desktop-only.
 
-The separate **协作任务** list distinguishes running and ended member tasks, including on older desktops; task completion is not plan acceptance. No ledger, review body or grant is copied to the gateway. The gateway does not independently schedule work or retry uncertain operations. Browser file approvals preserve desktop-only download review and persistent grant boundaries.
+No ledger, review body or grant is copied to the gateway. The gateway does not independently schedule work or retry uncertain operations. Browser file approvals preserve desktop-only download review and persistent grant boundaries.
 
 Acceptance includes `npm run test:assistant` in WebKit and Chromium, in addition
 to navigation, session actions, rich content and released-desktop compatibility.

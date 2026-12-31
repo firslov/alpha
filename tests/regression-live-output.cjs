@@ -67,6 +67,21 @@ function setup(){
   assert(!slices&&initial===x.buffer().lines&&initial.length===2000,'append copied or replaced the log buffer');
   x.flush();assert(x.block().textContent===notice+'\n'+lines(3000).split('\n').slice(-2000).join('\n'));
  });
+ await check('Long unbroken output and wrapped lines share a per-call text limit',async()=>{
+  const x=setup(),limit=256*1024,chunk='x'.repeat(65536);
+  for(let i=0;i<4;i++)x.append(chunk);
+  x.flush();assert(x.block().textContent===chunk.repeat(4));
+  for(let i=0;i<12;i++)x.append(chunk);
+  x.flush();const long=x.block().textContent.split('\n');
+  console.log('single-line input/retained',16*chunk.length,long.at(-1).length);
+  assert(long.length===2&&long[0]==='output.truncatedSize'&&long[1]===chunk.repeat(4));
+  const tail='🧭'+'z'.repeat(limit-6)+'\nend\n';
+  x.append('\n'+lines(2200)+'\n');x.append(tail);x.flush();
+  const expected='output.truncatedSize\n'+tail.slice(2);
+  assert(x.block().textContent===expected,'trimmed within a surrogate pair or kept stale lines');
+  x.finish();const [text,actions]=x.block().children;await actions.children.at(-1).events.click[0]();
+  assert(text.textContent===expected&&x.copies[0]===expected);
+ });
  await check('Wrapped preview, copy and pending final flush preserve partial and blank lines',async()=>{
   const x=setup(),chunks=[lines(5995),' tail','\n','\nlast',' part'];
   for(const chunk of chunks){x.append(chunk);x.flush();}

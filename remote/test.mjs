@@ -116,9 +116,10 @@ test('PWA upgrades retire both legacy shells and read only the active shell offl
       return options?.cacheName ? entries.get(options.cacheName) : entries.values().next().value;
     }
   };
+  let network;
   const current = vm.runInNewContext(worker + '\nCACHE;', {
     self: { registration: { scope: url }, addEventListener(type, fn) { handlers[type] = fn; } },
-    caches, URL, fetch: async () => { throw new Error('offline'); }
+    caches, URL, fetch: async () => { if (network) return network; throw new Error('offline'); }
   });
   entries.set(current, 'current');
   let pending;
@@ -131,6 +132,14 @@ test('PWA upgrades retire both legacy shells and read only the active shell offl
     pending = undefined;
     handlers.fetch({ request, respondWith(promise) { pending = promise; } });
     assert.equal(await pending, 'current', file);
+  }
+  for (const status of [200, 403, 404, 503]) {
+    network = new Response('gateway', {status});
+    for (const file of ['app.js', 'style.css']) {
+      pending = undefined;
+      handlers.fetch({request:{method:'GET', url:new URL(file,url).href}, respondWith(promise){ pending = promise; }});
+      assert.equal(await pending, status === 503 && file === 'app.js' ? 'current' : network, `${status} ${file}`);
+    }
   }
   for (const file of [`app.js?v=${version}&user=1`, `app.js?v=${version}&v=${version}`, 'app.js?v=bad', `./?v=${version}`,
     `api/login?v=${version}`, `https://other.invalid/app.js?v=${version}`, `app.js?v=${Number(version)-1}`]) {
@@ -157,6 +166,8 @@ test('device enrollment and authenticated outbound connection', async () => {
   connector.start(local.address().port); await waitFor(() => connector.status().status === 'online');
   const a = await request('api/devices', undefined, cookieA); assert.equal(a.data[0].online, true);
   assert.equal((await request('api/devices', undefined, cookieB)).data.length, 0);
+  const staleTab = await fetch(url+'api/devices',{headers:{Cookie:cookieB,'X-Alpha-Account':'alice'}});
+  assert.equal(staleTab.status,401,'a tab still showing the old account must not load the new catalog');
 });
 test('image resources relay authenticated bytes without opening cross-user or cross-session access',async()=>{
  const resource=`api/devices/${device}/image-resource?session=abcdef&id=${imageId}`;

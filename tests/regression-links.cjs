@@ -26,7 +26,7 @@ function setup(response = {ok:true,headers:{get:()=> 'attachment; filename="down
   return {mod,saved,requests,notices,external,origin,click(href,sid,prevented=false,button=0,options={}){
     const a=anchor(href,sid);a.closest=selector=>selector==='a'?a:sid?{getAttribute:()=>sid}:null;
     const type=button===0?'click':'auxclick';
-    const event={...options,type,button,target:a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};listeners[type]?.(event);return event;
+    const event={...options,type,button,target:options.target??a,defaultPrevented:prevented,preventDefault(){this.defaultPrevented=true;}};listeners[type]?.(event);return event;
   }};
 }
 
@@ -63,6 +63,29 @@ test('a late browser failure cannot replace a newer preview or reopen a hidden c
  assert.deepEqual(previews,['new.pdf']);
  const a=launch().target;await tick();const owner=a.closest('session-view');owner.hidden=true;
  a.closest=()=>owner;fail(Error('late'));await tick();assert.deepEqual(previews,['new.pdf']);
+});
+
+test('without preview, downloads supersede late HTML fallback but not each other',async()=>{
+ let fail;
+ const s=setup(undefined,undefined,()=>new Promise((_,reject)=>{fail=reject;}));
+ const click=name=>s.click(name,'bbbbbb',false,0,{isTrusted:true});
+ click('first.html');await tick();fail(Error('failed'));await tick();
+ assert.deepEqual(s.saved.map(a=>a.download),['first.html']);
+ click('old.html');await tick();click('new.pdf');click('other.pdf');fail(Error('late'));await tick();
+ assert.deepEqual(s.saved.map(a=>a.download),['first.html','new.pdf','other.pdf']);
+ assert.equal(s.requests.length,3);
+});
+
+test('an explicit download on the same link does not wait for a pending browser launch',async()=>{
+ for(const button of [0,1]){
+  let finish;
+  const s=setup(undefined,undefined,()=>new Promise((resolve,reject)=>{finish=button?()=>reject(Error('late')):resolve;}));
+  const {target}=s.click('same.html','bbbbbb',false,0,{isTrusted:true});await tick();
+  const download=()=>s.click('same.html','bbbbbb',false,button,{isTrusted:true,altKey:!button,target});
+  assert(download().defaultPrevented);download();await tick();
+  assert.deepEqual(s.saved.map(a=>a.download),['same.html']);
+  finish();await tick();assert.equal(s.requests.length,1);
+ }
 });
 
 test('HTML from a different session never launches a local browser',async()=>{

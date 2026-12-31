@@ -16,7 +16,8 @@ const backend = { id: 'google-antigravity', label: 'Google Antigravity (Experime
 const model = { id: 'fixture-model', thinkingLevels: ['high'] };
 const rejection = 'Fixture: creation rejected';
 const submissions = [];
-let backendRequests = 0;
+let backendRequests = 0, release, hasCache = false;
+let delayed = new Promise(resolve => { release = resolve; });
 const removedControls = '.project-review-policy, .project-review-toggle, .project-review-setup';
 
 async function serve(req, res) {
@@ -30,8 +31,14 @@ async function serve(req, res) {
       backendRequests++;
       return json({backends:[backend]}); // Older server; this URL must not be consulted.
     }
-    if (pathname === '/api/models') return json({ providers: [{ name:'codex',models:[model] },
-      {name:'antigravity',models:[{id:'antigravity/gemini-neon',thinkingLevels:['low','high']}]}] });
+    if (pathname === '/api/models') {
+      const cached = req.headers.prefer === 'respond-async';
+      if (!cached && !req.url.includes('refresh=1')) await delayed;
+      return json({localModelsRefreshAt:cached ? 0 : Date.now()+30000, providers:[{name:'codex',models:[model]},
+        cached && !hasCache ? {name:'antigravity',models:[]} : cached || req.url.includes('refresh=1')
+          ? {name:'antigravity',models:[{id:'antigravity/gemini-neon',thinkingLevels:['low','high']}]}
+          : {name:'antigravity',models:[],unavailable:true,unavailableCode:'session_new_timeout',cachedModelIds:['antigravity/gemini-neon']}]});
+    }
     if (pathname === '/api/projects') return json([project]);
     if (pathname === '/api/projects/workspaces') return json({});
     if (pathname === '/api/settings/network') return json({ proxyEnabled: true, sessions: {} });
@@ -95,7 +102,6 @@ app.whenReady().then(async () => {
     const choiceVisibility = `[...document.querySelectorAll('dialog .project-choices')].map(el => !!el.getClientRects().length)`;
     const openCreate = async () => {
       await click('.project-heading .project-more');
-      await click('.project-group .project-manage');
       await click('dialog .project-add-conversation');
       await wait(`!!${query(toggle)}`);
     };
@@ -114,10 +120,24 @@ app.whenReady().then(async () => {
     await wait(`!!${query('.project-heading .project-more')}`);
     await openCreate();
     await click(toggle);
+    await wait(`!!${option(model.id + 'codex')}`);
+    assert.equal(await js(`!!${option('Gemini Neonantigravity')}`),false);
+    await js(`${option(model.id + 'codex')}.click();document.querySelector('dialog [data-choice=high]').click()`);
+    await click(toggle);
+    release();
+    await wait(`!!document.querySelector('dialog [data-choice="retry:antigravity"]:enabled')`);
+    assert.match(await js(`document.querySelector('dialog .project-model-option:disabled').textContent`),/Gemini Neon/);
+    await js(`document.querySelector('dialog [data-choice="retry:antigravity"]').click()`);
     await wait(`!!${option('Gemini Neonantigravity')} && !!${option(model.id + 'codex')}`);
+    assert.equal(await js(`document.querySelector('dialog [data-choice=high]').ariaPressed`),'true');
+    assert.equal(await js(`${option(model.id + 'codex')}.ariaPressed`),'true');
     assert.equal(backendRequests,0);
     assert.equal(await js(`!!${option(backend.label)}`),false);
     await js(`${option(model.id + 'codex')}.click()`);
+    const retained = await js(`document.querySelector('dialog [data-choice=high]').ariaPressed`);
+    await submit();
+    assert.deepEqual([retained, submissions[0].provider, submissions[0].model, submissions[0].thinking],
+      ['true', 'codex', model.id, 'high'], 'reselecting the current model preserves effort in the UI and POST');
     await click(checkout);
     await js(`document.querySelectorAll('dialog .project-choices').forEach(group => group.lastElementChild.click())`);
     await click(toggle);
@@ -127,7 +147,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(await js(choiceVisibility), [true,true]);
     await js(`document.querySelector('dialog [data-choice=low]').click()`);
     await submit();
-    assert.deepEqual(submissions[0], {projectId:project.id,cwd:project.cwd,isolated:true,
+    assert.deepEqual(submissions[1], {projectId:project.id,cwd:project.cwd,isolated:true,
       model:'antigravity/gemini-neon',provider:'antigravity',thinking:'low',proxyEnabled:false});
     await click(toggle);
     await js(`${option(model.id + 'codex')}.click()`);
@@ -138,25 +158,43 @@ app.whenReady().then(async () => {
     assert.equal(await js(`${query(checkout)}.disabled`), false);
     assert.deepEqual(await js(choiceVisibility), [true, true]);
     await submit();
-    assert.deepEqual(submissions[1], { projectId: project.id, cwd: project.cwd, isolated: true,
+    assert.deepEqual(submissions[2], { projectId: project.id, cwd: project.cwd, isolated: true,
       model: model.id, provider: 'codex', thinking: 'default', proxyEnabled: false });
 
     await js(`${query('dialog')}.close()`);
     await wait(`!${query('dialog')}`);
     await click('.project-heading .project-more');
-    await click('.project-group .project-manage');
     assert.equal(await js(`!!${query(removedControls)}`), false);
     await js(`${query('dialog')}.close()`);
     await wait(`!${query('dialog')}`);
+    hasCache = true;
+    delayed = new Promise(resolve => { release = resolve; });
     await openCreate();
     await click(toggle);
     await wait(`!!${option(model.id + 'codex')}`);
+    await js(`${option('Gemini Neonantigravity')}.click()`);
+    release();
+    await wait(`document.querySelector('dialog .primary').disabled && document.querySelector('dialog .project-model-toggle').textContent.includes('Gemini Neon')`);
+    await click(toggle);
+    await js(`document.querySelector('dialog [data-choice=default]').click()`);
+    assert.equal(await js(`document.querySelector('dialog .primary').disabled`),false);
     assert.equal(await js(`!!${option(backend.label)}`), false);
     assert.equal(await js(visible(hint)), false);
     await submit();
-    assert.deepEqual(submissions[2], { projectId: project.id, cwd: project.cwd, isolated: false });
-    assert.equal(submissions.length, 3);
+    assert.deepEqual(submissions[3], { projectId: project.id, cwd: project.cwd, isolated: false });
+    assert.equal(submissions.length, 4);
     assert.equal(backendRequests, 0);
+    // A provider removal invalidates the previous list even if the replacement GET fails.
+    await click(toggle);
+    await js(`${option(model.id + 'codex')}.click();
+      const priorFetch=window.fetch;
+      window.fetch=(url,options)=>url==='/api/models'?Promise.resolve(new Response('',{status:503})):priorFetch(url,options);
+      document.dispatchEvent(new CustomEvent('ash:models-changed'));
+      window.fetch=priorFetch; void 0;`);
+    await click(toggle);
+    await wait(`!!document.querySelector('dialog [data-choice=retry]')`);
+    assert.equal(await js(`${query(primary)}.disabled`),true,'invalidated selection cannot be submitted');
+    assert.equal(await js(`!!${option(model.id + 'codex')}`),false,'invalidated models are not selectable');
     console.log('PASS only ordinary models, full provider settings and default model creation');
   } finally {
     win?.destroy();

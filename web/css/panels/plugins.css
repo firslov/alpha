@@ -1,8 +1,18 @@
-#plugins-overlay .plugins-intro { color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.7; margin: 0; }
-#plugins-overlay .plugins-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+#plugins-overlay .plugins-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+#plugins-overlay .plugin-apply {
+  margin-inline-start: auto; white-space: nowrap; color: var(--text-dim); font-size: var(--fs-xs);
+}
+#plugins-overlay .plugin-details > summary::after {
+  content: ''; width: 5px; height: 5px; flex: none; margin: 0 2px 3px;
+  border: solid currentColor; border-width: 0 1.4px 1.4px 0; transform: rotate(45deg);
+}
+#plugins-overlay .plugin-details[open] > summary::after { transform: rotate(225deg); margin-block: 3px 0; }
 #plugins-overlay .plugins-message { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.6; overflow-wrap: anywhere; }
 #plugins-overlay .plugins-message:empty { display: none; }
-#plugins-overlay .plugin-item { padding: 18px 0; border-top: 1px solid var(--border-light); min-width: 0; }
+#plugins-overlay .plugin-item { padding: 12px 0; min-width: 0; }
+#plugins-overlay .plugin-item + .plugin-item { border-top: var(--hairline-w) solid var(--border-light); }
+#plugins-list > .p-section { margin: 0; padding: 5px 0 2px; color: var(--text-dim); font-size: var(--fs-xs); }
+#plugins-list > .plugin-item + .p-section { margin-top: var(--space-3); }
 #plugins-overlay .plugin-heading { display: flex; align-items: center; gap: var(--space-3); }
 #plugins-overlay .plugin-card-heading { flex-wrap:wrap; gap:5px 10px; }
 #plugins-overlay .plugin-identity { display:flex; flex:1 1 112px; align-items:baseline; flex-wrap:wrap; gap:1px 8px; min-width:0; }
@@ -17,9 +27,13 @@
 #plugins-overlay :is(.plugin-toggle, .feature-toggle)[aria-checked="true"] { color: var(--accent); }
 #plugins-overlay .plugin-source { margin: 6px 0; color: var(--text-faint); font-family: var(--font-mono); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 #plugins-overlay .plugin-status, #plugins-overlay .plugin-details { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.7; }
-#plugins-overlay .plugin-details { margin-top: var(--space-2); }
+#plugins-overlay .plugin-details > summary {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 26px; list-style: none;
+}
+#plugins-overlay .plugin-details > summary:hover { color: var(--text); }
 #plugins-overlay summary { cursor: pointer; }
-#plugins-overlay .plugin-session { display: flex; flex-wrap: wrap; gap: 4px 12px; padding-top: 8px; overflow-wrap: anywhere; }
+#plugins-overlay .plugin-session { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 5px 0 5px 12px; overflow-wrap: anywhere; }
+#plugins-overlay .plugin-session + .plugin-session { border-top: var(--hairline-w) solid var(--border-light); }
 #plugins-overlay .plugin-session > span:first-child { flex: 1; min-width: 0; }
 #plugins-overlay :is(.plugin-error, .plugin-application-error) { flex-basis: 100%; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: var(--text-dim); max-height: 160px; overflow: auto; }
 #plugins-overlay .plugin-application-error { font-size: var(--fs-xs); line-height: 1.7; }
@@ -125,8 +139,10 @@
 #plugins-overlay .plugin-panel-entry button { margin:0; font-size:var(--fs-xs); }
 #plugins-overlay .plugin-panel-open { color:var(--accent); }
 #plugins-overlay .plugin-entry-toggle { color:var(--text-mid); }
-#plugins-overlay .plugin-entry-toggle::before { content:''; display:inline-block; width:8px; height:8px; border:1px solid currentColor; border-radius:50%; margin-right:6px; }
-#plugins-overlay .plugin-entry-toggle[aria-checked="true"]::before { background:var(--accent); }
+#plugins-overlay .plugin-entry-toggle::before { content:''; display:inline-block; flex:none; width:30px; height:17px; border-radius:999px; margin-right:6px; background:radial-gradient(circle at 8.5px center,white 6px,transparent 6.6px),var(--switch-track-off); }
+#plugins-overlay .plugin-entry-toggle[aria-checked="true"]::before { background:radial-gradient(circle at 21.5px center,var(--switch-thumb-on) 6px,transparent 6.6px),var(--accent); }
+#plugins-overlay .plugin-config { background:var(--chrome-well-bg); padding:10px; border-radius:10px; }
+#plugins-overlay .permission-declared { padding:7px 10px; border-radius:8px; background:var(--accent-soft); }
 #plugins-overlay .permission-declared {
   display:block; min-width:0; margin-top:5px;
   font:400 var(--fs-xs)/1.6 var(--font-sans); color:var(--text-dim);

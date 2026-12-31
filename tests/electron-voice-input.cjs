@@ -13,10 +13,12 @@ app.whenReady().then(async()=>{
   hub=e.hub().startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),pluginSecretStore:{read:k=>vault.get(k)||null,write:(k,v)=>v===null?vault.delete(k):vault.set(k,v)},makeBridge:opts=>{const bridge=new Bridge(opts);bridge.submit=async()=>{submits++;return{stopReason:'done'};};setTimeout(()=>bridge.emit('event',{name:'agent:info',payload:{model:'tiny',provider:'mock',modalities:['image']}}),0);return bridge;}});
   await once(hub.server,'listening');const base='http://127.0.0.1:'+hub.server.address().port;
   const call=async(route,body,method=body?'POST':'GET')=>{const r=await originalFetch(base+route,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const raw=await r.text();assert.equal(r.status,200,raw);return JSON.parse(raw);};
-  const voice=(await call('/api/plugins')).plugins.find(plugin=>plugin.manifest?.id==='ashub-voice-input');
-  assert(voice?.bundled && !voice.enabled);
-  await call('/api/plugins',{id:voice.id,enabled:true},'PUT');
-  let feature;for(let i=0;i<100;i++){feature=(await call('/api/extensions')).features.find(f=>f.name==='语音输入');if(feature?.state==='active')break;await new Promise(r=>setTimeout(r,20));}assert.equal(feature?.state,'active',JSON.stringify(feature));
+  const voice=modules['./extensions/installed.js'].installedApplicationDefinitions(path.join(e.dir,'settings.json')).find(f=>f.name==='语音输入');
+  assert(voice?.appManaged && voice.initiallyEnabled);
+  assert(!(await call('/api/plugins')).plugins.some(p=>p.id===voice.pluginId || p.manifest?.id==='ashub-voice-input'));
+  const voiceFeature=async()=> (await call('/api/extensions')).features.find(f=>f.id===voice.id);
+  let feature;for(let i=0;i<100;i++){feature=await voiceFeature();if(feature?.state==='active')break;await new Promise(r=>setTimeout(r,20));}
+  assert.equal(feature?.state,'active',JSON.stringify(feature));assert.equal(feature.enabled,true);
   const resource='/api/plugin-resources/'+feature.pluginId+'/settings';
   const prepared=await call(resource,{action:'save',values:{endpoint:'https://fixture.test/audio/transcriptions',model:'fixture',apiKey:'fixture-key'}});assert(prepared.confirmation);assert(!JSON.stringify(prepared).includes('fixture-key'));await call(resource,{confirm:prepared.confirmation.id});assert.equal(vault.size,1);
   const sid=(await call('/sessions',{cwd:e.dir,kind:'agent',title:'语音验收',model:'tiny',provider:'mock'})).instanceId;
@@ -54,10 +56,15 @@ app.whenReady().then(async()=>{
   await js("document.querySelector('.composer-media-button').click()");await wait("document.querySelector('.composer-media').dataset.state==='recording'");
   await js("mediaFixture.recorders.at(-1).stop()");await wait("document.querySelector('.composer-media').dataset.state==='idle'");
   assert.equal(conversions,1);assert.equal(submits,0);assert.equal(await js('query.value'),'已有草稿：这是测试转写');assert(await js('mediaFixture.tracks.every(t=>t.stopped)'));
-  // Closing the optional plugin removes capability, never clears the existing draft.
-  await call('/api/extensions/'+feature.id+'/enabled',{enabled:false});await js("(async()=>{await (await import('/js/extensions/feature-state.js')).refreshFeatures()})()");
-  await wait("document.querySelector('.composer-media').hidden");assert.equal(await js('query.value'),'已有草稿：这是测试转写');
-  await call('/api/extensions/'+feature.id+'/enabled',{enabled:true});await js("(async()=>{await (await import('/js/extensions/feature-state.js')).refreshFeatures()})()");await wait("!document.querySelector('.composer-media').hidden");
+  // A legacy disable attempt must leave both the built-in microphone and the draft intact.
+  const disabled=await originalFetch(base+'/api/extensions/'+feature.id+'/enabled',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:false}),
+  });
+  assert.equal(disabled.status,409,await disabled.text());
+  const current=await voiceFeature();assert(current?.enabled && current.state==='active');
+  await js("(async()=>{await (await import('/js/extensions/feature-state.js')).refreshFeatures()})()");
+  await wait(`!document.querySelector('.composer-media').hidden && !${mic}.disabled`);
+  assert.equal(await js('query.value'),'已有草稿：这是测试转写');
   // Isolated capture exercises real renderer events and the bundled transcription adapter.
   const messages={
     en:{mic:'Voice input',stop:'Stop recording and transcribe',elapsed:'Recording',interrupted:'Recording was interrupted',empty:'No recording data was captured',denied:'Microphone access was denied',cancel:'Cancel',cancelled:'Cancelled. Your draft is unchanged.',auth:'Transcription authentication failed'},
@@ -69,7 +76,9 @@ app.whenReady().then(async()=>{
     await locale(code);
     await wait(`${mic}.ariaLabel===${JSON.stringify(message.mic)}`);
     await js(`${mic}.click()`);await wait(`${mediaState}==='recording'`);
-    await expectStatus(message.elapsed);
+    await wait(`${mic}.title.includes(${JSON.stringify(message.elapsed)})`);
+    assert.match(await js(`${mic}.textContent`), code==='en'? /^\d+:\d\d Done$/ : /^\d+:\d\d 完成$/);
+    assert.equal(await js(mediaStatus),'','recording has no duplicate status line');
     assert.equal(await js(`${mic}.ariaLabel`),message.stop);
     await js('mediaFixture.recorders.at(-1).stop()');await expectStatus(message.interrupted);
     if(process.env.ASHUB_UI_SCREENSHOTS){
@@ -82,8 +91,14 @@ app.whenReady().then(async()=>{
     await js(`${mic}.click()`);await expectStatus(message.empty);
     await js(`mediaFixture.emptyRecording=false;mediaFixture.permission='deny';${mic}.click()`);await expectStatus(message.denied);
     await js(`mediaFixture.permission='allow';${mic}.click()`);await wait(`${mediaState}==='recording'`);
-    assert.equal(await js("document.querySelector('.composer-media-cancel').textContent"),message.cancel);
-    await js("document.querySelector('.composer-media-cancel').click()");await expectStatus(message.cancelled);
+    assert.equal(await js("document.querySelector('.composer-media-cancel').ariaLabel"),message.cancel);
+    assert.equal(await js("document.querySelector('.composer-media-cancel').textContent"),'×');
+    if (code==='en') {
+      assert.equal(await js(`(()=>{let escaped=false; const onKey=()=>{escaped=true}; document.addEventListener('keydown',onKey);
+        try { ${mic}.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return escaped; }
+        finally {document.removeEventListener('keydown',onKey)} })()`),false,'cancel recording must not reach global cancel');
+    } else await js("document.querySelector('.composer-media-cancel').click()");
+    await expectStatus(message.cancelled);
     assert.equal(conversions,before);assert.equal(submits,0);assert.equal(await js('query.value'),savedDraft);
     asrStatus=401;
     await js(`${mic}.click()`);await wait(`${mediaState}==='recording'`);
@@ -92,13 +107,70 @@ app.whenReady().then(async()=>{
     assert(await js('mediaFixture.tracks.every(t=>t.stopped)'));
     asrStatus=200;
   }
-  // Render the plugin's declarative panel on one page without displaying the key.
+  // Exercise each actual composer with a private clock and a transport that ignores abort.
+  const deadlines=[];
+  for(const client of ['web/js','remote/public']){
+    const source=fs.readFileSync(path.join(root,client,'composer-media.js'),'utf8');
+    const results=await js(`(async()=>{
+      let now=0;const timers=new Map(), turn=()=>new Promise(r=>window.setTimeout(r,0));
+      const mount=((globalThis,Date,setTimeout,clearTimeout)=>{
+        ${source}
+        return globalThis.AsHubComposerMedia.mount;
+      })({MediaRecorder,isSecureContext:window.isSecureContext},{now:()=>now},
+        (fn,ms)=>{timers.set(fn,now+ms);return fn;},fn=>timers.delete(fn));
+      const advance=async ms=>{now+=ms;for(const [fn,at] of timers)if(at<=now){timers.delete(fn);fn();await turn();}};
+      const results=[];
+      for(const mode of ['start','status','late','switch','recover']){
+        const form=document.createElement('form'),input=document.createElement('textarea'),calls=[];
+        input.value='draft';let session='one',signal,release,started;
+        const sent=new Promise(r=>started=r);
+        const request=async (owner,action,body,controller)=>{
+          if(action==='list')return [{id:'a'.repeat(32),revision:'1',kind:'audio',maxBytes:4096,maxDuration:60}];
+          calls.push([action,owner,body.requestId]);if(action==='cancel')return;
+          if(action==='start'){
+            started();if(mode==='recover')throw new TypeError('ack lost');
+            if(mode==='status')return {state:'pending'};
+          }
+          signal=controller;return new Promise(r=>release=r);
+        };
+        const ui=mount({form,container:form,input,owner:()=>session,request});
+        try{
+          await ui.refresh();const button=form.querySelector('button');button.click();await turn();button.click();await sent;await turn();
+          await advance(700);await advance(94299);
+          const active=!signal.aborted && button.disabled;
+          if(mode==='switch'){session='two';await ui.refresh();}
+          if(mode==='late')now++; // Network completion can beat a throttled deadline timer.
+          if(mode==='start'||mode==='status')await advance(1);
+          const releasedBeforeReply=signal.aborted && !button.disabled;
+          release({state:'done',text:'ok'});await turn();await advance(2);
+          results.push({mode,active,releasedBeforeReply,aborted:signal.aborted,idle:!button.disabled,timers:timers.size,
+            actions:calls.map(c=>c[0]).join(','),same:calls.every(c=>c[1]==='one'&&c[2]===calls[0][2]),
+            draft:input.value,timeout:form.querySelector('.composer-media-status').textContent.includes('转写超时')});
+        }finally{ui.dispose();}
+      }
+      return results;
+    })()`);
+    deadlines.push({client,results});
+  }
+  console.log('voice deadlines',JSON.stringify(deadlines));
+  for(const {client,results} of deadlines)for(const r of results){
+    const success=r.mode==='recover',poll=success||r.mode==='status';
+    assert.deepEqual(r,{mode:r.mode,active:true,releasedBeforeReply:!success&&r.mode!=='late',aborted:true,idle:true,timers:0,
+      actions:'start'+(poll?',status':'')+(success?'':',cancel'),same:true,
+      draft:success?'draftok':'draft',timeout:!success&&r.mode!=='switch'},client+' '+r.mode);
+  }
+  // Launch settings from toolbar management, not from the pin control or a hidden form.
   await locale('zh');
-  await wait(`!!document.querySelector('.extension-menu[aria-label="语音输入"]')`);
-  await js("Array.from(document.querySelectorAll('.extension-menu')).find(b=>b.title.includes('语音输入')).click()");
-  await wait("Array.from(document.querySelectorAll('.extension-resource-form')).some(f=>f.textContent.includes('API Key'))");
+  const trigger=`document.querySelector('#toolbar .extension-menu[aria-label="语音输入"]')`;
+  await wait(`${trigger} && document.querySelector('#toolbar .rail-more')?.offsetWidth > 0`);
+  await js(`document.querySelector('#toolbar .rail-more').click()`);
+  const row=`document.querySelector('#rail-tool-menu:popover-open [data-tool='+CSS.escape(${trigger}.id)+']')`;
+  await wait(`${row}?.querySelector('button[aria-pressed]')?.offsetWidth > 0`);
+  assert.equal(await js(`${row}.querySelector('button:not([aria-pressed])').textContent`),'语音输入');
+  await js(`${row}.querySelector('button:not([aria-pressed])').click()`);
+  await wait(`!document.querySelector('#rail-tool-menu:popover-open') && document.querySelector('.extension-panel:not([hidden])')?.id===${trigger}.id.replace(/-toggle$/, '-panel')`);
+  await wait("document.querySelector('.extension-panel:not([hidden]) .extension-resource-form')?.textContent.includes('API Key')");
   assert(!await js("document.body.innerText.includes('fixture-key')"));
-  await wait("Array.from(document.querySelectorAll('.extension-panel:not([hidden])')).some(f=>f.textContent.includes('API Key'))");
   await js(`(() => {
     const form=document.querySelector('.extension-panel:not([hidden]) .extension-resource-form');
     const mode=form.querySelector('select'), key=form.querySelector('input[type=password]');
@@ -324,7 +396,7 @@ app.whenReady().then(async()=>{
   assert.equal(await js("document.querySelector('#image-previews img')"),null,'the image belongs to the session that opened the picker');
   assert.equal(submits,0);
   assert(!errors.some(e=>/ReferenceError|TypeError/.test(e)),JSON.stringify(errors));
-  console.log('PASS bundled voice plugin: mode-specific settings at 320/390/1200px in each language and theme, localized errors, retained form edits and focus, stale locale rejection, bundled opt-in, encrypted configuration, explicit confirmation, desktop draft-only conversion, image picker session ownership, enable/disable restore, forbidden remote config and cross-origin');
+  console.log('PASS built-in voice input: toolbar management, mode-specific settings at 320/390/1200px in each language and theme, localized errors, retained form edits and focus, stale locale rejection, encrypted configuration, explicit confirmation, desktop draft-only conversion, image picker session ownership, disable rejected with draft intact, forbidden remote config and cross-origin');
   win.destroy();await hub.shutdown();clearTimeout(deadline);app.exit(0);
  }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(deadline);app.exit(1);}finally{globalThis.fetch=originalFetch;}
 });

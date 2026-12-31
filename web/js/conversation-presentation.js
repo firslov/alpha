@@ -13,6 +13,28 @@
     return 'ended';
   }
 
+  // Replayed children can share an ID across launches. Only an untagged
+  // legacy/recovery event may fall back to the latest outstanding launch.
+  function childLaunch(active, id, name, toolId) {
+    const group = active.get(id);
+    if (name === 'subagent:started') {
+      if (group?.some(row => !row.toolId || !toolId || row.toolId === toolId)) return;
+      const row = { toolId };
+      if (group) group.push(row);
+      else active.set(id, [row]);
+      return row;
+    }
+    if (!group) return;
+    const index = toolId ? group.findIndex(row => !row.toolId || row.toolId === toolId) : group.length - 1;
+    if (index < 0) return;
+    const row = group[index];
+    if (name === 'subagent:done') {
+      group.splice(index, 1);
+      if (!group.length) active.delete(id);
+    }
+    return row;
+  }
+
   // Cleanup can emit processing-done after an error or cancellation. The
   // terminal outcome is sticky until an explicit new processing-start.
   function turnLifecycle(name, previous = '') {
@@ -57,31 +79,130 @@
     const name = tool?.name || tool?.toolName || '', kind = tool?.kind;
     if (name === 'conversation_wait') return 'activity.collaboration.wait';
     if (/^conversation_(send|read|list|task|deliver)$/.test(name)) return 'activity.delegating';
-    if (kind === 'read' || /^(read|read_file|ls|list_files)$/.test(name)) return 'activity.reading';
+    if (kind === 'read' || /^(read|read_files?|locate_read|ls|list_files)$/.test(name)) return 'activity.reading';
     if (kind === 'search' || /^(grep|glob|search|web_search|web_fetch)$/.test(name)) return 'activity.searching';
     if (kind === 'edit' || kind === 'write' || /^(write|edit|write_file|edit_file|apply_patch)$/.test(name)) return 'activity.writing';
     return 'activity.working';
   }
 
+  // Named operations take precedence: reconstructed branches report every kind as execute.
+  const operations = {
+    conversation_wait: ['collab', '等待协作结果', 'Wait for collaborators'],
+    conversation_send: ['collab', '发送协作消息', 'Send collaboration message'],
+    conversation_send_batch: ['collab', '批量发送协作消息', 'Send collaboration messages'],
+    conversation_read: ['collab', '查看对话进展', 'Read conversation progress'],
+    conversation_history: ['collab', '查看对话历史', 'Read conversation history'],
+    conversation_list: ['collab', '查看项目成员', 'List project members'],
+    conversation_task: ['collab', '查看协作结果', 'Read collaboration result'],
+    conversation_deliver: ['collab', '提交协作成果', 'Submit collaboration result'],
+    spawn_agent: ['collab', '启动子代理', 'Start subagent'],
+    subagent_custom: ['collab', '启动子代理', 'Start subagent'],
+    read: ['read', '读取文件', 'Read file'], read_file: ['read', '读取文件', 'Read file'],
+    read_files: ['read', '读取文件', 'Read files'],
+    locate_read: ['read', '定位并读取', 'Locate and read'],
+    ls: ['read', '查看目录', 'List directory'], list_files: ['read', '查看目录', 'List directory'],
+    grep: ['search', '搜索代码', 'Search code'], glob: ['search', '查找文件', 'Find files'],
+    search: ['search', '搜索资料', 'Search sources'],
+    web_search: ['search', '搜索网页', 'Search the web'], web_fetch: ['search', '读取网页', 'Read web page'],
+    write: ['edit', '写入文件', 'Write file'], write_file: ['edit', '写入文件', 'Write file'],
+    edit: ['edit', '编辑文件', 'Edit file'], edit_file: ['edit', '编辑文件', 'Edit file'],
+    apply_patch: ['edit', '修改文件', 'Apply changes'], bash: ['exec', '运行命令', 'Run command'],
+    workflow_python: ['exec', '运行 Python', 'Run Python'],
+    workflow_debug: ['exec', '调试工作流', 'Debug workflow'],
+    display_images: ['mcp', '展示图片', 'Show images'],
+  };
+  function namedOperation(name) {
+    if (Object.hasOwn(operations, name)) return operations[name];
+    if (/^desktop_/.test(name)) return ['desktop', '本机应用', 'Desktop app'];
+    if (/^browser_/.test(name)) return ['browser', '浏览网页', 'Browse the web'];
+    if (/^project_work_/.test(name)) return ['collab', '编排工作流', 'Orchestrate workflow'];
+    if (/^(conversation_|project_management_)/.test(name)) return ['collab', '协作处理', 'Coordinate tasks'];
+    if (/^workflow_/.test(name) || name === 'run_workflow') return ['exec', '运行工作流', 'Run workflow'];
+    return null;
+  }
+  function toolCategory(tool) {
+    const name = tool?.name || tool?.toolName || '';
+    const operation = namedOperation(name);
+    if (operation) return operation[0];
+    if (/^(mcp[._:]|plugin_)/.test(name)) return 'mcp';
+    switch (tool?.kind) {
+      case 'execute': case 'exec': return 'exec';
+      case 'write': case 'edit': return 'edit';
+      case 'desktop': case 'browser': case 'read': case 'search': case 'collab': return tool.kind;
+      default: return 'mcp';
+    }
+  }
+
+  const failedOperations = {
+    desktop: ['本机操作失败', 'Desktop action failed'], browser: ['网页操作失败', 'Browser action failed'],
+    edit: ['编辑失败', 'Edit failed'], exec: ['命令失败', 'Command failed'],
+    read: ['读取失败', 'Read failed'], search: ['搜索失败', 'Search failed'],
+    collab: ['协作失败', 'Collaboration failed'], mcp: ['调用失败', 'Tool call failed'],
+  };
   // Labels describe an operation, never claim that it succeeded.
   function toolDisplayName(tool, language = 'en') {
-    const name = tool?.name || tool?.toolName || '';
-    const labels = {
-      conversation_wait: ['等待协作结果', 'Wait for collaborators'],
-      conversation_send: ['发送协作消息', 'Send collaboration message'],
-      conversation_read: ['查看对话进展', 'Read conversation progress'],
-      conversation_list: ['查看项目成员', 'List project members'],
-      conversation_task: ['查看协作结果', 'Read collaboration result'],
-      conversation_deliver: ['提交协作成果', 'Submit collaboration result'],
-      read_file: ['读取文件', 'Read file'], read: ['读取文件', 'Read file'],
-      ls: ['查看目录', 'List directory'], list_files: ['查看目录', 'List directory'],
-      grep: ['搜索内容', 'Search content'], glob: ['查找文件', 'Find files'],
-      web_search: ['搜索网页', 'Search the web'], web_fetch: ['读取网页', 'Read web page'],
-      write_file: ['写入文件', 'Write file'], edit_file: ['编辑文件', 'Edit file'],
-      apply_patch: ['修改文件', 'Apply changes'], bash: ['运行命令', 'Run command'],
-    };
-    const pair = Object.hasOwn(labels, name) ? labels[name] : null;
-    return pair ? pair[language === 'zh' ? 0 : 1] : String(tool?.title || name || (language === 'zh' ? '工具调用' : 'Tool call'));
+    const name = tool?.name || tool?.toolName || '', zh = language === 'zh';
+    if (tool?.failed === true) {
+      if (/^(workflow_|project_work_|run_workflow$)/.test(name)) return zh ? '工作流失败' : 'Workflow failed';
+      if (/^write(_file)?$/.test(name)) return zh ? '写入失败' : 'Write failed';
+      return failedOperations[toolCategory(tool)][zh ? 0 : 1];
+    }
+    const operation = namedOperation(name);
+    return operation ? operation[zh ? 1 : 2] : String(tool?.title || name || (zh ? '工具调用' : 'Tool call'));
+  }
+
+  function formatStepDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    if (ms < 1) return '<1ms';
+    if (ms < 1000) return `${ms}ms`;
+    const tenths = Math.round(ms / 100);
+    if (tenths < 600) return `${tenths / 10}s`;
+    const seconds = Math.round(ms / 1000);
+    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  }
+
+  // Settled text only. Categories count successful calls; total and returned can
+  // include failures. The caller displays diagnostics and duration separately.
+  function summarizeActivityHeader(stats, language = 'zh') {
+    const zh = language === 'zh';
+    const count = key => Number.isSafeInteger(stats?.[key]) && stats[key] > 0 ? stats[key] : 0;
+    const quantity = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+    const total = count('total'), returned = count('returned');
+    if (stats?.finished === 'stopped' || stats?.finished === 'error') {
+      const stopped = stats.finished === 'stopped';
+      return zh ? `${stopped ? '已停止' : '回复中断'} · 已完成 ${returned} 步`
+        : `${stopped ? 'Stopped' : 'Reply interrupted'} · ${quantity(returned, 'step')} completed`;
+    }
+
+    const desktop = count('desktop'), browser = count('browser'), collab = count('collab');
+    const read = count('read'), search = count('search'), files = count('files');
+    const edit = count('edit'), exec = count('exec'), mcp = count('mcp');
+    const parts = [];
+    if (desktop) {
+      const app = typeof stats.app === 'string' ? stats.app.trim().replace(/\s+/g, ' ') : '';
+      parts.push(zh ? (app ? `操作 ${app}` : '操作本机应用') : `used ${app || 'desktop'}`);
+    }
+    if (browser) parts.push(zh ? `操作网页 ${browser} 次` : `browsed the web ${browser === 1 ? 'once' : quantity(browser, 'time')}`);
+    if (collab) parts.push(zh ? `协同 ${collab} 项任务` : `coordinated ${quantity(collab, 'task')}`);
+    if (search) parts.push(zh ? `查阅 ${read + search} 份资料` : `searched ${quantity(read + search, 'source')}`);
+    else if (read) parts.push(zh ? `查阅 ${read} 份文件` : `read ${quantity(read, 'file')}`);
+    // Only distinct paths from successful diffs are evidence of updated files.
+    if (files) parts.push(zh ? `更新 ${files} 份文件` : `updated ${quantity(files, 'file')}`);
+    else if (edit) parts.push(zh ? `调用编辑工具 ${edit} 次` : `made ${quantity(edit, 'editing tool call')}`);
+    if (exec) parts.push(zh ? `运行 ${exec} 条命令` : `ran ${quantity(exec, 'command')}`);
+    if (mcp) parts.push(zh ? `调用工具 ${mcp} 次` : `made ${quantity(mcp, 'tool call')}`);
+
+    if (!parts.length) {
+      if (returned) return zh ? `已返回 ${returned} 步` : `${quantity(returned, 'step')} returned`;
+      if (!total && stats?.thinking) return zh ? '已思考' : 'Thought';
+      return zh ? '处理记录' : 'Work log';
+    }
+    const more = parts.length > 3;
+    const shown = more ? parts.slice(0, 2) : parts;
+    if (zh) return `已${shown.join('、')}${more && total ? `等 ${total} 步` : ''}`;
+    shown[0] = shown[0][0].toUpperCase() + shown[0].slice(1);
+    const text = shown.length === 3 ? `${shown[0]}, ${shown[1]}, and ${shown[2]}` : shown.join(' and ');
+    return more && total ? `${text} (${quantity(total, 'step')} total)` : text;
   }
 
   function thinkingPreview(text) {
@@ -101,9 +222,8 @@
   // let the HTML renderer keep treating all source HTML as plain text.
   function historyMath(raw, math) {
     if (!math?.extractMath || !math?.renderMathIn) return null;
-    let nonce = 0;
-    while (raw.includes(`\uE000${nonce}:`)) nonce++;
-    const marker = `\uE000${nonce}:`;
+    // Markdown decodes numeric entities, so checking the raw text alone cannot rule out a collision.
+    const marker = `\uE000${crypto.getRandomValues(new Uint32Array(3)).join(':')}:`;
     const pattern = new RegExp(`${marker}(\\d+)\uE001`, 'g');
     const formulas = [];
     const source = math.extractMath(raw, (tex, display, original) => {
@@ -208,7 +328,7 @@
       hasCache: cacheTotal > 0,
       // A near-perfect hit rate must not round up to a perfect 100%.
       cachePercent: Math.floor(cacheRatio * 1000) / 10,
-      contextPercent: contextTokens !== null && finite(contextWindow) && contextWindow > 0 ? Math.round(contextTokens / contextWindow * 100) : null,
+      contextPercent: contextTokens !== null && finite(contextWindow) && contextWindow > 0 ? Math.round(contextTokens * 100 / contextWindow) : null,
     };
   }
 
@@ -480,7 +600,13 @@
       };
       go.addEventListener('click', run); parent.append(go, notice); return run;
     };
-    const hide = go => { if (document.activeElement === go) title.focus({ preventScroll: true }); go.hidden = true; };
+    const hide = go => {
+      if (document.activeElement === go) {
+        const head = title.hidden ? root.parentElement?.querySelector(':scope > .execution-activity-head') : title;
+        head?.focus({ preventScroll: true });
+      }
+      go.hidden = true;
+    };
     const field = (parent, caption, value) => {
       if (typeof value?.text !== 'string' || !value.text) return;
       const section = make('div', 'history-activity-field');
@@ -515,7 +641,7 @@
         }
         const items = onRecords && Array.from(batch.children);
         list.prepend(batch); loaded = true; next = page.more;
-        if (items) onRecords(root, items);
+        if (items) onRecords(root, items, page.records);
         go.textContent = label('Load older tool records', '读取更早的处理记录');
         if (!next) hide(go);
       });
@@ -568,5 +694,5 @@
     };
   }
   // A classic script on remote and a side-effect ESM import on desktop.
-  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, taskReport, consumeResponse, responseText, diagnosticState, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, thinkingPreview, renderThinkingContent, renderHistoryContent, backgroundJob, renderDelivery, deliveryPreamble, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
+  globalThis.AsHubConversationPresentation = Object.freeze({ eventVersion: 1, taskReport, consumeResponse, responseText, diagnosticState, childLaunch, turnLifecycle, activityState, activityTimestamp, renderActivityTime, toolActivityKey, usageMetrics, toolDisplayName, toolCategory, formatStepDuration, summarizeActivityHeader, thinkingPreview, renderThinkingContent, renderHistoryContent, backgroundJob, renderDelivery, deliveryPreamble, parseCompactionNotice, observeCompaction, resetCompactions, appendCompaction, applyCompactionNotice, readHistoryImage, historyActivity });
 })();

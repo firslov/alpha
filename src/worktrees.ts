@@ -4,14 +4,34 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { RuntimeEnvironment } from "./services/runtime-environment.js";
 
-const runtimes = new RuntimeEnvironment();
-const git = (cwd: string, args: string[]) => new Promise<string>((resolve, reject) => {
-  const executable = runtimes.resolveCommand("git");
-  if (!executable) { reject(new Error("Git is not available. Install Git or configure its standard installation path.")); return; }
-  execFile(executable, ["-C", cwd, ...args], { timeout: 30000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-    if (error) reject(new Error(stderr.trim() || error.message)); else resolve(stdout.replace(/\n$/, ''));
-  });
-});
+type Git = (cwd: string, args: string[], timeout?: number) => Promise<string>;
+
+// Only the initial read may try another installation. Pin its executable for
+// all following commands, especially worktree add, which must never be replayed.
+async function readRevision(cwd: string, args: string[], timeout = 30000) {
+  const { candidates } = new RuntimeEnvironment().gitCandidates();
+  const deadline = Date.now() + timeout;
+  let failure: unknown = new Error("Git is not available. Install Git or configure its standard installation path.");
+  for (const executable of candidates) {
+    const git: Git = (dir, argv, timeout = 30000) => new Promise((resolve, reject) => {
+      execFile(executable, ["-C", dir, ...argv], { timeout, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        if (error) reject(new Error(stderr?.trim() || error.message)); else resolve(stdout.replace(/\n$/, ''));
+      });
+    });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try { return { git, value: await git(cwd, ["rev-parse", ...args], remaining) }; }
+    catch (error) { failure = error; }
+  }
+  throw failure;
+}
+
+export async function currentBranch(cwd: string) {
+  const { value } = await readRevision(cwd, ["--abbrev-ref", "HEAD"], 1000);
+  const branch = value.trim();
+  return branch && branch !== "HEAD" ? branch : null;
+}
+
 export interface WorkspaceInfo { root: string; branch?: string; git: boolean; gitError?: string }
 const cache = new Map<string, { until: number; value: Promise<WorkspaceInfo> }>();
 export function workspaceInfo(cwd: string): Promise<WorkspaceInfo> {
@@ -19,7 +39,7 @@ export function workspaceInfo(cwd: string): Promise<WorkspaceInfo> {
   const value = (async () => {
     const root = await fs.realpath(cwd).catch(() => path.resolve(cwd));
     try {
-      const repo = await git(cwd, ["rev-parse", "--show-toplevel"]);
+      const { git, value: repo } = await readRevision(cwd, ["--show-toplevel"]);
       const branch = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "HEAD (detached)");
       return { root: await fs.realpath(repo), branch, git: true };
     } catch (error) {
@@ -54,7 +74,7 @@ async function regularFile(root: string, name: string, createParents = false) {
   return stat;
 }
 
-async function captureCandidate(root: string, head: string, names: unknown) {
+async function captureCandidate(git: Git, root: string, head: string, names: unknown) {
   if (!Array.isArray(names) || !names.length || names.length > 32) throw Error('Select 1–32 candidate files.');
   const paths = new Set<string>();
   for (const name of names) {
@@ -115,10 +135,16 @@ async function overlayCandidate(target: string, head: string, subdir: string, fi
 
 /** Default to committed HEAD only. The optional overlay never stages or edits the source. */
 export async function createIsolatedWorkspace(cwd: string, directory: string, candidatePaths?: unknown) {
-  const root = await fs.realpath(await git(cwd, ["rev-parse", "--show-toplevel"]));
+  const { git, value: repo } = await readRevision(cwd, ["--show-toplevel"]);
+  const root = await fs.realpath(repo);
   const head = await git(root, ["rev-parse", "--verify", "HEAD"]);
   const project = await fs.realpath(cwd);
-  const files = candidatePaths === undefined ? undefined : await captureCandidate(project,head,candidatePaths);
+  const files = candidatePaths === undefined ? undefined : await captureCandidate(git,project,head,candidatePaths);
+  const subdir = path.relative(root, project).split(path.sep).join('/');
+  // Reject a missing or non-directory project before allocating a branch.
+  // Still check the real checkout below: Git metadata cannot prove its layout.
+  if (files && subdir && !(await git(root, ['--literal-pathspecs','ls-tree','-dz',head,'--',subdir])).startsWith('040000 tree '))
+    throw Error('Project directory is missing or redirected in the committed snapshot.');
   const id = randomUUID(), branch = `ashub/${id.slice(0, 8)}`;
   const target = path.join(directory, id);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -137,7 +163,7 @@ export async function createIsolatedWorkspace(cwd: string, directory: string, ca
   try {
     if (!nestedIsLocal || await fs.realpath(nested) !== path.join(targetRoot, path.relative(root,project)))
       throw Error('Project directory is missing or redirected in the committed snapshot.');
-    const candidate = await overlayCandidate(nested,head,path.relative(root,project).split(path.sep).join('/'),files);
+    const candidate = await overlayCandidate(nested,head,subdir,files);
     return { cwd:nested, root:target, branch, candidate };
   } catch (error) {
     // Never silently launch against a partial overlay or remove an exposed directory.

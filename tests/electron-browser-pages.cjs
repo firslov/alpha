@@ -1,4 +1,4 @@
-// Real plugin ZIP installation, AshBridge registration/approval, Chromium page and desktop pane.
+// Built-in browser activation, real AshBridge approvals, Chromium pages and desktop pane.
 // HTTPS fixtures replace the test partition's network; no credentials or public site are used.
 const assert = require('node:assert/strict');
 const fs = require('node:fs'),
@@ -10,7 +10,6 @@ const electron = require('electron');
 const { app, BrowserWindow, ipcMain } = electron;
 const { createBrowserPages, publicURL, publicAddress } = require('../electron/browser-pages.cjs');
 const { isTrustedDesktopEvent } = require('../electron/background.cjs');
-const { zip } = require('./plugin-zip-fixture.cjs');
 const root = path.resolve(__dirname, '..'),
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ashub-browser-ci-'));
 process.env.AGENT_SH_HOME = path.join(temp, 'agent');
@@ -62,7 +61,7 @@ function fixture(url, day) {
 app
   .whenReady()
   .then(async () => {
-    let win, server, registry, installer;
+    let win, server, registry;
     const bridges = [],
       events = [],
       visits = [];
@@ -77,46 +76,35 @@ app
         if (win && !win.isDestroyed()) win.webContents.send('desktop:browser-changed', id);
       },
     });
-    const source = path.join(root, 'examples/extensions/browser-automation');
     const settings = path.join(process.env.AGENT_SH_HOME, 'settings.json');
-    fs.writeFileSync(
-      settings,
-      JSON.stringify({ disabledBuiltins: ['codex-provider'], 'ashub.permissions.autoApprove': true }),
-    );
+    fs.writeFileSync(settings, JSON.stringify({
+      disabledBuiltins: ['codex-provider'],
+      'ashub.permissions.autoApprove': true,
+      'ashub.permissions.autoApproveScope': 'files',
+    }));
     const load = (file) => import(pathToFileURL(path.join(root, 'dist', file)).href);
     try {
-      const { PluginInstaller } = await load('plugin-installer.js');
       const { installedApplicationDefinitions } = await load('extensions/installed.js');
-      const { pluginCatalog, pluginHost } = await load('plugins.js');
+      const { pluginCatalog, pluginHost, pinManagedPlugins } = await load('plugins.js');
+      const { PLUGIN_AUTO_APPROVE, canAutoApprovePlugin, setPluginAutoApproval } = await load('plugin-approvals.js');
+      const { updateSettingsFile } = await load('settings-store.js');
       const browserHost = pluginHost(!!service.enable);
+      pinManagedPlugins(settings, browserHost);
       const { ApplicationExtensionRegistry } = await load('extensions/application.js');
       const { AshBridge } = await load('bridges/ash.js');
-      const pkg = JSON.parse(fs.readFileSync(path.join(source, 'package.json')));
-      installer = new PluginInstaller(settings, undefined, browserHost);
-      const preview = await installer.preview(
-        process.env.ASHUB_BROWSER_TEST_ZIP
-          ? fs.readFileSync(process.env.ASHUB_BROWSER_TEST_ZIP)
-          : zip(
-              Object.fromEntries(
-                ['package.json', ...pkg.files].map((file) => [
-                  file,
-                  fs.readFileSync(path.join(source, file), 'utf8'),
-                ]),
-              ),
-            ),
-      );
-      assert(preview.canInstall, JSON.stringify(preview));
-      const job = installer.confirm(preview.token);
-      await until(() => installer.status(job.id).state !== 'running');
-      assert.equal(installer.status(job.id).state, 'succeeded', installer.status(job.id).error);
-      const projectDir = path.join(root,'examples/extensions/project-management');
-      const projectZip = process.env.ASHUB_PROJECT_TEST_ZIP ? fs.readFileSync(process.env.ASHUB_PROJECT_TEST_ZIP) :
-        zip(Object.fromEntries(['package.json','index.mjs','work.mjs','iteration.mjs','results.mjs','continuation.mjs','ashub-plugin.json','README.md'].map(f=>[f,fs.readFileSync(path.join(projectDir,f),'utf8')])));
-      const projectPreview = await installer.preview(projectZip);
-      assert(projectPreview.canInstall);
-      const projectJob = installer.confirm(projectPreview.token);
-      await until(()=>installer.status(projectJob.id).state !== 'running');
-      assert.equal(installer.status(projectJob.id).state,'succeeded');
+      const catalog = pluginCatalog(settings, browserHost);
+      const browsers = catalog.filter(p => p.manifest?.id === 'ashub-browser-automation');
+      assert.equal(browsers.length, 1);
+      const [browser] = browsers;
+      assert(browser.bundled && browser.appManaged && browser.enabled && !browser.compatibilityError);
+      assert(!pluginCatalog(settings, pluginHost(false)).some(p => p.id === browser.id && p.enabled),
+        'the same profile must not enable browser tools without the native service');
+      // An old matching plugin grant must not extend files-only approval to browser actions.
+      updateSettingsFile(settings, data => ({ ...data, [PLUGIN_AUTO_APPROVE]: [browser.id] }));
+      assert(!canAutoApprovePlugin(settings, browser.id, browserHost));
+      assert.throws(() => setPluginAutoApproval(settings, browser.id, true));
+      const project = catalog.find(p=>p.manifest?.id==='ashub-project-management');
+      assert(project?.appManaged && project.enabled && !project.compatibilityError);
       const {createHostAccess} = await load('services/host-service.js');
       const {HostOperations} = await load('host-operations.js');
       const {ProjectStore} = await load('projects.js');
@@ -128,15 +116,14 @@ app
         discover: () => installedApplicationDefinitions(settings, { enableBrowserPages: service.enable }),
       });
       await registry.start();
-      const catalog = pluginCatalog(settings, browserHost);
-      const browserPlugin = catalog.find(plugin => plugin.manifest?.id === 'ashub-browser-automation' && !plugin.bundled);
-      assert(browserPlugin, 'Browser ZIP should appear as an installed plugin');
-      for(const plugin of catalog.filter(p=>p.includedApp && !p.bundled)){
-        assert(!plugin.enabled); await registry.setPluginEnabled(plugin.id,true);
-      }
-      const feature = registry.snapshot().features.find(entry => entry.pluginId === browserPlugin.id);
-      assert(feature, 'Installed browser plugin should register a feature');
-      assert.equal(feature.state, 'active');
+      const feature = registry.snapshot().features.find(entry => entry.pluginId === browser.id);
+      assert(feature?.enabled, 'built-in browser should start without plugin opt-in');
+      assert.equal(feature.state, 'active', feature.error);
+      await assert.rejects(registry.setPluginEnabled(browser.id, false), /built into/i);
+      await assert.rejects(registry.setEnabled(feature.id, false), /built into/i);
+      await assert.rejects(registry.uninstallPlugin(browser.id, () => {}, () => assert.fail('cannot remove browser')), /built into/i);
+      registry.requireActive(feature.id);
+      console.log('PASS built-in browser starts with the native service and rejects plugin controls');
       async function bridge(id) {
         const partition =
           'persist:ashub-browser-' +
@@ -196,7 +183,7 @@ app
       decision = () => true;
       await ok('project_management_create_project',{...proposal,requestKey:'project-accept-02'});
       assert.equal(projects.list()[0].name,'Review team');
-      console.log('PASS project ZIP invokes real host operation with source-bound once-only consent');
+      console.log('PASS built-in project management invokes real host operation with source-bound once-only consent');
       const visibleTools = bridge => bridge.core.bus.emitPipe('agent:tools:visible', {
         tools: bridge.extCtx.agent.getTools(),
       }).tools.map(t => t.name);
@@ -211,7 +198,7 @@ app
       assert.equal(visits.length, beforeExternal);
       await a.execCommand('/browser-use', 'builtin');
       assert(visibleTools(a).includes('browser_open'));
-      console.log('PASS installed browser ZIP: slash command selects external mode only in its AshBridge conversation');
+      console.log('PASS built-in browser: slash command selects external mode only in its AshBridge conversation');
       const item = (page, name) => {
         const e = page.items.find((row) => row.name === name && row.ref);
         assert(e, JSON.stringify(page));
@@ -244,7 +231,7 @@ app
       assert.equal((await ok('browser_observe', { contains: 'npm ci' })).items.length, 1);
       assert((await call(b, 'browser_observe', {})).isError);
       console.log(
-        'PASS docs: real ZIP, bridge tools, navigation approval, compact retrieval and conversation isolation',
+        'PASS docs: built-in browser, bridge tools, navigation approval, compact retrieval and conversation isolation',
       );
 
       // Mount the native guest in the real pane code, using only the ordinary preload API.
@@ -1026,21 +1013,26 @@ app
         'PASS unmounted page: initial responsive layout, background click, native viewport on mount and fill after detach',
       );
 
-      const { setPluginAutoApproval } = await load('plugin-approvals.js');
-      setPluginAutoApproval(settings, feature.pluginId, true);
+      const setAll = enabled => {
+        const scope = enabled ? 'all' : 'files';
+        updateSettingsFile(settings, data => ({...data, 'ashub.permissions.autoApprove': enabled, 'ashub.permissions.autoApproveScope': scope}));
+        for (const bridge of bridges) bridge.setAutoApprove(enabled, scope);
+        assert.equal(canAutoApprovePlugin(settings, browser.id, browserHost), enabled);
+      };
+      setAll(true);
       decision = () => false;
       count = events.length;
       const automaticPage = await ok('browser_open', {url:host+'/responsive'});
       const automaticClick = await ok('browser_act', {action:'click',ref:item(automaticPage,'执行'),expect:'已执行'});
       assert.equal(automaticClick.status,'verified');
       assert.equal(events.length,count,'enabled plugin policy skips repeated approval');
-      setPluginAutoApproval(settings,feature.pluginId,false);
+      setAll(false);
       page=await ok('browser_observe',{});
       assert((await call(a,'browser_act',{action:'fill',ref:item(page,'备注'),value:'denied'})).isError);
       assert.equal(events.length,count+1,'disabling policy immediately restores confirmation');
       assert.equal(await guest().executeJavaScript("document.querySelector('input').value"),'');
-      console.log('PASS plugin auto-approval: live per-plugin opt-in, automatic action verification and immediate revocation');
-      setPluginAutoApproval(settings, feature.pluginId, true);
+      console.log('PASS global auto-approval: live all-conversations opt-in, automatic action verification and immediate revocation');
+      setAll(true);
       let recurringPage = await ok('browser_open', { url: host + '/checkin' });
       const recurringClick = (snapshot) =>
         call(a, 'browser_act', { action: 'click', daily: true, ref: item(snapshot, '签到') });
@@ -1056,7 +1048,7 @@ app
       assert.equal(Number(await guest().executeJavaScript('localStorage.count')), beforeDaily + 1);
       assert.equal(events.length, count);
       const runsBeforeRevocation = await guest().executeJavaScript('localStorage.count');
-      setPluginAutoApproval(settings, feature.pluginId, false);
+      setAll(false);
       date = new Date(+date + 86400000);
       recurringPage = await ok('browser_observe', {});
       const revoked = await recurringClick(recurringPage);
@@ -1076,9 +1068,9 @@ app
         const snapshot = await ok('browser_observe', {});
         return call(a, 'browser_act', { action: 'click', daily: true, ref: item(snapshot, name) });
       };
-      // The first button has a manually approved schedule, the second only per-plugin consent.
+      // The first button has a manually approved schedule, the second only global consent.
       assert(!(await runDailyButton('任务一')).isError);
-      setPluginAutoApproval(settings, feature.pluginId, true);
+      setAll(true);
       assert(!(await runDailyButton('任务二')).isError);
       const repeat = await runDailyButton('任务一');
       const clickCounts = () => guest().executeJavaScript("Array.from(document.querySelectorAll('button'), b => b.dataset.count)");
@@ -1086,7 +1078,7 @@ app
         { status: JSON.parse(repeat.content).status, runs: await clickCounts() },
         { status: 'already-attempted', runs: ['1', '1'] },
       );
-      setPluginAutoApproval(settings, feature.pluginId, false);
+      setAll(false);
       date = new Date(+date + 86400000);
       decision = () => false;
       count = events.length;
@@ -1097,7 +1089,7 @@ app
       assert.deepEqual(await clickCounts(), ['2', '1']);
       console.log('PASS daily targets: independent daily quotas and manual vs automatic consent');
 
-      // Exercise the delivered ZIP through the real registry/AshBridge approval gateway.
+      // Exercise the built-in browser through the real registry/AshBridge approval gateway.
       decision = () => true;
       page = await ok('browser_open', { url: host + '/form' });
       const longSource = 'installed source '.repeat(400);
@@ -1118,7 +1110,8 @@ app
       const selected = await ok('browser_upload', {ref:item(page,'文件上传'),sourcePath:'browser-source.txt'});
       assert.equal(selected.status,'verified');assert.equal(events.at(-1).browser.action,'upload');
       page = await ok('browser_observe', {});
-      decision = approval => approval.manualOnly ? null : true;
+      setAll(true);
+      decision = approval => approval.manualOnly ? null : false;
       const downloadApprovalStart = events.length;
       const downloadResult = ok('browser_download', {ref:item(page,'下载成果')});
       await until(() => events.length > downloadApprovalStart && events.at(-1).manualOnly);
@@ -1126,11 +1119,13 @@ app
       assert(!service.status('aaaaaa').collapsed, 'keep the page visible during file confirmation');
       a.decidePermission(events.at(-1).requestId, 'approved', true);
       const downloaded = await downloadResult;
+      assert.equal(events.length,downloadApprovalStart+1,'only the received file needs confirmation with global auto-approval');
+      setAll(false);
       decision = () => true;
       assert(service.status('aaaaaa').collapsed, 'collapse only after the confirmed file is saved');
       assert.equal(downloaded.status,'completed');assert.equal(events.at(-1).manualOnly,true);assert.equal(downloaded.triggerVerified,false);
       assert.equal(fs.readFileSync(downloaded.path,'utf8'),'installed result');
-      console.log('PASS installed browser ZIP: real AshBridge write/upload/download tools, scoped approval, cwd binding and completed artifact');
+      console.log('PASS built-in browser: real AshBridge write/upload/download tools, scoped approval, cwd binding and completed artifact');
 
       // A lost renderer must release its approval without waiting for a user decision.
       page = await ok('browser_open', { url: host + '/form' });
@@ -1175,7 +1170,7 @@ app
       count = events.length;
       const waiting = call(a, 'browser_act', { action: 'click', ref: item(page, '提交申请') });
       await until(() => events.length > count);
-      await registry.setPluginEnabled(feature.pluginId, false);
+      await registry.close();
       assert((await waiting).isError);
       assert.equal(service.status('aaaaaa'), null);
       await until(() => win.contentView.children.length === 0);
@@ -1183,24 +1178,10 @@ app
       assert(!visible.some((t) => ['browser_open','browser_write','browser_upload','browser_download'].includes(t.name)));
       assert.equal(a.core.handlers.call('instruction:browser-automation'), '');
       assert((await call(a, 'browser_open', { url: host + '/docs' })).isError);
-      console.log(
-        'PASS disable: pending grant revoked, guest removed, tools hidden and outstanding session denied',
-      );
-      await registry.setPluginEnabled(feature.pluginId, true);
-      decision = () => true;
-      await ok('browser_open', { url: host + '/docs' });
-      await registry.uninstallPlugin(feature.pluginId, () => {}, () => {
-        installer.uninstall(feature.pluginId);
-        for (const bridge of bridges) bridge.uninstallPlugin(feature.pluginId);
-      });
-      assert.equal(service.status('aaaaaa'), null);
-      assert(!a.extCtx.agent.getTools().some(tool => tool.name === 'browser_open'));
-      assert(!registry.snapshot().features.some(entry => entry.pluginId === feature.pluginId));
-      console.log('PASS browser uninstall closes an open page and unloads tools in existing sessions');
+      console.log('PASS browser service shutdown: pending grant revoked, guest removed, tools hidden and outstanding session denied');
     } finally {
       for (const b of bridges) b.close();
       await registry?.close();
-      await installer?.close();
       service.close();
       win?.destroy();
       server?.closeAllConnections();

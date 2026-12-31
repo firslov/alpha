@@ -20,10 +20,10 @@ export default function activate(ctx) {
                 }
                 catch (e) {
                     execution?.signal?.throwIfAborted();
-                    results.push({ caption: input.caption, error: String(e.message || e) });
+                    results.push({ caption: input.caption, error: String(e?.message || e || 'Image publication failed') });
                 }
             }
-            const failed = results.every(r => r.error);
+            const failed = results.every(r => 'error' in r);
             return { content: JSON.stringify({ images: results, note: 'Include successful Markdown in your answer. Original image bytes are not added to model context.' }), exitCode: failed ? 1 : 0, isError: failed };
         }
     });

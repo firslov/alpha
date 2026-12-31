@@ -21,33 +21,29 @@ export function selectProjectProgress(features) {
     compare(a.feature.id, b.feature.id) || compare(a.resourceId, b.resourceId))[0];
 }
 
-// This is already a project-scoped host snapshot. Old descriptive activities
-// and ordinary conversation state never authorize a workflow signal.
-export function projectWorkflowCounts(project, selection) {
-  let running = 0, confirmation = 0, rejected = 0;
-  if (selection && Array.isArray(project.activities)) {
-    const members = new Set(project.sessionIds), seen = new Set();
-    const validCount = n => Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000;
-    for (const hint of project.activities) {
-      const progress = hint?.progress;
-      if (!progress || hint.pluginId !== selection.feature.pluginId || progress.resourceId !== selection.resourceId ||
-          !members.has(hint.sessionId) || (hint.projectId !== undefined && hint.projectId !== project.id)) continue;
-      if (!validCount(progress.running) || !validCount(progress.confirmation)) {
-        rejected++;
-        continue;
-      }
-      // Host activities are keyed by plugin + activity id, not by owner.
-      // For id-less snapshots only collapse identical owner/count tuples.
-      const key = typeof hint.id === 'string' && hint.id.trim() ? `id:${hint.id}` :
-        JSON.stringify([hint.sessionId, progress.running, progress.confirmation]);
-      if (seen.has(key)) {
-        rejected++;
-        continue;
-      }
-      seen.add(key);
-      running = Math.min(Number.MAX_SAFE_INTEGER, running + progress.running);
-      confirmation = Math.min(Number.MAX_SAFE_INTEGER, confirmation + progress.confirmation);
-    }
+// Older project plugins also sent an unscoped text hint per continuation.
+// Keep unrelated plugins' plain activity labels intact during upgrades.
+export function isLegacyContinuation(hint) {
+  return !hint?.pluginId && /^[a-f0-9]{64}$/.test(hint?.id) && /^[A-Za-z0-9_-]{1,64} · /.test(hint.label) &&
+    ['waiting','ready','queued','running','dispatching','prepared','paused','blocked','stalled','error'].includes(hint.state);
+}
+
+// Only the active resource owner can signal workflow status. Ordinary session
+// activity, legacy labels and project-wide chat counts are not workflow facts.
+export function projectWorkflow(project, source) {
+  if (!source || !project.activities?.length) return;
+  const states = ['confirmation', 'blocked', 'paused', 'running', 'review', 'waiting'];
+  const hints = [];
+  for (const hint of project.activities) {
+    const p = hint?.progress;
+    if (!p || hint.pluginId !== source.feature.pluginId || p.resourceId !== source.resourceId ||
+        !project.sessionIds.includes(hint.sessionId) || (hint.projectId && hint.projectId !== project.id) ||
+        ![p.running, p.confirmation].every(n => Number.isSafeInteger(n) && n >= 0)) continue;
+    const state = p.confirmation ? 'confirmation' : ['blocked','paused','review','waiting'].includes(hint.state)
+      ? hint.state : p.running ? 'running' : null;
+    if (state) hints.push({ state, label: hint.label === '工作流' ? '' : hint.label });
   }
-  return { running, confirmation, rejected };
+  if (!hints.length) return;
+  hints.sort((a,b) => states.indexOf(a.state) - states.indexOf(b.state));
+  return hints;
 }

@@ -17,6 +17,8 @@ const {once}=require('node:events');
    const settingsFile=path.join(e.dir,'settings.json');
    fs.writeFileSync(settingsFile,'{broken');
    assert((await fetch(url+'/api/config',{headers})).status===500,'corrupt settings were reported as an editable empty configuration');
+   fs.writeFileSync(settingsFile,'null');
+   assert((await fetch(url+'/api/settings/auto-approve',{headers})).status===500,'invalid approval settings must not be reported as off');
    fs.writeFileSync(settingsFile,JSON.stringify({providers:{preview:{apiKey:'fixture-only-key'}},custom:'keep'}));
    const configRead=await fetch(url+'/api/config',{headers});const configText=await configRead.text();assert(configRead.ok&&!configText.includes('fixture-only-key')&&JSON.parse(configText).custom==='keep','valid config recovery or key masking failed');
    const largeDir=path.join(e.dir,'large-directory');fs.mkdirSync(largeDir);for(let i=0;i<205;i++)fs.writeFileSync(path.join(largeDir,'file'+String(i).padStart(3,'0')),'');
@@ -26,24 +28,21 @@ const {once}=require('node:events');
    const good=await fetch(url+`/${data.instanceId}/submit`,{method:'POST',headers,body:'{"query":"hello"}'});assert(good.ok,'server did not survive malformed request');
    const badApproval=await fetch(url+'/api/settings/auto-approve',{method:'PUT',headers,body:JSON.stringify({autoApprove:'false'})});
    assert(badApproval.status===400,'invalid approval value accepted');
-   const exported=async()=>{
-     const result=await fetch(url+`/${data.instanceId}/export`,{headers});
-     assert(result.ok&&result.headers.get('cache-control')==='no-store','export unavailable or cacheable');
-     const value=await result.json();
-     assert(Object.keys(value).join()==='messages'&&Array.isArray(value.messages),'export exposed internal state');
-     return value.messages.map(m=>m.content);
+   const questions=async()=>{
+     const result=await fetch(url+`/events?subs=${data.instanceId}:all`,{headers});
+     assert(result.ok&&result.headers.get('cache-control').includes('no-cache'),'replay unavailable or cacheable');
+     const events=await require('./replay-fixture.cjs')(result);
+     assert(events.some(e=>e.meta.name==='hub:replay-starting'),'missing replay start');
+     return events.filter(e=>e.meta.name==='agent:query').map(e=>e.payload.query);
    };
-   assert((await exported()).join()==='hello','first question missing from export');
+   assert((await questions()).join()==='hello','first question missing from replay');
+   assert((await fetch(url+`/${data.instanceId}/export`,{headers})).status===404,'retired export still accessible');
    await fetch(url+`/${data.instanceId}/submit`,{method:'POST',headers,body:'{"query":"next"}'});
    for(const route of ['context/drop','context/rewind','fork']) {
      const retired=await fetch(url+`/${data.instanceId}/${route}`,{method:'POST',headers,body:JSON.stringify({indices:[0],toIndex:0})});
      assert(retired.status===404,'retired route remained available: '+route);
    }
-   assert((await exported()).join()==='hello,next','retired operations changed the conversation');
-   const sse=await fetch(url+`/events?subs=${data.instanceId}:all`,{headers});
-   const reader=sse.body.getReader();let text='';const timeout=setTimeout(()=>reader.cancel(),3000);
-   try { while(!text.includes('hub:replay-done')) { const {value,done}=await reader.read();if(done)break;text+=Buffer.from(value).toString(); } } finally {clearTimeout(timeout);await reader.cancel();}
-   assert(text.includes('hub:replay-starting')&&text.includes('hello'),'SSE replay missing: '+text);
+   assert((await questions()).join()==='hello,next','retired operations changed the conversation');
    const upload=await fetch(url+'/api/upload',{method:'POST',headers,body:JSON.stringify({sessionId:data.instanceId,data:'YQ==',mimeType:'image/png'})});
    assert(upload.ok&&(await upload.json()).id,'valid HTTP upload rejected');
    const unsupported=await fetch(url+`/${data.instanceId}/cwd`,{method:'PUT',headers,body:JSON.stringify({cwd:e.dir})});
@@ -51,6 +50,6 @@ const {once}=require('node:events');
    const deleted=await fetch(url+`/${data.instanceId}/`,{method:'DELETE',headers});assert(deleted.ok,'HTTP delete failed');
    const lateUpload=await fetch(url+'/api/upload',{method:'POST',headers,body:JSON.stringify({sessionId:data.instanceId,data:'YQ==',mimeType:'image/png'})});assert(lateUpload.status===404,'deleted session accepted upload');
    const retry=await fetch(url+`/${data.instanceId}/`,{method:'DELETE',headers});assert(retry.ok,'DELETE retry failed');
-   console.log('PASS real HTTP auth, origin guard, malformed requests, SSE, uploads, cwd capability idempotent deletion, approval validation, export and retired routes');
+   console.log('PASS real HTTP auth, origin guard, malformed requests, SSE, uploads, cwd capability idempotent deletion, approval validation and retired routes');
  } finally {await shutdown();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

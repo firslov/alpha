@@ -80,7 +80,10 @@ export class ProjectService extends ProjectStore {
 export function projectWorkingDirectory(project: Project, requested: unknown, expandHome: (value: string) => string): string {
     if (!project.cwd) throw new Error('Set the project root directory in Manage project before creating a conversation');
     const cwd = project.cwd;
-    if (requested !== undefined && (typeof requested !== 'string' || !path.isAbsolute(expandHome(requested.trim())) || path.relative(cwd, expandHome(requested.trim())) !== '')) throw new Error('New project conversations must use the project root directory');
+    if (requested !== undefined) {
+      const requestedRoot = typeof requested === 'string' ? expandHome(requested) : '';
+      if (!path.isAbsolute(requestedRoot) || path.relative(cwd, requestedRoot) !== '') throw new Error('New project conversations must use the project root directory');
+    }
     if (!path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error('Choose an existing absolute working directory');
     return cwd;
 }

@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   onUpdateDownloaded: (cb) => onChannel("update-downloaded", cb),
   onUpdateError: (cb) => onChannel("update-error", cb),
   notifyUpdaterReady: () => ipcRenderer.send("updater-ready"),
+  dismissDownloadedUpdate: version => ipcRenderer.send("updater-dismissed", version),
   /** Send theme change to main process to update native title bar */
   onThemeChange: (theme) => ipcRenderer.send("theme-changed", theme),
   openSessionWindow: (sessionId, pos) => ipcRenderer.invoke("open-session-window", sessionId, pos),

@@ -125,7 +125,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
     const base = `/api/plugin-resources/${encodeURIComponent(feature.pluginId)}/${encodeURIComponent(resourceId)}` +
         (options.projectId ? '?projectId=' + encodeURIComponent(options.projectId) : '');
     let disposed = false, busy = false, refreshing = true, view, editing = false, epoch = 0;
-    let readPosition = 'auto', expanded = new Set();
+    let readPosition = options.initialView ?? 'auto', expanded = new Set();
     const preserveView = options.keyedView === true && Boolean(options.projectId);
     let reviewDialog = null, reviewing = false, renderedLocale, readDraft, reviewDraft, reviewOrigin;
     let selected = null, previewDeleteCount = 0; // Local to this mounted page; never shared across projects.
@@ -165,6 +165,7 @@ export function mountResource(container, feature, resourceId, options = {}) {
         }
         return true;
     };
+    const focusSelector = 'button,input,select,textarea,summary,a.extension-resource-link';
     const restoreResourceFocus = (previous, revealFocus = false, wasVisible = false) => {
         if (options.inlineToggle || !previous || disposed || document.activeElement !== document.body)
             return;
@@ -173,11 +174,8 @@ export function mountResource(container, feature, resourceId, options = {}) {
         const key = focusKeys.get(previous);
         let target = content.contains(previous) && usable(previous) ? previous : null;
         if (!target && key) {
-            const matches = [...content.querySelectorAll('button,input,select,textarea,summary,a.extension-resource-link')]
-                .filter(el => focusKeys.get(el) === key && !el.disabled && !el.closest('[hidden]'));
-            // A generic view can omit rowId. Do not pick an arbitrary link when
-            // multiple rows share the same fallback identity and conversation.
-            const match = previous.matches('a.extension-resource-link') && matches.length !== 1 ? null : matches[0];
+            const matches = [...content.querySelectorAll(focusSelector)].filter(el => focusKeys.get(el) === key);
+            const match = matches.length === 1 && !matches[0].disabled && !matches[0].closest('[hidden]') ? matches[0] : null;
             if (match) {
                 // Reveal actions in rebuilt menus, but leave a focused summary's own menu closed.
                 for (let menu = match.matches('summary') ? null : match.closest('details'); menu && content.contains(menu); menu = menu.parentElement.closest('details'))
@@ -185,8 +183,8 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 if (usable(match)) target = match;
             }
         }
-        const revealDisplaced = wasVisible && target && !fullyVisible(target);
         target ||= [...content.querySelectorAll(':scope > .extension-resource-actions .resource-view-filter[aria-pressed="true"], :scope > .extension-resource-actions > button')].find(usable) || content;
+        const revealDisplaced = wasVisible && target !== content && !fullyVisible(target);
         if (target === content) content.tabIndex = -1;
         target.focus({ preventScroll: !revealFocus });
         if (revealDisplaced && document.activeElement === target)
@@ -215,12 +213,23 @@ export function mountResource(container, feature, resourceId, options = {}) {
     const button = (a, row) => { const b = node('button', 'p-btn extension-resource-action', a.label); b.type = 'button'; b.dataset.resourceAction = a.id;
     // Top-level actions can share an ID (Previous/Next). Use the label to
     // distinguish them without tying focus to values that change on each page.
-    focusKeys.set(b, JSON.stringify(row ? ['row', row.title, a.id, a.values] : ['action', a.id, a.label]));
+    focusKeys.set(b, JSON.stringify(row ? ['row', row.rowId ?? [row.section, row.title, row.conversationId], a.id, a.values] : ['action', a.id, a.label]));
     b.addEventListener('click', async () => {
         if (a.copyText === undefined) { void send({ action: a.id, values: a.values }, a.pendingLabel, b); return; }
         try { await navigator.clipboard.writeText(a.copyText); if (!disposed) feedback.textContent = local('已复制', 'Copied'); }
         catch { if (!disposed) feedback.textContent = local('复制失败，请手动复制显示的地址', 'Copy failed; copy the displayed address manually'); }
     }); return b; };
+    // Cancel returns focus before keyup. Don't let that same Enter press
+    // activate the restored action, even if a poll replaces its DOM node.
+    let cancelHeld = false;
+    content.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        if (!event.repeat) cancelHeld = false;
+        else if (cancelHeld) event.preventDefault();
+    }, true);
+    content.addEventListener('keyup', event => {
+        if (event.key === 'Enter') cancelHeld = false;
+    });
     const cancelReview = () => {
         const draft = reviewDraft;
         const origin = content.contains(document.activeElement) ? reviewOrigin ?? document.activeElement : null;
@@ -275,6 +284,9 @@ export function mountResource(container, feature, resourceId, options = {}) {
                 if (event.key === 'Enter' && event.repeat) event.preventDefault();
             });
             yes.addEventListener('click', () => void send({ confirm: data.confirmation.id }));
+            no.addEventListener('keydown', event => {
+                if (event.key === 'Enter') cancelHeld = true;
+            });
             no.addEventListener('click', cancelReview);
             actions.append(no, yes);
             if (reviewDialog) {
@@ -386,6 +398,11 @@ export function mountResource(container, feature, resourceId, options = {}) {
         if (previous === undefined && focused) previous = document.activeElement;
         // Sample before rebuilding: background refresh should only reveal focus it displaced.
         const wasVisible = !options.inlineToggle && !revealFocus && focused && previous === document.activeElement && fullyVisible(previous);
+        // A duplicate may disappear during refresh. Require a unique identity
+        // in the old view as well, not just among the surviving rows.
+        const oldKey = focusKeys.get(previous);
+        if (oldKey && [...content.querySelectorAll(focusSelector)].some(el => el !== previous && focusKeys.get(el) === oldKey))
+            focusKeys.delete(previous);
         rememberExpanded();
         content.replaceChildren();
         content.dataset.resourceScreen = v.form ? 'form' : 'list';

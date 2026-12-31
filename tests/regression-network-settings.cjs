@@ -47,6 +47,66 @@ test('overlapping global and session saves preserve both edits and ignore stale 
   assert.equal(ui.networkPolicy.peek().sessions.aabbcc,true);
 });
 
+test('only a successful network refresh supersedes earlier reads', async () => {
+  const initial = deferred(), refresh = deferred();
+  const reads = [initial.promise, refresh.promise, {ok:false,status:503}];
+  const e = env({globals:{document:{addEventListener(){}},window:{addEventListener(){}},fetch:() => reads.shift()}});
+  const ui = e.load('web/js/network-settings.js');
+  const pending = ui.loadNetworkPolicy();
+  await ui.loadNetworkPolicy(); // A later failed refresh must not leave the UI uninitialized.
+  const policy = {proxyEnabled:false,sessions:{aabbcc:true}};
+  refresh.resolve(ok(policy)); await pending;
+  assert.deepEqual(ui.networkPolicy.peek(),policy);
+  initial.resolve(ok({proxyEnabled:true,sessions:{}})); await settle();
+  assert.deepEqual(ui.networkPolicy.peek(),policy,'late initial response must not overwrite a newer success');
+});
+
+const stamped = (policy, version) => ({...ok(policy), headers:{get: name => name === 'X-asHub-Network-Version' ? version : null}});
+for (const newer of [true, false]) test(`a delayed PUT with failed follow-up respects a ${newer ? 'newer' : 'pre-commit'} broadcast snapshot`, async () => {
+  const saved = {proxyEnabled:false,sessions:{}}, broadcast = newer ? {proxyEnabled:false,sessions:{aabbcc:true}} : {proxyEnabled:true,sessions:{}};
+  const write = deferred(); let changed, reads = 0, notices = 0;
+  const e = env({globals:{document:{},window:{},
+    BroadcastChannel:class { set onmessage(fn) { changed = fn; } postMessage() { notices++; } },
+    fetch:async (_url,init) => {
+      if (init?.method === 'PUT') return write.promise;
+      if (++reads === 1) return stamped({proxyEnabled:true,sessions:{}},'hub:1');
+      if (reads === 2) return stamped(broadcast,newer ? 'hub:11' : 'hub:9');
+      return {ok:false,status:503};
+    }}});
+  const ui = e.load('web/js/network-settings.js'); await settle();
+  const pending = ui.saveNetworkPolicy(false); await settle();
+  changed(); await settle(); assert.deepEqual(ui.networkPolicy.peek(),broadcast);
+  write.resolve(stamped(saved,'hub:10')); await pending; await settle();
+  assert.deepEqual([notices,reads],[1,3]);
+  assert.deepEqual(ui.networkPolicy.peek(),newer ? broadcast : saved);
+});
+
+test('a restarted hub can reset snapshot numbers without reviving old responses', async () => {
+  const initial = deferred(), fresh = {proxyEnabled:false,sessions:{}};
+  const reads = [stamped({proxyEnabled:true,sessions:{}},'old:21'),initial.promise,stamped(fresh,'new:1')];
+  const e = env({globals:{window:{},document:{},fetch:() => reads.shift()}});
+  const ui = e.load('web/js/network-settings.js'); await settle();
+  const pending = ui.loadNetworkPolicy(); await ui.loadNetworkPolicy();
+  initial.resolve(stamped({proxyEnabled:true,sessions:{}},'old:22')); await pending;
+  assert.deepEqual(ui.networkPolicy.peek(),fresh);
+});
+
+test('a rejected edit does not discard a pending refresh from another window', async () => {
+  const refresh = deferred(); let reads = 0, changed;
+  const e = env({globals:{document:{addEventListener(){}},window:{addEventListener(){}},
+    BroadcastChannel:class { set onmessage(fn) { changed = fn; } },
+    fetch:async (_url, init) => {
+      if (init?.method === 'PUT') return {ok:false,status:409};
+      return ++reads === 1 ? ok({proxyEnabled:true,sessions:{}}) : refresh.promise;
+    }}});
+  const ui = e.load('web/js/network-settings.js'); await settle();
+  changed(); assert.equal(reads,2);
+  await assert.rejects(ui.saveNetworkPolicy(false,'aabbcc'),/HTTP 409/);
+  refresh.resolve(ok({proxyEnabled:false,sessions:{}})); await settle();
+  assert.equal(ui.networkPolicy.peek().proxyEnabled,false,'confirmed global change was lost');
+  assert.deepEqual(ui.networkPolicy.peek().sessions,{});
+});
+
 test('a failed save leaves the confirmed state intact and does not block the next save', async () => {
   let puts = 0;
   const e = env({globals:{document:{addEventListener(){}},window:{addEventListener(){}},fetch:async (_url,init) => {
@@ -70,7 +130,7 @@ for (const succeeds of [true, false]) test(`recreated sidebar proxy buttons reco
   const { signal, effect } = e.load('web/vendor/signals-core.js');
   const networkPolicy = signal({proxyEnabled:true,sessions:{}});
   Object.assign(e.context, {
-    networkPolicy, effect, t: key => key, toast() {},
+    networkPolicy, effect, icon: e.load('web/js/icons.js').icon, t: key => key, toast() {},
     document: {createElement: () => new El()},
     sessionList: {querySelectorAll: () => buttons},
     saveNetworkPolicy: async (enabled, id) => {

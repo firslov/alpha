@@ -11,7 +11,7 @@ const timeout = setTimeout(() => app.exit(1), 30000);
 app.whenReady().then(async () => {
   const providers = [
     { name: 'codex', models: [{ id: 'deep', thinkingLevels: ['high', 'max'] }] },
-    { name: 'local', models: ['costly', 'cheap'].map(id => ({ id, thinkingLevels: ['low', 'medium', 'high'] })) },
+    { name: 'local', models: ['first', 'second'].map(id => ({ id, thinkingLevels: ['low', 'medium', 'high'] })) },
     { name: 'other', models: [{ id: 'plain', thinkingLevels: [] }] }
   ];
   const writes = [];
@@ -30,7 +30,7 @@ app.whenReady().then(async () => {
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end(); }
     let data = fs.readFileSync(file);
     if (file.endsWith('.html')) data = data.toString().replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
-    if (path.basename(file) === 'projects.js') data = data.toString() + '\nexport { newProjectChat, modelPrices };';
+    if (path.basename(file) === 'projects.js') data = data.toString() + '\nexport { newProjectChat };';
     if (path.basename(file) === 'codex-quota.js') data = data.toString() + `
       window.setQuota = remaining => {
         const state = quotas.get('codex');
@@ -47,18 +47,11 @@ app.whenReady().then(async () => {
     await win.loadURL(`http://127.0.0.1:${server.address().port}`);
     const js = code => win.webContents.executeJavaScript(code);
     await js(`(async () => {
-      const { newProjectChat, modelPrices } = await import('/js/projects.js');
+      const { newProjectChat } = await import('/js/projects.js');
       const { recommendRoute } = await import('/js/project-routing.js');
       document.documentElement.lang = 'en';
       const catalog = ${JSON.stringify(providers)}.flatMap(p => p.models.map(m => ({ ...m, provider: p.name })));
       window.route = opts => recommendRoute({ catalog, title: 'architecture', ...opts });
-      window.checkPrices = raw => {
-        localStorage.setItem('project-usage.prices.v1:["other","plain"]', raw);
-        const card = document.createElement('div');
-        modelPrices(card, { provider: 'other', model: 'plain', input: 1e6, cached: 0, output: 0 });
-        const values = Array.from(card.querySelectorAll('input'), field => field.value);
-        return [values, route({ mode: 'auto', provider: 'other' }).reason];
-      };
       window.q = sel => document.querySelector('dialog ' + sel);
       window.set = (name, value) => {
         const field = q('[name=' + name + ']'); field.value = value;
@@ -70,31 +63,17 @@ app.whenReady().then(async () => {
         newProjectChat({ id, cwd: '/fixture' });
       };
       window.model = () => q('.project-model-toggle').textContent;
-      localStorage.setItem('project-usage.prices.v1:["local","costly"]', '["10","1","5"]');
-      localStorage.setItem('project-usage.prices.v1:["local","cheap"]', '["1","0","2"]');
+      // Retired rates must not influence provider selection or break ties.
+      localStorage.setItem('project-usage.prices.v1:["local","first"]', '["10","1","5"]');
+      localStorage.setItem('project-usage.prices.v1:["local","second"]', '["1","0","2"]');
     })()`);
     const wait = async code => {
       for (let i = 0; i < 150; i++) { if (await js(code)) return; await new Promise(r => setTimeout(r, 20)); }
       throw Error('Timeout: ' + code);
     };
     const ready = `q('[name=routingProvider]').options.length === 4`;
-    const checkPrices = raw => js(`checkPrices(${JSON.stringify(raw)})`);
-    for (const bad of ['', ' ', '0x10', '0b10', '0o10', '-1', '1e999', null, 0]) {
-      const [values, reason] = await checkPrices(JSON.stringify([bad, '0', '2']));
-      assert.deepEqual(values, ['', '0', '2']);
-      assert.match(reason, /Local price unknown/);
-    }
-    for (const raw of ['{', '["1","2"]', '["1","2","3","4"]']) {
-      const [values, reason] = await checkPrices(raw);
-      assert.deepEqual(values, ['', '', '']);
-      assert.match(reason, /Local price unknown/);
-    }
-    const [values, reason] = await checkPrices('[".5","0","1.25e-1"]');
-    assert.deepEqual(values, ['.5', '0', '1.25e-1']);
-    assert.match(reason, /\$0\.625 /);
-    await js(`localStorage.removeItem('project-usage.prices.v1:["other","plain"]')`);
     assert.deepEqual(await js(`['查找定义','fix bug','架构迁移','independent review'].map(title => route({ title }).type)`), ['lookup','development','architecture','review']);
-    assert.equal(await js(`route({quota:'5h 8% · 7d 85%'}).choice.model.id`), 'cheap');
+    assert.equal(await js(`route({quota:'5h 8% · 7d 85%'}).choice.model.id`), 'first');
     assert.equal(await js(`route({mode:'auto', provider:'codex', quota:'5h 0%'}).choice`), null);
     assert.equal(await js(`route({mode:'auto', provider:'missing'}).choice`), null);
     assert.equal(await js(`route({mode:'auto', provider:'other'}).choice.thinking`), 'default');
@@ -103,23 +82,36 @@ app.whenReady().then(async () => {
     assert.equal(await js(`q('[name=routingMode]').value`), 'recommend');
     assert.match(await js(`set('title','复杂架构'); q('[aria-live=polite]').textContent`), /deep · codex · max/);
     assert.equal(await js(`set('routingMode','auto'); model()`), initial);
-    assert.equal(await js(`set('routingProvider','local'); model()`), 'cheap · local');
-    assert.match(await js(`set('routingTask','lookup'); q('[aria-live=polite]').textContent`), /\$3.*cheap · local · low/);
+    assert.equal(await js(`set('routingProvider','local'); model()`), 'first · local');
+    assert.match(await js(`set('routingTask','lookup'); q('[aria-live=polite]').textContent`), /first · local · low/);
     assert.equal(await js(`set('routingMode','manual'); model()`), initial);
     await js(`set('routingMode','auto'); q('[data-choice=medium]').click(); set('title','review'); set('routingTask','review')`);
     assert.equal(writes.length, 0);
     await js(`q('.primary').click()`); await wait(`q('.project-error').textContent.includes('fixture')`);
-    assert.deepEqual(writes.shift(), ['/api/projects/session', { projectId:'a', cwd:'/fixture', title:'review', isolated:false, provider:'local', model:'cheap', thinking:'medium' }]);
+    assert.deepEqual(writes.shift(), ['/api/projects/session', { projectId:'a', cwd:'/fixture', title:'review', isolated:false, provider:'local', model:'first', thinking:'medium' }]);
     await js(`start('b')`); await wait(ready);
     assert.equal(await js(`q('[name=routingMode]').value`), 'recommend');
     await js(`set('routingMode','manual'); start('a')`); await wait(ready);
-    assert.equal(await js('model()'), 'cheap · local');
+    assert.equal(await js('model()'), 'first · local');
     assert.equal(await js(`q('.project-model-toggle').click(); q('.project-model-option[data-choice=default]').click(); set('title','lookup'); model()`), initial);
     await js(`start('b')`); await wait(ready);
     assert.equal(await js(`q('[name=routingMode]').value`), 'manual');
+    // A mode change while the saved provider is absent is not a revocation.
+    await js(`start('temporary')`); await wait(ready);
+    await js(`set('routingMode','auto'); set('routingProvider','other')`);
+    const offline = providers.pop();
+    await js(`start('temporary')`); await wait(`q('[name=routingProvider]').options.length === 3`);
+    assert.deepEqual(await js(`set('routingMode','manual'); set('routingMode','auto'); [q('[name=routingProvider]').value, model()]`), ['', initial]);
+    providers.push(offline);
+    await js(`start('temporary')`); await wait(ready);
+    assert.deepEqual(await js(`[q('[name=routingProvider]').value, model()]`), ['other', 'plain · other']);
+    await js(`set('routingProvider',''); start('temporary')`); await wait(ready);
+    assert.deepEqual(await js(`[q('[name=routingProvider]').value, model()]`), ['', initial]);
     await js(`start('quota')`); await wait(ready);
     assert.equal(await js(`setQuota(80); set('title','architecture'); set('routingMode','auto'); set('routingProvider','codex'); model()`), 'deep · codex');
+    assert.equal(await js(`q('[data-choice=max]').focus(); document.activeElement.dataset.choice`), 'max');
     assert.deepEqual(await js(`setQuota(0); [model(), q('[name=routingProvider]').value, !!q('[data-choice=max]')]`), [initial, 'codex', false]);
+    assert.equal(await js(`document.activeElement.dataset.choice`), 'default', 'removed effort must leave focus on its fallback');
     assert.equal(await js(`setQuota(80); model()`), 'deep · codex');
     assert.deepEqual(await js(`q('[data-choice=high]').click(); setQuota(0); [model(), q('[data-choice=high]').ariaPressed]`), ['deep · codex', 'true']);
     assert.equal(writes.length, 0);
@@ -132,7 +124,7 @@ app.whenReady().then(async () => {
     release(); await wait(ready);
     assert.equal(writes.length, 0);
     await js(`q('.primary').click()`); await wait(`q('.project-error').textContent.includes('fixture')`);
-    assert.deepEqual(writes.shift(), ['/api/projects/session', { projectId:'a', cwd:'/fixture', title:'lookup', isolated:false, provider:'local', model:'cheap', thinking:'low' }]);
+    assert.deepEqual(writes.shift(), ['/api/projects/session', { projectId:'a', cwd:'/fixture', title:'lookup', isolated:false, provider:'local', model:'first', thinking:'low' }]);
     // Keep the catalog pending through manual submission; only the renderer timeout can unblock loading.
     hold = new Promise(resolve => { release = resolve; });
     try {
@@ -162,7 +154,7 @@ app.whenReady().then(async () => {
     assert(await js(`q('.project-model-option[data-choice=default]').ariaPressed==='true'`));
     assert.equal(await js(`q('[data-choice^="backend:"]')`),null);
     assert.deepEqual(writes, []);
-    console.log('PASS isolated routing, prices/quota, consent, preferences, explicit choices and delayed catalog');
+    console.log('PASS isolated routing, stable catalog order/quota, consent, preferences, explicit choices and delayed catalog');
   } finally {
     clearTimeout(timeout); win?.destroy(); server.close(); server.closeAllConnections();
     fs.rmSync(tmp, { recursive: true, force: true });

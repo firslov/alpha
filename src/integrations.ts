@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AgentShellCore, LlmClient } from 'agent-sh';
 import { isExternalConversationKind, type BridgeFactory, type SessionKind } from './bridges/types.js';
+import { ACP_CATALOG_TIMEOUT_MS, AcpStartupError } from './bridges/acp.js';
 
 export class BackendUnavailable extends Error {}
 // Reserved historical identities, not implementations. Without these, an old
@@ -12,7 +13,12 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), 'builtin-pl
 export interface IntegrationModel {
   id: string; modalities?: ('text' | 'image')[]; reasoning?: boolean; contextWindow?: number; reasoningLevels?: string[]; current?: true;
 }
-interface Provider { id: string; models: IntegrationModel[]; reasoningFormat?: 'effort'; transport?: 'acp'; defaultModel?: string; unavailable?: true }
+interface Provider {
+  id: string; models: IntegrationModel[]; reasoningFormat?: 'effort'; transport?: 'acp'; defaultModel?: string;
+  unavailable?: true; unavailableCode?: AcpStartupError['code']; unavailableReason?: string;
+  /** Display only. Never advertise stale IDs as selectable models. */
+  cachedModelIds?: string[];
+}
 export interface LocalModelRequest {
   /** Stable only for the current kernel run, including its tool follow-ups. */
   run: object;
@@ -22,11 +28,13 @@ export interface LocalModelRequest {
     scope: AbortSignal; dynamicPrefix: number; integration?: AbortSignal; autoCompacted?: boolean;
     /** Assignment history is projected afresh between turns, not between tool receipts. */
     noReuse?: boolean;
+    /** Only the host's visible, lossless conversation_history can resolve references. */
+    canRecall?: boolean;
     /** Close-time fallback, deduplicated against the kernel's consumed usage group. */
     settleUsage?: (usage: LocalModelChunk['usage'], group: object) => void;
   };
   /** Revoke a pending kernel tool when the upstream cancels or disconnects. */
-  interruptTools?: () => void;
+  interruptTools?: (cause: 'wait' | 'tool' | 'disconnect') => void;
   model: string;
   effort?: string;
   /** Shared child preset when discovery was unavailable; only if offered. */
@@ -149,23 +157,36 @@ export async function refreshLocalModels(provider?: string, retry = false) {
     if (initial?.transport !== 'acp' || (provider && initial.id !== provider) || !runtime || failures.has(d.id)) continue;
     if (!retry && (runtime.expires ?? 0) > Date.now()) continue;
     runtime.pending ??= (async () => {
-      const signal = AbortSignal.any([runtime.scope.signal, AbortSignal.timeout(10_000)]);
+      const signal = AbortSignal.any([runtime.scope.signal, AbortSignal.timeout(ACP_CATALOG_TIMEOUT_MS)]);
       let models: IntegrationModel[] = [];
+      let failure: AcpStartupError | undefined;
       try {
         const plugin = await load(d.entry);
         signal.throwIfAborted();
-        models = await plugin.readModels?.(runtime.resolveProxy, signal) ?? [];
+        if (!plugin.readModels) throw new AcpStartupError('catalog');
+        models = await plugin.readModels(runtime.resolveProxy, signal);
+        if (!models.length) throw new AcpStartupError('catalog_empty');
         // Only enrich IDs actually reported by this account. A CLI-reported
         // window wins over the descriptor, including a smaller context limit.
         for (const model of models) {
           const fallback = d.restoreModels?.find(m => m.id === model.id)?.contextWindow;
           if (fallback && !model.contextWindow) model.contextWindow = fallback;
         }
-      } catch { /* Do not advertise stale choices after a failed account lookup. */ }
+      } catch (error) {
+        failure = error instanceof AcpStartupError ? error : new AcpStartupError('catalog');
+      }
       if (runtime.scope.signal.aborted) return;
-      const catalog: Provider = models.length && !signal.aborted
-        ? { ...initial, models, defaultModel: models.find(m => m.current)?.id }
-        : { ...initial, models: [], unavailable: true };
+      if (signal.aborted) failure = new AcpStartupError('catalog', true);
+      // Limit fallback to transient discovery failures within this desktop
+      // registry. Authentication changes and authoritative empty lists clear it.
+      const previous = runtime.catalog;
+      const cachedModelIds = failure && (failure.code.endsWith('_timeout') ||
+        ['catalog', 'initialize', 'session_new'].includes(failure.code))
+        ? previous?.cachedModelIds ?? previous?.models.map(m => m.id) : undefined;
+      const catalog: Provider = failure
+        ? { ...initial, models: [], unavailable: true, unavailableCode: failure.code, unavailableReason: failure.message,
+            ...(cachedModelIds?.length && {cachedModelIds}) }
+        : { ...initial, models, defaultModel: models.find(m => m.current)?.id };
       if (JSON.stringify(runtime.catalog) !== JSON.stringify(catalog)) {
         runtime.catalog = catalog;
         liveRevision++;

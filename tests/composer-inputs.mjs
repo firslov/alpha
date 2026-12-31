@@ -35,6 +35,10 @@ test('disable, deletion, lifecycle and late results cannot resurrect cancelled j
  await f.call(f.route,f.payload);f.dispose();resolve('late');await new Promise(r=>setTimeout(r,15));
  assert.equal((await f.call(f.route)).state,'cancelled');assert.equal((await f.call(f.route)).text,undefined);
  assert.equal((await f.call(f.route,f.payload)).status,409);
+ f.service.bind('fixture',f.owner.signal).register('input',{...f.input,transform:async()=> 'replacement'});
+ const next=f.route.slice(0,-36)+randomUUID(),rev=(await f.call('/aaaa/composer-inputs'))[0].revision;
+ await f.call(next,{...f.payload,revision:rev});f.dispose();
+ assert.equal((await f.call(next)).text,'replacement','stale disposer cancelled new input');
  const g=await fixture(t,()=>new Promise(r=>resolve=r));await g.call(g.route,g.payload);g.sessions.delete('aaaa');resolve('deleted');
  await new Promise(r=>setTimeout(r,15));assert.equal((await g.call(g.route)).status,403);
 });
@@ -59,6 +63,42 @@ test('the catalog carries optional English labels and rejects malformed localiza
  assert(!Object.hasOwn(catalog[1], 'labelEn'));
  assert(!Object.hasOwn(catalog[1], 'descriptionEn'));
 });
+test('registered class input retains prototype metadata and the original transform receiver',async t=>{
+ const f=await fixture(t,async()=>''), register=f.service.bind('fixture',f.owner.signal).register;
+ class Voice {
+  #prefix='voice'; label='语音'; description='test'; kind='audio'; maxDuration=60; maxBytes=1000;
+  get labelEn(){ return 'Voice'; }
+  async transform({sessionId}){return this.#prefix+':'+sessionId;}
+ }
+ // A callable need not expose Function.prototype.bind as its own .bind.
+ Object.defineProperty(Voice.prototype.transform,'bind',{value:()=>undefined});
+ register('voice',new Voice());
+ const input=(await f.call('/aaaa/composer-inputs'))[1],route='/aaaa/composer-inputs/'+input.id+'/'+randomUUID();
+ assert.equal((await f.call(route,{...f.payload,revision:input.revision})).state,'pending');
+ await wait(async()=> (await f.call(route)).state!=='pending');
+ const result=await f.call(route);assert.equal(result.state,'done',result.error);assert.equal(result.text,'voice:aaaa');
+ assert.equal(input.labelEn,'Voice');
+ const owner=new AbortController(), stopped=f.service.bind('fixture',owner.signal);
+ class Unloaded extends Voice { get labelEn(){ owner.abort(); return 'Offline'; } }
+ const before=await f.call('/aaaa/composer-inputs');assert.equal(before.status,200);
+ assert.throws(()=>stopped.register('unloaded',new Unloaded()),{name:'AbortError'});
+ assert.deepEqual(await f.call('/aaaa/composer-inputs'),before);
+});
+test('unreadable plugin error fields still settle an input with a usable receipt', async t => {
+ const broken = () => { throw Error('unavailable error field'); };
+ for (const [reason,expected] of [[{get message(){return broken();}},'转写失败'],[{message:'legacy',get code(){return broken();}},'legacy']]) {
+  const f=await fixture(t,async()=>{throw reason;});
+  await f.call(f.route,f.payload);
+  const result=await wait(async()=>{const r=await f.call(f.route);if(r.state==='error')return r;});
+  assert.deepEqual(result,{status:200,state:'error',error:expected});
+ }
+ // Reading a plugin error can synchronously unregister that same input.
+ const f=await fixture(t,async()=>{throw {get message(){f.dispose();return 'obsolete';},code:'stale'};});
+ await f.call(f.route,f.payload);
+ const cancelled=await wait(async()=>{const r=await f.call(f.route);if(r.state!=='pending')return r;});
+ assert.deepEqual(cancelled,{status:200,state:'cancelled'});
+});
+
 test('an optional bounded error code accompanies the legacy error until cancellation', async t => {
  for (const code of ['providerAuth', 'code with details', 'a'.repeat(41)]) {
   const f = await fixture(t, async () => { throw Object.assign(Error('legacy error text'), {code}); });

@@ -1,4 +1,5 @@
 import { t } from "./i18n.js";
+import { icon } from './icons.js';
 import { toast } from "./toast.js";
 import { activeSession } from "./session-manager.js";
 import { effect } from "../vendor/signals-core.js";
@@ -16,7 +17,6 @@ const skillsSourceTabs = document.getElementById("skills-source-tabs");
 let allSkills = [];
 let catalogSource = null;
 let catalogPartial = false;
-let installed = new Set();
 let installedPaths = new Map();
 let installedSources = new Map();
 let installedCwd = null;
@@ -54,6 +54,7 @@ skillsTabs?.addEventListener("click", (e) => {
   const tab = e.target.closest(".p-seg-item");
   if (!tab) return;
   const panel = tab.dataset.tab;
+  if (skillsCount) skillsCount.hidden = panel !== 'market';
   skillsTabs.querySelectorAll(".p-seg-item").forEach((t) => t.classList.toggle("active", t === tab));
   document.getElementById("skills-panel-market")?.toggleAttribute("hidden", panel !== "market");
   document.getElementById("skills-panel-installed")?.toggleAttribute("hidden", panel !== "installed");
@@ -148,7 +149,7 @@ const renderSkills = (query) => {
     const meta = [s.author, s.updated, ...(s.topics || [])].filter(Boolean).map(esc).join(" · ");
     return `<div class="p-card sk-card">
       <div class="sk-card-head">
-        <span class="sk-badge">${esc(label.trim().charAt(0) || "?")}</span>
+        <span class="sk-badge" aria-hidden="true">${esc(Array.from(label.trim()).slice(0, 2).join('') || '?')}</span>
         <span class="sk-name" title="${esc(label)}">${esc(label)}</span>
         <button class="p-btn sk-install ${isInstalled ? "installed" : ""}" data-id="${esc(s.id)}" data-name="${esc(s.name)}">
           ${conflict ? t("skills.source.conflict") : isInstalled ? t("skills.installed") : t("skills.install")}
@@ -179,7 +180,6 @@ const renderSkills = (query) => {
         btn.textContent = "...";
         try {
           if (!await uninstall(name, { path: paths.get(name), cwd, sourceId: sourceId(id) }) || cwd !== skillsCwd()) return;
-          installed.delete(name);
           installedPaths.delete(name);
           installedSources.delete(name);
           sources.delete(name);
@@ -196,7 +196,6 @@ const renderSkills = (query) => {
           const d = await r.json();
           if (cwd !== skillsCwd()) return;
           if (d.ok) {
-            installed.add(name);
             if (d.sourceId) { sources.set(name, d.sourceId); installedSources.set(name, d.sourceId); }
             if (typeof d.path === "string") { paths.set(name, d.path); installedPaths.set(name, d.path); }
             btn.textContent = t("skills.installed");
@@ -224,9 +223,10 @@ const refreshInstalled = async () => {
   if (!installedList) return;
   const request = ++installedFetchSeq;
   const cwd = skillsCwd();
+  const installedCount = document.getElementById('skills-installed-count');
+  if (installedCount && installedCwd !== cwd) installedCount.textContent = '';
   // Disable the previous project's actions while this project's list loads.
   if (installedCwd !== cwd) {
-    installed = new Set();
     installedPaths = new Map();
     installedSources = new Map();
     installedCwd = null;
@@ -239,16 +239,14 @@ const refreshInstalled = async () => {
     if (request !== installedFetchSeq || cwd !== skillsCwd()) return;
     const list = d.installed || [];
     installedCwd = cwd;
-    installed = new Set(list.map((s) => s.name));
+    if (installedCount) installedCount.textContent = String(list.length);
     installedPaths = new Map(list.map(s => [s.name, s.path]));
     installedSources = new Map(list.map(s => [s.name, s.sourceId]));
     installedList.innerHTML = list.length
       ? list.map((s) => `<div class="p-row sk-installed-row">
           <span class="p-row-main" title="${esc(s.path)}">${esc(s.name)}</span>
           <button class="p-icon-btn danger sk-remove" data-name="${esc(s.name)}" title="${t("skills.uninstall")}">
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-              <line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/>
-            </svg>
+            ${icon('close', {size: 'mic'})}
           </button>
         </div>`).join("")
       : `<div class="p-empty">${t("skills.none")}</div>`;
@@ -261,7 +259,11 @@ const refreshInstalled = async () => {
         btn.disabled = true;
         try {
           if (!await uninstall(name, { path: paths.get(name), cwd }) || cwd !== skillsCwd()) return;
-          installed.delete(name);
+          if (installedPaths.get(name) === paths.get(name)) {
+            installedPaths.delete(name);
+            installedSources.delete(name);
+            if (installedCount) installedCount.textContent = String(installedPaths.size);
+          }
           refreshInstalled();
           renderSkills(skillsSearch?.value || "");
         } catch {
@@ -288,7 +290,6 @@ const invalidateProjectSkills = () => {
   ++skillsFetchSeq;
   ++installedFetchSeq;
   installedCwd = null;
-  installed = new Set();
   installedPaths = new Map();
   installedSources = new Map();
   if (skillsOverlay && !skillsOverlay.hidden) refreshSkills();

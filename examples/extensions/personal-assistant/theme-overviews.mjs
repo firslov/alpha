@@ -1,6 +1,6 @@
 import { hasUnboundProjectDecision, projectDecisionPhraseLength, projectEvidenceRightBoundary, projectMentionForms, projectNameLeftBoundary } from './project-mentions.mjs';
 import { createHash } from 'node:crypto';
-import { completeHistory, eligibleOriginal, originalGuard, overlapsClaim } from './history-retrieval.mjs';
+import { completeHistory, eligibleOriginal, originalGuard } from './history-retrieval.mjs';
 import { canonicalEvidence, segmentEvents } from './events.mjs';
 import { hasDistantProjectEvidence, parseProjectDecisions, projectDecisionContext, projectDecisionRequest } from './theme-decision-model.mjs';
 import { validProjectDecisionReview } from './store.mjs';

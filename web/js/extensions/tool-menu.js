@@ -1,5 +1,6 @@
 // Sidebar placement belongs to the desktop host; plugin manifests only supply panel entries.
 import { t } from '../i18n.js';
+import { icon } from '../icons.js';
 import { toast } from '../toast.js';
 
 const storageKey = 'ash.toolbar.unpinned';
@@ -42,12 +43,11 @@ export function mountToolMenu(rail) {
   const trigger = document.createElement('button');
   trigger.type = 'button';
   trigger.className = 'toolbar-btn rail-more';
-  trigger.innerHTML =
-    '<svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.25"/><circle cx="9" cy="9" r="1.25"/><circle cx="14" cy="9" r="1.25"/></svg><span></span>';
+  trigger.innerHTML = icon('more', {size: 'std'}) + '<span></span>';
   const menu = document.createElement('div');
   menu.popover = 'auto';
   menu.id = 'rail-tool-menu';
-  menu.className = 'rail-tool-menu';
+  menu.className = 'rail-tool-menu p-popover';
   trigger.setAttribute('popovertarget', menu.id);
   trigger.setAttribute('aria-controls', menu.id);
   rail.insertBefore(trigger, rail.querySelector('#plugins-toggle'));
@@ -87,7 +87,12 @@ export function mountToolMenu(rail) {
       focusId = previous.closest('[data-tool]')?.dataset.tool;
       focusPin = previous.hasAttribute('aria-pressed');
     }
-    menu.replaceChildren();
+    const header = document.createElement('header');
+    const hint = document.createElement('small');
+    header.textContent = t('rail.manage');
+    hint.textContent = t('rail.pinHint');
+    header.append(hint);
+    menu.replaceChildren(header);
     for (const btn of controls()) {
       const row = document.createElement('div');
       row.dataset.tool = btn.id;
@@ -96,8 +101,8 @@ export function mountToolMenu(rail) {
       open.type = pin.type = 'button';
       const name = btn.getAttribute('aria-label') || btn.title;
       open.textContent = name;
-      const icon = btn.querySelector('svg')?.cloneNode(true);
-      if (icon) open.prepend(icon);
+      const glyph = btn.querySelector('svg')?.cloneNode(true);
+      if (glyph) open.prepend(glyph);
       open.classList.toggle('active', btn.getAttribute('aria-expanded') === 'true');
       open.onclick = () => {
         launched = btn;
@@ -107,7 +112,8 @@ export function mountToolMenu(rail) {
       const pinned = !unpinned.has(btn.id);
       pin.setAttribute('aria-label', t('rail.pin') + ' · ' + name);
       pin.setAttribute('aria-pressed', String(pinned));
-      pin.textContent = t(pinned ? 'rail.pinned' : 'rail.pin');
+      pin.title = t(pinned ? 'rail.pinned' : 'rail.pin');
+      pin.innerHTML = icon('pin', {duotone:pinned});
       pin.onclick = () => {
         setToolPinned(btn.id, !pinned);
         renderMenu(btn.id);

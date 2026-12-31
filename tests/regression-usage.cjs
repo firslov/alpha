@@ -96,7 +96,8 @@ for (const contents of ['broken', '{"enabled":true}']) {
 
 test('Updater keeps the Alpha feed on errors, during download and after the old cooldown', () => {
   const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
-  const setupCode = source.slice(source.indexOf('function setupAutoUpdater()'), source.indexOf('function setupIPC()'));
+  const setupCode = source.slice(source.indexOf('let availableUpdateVersion'), source.indexOf('// MRU order')) +
+    source.slice(source.indexOf('function setupAutoUpdater()'), source.indexOf('function setupIPC()'));
   const [base] = source.match(/const UPDATE_BASE_URL = [^;]+;/);
   const feeds = [], errors = [], progress = [];
   let time = 1000000, checks = 0;

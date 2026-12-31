@@ -24,6 +24,30 @@ function kernel(t) {
   return { ctx, handlers: core.handlers, a: pluginScope(ctx, owned), b: pluginScope(ctx) };
 }
 
+test('uninstall retires the desktop ownership marker on retained tool snapshots', async t => {
+  const { ctx } = kernel(t);
+  const dir = fs.mkdtempSync(path.join(home, 'desktop-'));
+  const id = 'ashub-desktop-control', root = path.join(dir, 'extensions', id);
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: id, type: 'module', version: '1.0.0' }));
+  fs.writeFileSync(path.join(root, 'ashub-plugin.json'), JSON.stringify({ id, schemaVersion: 2,
+    entries: { session: 'index.js', application: 'app.mjs' }, configNamespaces: [] }));
+  fs.writeFileSync(path.join(root, 'app.mjs'), '');
+  fs.writeFileSync(path.join(root, 'index.js'), `export default ctx => ctx.services.desktopControl.registerTool({
+    name: 'desktop_fixture', description: 'fixture', input_schema: { type: 'object' }, execute() {} });`);
+  const { PluginRuntime } = await import('../dist/plugin-runtime.js');
+  const runtime = new PluginRuntime(path.join(dir, 'settings.json'), undefined, undefined, undefined, undefined, undefined, async () => false);
+  t.after(() => runtime.close());
+  await runtime.load(ctx);
+  const tool = ctx.agent.getTools().find(item => item.name === 'desktop_fixture');
+  assert(tool && runtime.ownsDesktopTool(tool));
+  const plugin = runtime.status.find(entry => entry.name === id);
+  assert.equal(plugin?.state, 'loaded');
+  runtime.uninstall(plugin.id);
+  assert(!ctx.agent.getTools().some(item => item.name === tool.name));
+  assert.equal(runtime.ownsDesktopTool(tool), false);
+});
+
 function absent(handlers, ...keys) {
   for (const key of keys) {
     assert.equal(handlers.hasBase(key), false, key);
@@ -64,7 +88,14 @@ test('explicit tool removal and unload release execution and schema without dele
   absent(handlers, schema);
   off();
   b.ctx.agent.registerTool(tool);
+  b.ctx.agent.registerTool({...tool,name:'other_probe'});
+  a.ctx.onDispose(()=>a.ctx.agent.unregisterTool('other_probe'));
+  const removed=[];
+  ctx.bus.on('command:unregister',({name})=>removed.push(name));
+  a.ctx.onDispose(()=>a.ctx.bus.emit('command:unregister',{name:'other_probe'}));
   a.dispose();
+  assert.deepEqual(removed,[]);
+  assert.equal(ctx.call('tool:other_probe'), 'plugin');
   assert.equal(ctx.call(key), 'plugin');
   const newer = handlers.define(key, () => 'newer');
   b.dispose();
@@ -72,6 +103,22 @@ test('explicit tool removal and unload release execution and schema without dele
   assert.equal(ctx.call(key), 'newer');
   newer();
   absent(handlers, key, schema);
+});
+
+test('unloading a plugin cannot unregister host callbacks it never acquired', async t => {
+  const { ctx, a } = kernel(t);
+  const calls = [];
+  for (const suffix of ['', 'Pipe', 'PipeAsync']) {
+    const event = 'ownership:host' + suffix;
+    const fn = value => { calls.push(suffix); return value; };
+    ctx.bus['on' + suffix](event, fn);
+    a.ctx.onDispose(() => a.ctx.bus['off' + suffix](event, fn));
+  }
+  a.dispose();
+  ctx.bus.emit('ownership:host', {});
+  ctx.bus.emitPipe('ownership:hostPipe', {});
+  await ctx.bus.emitPipeAsync('ownership:hostPipeAsync', {});
+  assert.deepEqual(calls, ['', 'Pipe', 'PipeAsync']);
 });
 
 test('pipe restoration preserves interleaved definitions and does not revive disposed skills', t => {

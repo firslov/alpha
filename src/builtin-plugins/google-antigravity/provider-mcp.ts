@@ -64,7 +64,7 @@ function argumentHint(schema: unknown, depth = 0): string {
 
 // One authenticated connection per isolated ACP session. This process has no capability
 // to execute tools: a call is an offer to the kernel, not an approval.
-export async function openModelMcp(tools: LocalModelRequest['tools'], call: Call, fail: (err: Error) => void) {
+export async function openModelMcp(tools: LocalModelRequest['tools'], call: Call, fail: (err: Error) => void, rejected?: () => void) {
   const visible = new Map((tools ?? []).flatMap(tool => tool.type === 'function' ? [[tool.function.name, {
     name: tool.function.name, description: tool.function.description,
     inputSchema: tool.function.parameters ?? { type: 'object', properties: {} },
@@ -133,8 +133,12 @@ export async function openModelMcp(tools: LocalModelRequest['tools'], call: Call
     if (method !== 'tools/call') return error(-32601, 'Method not found');
     const tool = typeof input.name === 'string' && visible.get(input.name);
     const args = input.arguments === undefined ? {} : input.arguments;
-    if (!listed || !tool || !isRecord(args) || active.has(id) || active.size >= 16) return error(-32602, 'Invalid or unavailable tool request');
+    if (!listed || !tool || !isRecord(args) || active.has(id) || active.size >= 16) {
+      rejected?.();
+      return error(-32602, 'Invalid or unavailable tool request');
+    }
     if (!matches(args, tool.inputSchema)) {
+      rejected?.();
       const hint = argumentHint(tool.inputSchema);
       return error(-32602, `Invalid tool arguments; not executed. Schema (? optional): ${hint.length > 320 ? hint.slice(0, 320) + '…' : hint}`);
     }

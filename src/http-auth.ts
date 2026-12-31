@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIPv4 } from "node:net";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 
 function equal(a: string, b: string): boolean {
@@ -11,7 +12,7 @@ export function createAccessGuard(host: string, token = process.env.ASHUB_TOKEN)
   token: string | undefined;
   allow(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
 } {
-  const local = host === "localhost" || host === "::1" || /^127\./.test(host);
+  const local = host === "localhost" || host === "::1" || (host.startsWith("127.") && isIPv4(host));
   const secret = token || (local ? undefined : randomBytes(32).toString("hex"));
   return {
     token: secret,

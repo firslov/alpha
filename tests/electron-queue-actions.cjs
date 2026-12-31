@@ -31,21 +31,37 @@ app.whenReady().then(async()=>{let f,w;try{
   assert([...stream.querySelectorAll('.pending')].indexOf(first)===0,'retain position while saving');
   updateQueuedBox(first,{id:'first',query:'编辑后的内容',delivery:'queue',revision:1});
   assert(first.querySelector('textarea')===input && input.value==='编辑后的内容','SSE must preserve the active editor');
+  const other=document.createElement('input');stream.append(other);other.focus();
   answer({ok:true,json:async()=>({id:'first',query:'编辑后的内容',delivery:'queue',revision:1})});await new Promise(r=>setTimeout(r,0));
   assert(!first.querySelector('form') && first._queryText==='编辑后的内容','save closes editor');
+  assert(document.activeElement===other,'late queue save must not take focus from another input');other.remove();
   assert(first.dataset.queueId==='first' && first.dataset.revision==='1','stable identity and revision');
   second.querySelector('[data-action="promote"]').click();assert(calls.at(-1).body.action==='promote','promote operation');
   answer({ok:true,json:async()=>({id:'second',query:'请优先核对数据来源',delivery:'steer',revision:1})});await new Promise(r=>setTimeout(r,0));
   assert(second.querySelector('[data-action="promote"]').disabled,'already promoted cannot enqueue twice');
+  const drafts=[];document.addEventListener('ash:queue-draft',e=>drafts.push(e.detail));
+  third.querySelector('[data-action="edit"]').click();third.querySelector('textarea').value='未保存的修改';
+  updateQueuedBox(third,{id:'third',query:'另一端更新',delivery:'queue',revision:1});
+  const beforeWithdraw=calls.length;
+  third.querySelector('[data-action="withdraw"]').click();
+  assert(calls.length===beforeWithdraw && third.querySelector('form').textContent.includes('另一端更新'),'review concurrent edit before withdrawal');
   third.querySelector('[data-action="withdraw"]').click();assert(calls.at(-1).url.endsWith('/withdraw'),'withdraw operation');
+  assert(calls.at(-1).body.revision===1,'withdraw only the reviewed revision');
   answer({ok:true,json:async()=>({id:'third',query:'最终结果请整理成一份文档'})});await new Promise(r=>setTimeout(r,0));
   assert(!third.isConnected && stream.querySelectorAll('.turn-sep').length===2,'withdraw removes only its row and separator');
+  assert(drafts.length===1&&drafts[0].sessionId==='test'&&drafts[0].text==='未保存的修改','unsaved edits return to original session once');
   // Lost responses can be retried with the same operation ID.
   first.querySelector('[data-action="edit"]').click();first.querySelector('textarea').value='再次修改';first.querySelector('form').requestSubmit();
   const requestId=calls.at(-1).body.requestId;answer({ok:false,status:503});await new Promise(r=>setTimeout(r,0));
   first.querySelector('form').requestSubmit();assert(calls.at(-1).body.requestId===requestId,'retry uses original request id');
   answer({ok:false,status:409});await new Promise(r=>setTimeout(r,0));assert(first.querySelector('textarea').value==='再次修改','conflict preserves typed text');
-  first.querySelector('button[type="button"]');first.querySelector('.queue-editor button[type="button"]').click();first.querySelector('.queue-error')?.remove();
+  updateQueuedBox(first,{id:'first',query:'其他端修改',revision:2});
+  const beforeReview=calls.length;first.querySelector('form').requestSubmit();
+  assert(calls.length===beforeReview&&first.querySelector('form').textContent.includes('其他端修改'),'review the newer version before overwriting');
+  first.querySelector('form').requestSubmit();assert(calls.at(-1).body.revision===2,'retry the reviewed revision');
+  answer({ok:false,status:409});await new Promise(r=>setTimeout(r,0));
+  assert(first.querySelector('.queue-error'),'failed save reports the conflict');
+  first.querySelector('.queue-editor button[type="button"]').click();assert(!first.querySelector('.queue-error'),'cancel clears the failed edit');
   // Load the actual desktop shortcut handler: Escape in this editor must not cancel the turn.
   await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='/host-shortcuts.js';script.onload=resolve;script.onerror=reject;document.head.append(script);});
   for(const target of ['textarea','.queue-editor button[type="submit"]']) {
@@ -60,11 +76,19 @@ app.whenReady().then(async()=>{let f,w;try{
   ime.dispatchEvent(imeEscape);assert(first.querySelector('.queue-editor')&&!imeEscape.defaultPrevented,'IME Escape remains native without closing edit');
   first.querySelector('form').requestSubmit();ime.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   assert(first.querySelector('.queue-editor')&&!shortcutEffects.length,'Escape during save must not cancel editing or the task');
-  answer({ok:false,status:503});await new Promise(r=>setTimeout(r,0));first.querySelector('.queue-editor button[type="button"]').click();first.querySelector('.queue-error')?.remove();
-  add('fourth','最终结果请整理成一份文档','queue');
+  answer({ok:false,status:503});await new Promise(r=>setTimeout(r,0));
+  assert(first.querySelector('.queue-error'),'save error is visible');
+  ime.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  assert(!first.querySelector('.queue-error,.queue-editor'),'Escape clears the failed edit');
+  const fourth=add('fourth','最终结果请整理成一份文档','queue');
+  const opener=fourth.querySelector('[data-action="edit"]');opener.click();
+  fourth.querySelector('form').requestSubmit();
+  answer({ok:true,json:async()=>({id:'fourth',query:fourth._queryText,delivery:'queue',revision:1})});await new Promise(r=>setTimeout(r,0));
+  assert(document.activeElement===opener,'saving with focus still in the editor returns to Edit');
   return {height:rectangles[2].bottom-rectangles[0].top};
  })()`);
  assert(result.height<240);
+ console.log('PASS queue save preserves moved focus and restores editor focus');
  for(const theme of ['light','dark']){await w.webContents.executeJavaScript(`document.documentElement.dataset.theme='${theme}'`);await fs.promises.writeFile(path.join(os.tmpdir(),'ashub-queue-desktop-'+theme+'.png'),(await w.webContents.capturePage()).toPNG());}
  console.log('PASS desktop queue: compact layout, in-place edit, identity, retry, conflict, promotion and withdrawal');
  // The application repository deliberately excludes the separately deployed
@@ -171,6 +195,10 @@ app.whenReady().then(async()=>{let f,w;try{
    async function snapshot(list) {
     globalThis.fetch=async()=>({ok:true,json:async()=>list});scheduleQueue();await new Promise(r=>setTimeout(r,120));
    }
+   queuedMessages=Array.from({length:9},(_,i)=>({id:'recover-'+i,query:'original',delivery:'queue'}));renderQueue();
+   for(const item of queuedMessages){editQueue(item);queueState(item.id).editor.querySelector('textarea').value='unsaved-'+item.id;}
+   await snapshot([]);restore().click();
+   assert($('query').value.endsWith(Array.from({length:9},(_,i)=>'unsaved-recover-'+i).join('\\n')),'restore the whole burst once in order');
    for(const reason of ['unchanged','cancelled','saved','blank']) {
     const item={id:reason+innerWidth,query:'原稿',revision:2,delivery:'queue'};
     queuedMessages=[item];renderQueue();editQueue(item);
@@ -185,6 +213,7 @@ app.whenReady().then(async()=>{let f,w;try{
    }
    const item={id:'malformed'+innerWidth,query:'原稿',delivery:'queue'};queuedMessages=[item];renderQueue();editQueue(item);
    $('queued-messages').querySelector('textarea').value='仍应保留';
+   assert($('queued-messages').querySelector('[data-action="withdraw"]').disabled,'finish the edit before withdrawing');
    await snapshot([{}]);assert(!restore()&&queueState(item.id).editor,'malformed snapshot must not discard active text');
    queueState(item.id).editor.querySelector('button[type="button"]').click();
    const tray=$('queued-messages'), messages=$('messages'), input=$('query');
@@ -234,4 +263,49 @@ app.whenReady().then(async()=>{let f,w;try{
   await fs.promises.writeFile(path.join(os.tmpdir(),'ashub-queue-mobile-'+width+'.png'),(await w.webContents.capturePage()).toPNG());
  }
  console.log('PASS remote queue: 320/390/1040px, editor focus, edit, promotion, pure withdrawal and draft preservation');
+ await w.loadFile(remotePage);
+ await w.webContents.executeJavaScript(`(async()=>{
+  const assert=(ok,message)=>{if(!ok)throw Error(message);};
+  const sends=[],tray=$('queued-messages');
+  globalThis.fetch=async(_,opts)=>{
+   if(!opts.body)return Response.json([]);
+   const {op,args}=JSON.parse(opts.body);
+   if(op==='queue')return Response.json(queuedMessages);
+   sends.push(args);
+   return sends.length===1?Response.json({}, {status:503}):Response.json({id:args.id,query:args.query,revision:1});
+  };
+  async function login(name){
+   signOut();await start(name);
+   device='desktop';session='aaaaaa';devices=[{id:device,online:true}];streamReady=true;capabilities={queue:true,queueActions:true};
+   queuedMessages=Array.from({length:17},(_,i)=>({id:'same-'+i,query:name+'-'+i,delivery:'queue'}));controls();
+  }
+  const open=i=>editQueue(queuedMessages[i]), input=()=>tray.querySelector('textarea');
+  await login('first');queuedMessages.forEach((_,i)=>open(i));
+  assert(tray.querySelectorAll('textarea').length===16,'cap the active account at 16 editors');
+  input().value='first private edit';
+  async function save(){
+   input().form.requestSubmit();
+   for(let i=0;i<50&&queueState('same-0').busy;i++)await new Promise(r=>setTimeout(r,10));
+  }
+  await save();assert(sends.length===1&&!input().readOnly,'failed save allows retry: sends='+sends.length+' busy='+queueState('same-0').busy);
+  await login('first');open(0);
+  assert(document.activeElement===input()&&input().value==='first private edit','same account may resume at capacity');
+  await save();assert(sends.length===2&&sends[1].requestId===sends[0].requestId&&!queueState('same-0').editor,'same account retries the original request');
+  open(0);input().value='first private edit';
+  queueState('same-15').editor.querySelector('textarea').value='departed draft';
+  queuedMessages=queuedMessages.filter(m=>m.id!=='same-15');scheduleQueue();
+  const restore=()=>tray.querySelector('.queue-edit-restore');
+  for(let i=0;i<50&&!restore();i++)await new Promise(r=>setTimeout(r,10));
+  assert(restore(),'departure reserves a recovery slot');
+  await login('first');queuedMessages.splice(15,1);renderQueue();open(15);
+  const reserved=!!restore()&&!queueState('same-16').editor;
+  restore()?.click();const recovered=$('query').value==='departed draft'&&!restore();open(15);
+  assert(queueState('same-16').editor,'explicit recovery frees its slot');
+  await login('second');assert(!input()&&!restore()&&!$('query').value,'new account must see no old drafts');
+  open(0);const independent=input()?.value==='second-0';
+  queuedMessages.forEach((_,i)=>open(i));
+  const visible=tray.querySelectorAll('textarea').length,retained=[...queueChanges.values()].filter(s=>s.editor).length;
+  signOut();return {reserved,recovered,independent,visible,retained};
+ })()`).then(stats=>assert.deepEqual(stats,{reserved:true,recovered:true,independent:true,visible:16,retained:16},'same-account recovery and independent bounded capacity after account switch'));
+ console.log('PASS queue capacity: same-account retry, full quota and account switch with overlapping IDs');
 }finally{w?.destroy();f?.server.close();clearTimeout(timer);}}).then(()=>app.exit(0),e=>{console.error(e);app.exit(1);});

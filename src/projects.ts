@@ -80,7 +80,10 @@ export class ProjectStore {
   private readCoverage(projects: StoredProject[]): NameCoverage {
     const unverified = () => ({ gaps: [{ from: 0, to: Date.now() }], observations: [] });
     // The main project file may have committed while history storage was
-    // unavailable. Ignore any older checkpoint until conservative recovery.
+    // unavailable. A saved empty list has no row to carry that marker, and
+    // even a valid empty checkpoint can predate a whole create/delete cycle.
+    // No surviving name facts can certify the interval before the next create.
+    const savedEmpty = !projects.length && fs.existsSync(this.file);
     if (projects.some(project => project.nameCoverage === "unavailable")) return unverified();
     let data: unknown;
     try { data = JSON.parse(fs.readFileSync(this.coverageFile, "utf8")); }
@@ -88,11 +91,13 @@ export class ProjectStore {
     const coverage = data as Partial<NameCoverage> | undefined;
     if (Array.isArray(coverage?.gaps) && coverage.gaps.length <= gapLimit && coverage.gaps.every(timeRange) &&
         Array.isArray(coverage.observations) && coverage.observations.every(o => o && typeof o.id === "string" && time(o.from))) {
-      return { gaps: coverage.gaps.map(({from,to}) => ({from,to})), observations: coverage.observations };
+      // Keep prior observations for reconciliation of legacy deletions.
+      const gaps = coverage.gaps.map(({from,to}) => ({from,to}));
+      return { gaps: savedEmpty ? mergeGaps([...gaps, ...unverified().gaps]) : gaps, observations: coverage.observations };
     }
     // Legacy project files predate coverage tracking. If a tracked file has
     // lost its checkpoint, none of the preceding intervals can be certified.
-    return projects.some(project => project.nameCoverage === "tracked") ? unverified() : { gaps: [], observations: [] };
+    return savedEmpty || projects.some(project => project.nameCoverage === "tracked") ? unverified() : { gaps: [], observations: [] };
   }
   private readProjects(): StoredProject[] {
     let raw: string;
@@ -206,7 +211,9 @@ export class ProjectStore {
       cwd = path.resolve(b.cwd);
       if ((b.action === "create" || cwd !== p?.cwd) && !fs.statSync(cwd).isDirectory()) throw new Error("Project directory must be a folder");
     }
-    if (b.action === "create" || b.action === "rename" || b.action === "edit") {
+    // A directory edit may omit the name. Keep the stored value and its history intact.
+    const keepName = b.action === "edit" && cwd !== undefined && b.name === undefined;
+    if (!keepName && (b.action === "create" || b.action === "rename" || b.action === "edit")) {
       if (typeof b.name !== "string" || !b.name.trim() || b.name.trim().length > 80) throw new Error("Project name must be 1–80 characters");
       const name = b.name.trim();
       if (b.action === "create") { p = { id: randomUUID(), name, nameObserved: name, nameSince: Date.now(), nameCoverage: "tracked", cwd, sessionIds: [] }; projects.push(p); }
@@ -234,7 +241,7 @@ export class ProjectStore {
       if (b.pinned && !pins.includes(id)) p!.pinnedSessionIds = [id, ...pins];
       if (!b.pinned) p!.pinnedSessionIds = pins.filter(pin => pin !== id);
     }
-    else if (b.action !== "members") throw new Error("Unknown project action");
+    else if (b.action !== "members" && !keepName) throw new Error("Unknown project action");
     if (b.action === "edit" && cwd !== undefined) p!.cwd = cwd;
     if (b.action === "members" || b.action === "edit" || b.action === "create") {
       const add = b.add ?? [], remove = b.remove ?? [];

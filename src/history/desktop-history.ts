@@ -51,11 +51,25 @@ function activityInfo(index: TranscriptIndex, activity?: TranscriptActivity) {
   return activity && { count: activity.count, cursor: sign(index, `${activity.id}.t`) };
 }
 const TOOL_PAGE = 12, TOOL_PREVIEW = 512;
+// A provider can reuse an ID in a later batch before the same reply. Check
+// the whole disclosure, not just this page. Never read tool bodies for this
+// proof; for very long chains keep the originals separate rather than guess.
+function uniqueActivityCalls(index: TranscriptIndex, tail: string) {
+  const calls = new Map<string, string | null>();
+  for (let id: string | undefined = tail; id;) {
+    const link = index.toolLink(id);
+    if (!link || link.count > MAX_FRAMES) return;
+    if (link.callId && link.callId.length <= 256) calls.set(link.callId, calls.has(link.callId) ? null : id);
+    id = link.before;
+  }
+  return calls;
+}
 function activityPage(index: TranscriptIndex, token: string) {
-  const match = /^([a-f0-9]{8})\.(t|a|o)(?:\.(\d{1,15}))?\.([\w-]{22})$/.exec(token);
-  if (!match || (match[2] === 't') !== (match[3] === undefined) || !authentic(index, token, match[4]!)) return;
+  const match = /^([a-f0-9]{8})\.(t|a|o)(?:\.([a-f0-9]{1,15}))?\.([\w-]{22})$/.exec(token);
+  if (!match || !authentic(index, token, match[4]!)) return;
   let id = match[1]!;
   if (match[2] !== 't') {
+    if (!match[3] || !/^\d+$/.test(match[3])) return;
     const record = index.toolResult(id);
     const raw = match[2] === 'a' ? record?.input : record?.output;
     const offset = Number(match[3]);
@@ -63,6 +77,11 @@ function activityPage(index: TranscriptIndex, token: string) {
     const { text, end } = chunk(raw, offset, 8192);
     return { text, more: end < raw.length ? sign(index, `${id}.${match[2]}.${end}`) : null };
   }
+  // Carry the original tail in the signed next-page cursor so older pages
+  // cannot reintroduce an ID that appeared on a more recent page.
+  const tail = match[3] ?? id;
+  if (tail.length !== 8) return;
+  const calls = uniqueActivityCalls(index, tail);
   const records = [];
   for (let i = 0; id && i < TOOL_PAGE; i++) {
     const record = index.toolResult(id);
@@ -72,25 +91,80 @@ function activityPage(index: TranscriptIndex, token: string) {
       return { text, more: end < raw.length ? sign(index, `${id}.${kind}.${end}`) : null };
     };
     const callId = index.toolLink(id)?.callId;
-    records.push({ id, ...(callId && callId.length <= 256 ? { callId } : {}), name: chunk(record.name, 0, 128).text, ts: record.timestamp,
+    records.push({ id, ...(callId && calls?.get(callId) === id ? { callId } : {}), name: chunk(record.name, 0, 128).text, ts: record.timestamp,
       input: preview(record.input, 'a'), output: preview(record.output, 'o'), imagesOmitted: record.imagesOmitted });
     id = record.before ?? '';
   }
-  return { records: records.reverse(), more: id ? sign(index, `${id}.t`) : null };
+  return { records: records.reverse(), more: id ? sign(index, `${id}.t.${tail}`) : null };
 }
 
-function row(index: TranscriptIndex, id: string) {
+// A queue can span thousands of frames before dispatch. Track the small set
+// of IDs and times independently of the bounded UI window; never match text.
+// Rebuilds replace the array, and transient-frame evictions can shift the tail.
+type SubmissionIndex = {
+  offset: number; last?: string;
+  queued: Map<string, { ts: number; submissionId?: string } | null>;
+  pending: Map<string, number>;
+  times: Map<string, number>;
+};
+const submissions = new WeakMap<readonly string[], SubmissionIndex>();
+// A live capture can patch an older query while the cached replay tail is unchanged.
+export function linkSubmission(frames: readonly string[], queryId: string, entryId: string) {
+  const state = submissions.get(frames);
+  const sent = state?.pending.get(queryId);
+  if (state && sent) { state.times.set(entryId, sent); state.pending.delete(queryId); }
+}
+export function submissionTimes(frames: readonly string[], nameOf: (frame: string) => string): ReadonlyMap<string, number> {
+  let state = submissions.get(frames);
+  if (!state || state.last !== frames[state.offset - 1]) {
+    state = { offset: 0, queued: new Map(), pending: new Map(), times: new Map() };
+    submissions.set(frames, state);
+  }
+  const { queued, pending, times } = state;
+  for (; state.offset < frames.length; state.offset++) {
+    const frame = frames[state.offset]!;
+    const name = nameOf(frame);
+    if (name === 'hub:branch-switched') { queued.clear(); pending.clear(); times.clear(); continue; }
+    if (name !== 'agent:queued' && name !== 'agent:queued-done' && name !== 'agent:query' && name !== 'agent:query-tagged') continue;
+    const { meta, payload: p } = data(frame) ?? {};
+    if (!p || p.command) continue;
+    const key = typeof p.queueId === 'string' && p.queueId;
+    if (name === 'agent:query-tagged') {
+      if (typeof p.entryId === 'string') linkSubmission(frames, p.queryId, p.entryId);
+      continue;
+    }
+    if (name === 'agent:queued-done') { if (key && p.dropped) queued.delete(key); continue; }
+    if (!Number.isSafeInteger(meta?.ts) || meta.ts <= 0) continue;
+    if (name === 'agent:queued') {
+      if (key) queued.set(key, queued.has(key) ? null : { ts: meta.ts, submissionId: p.submissionId });
+      continue;
+    }
+    const origin = key && queued.get(key);
+    if (key) queued.delete(key);
+    const submitted = p.submittedAt ?? (origin && origin.submissionId === p.submissionId ? origin.ts : undefined);
+    const sent = Number.isSafeInteger(submitted) && submitted > 0 && submitted <= meta.ts ? submitted
+      : rebuiltFrame(meta) ? undefined : meta.ts;
+    if (!sent) continue;
+    if (typeof p.entryId === 'string') times.set(p.entryId, sent);
+    else if (typeof p.queryId === 'string') pending.set(p.queryId, sent);
+  }
+  state.last = frames[state.offset - 1];
+  return times;
+}
+
+function row(index: TranscriptIndex, id: string, submitted?: ReadonlyMap<string, number>) {
   const m = index.textEntry(id);
   if (!m) return undefined;
   const raw = m.text;
   const { text, end } = chunk(raw, 0, m.role === 'assistant' ? previewLimit(raw) : PREVIEW_LIMIT);
   const images = Array.from({length:m.imageCount}, (_, i) => sign(index, `${id}.i.${i}.0`));
   const activity = activityInfo(index, m.activity);
-  return { id, role: m.role, text, ts: m.timestamp, ...(m.delivery ? {delivery: true} : {}),
+  const ts = m.role === 'user' ? submitted?.get(id) ?? m.timestamp : m.timestamp;
+  return { id, role: m.role, text, ts, ...(m.delivery ? {delivery: true} : {}),
     ...(images.length ? {images} : {}), ...(activity ? {activity} : {}),
     ...(end < raw.length ? { more: sign(index, id, end) } : {}) };
 }
-export function historyPage(index: TranscriptIndex, token: string, detail: boolean) {
+export function historyPage(index: TranscriptIndex, token: string, detail: boolean, submitted?: ReadonlyMap<string, number>) {
   const image = detail && /^([a-f0-9]{8})\.i\.([0-7])\.(\d{1,7})\.([\w-]{22})$/.exec(token);
   if (image) {
     if (!authentic(index, token, image[4]!)) return;
@@ -115,7 +189,7 @@ export function historyPage(index: TranscriptIndex, token: string, detail: boole
   const messages = [];
   let id: string | undefined = cursor.id;
   for (let i = 0; id && i < 16; i++, id = index.before(id)) {
-    const message = row(index, id);
+    const message = row(index, id, submitted);
     if (message) messages.push(message);
   }
   return { messages: messages.reverse(), before: id ? sign(index, id) : null };
@@ -123,17 +197,24 @@ export function historyPage(index: TranscriptIndex, token: string, detail: boole
 
 export type HistoryView = 'desktop' | 'mobile';
 const FIRST_PAGE_MESSAGES = 24, MOBILE_FIRST_PAGE_MESSAGES = 8;
-export function conversationHistoryWindow(index: TranscriptIndex | undefined, view: HistoryView) {
+export function conversationHistoryWindow(index: TranscriptIndex | undefined, view: HistoryView, submitted?: ReadonlyMap<string, number>) {
   const context = [];
   let older = index?.latest;
   const limit = view === 'mobile' ? MOBILE_FIRST_PAGE_MESSAGES : FIRST_PAGE_MESSAGES;
   if (index) for (let i = 0; older && i < limit; i++, older = index.before(older)) {
-    const message = row(index, older);
+    const message = row(index, older, submitted);
     if (message) context.push(message);
   }
+  // Only the desktop pairs original fields with rich replay rows. Pass a
+  // bounded join key, never materialize the tail's inputs or results here.
+  const tail = index?.trailingActivity;
+  const last = view === 'desktop' && tail && index?.toolLink(tail.id);
+  const overlap = last && last.userId && last.userId === index?.latestUser &&
+    last.callId && last.name && last.name.length <= 128 && uniqueActivityCalls(index, last.id)?.get(last.callId) === last.id
+    ? { after: index.latest, callId: last.callId, name: last.name } : undefined;
   return { boundary: index?.scope, canonical: !!index,
     before: index && older ? sign(index, older) : null, context: context.reverse(),
-    activity: index && activityInfo(index, index.trailingActivity) };
+    activity: index && tail && { ...activityInfo(index, tail), ...(overlap && {overlap}) } };
 }
 
 // Keep the independent replay window: it can still contain interrupted
@@ -159,16 +240,17 @@ function compactionBoundary({frame, name}: {frame: string; name: string}) {
   const text = name === 'agent:response-segment' ? payload?.text : payload?.response;
   return typeof text === 'string' && text.trim().length > 0;
 }
-function compactionGap(frame: string, replyId?: string) {
-  // Keep the original boundary and cursor without replaying saved prose.
-  // A verified assistant ID lets the desktop attach preceding diagnostics to
-  // that exact row, even when identical replies occur in different turns.
-  const meta = data(frame)?.meta;
-  const payload = replyId ? { replyId } : { query: meta?.name === 'agent:query' };
+function compactionGap(frame: string, anchorId?: string) {
+  // A steer can be the first saved row after tool activity. Preserve its
+  // query boundary as well as the exact row that owns the preceding work.
+  const {meta, payload: original} = data(frame) ?? {};
+  const payload = meta?.name === 'agent:query' ? { query: true, userId: anchorId, ...(original?.steering === true && {steering:true}) }
+    : anchorId ? { replyId: anchorId } : { query: false };
   return `${frame.slice(0, frame.indexOf('\ndata: '))}\ndata: ${JSON.stringify({meta: {...meta, name: 'hub:compaction-gap'}, payload})}\n\n`;
 }
 const ownsTerminal = new Set(['agent:processing-done', 'agent:cancelled', 'agent:error']);
 type ReplayItem = { frame: string; name: string };
+type LiveReceipts = { epoch: string; users: ReadonlyMap<string, string> };
 const recordKey = (userId: string, callId: string) => JSON.stringify([userId, callId]);
 const structuredTools = new Set(['spawn_agent', 'plan', 'explore', 'review', 'research', 'implement', 'subagent_resume', 'subagent_custom', 'agentswarm', 'todolist']);
 function rebuiltFrame(meta: { source?: unknown; id?: unknown } | undefined): boolean {
@@ -241,9 +323,16 @@ function coverToolLogs(index: TranscriptIndex, tools: ReplayItem[], userId: stri
     const id = durableCalls?.get(key);
     if (!id || !isTextLogTool(start?.name) || end.exitCode !== 0) continue;
     const record = index.toolResult(id);
-    if (record && record.name === start.name && !record.imagesOmitted && record.output === end.rawOutput) {
-      for (const item of items) covered.add(item);
+    if (!record || record.name !== start.name || record.imagesOmitted || record.output !== end.rawOutput) continue;
+    // Older diagnostics omit rawInput. An explicit conflict, however, must
+    // retain the diagnostic even when both calls produced identical text.
+    if (start.rawInput !== undefined) {
+      if (record.input.length > MAX_FRAME) continue;
+      try {
+        if (JSON.stringify(JSON.parse(record.input)) !== JSON.stringify(start.rawInput)) continue;
+      } catch { continue; }
     }
+    for (const item of items) covered.add(item);
   }
 }
 
@@ -251,8 +340,8 @@ function coverToolLogs(index: TranscriptIndex, tools: ReplayItem[], userId: stri
  * ID, by checking the entire ordered reply, never by searching for matching
  * snippets elsewhere. Preserve unmatched/unfinished tails. */
 function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
-  ownerBeforeCut: (tags: ReplayItem[], prefix?: ReplayItem[]) => ReplayItem | undefined,
-  durableCalls: Map<string, string | null>) {
+  ownerBeforeCut: (tags: ReplayItem[], prefix?: ReplayItem[], plan?: boolean) => ReplayItem | undefined | null,
+  durableCalls: Map<string, string | null>, view: HistoryView, timestamps: Map<string,number>, live?: LiveReceipts) {
   // Resolve late tags only inside their own turn. Conflicting owners are not evidence.
   const tags: ReplayItem[] = [];
   const owner = (query: ReplayItem) => {
@@ -271,7 +360,7 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
   const expected = new Map<string, { text: string; rows: ReplyRow[] }>();
   const indexed = [];
   for (let id = index.latest, i = 0; id && i < MAX_FRAMES + FIRST_PAGE_MESSAGES; i++, id = index.before(id)) indexed.push(id);
-  const replies = new Map<ReplayItem, string>();
+  const anchors = new Map<ReplayItem, string>();
   let reply: ReplyRow[] = [];
   for (const id of indexed) {
     const row = index.textEntry(id);
@@ -300,23 +389,66 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     }
   }
   const covered = new Set<ReplayItem>();
+  // A very long turn can lose both its opening and its tag. The journal
+  // commits after processing-done, before dispatching the next queued query.
+  // Require that narrow commit interval AND adjacency on the active branch.
+  const end = items.findIndex(item => ownsTerminal.has(item.name) || item.name === 'agent:query' || item.name === 'hub:branch-switched');
+  if (end > 0 && items[end]?.name === 'agent:processing-done' && items[end+1]?.name === 'agent:query') {
+    const next = data(items[end+1]!.frame), id = next?.payload?.entryId;
+    const previous = typeof id === 'string' && expected.has(id) && index.before(id);
+    const saved = previous && index.textEntry(previous);
+    const last = items.slice(0,end).reverse().find(item=>item.name==='agent:response-segment');
+    const part = last && data(last.frame), done = data(items[end]!.frame)?.meta?.ts;
+    if (last && saved && saved.role==='assistant' && !part?.payload?.entryId && !rebuiltFrame(part?.meta) &&
+        part?.meta?.ts <= done && done <= saved.timestamp && saved.timestamp <= next.meta?.ts && next.meta.ts-done <= 1000 &&
+        (part.payload.text===saved.text || part.payload.text===saved.text+'\n')) {
+      covered.add(last); anchors.set(last,saved.id);
+    }
+  }
   let query: ReplayItem | undefined, segments: ReplayItem[] = [], final: ReplayItem[] = [], tools: ReplayItem[] = [];
   let firstTurn = true;
   let plan: ReplayItem | undefined;
-  const finish = (closed = false) => {
+  let continuingPlan = false, mayHaveEarlierPlan = true;
+  const finish = (closed = false, steering = false) => {
     const prefix: ReplayItem[] = [];
     const opening = query ?? (firstTurn && (segments.length || final.length || plan) ? ownerBeforeCut(tags, prefix) : undefined);
-    const userId = opening && owner(opening);
-    if (plan && userId && index.textEntry(userId)?.role === 'user') {
+    let userId = opening && owner(opening);
+    // Beyond the lookback/byte cap a captured live query may have no visible
+    // opening or final receipt yet. Require a continuous stamped prefix from
+    // byte zero in one turn before applying the usual exact text check.
+    if (!opening && firstTurn && live?.users.size && segments.length) {
+      let offset = 0, turn: string | undefined;
+      for (const item of [...prefix].reverse().concat(segments)) {
+        const { meta, payload } = data(item.frame) ?? {}, stamp = meta?.timeline;
+        if (stamp?.epoch !== live.epoch || stamp.offset !== offset || typeof payload?.text !== 'string' ||
+            !live.users.has(stamp.turnId) || (turn && turn !== stamp.turnId)) { turn = undefined; break; }
+        turn = stamp.turnId;
+        offset += payload.text.length;
+      }
+      if (turn) userId = live.users.get(turn);
+    }
+    // The first snapshot owns the card. After a steer, send updates without
+    // another owner so the client updates that card rather than moving it.
+    if (plan && !continuingPlan) {
+      const prior = mayHaveEarlierPlan && ownerBeforeCut(tags, undefined, true);
+      // null means incomplete evidence, not proof the steer started a plan.
+      const planOwner = prior === null ? undefined : prior ? owner(prior) : userId;
       const parsed = data(plan.frame);
-      if (parsed?.meta) {
-        parsed.meta.planOwner = userId;
+      if (parsed?.meta && planOwner && index.textEntry(planOwner)?.role === 'user') {
+        parsed.meta.planOwner = planOwner;
         plan.frame = plan.frame.slice(0, plan.frame.indexOf('data: ')) + 'data: ' + JSON.stringify(parsed) + '\n\n';
       }
     }
+    mayHaveEarlierPlan = mayHaveEarlierPlan && steering && !plan;
+    continuingPlan = steering && (continuingPlan || !!plan);
     plan = undefined;
-    if (query && userId && index.textEntry(userId)?.role === 'user') covered.add(query);
-    if (closed && tools.length) {
+    if (query && userId && index.textEntry(userId)?.role === 'user') {
+      covered.add(query);
+      if (expected.has(userId)) anchors.set(query, userId);
+    }
+    // Desktop embeds these pre-steer originals into its activity card. Only
+    // mobile needs to suppress copies already available via saved history.
+    if ((closed || (steering && view === 'mobile')) && tools.length) {
       const rebuiltOpening = !opening && firstTurn && rebuiltCalls?.size ? ownerBeforeCut(tags) : undefined;
       const toolOwner = userId ?? (rebuiltOpening && owner(rebuiltOpening));
       if (toolOwner && expected.has(toolOwner)) coverToolLogs(index, tools, toolOwner,
@@ -342,7 +474,7 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
       // to override a conflicting segment, or to guess between saved rows.
       const onlyFinal = !segments.length && final.length === 1 && stored.rows.length === 1 && final[0];
       if (onlyFinal && matchesFinal(onlyFinal)) {
-        replies.set(onlyFinal, stored.rows[0]!.id);
+        anchors.set(onlyFinal, stored.rows[0]!.id);
         covered.add(onlyFinal);
       }
       let offset = 0, row = 0, rowStart = 0;
@@ -353,8 +485,8 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
         if (!stored.text.startsWith(text, offset)) break;
         // SSE may split one answer across reconnects. Anchor at the start of
         // each saved row; only publish these IDs if the whole prefix matches.
-        if (offset === rowStart && text.length && stored.rows[row] && !replies.has(segment)) {
-          replies.set(segment, stored.rows[row].id);
+        if (offset === rowStart && text.length && stored.rows[row] && !anchors.has(segment)) {
+          anchors.set(segment, stored.rows[row].id);
         }
         offset += text.length;
         while (stored.rows[row] && rowStart + stored.rows[row].text.length <= offset) {
@@ -373,8 +505,9 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
   };
   for (const item of items) {
     if (item.name === 'agent:query') {
-      if (data(item.frame)?.payload?.command) continue;
-      finish();
+      const payload = data(item.frame)?.payload;
+      if (payload?.command) continue;
+      finish(false, payload?.steering === true);
       query = item;
     } else if (item.name === 'agent:todo') {
       // Every update carries the entire list. Replay only the last snapshot per turn.
@@ -403,12 +536,12 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
       if (binding && binding.turn === stamp.turnId && binding.epoch === stamp.epoch &&
           Number.isSafeInteger(stamp.seq) && stamp.seq > 0 && stamp.seq <= binding.through) {
         covered.add(item);
-        replies.set(item, binding.id);
+        anchors.set(item, binding.id);
       }
       const row = typeof p?.entryId === 'string' && index.textEntry(p.entryId);
       if (row && row.role === 'assistant') {
         covered.add(item);
-        if (indexed.includes(row.id)) replies.set(item, row.id);
+        if (indexed.includes(row.id)) anchors.set(item, row.id);
       }
       segments.push(item);
     } else if (ownsTerminal.has(item.name) || item.name === 'hub:branch-switched') {
@@ -422,11 +555,16 @@ function projectTranscript(items: ReplayItem[], index: TranscriptIndex,
     }
   }
   finish();
+  for (const [item,id] of anchors) {
+    if (!covered.has(item) || item.name !== 'agent:response-segment') continue;
+    const meta=data(item.frame)?.meta;
+    if (!rebuiltFrame(meta) && Number.isSafeInteger(meta?.ts) && meta.ts>0 && !timestamps.has(id)) timestamps.set(id,meta.ts);
+  }
   return items.flatMap(item => {
     if (!covered.has(item)) return [item];
     // Preserve a hidden boundary for the grouping reducer, not a false turn
     // or reply. Original text and controls come from the durable row.
-    return compactionBoundary(item) ? [{frame: compactionGap(item.frame, replies.get(item)), name:'hub:compaction-gap'}] : [];
+    return compactionBoundary(item) ? [{frame: compactionGap(item.frame, anchors.get(item)), name:'hub:compaction-gap'}] : [];
   });
 }
 type PositionedItem = ReplayItem & { index: number };
@@ -480,14 +618,24 @@ function recoverMobileProse(frames: readonly string[], nameOf: (frame: string) =
 }
 
 export function desktopHistory(frames: readonly string[], nameOf: (frame: string) => string, index?: TranscriptIndex,
-  active = false, view: HistoryView = 'desktop') {
+  active = false, view: HistoryView = 'desktop', live?: LiveReceipts) {
   const selected: Array<{ frame: string; name: string }> = [];
   let bytes = 0, intact = true, scan = frames.length - 1;
   for (; scan >= 0 && frames.length - scan <= MAX_FRAMES; scan--) {
-    const frame = frames[scan]!;
+    let frame = frames[scan]!;
     const name = nameOf(frame);
-    if (frame.length > MAX_FRAME || Buffer.byteLength(frame) > MAX_FRAME) { intact = false; break; }
-    const size = Buffer.byteLength(frame);
+    let size = Buffer.byteLength(frame);
+    // Receipts may echo a very large prompt. Keep its identity and bindings
+    // without letting that redundant copy hide the preceding error/live tail.
+    if (size > MAX_FRAME && name === 'agent:query-tagged') {
+      const tag = data(frame);
+      if (tag?.payload?.queryId && tag.payload.entryId && typeof tag.payload.query === 'string') {
+        delete tag.payload.query;
+        frame = frame.slice(0, frame.indexOf('data: ')) + 'data: ' + JSON.stringify(tag) + '\n\n';
+        size = Buffer.byteLength(frame);
+      }
+    }
+    if (size > MAX_FRAME) { intact = false; break; }
     if (bytes + size > MAX_BYTES) break;
     bytes += size;
     selected.push({frame, name});
@@ -519,37 +667,48 @@ export function desktopHistory(frames: readonly string[], nameOf: (frame: string
   const restored = active && view === 'mobile' && scan >= 0
     ? recoverMobileProse(frames, nameOf, scan, selected, bytes, recovered) : undefined;
   selected.push(...recovered.sort((a,b) => b.index - a.index));
-  const page = conversationHistoryWindow(index, view);
+  const page = conversationHistoryWindow(index, view, index?.latest ? submissionTimes(frames, nameOf) : undefined);
   // Inspect the original frames for a terminal even when their prose has
   // already been materialized by the independent transcript snapshot.
   const latestActivity = selected.find(({name}) => ownsTerminal.has(name) || name === 'agent:tool-started' || name === 'agent:response-segment');
   const timeline = selected.reverse();
-  const ownerBeforeCut = (tags: ReplayItem[], prefix?: ReplayItem[]) => {
+  const ownerBeforeCut = (tags: ReplayItem[], prefix?: ReplayItem[], plan = false) => {
+    // For a plan already in flight at the cut, cross only steers. Remember
+    // the query preceding its earliest snapshot, never a prior user turn.
+    let snapshot = false, firstOwner: ReplayItem | undefined;
     // Only prose needs the entire ordered prefix. Bound proof separately
     // from the wire window and never count mobile-restored segments twice.
     let remaining = MAX_BYTES;
     for (let i = scan; i >= 0 && scan - i < CHECKPOINT_LOOKBACK; i--) {
       const frame = frames[i]!;
       const name = nameOf(frame);
-      if (ownsTerminal.has(name) || name === 'hub:branch-switched') return;
+      if (ownsTerminal.has(name) || name === 'hub:branch-switched') return snapshot ? null : firstOwner;
+      if (plan && name === 'agent:todo') snapshot = true;
       const segment = prefix && name === 'agent:response-segment' && !restored?.has(i);
       if (!segment && name !== 'agent:query' && name !== 'agent:query-tagged') continue;
-      if (frame.length > MAX_FRAME) return;
+      if (frame.length > MAX_FRAME) return null;
       const size = Buffer.byteLength(frame);
-      if (size > MAX_FRAME || size > remaining) return;
+      if (size > MAX_FRAME || size > remaining) return null;
       remaining -= size;
       if (name === 'agent:query') {
-        if (data(frame)?.payload?.command) continue;
-        return {frame, name};
-      }
-      if (name === 'agent:query-tagged') tags.push({frame, name});
+        const payload = data(frame)?.payload;
+        if (payload?.command) continue;
+        if (!plan) return {frame, name};
+        if (snapshot) firstOwner = {frame, name};
+        snapshot = false;
+        if (payload?.steering !== true) return firstOwner;
+      } else if (name === 'agent:query-tagged') tags.push({frame, name});
       else prefix?.push({frame, name});
     }
+    return plan && (snapshot || scan >= CHECKPOINT_LOOKBACK || firstOwner) ? null : undefined;
   };
   const durableCalls = index && !active && timeline.some(item => item.name === 'agent:tool-started')
     ? recentToolRecords(index, recentActivityAnchors(index)) : new Map();
+  const timestamps = new Map<string,number>();
+  const projected = index?.latest ? projectTranscript(timeline, index, ownerBeforeCut, durableCalls, view, timestamps, live) : timeline;
+  for (const message of page.context) message.ts = timestamps.get(message.id) ?? message.ts;
   return {
-    frames: (index?.latest ? projectTranscript(timeline, index, ownerBeforeCut, durableCalls) : timeline).map(item => item.frame),
+    frames: projected.map(item => item.frame),
     seal: !active && !!latestActivity && !ownsTerminal.has(latestActivity.name),
     metadata: { ...page, limited: !intact || scan >= 0 },
   };

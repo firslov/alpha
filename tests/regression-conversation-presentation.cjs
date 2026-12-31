@@ -37,21 +37,26 @@ function rules(file = 'web/js/conversation-presentation.js', globals = {}) {
 function renderer(client) {
   if (client === 'desktop') {
     const source = read('web/js/stream/renderers.js');
-    const element = { innerHTML: '', classList: { toggle() {} } };
+    const element = {};
     const context = rules(undefined, { t: key => key, fmtNum: value => String(value) });
     vm.runInContext(between(source, 'const { usageMetrics }', 'export const renderTurnSep')
       .replace(/^export /gm, '') + '\nglobalThis.renderUsageForTest = renderUsage;', context);
     return {
       element,
-      render(payload, contextWindow) { context.renderUsageForTest({ state: { lastUsage: payload, contextWindow }, usageEl: element }); },
-      total() { return /class="usage-chip usage-total"[^>]*>([^<]+)/.exec(element.innerHTML)?.[1]; },
+      render(payload, contextWindow) { Object.assign(element, context.renderUsageForTest({ state: { lastUsage: payload, contextWindow } })); },
+      total() { return String(element.total); },
     };
   }
-  const source = read('remote/public/app.js'), element = { textContent: '' };
-  const context = rules('remote/public/conversation-presentation.js', { modelInfo: {}, usage: null, $: () => element });
+  const source = read('remote/public/app.js'), element = {
+    textContent: '', dataset: {}, style: { setProperty(k,v) { this[k] = v; } },
+    setAttribute(k,v) { this[k] = v; }, replaceChildren(...nodes) { this.textContent = nodes.map(n => n.textContent).join(''); },
+  };
+  const context = rules('remote/public/conversation-presentation.js', {
+    modelInfo: {}, usage: null, $: () => element, el: (tag, textContent) => ({tag, textContent}),
+  });
   // Evaluate the actual binding and render function without booting account/session effects.
   vm.runInContext(source.match(/^const \{ toolActivityKey, usageMetrics \}[^\n]+/m)[0] + '\n'
-    + between(source, 'function renderUsage(p)', source.includes('async function renderImage') ? 'async function renderImage' : 'function renderImage'), context);
+    + between(source, 'let usagePanel = null;', source.includes('async function renderImage') ? 'async function renderImage' : 'function renderImage'), context);
   return {
     element,
     render(payload, contextWindow) { context.modelInfo.contextWindow = contextWindow; context.renderUsage(payload); },
@@ -92,10 +97,14 @@ for (const client of ['desktop', 'remote']) {
       labelFor = tool => context.toolProgress(tool);
     }
     const groups = [
-      [['read', 'read_file', 'ls', 'list_files'], 'activity.reading', '正在查阅资料'],
+      [['read', 'read_file', 'read_files', 'locate_read', 'ls', 'list_files'], 'activity.reading', '正在查阅资料'],
       [['grep', 'glob', 'search', 'web_search', 'web_fetch'], 'activity.searching', '正在查找资料'],
       [['write', 'edit', 'write_file', 'edit_file', 'apply_patch'], 'activity.writing', '正在更新文件'],
-      [['bash', 'read_and_delete', '<script>', ''], 'activity.working', '正在处理任务'],
+      [['bash', 'workflow_python', 'workflow_debug'], 'activity.executing', '正在处理任务'],
+      [['desktop_click'], 'activity.desktop', '正在处理任务'],
+      [['browser_open'], 'activity.browser', '正在处理任务'],
+      [['spawn_agent', 'project_work_plan'], 'activity.delegating', '正在处理任务'],
+      [['read_and_delete', '<script>', ''], 'activity.working', '正在处理任务'],
     ];
     for (const [names, key, label] of groups) for (const name of names) {
       assert.equal(labelFor({ toolName: name }), client === 'desktop' ? key : label);
@@ -112,7 +121,7 @@ for (const client of ['desktop', 'remote']) {
     for (const [total, expected, mobile] of [[3000, '3000', '3.0k'], [0, '0', '0.0k'], [undefined, '1500', '1.5k']]) {
       f.render({ prompt_tokens: 1000, completion_tokens: 500, total_tokens: total }, 10000);
       if (client === 'desktop') {
-        assert.equal(f.total(), expected); assert.match(f.element.innerHTML, /width:10%/);
+        assert.equal(f.total(), expected); assert.equal(f.element.contextPercent,10);
       } else {
         assert.match(f.element.textContent, new RegExp('^' + mobile.replace('.', '\\.') + ' tokens'));
         assert.match(f.element.textContent, /上下文 10%/);
@@ -126,12 +135,12 @@ for (const client of ['desktop', 'remote']) {
     f.render({ ...usage, estimated_context_tokens: 15000 }, 60000);
     if (client === 'desktop') {
       assert.equal(f.total(), '91000');
-      assert.match(f.element.innerHTML, /80\.0%/); assert.match(f.element.innerHTML, /width:25%/);
-      assert.match(f.element.innerHTML, /≈15\.0k \/ 60k/);
+      assert.equal(f.element.cachePercent,80); assert.equal(f.element.contextPercent,25);
+      assert.equal(f.element.ctxText,'≈15.0k / 60k');
     } else assert.equal(f.element.textContent, '91.0k tokens · 缓存 80% · 上下文 ≈25%');
     for (const missing of [null, -1, '15000']) {
       f.render({ ...usage, estimated_context_tokens: missing }, 60000);
-      if (client === 'desktop') assert.doesNotMatch(f.element.innerHTML, /usage-ctx|90\.0k/);
+      if (client === 'desktop') assert.equal(f.element.ctxText,'');
       else assert.equal(f.element.textContent, '91.0k tokens · 缓存 80%');
     }
   });
@@ -139,13 +148,13 @@ for (const client of ['desktop', 'remote']) {
   test(`${client} distinguishes unreported cache, measured zero hits and absent counters`, clientOptions(client), () => {
     const f = renderer(client);
     f.render({ prompt_tokens: 100, cache_reported: false }, 1000);
-    if (client === 'desktop') assert.match(f.element.innerHTML, /usage\.cache\.unknown/);
+    if (client === 'desktop') assert.equal(f.element.cacheReported,false);
     else assert.match(f.element.textContent, /缓存未提供/);
     f.render({ prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 }, 0);
-    if (client === 'desktop') assert.match(f.element.innerHTML, /cache-pct low">0\.0%/);
+    if (client === 'desktop') { assert(f.element.hasCache); assert.equal(f.element.cachePercent,0); }
     else assert.match(f.element.textContent, /缓存 0%/);
     f.render({}, 0);
-    if (client === 'desktop') assert.doesNotMatch(f.element.innerHTML, /class="usage-chip usage-cache"/);
+    if (client === 'desktop') assert.equal(f.element.hasCache,false);
     else assert.doesNotMatch(f.element.textContent, /缓存/);
   });
 
@@ -153,7 +162,7 @@ for (const client of ['desktop', 'remote']) {
     const f = renderer(client);
     f.render({ prompt_cache_hit_tokens: 9985, prompt_cache_miss_tokens: 15 }, 0);
     if (client === 'desktop') {
-      assert.match(f.element.innerHTML, /99\.8%/); assert.doesNotMatch(f.element.innerHTML, /100\.0%/);
+      assert.equal(f.element.cachePercent,99.8);
     } else assert.match(f.element.textContent, /缓存 99\.8%/);
   });
 
@@ -163,14 +172,23 @@ for (const client of ['desktop', 'remote']) {
       f.render({ prompt_tokens: value, completion_tokens: value, total_tokens: value,
         prompt_cache_hit_tokens: value, prompt_cache_miss_tokens: value }, value);
       if (client === 'desktop') {
-        assert.equal(f.total(), '0'); assert.doesNotMatch(f.element.innerHTML, /NaN|Infinity|999|width:/);
+        assert.equal(f.total(),'0'); assert.equal(f.element.contextPercent,null); assert.equal(f.element.hasCache,false); assert.doesNotMatch(f.element.ctxText,/NaN|Infinity|999/);
       } else assert.equal(f.element.textContent, '0.0k tokens');
+    }
+  });
+
+  test(`${client} rounds exact context half-points consistently`, clientOptions(client), () => {
+    const f = renderer(client);
+    for (const [prompt_tokens, pct] of [[14499,14],[14500,15],[14501,15]]) {
+      f.render({prompt_tokens},100000);
+      if (client === 'desktop') assert.equal(f.element.contextPercent,pct);
+      else assert(f.element.textContent.endsWith(`上下文 ${pct}%`));
     }
   });
 
   test(`${client} retains reported utilization above the advertised context window`, clientOptions(client), () => {
     const f = renderer(client); f.render({ prompt_tokens: 1250 }, 1000);
-    if (client === 'desktop') assert.match(f.element.innerHTML, /width:125%/);
+    if (client === 'desktop') assert.equal(f.element.contextPercent,125);
     else assert.match(f.element.textContent, /上下文 125%/);
   });
 }
@@ -203,6 +221,90 @@ test('tool labels describe real operations with safe unknown-tool fallback', () 
   for(const name of ['plugin_custom','constructor','toString']) assert.equal(toolDisplayName({name}),name);
   assert.equal(toolDisplayName({name:'custom',title:'Inspect worksheet'}),'Inspect worksheet');
 });
+
+test('tool categories prefer the named operation over generic branch replay kinds', () => {
+  const { toolCategory } = rules().AsHubConversationPresentation;
+  const examples = {
+    desktop: ['desktop_observe', 'desktop_click'], browser: ['browser_open', 'browser_act'],
+    edit: ['edit_file', 'write_file', 'apply_patch'], exec: ['bash', 'workflow_python', 'workflow_debug'],
+    read: ['read_file', 'read_files', 'ls'], search: ['grep', 'glob', 'web_search', 'web_fetch'],
+    collab: ['spawn_agent', 'subagent_custom', 'conversation_wait', 'conversation_send_batch', 'project_work_review'],
+    mcp: ['mcp__server__read_file', 'plugin_custom'],
+  };
+  for (const [category, names] of Object.entries(examples)) for (const name of names) {
+    assert.equal(toolCategory({ name, kind: 'execute' }), category, name);
+    assert.equal(toolCategory({ toolName: name }), category, name);
+  }
+  for (const kind of Object.keys(examples)) assert.equal(toolCategory({ kind }), kind);
+  assert.equal(toolCategory({ kind: 'write' }), 'edit');
+  assert.equal(toolCategory({ kind: 'execute' }), 'exec');
+  for (const name of ['constructor', '__proto__', 'read_and_delete', '']) assert.equal(toolCategory({ name }), 'mcp');
+});
+
+test('operation verbs and explicit failure verbs stay compact in both languages', () => {
+  const { toolDisplayName } = rules().AsHubConversationPresentation;
+  for (const [name, zh, en] of [
+    ['desktop_observe', '本机应用', 'Desktop app'], ['browser_act', '浏览网页', 'Browse the web'],
+    ['read_files', '读取文件', 'Read files'], ['locate_read', '定位并读取', 'Locate and read'],
+    ['project_work_dispatch', '编排工作流', 'Orchestrate workflow'],
+    ['workflow_debug', '调试工作流', 'Debug workflow'], ['workflow_python', '运行 Python', 'Run Python'],
+    ['spawn_agent', '启动子代理', 'Start subagent'], ['bash', '运行命令', 'Run command'],
+  ]) {
+    const tool = Object.freeze({ name, title: 'x'.repeat(10000), kind: 'execute', failed: false });
+    assert.equal(toolDisplayName(tool, 'zh'), zh);
+    assert.equal(toolDisplayName(tool, 'en'), en);
+    assert.match(toolDisplayName({ name, failed: true }, 'zh'), /失败$/);
+    assert.match(toolDisplayName({ name, failed: true }, 'en'), /failed$/);
+  }
+  assert.equal(toolDisplayName({ toolName: 'bash', failed: true }, 'zh'), '命令失败');
+  assert.equal(toolDisplayName({ kind: 'execute', failed: true }, 'en'), 'Command failed');
+  assert.equal(toolDisplayName({ name: 'custom', kind: 'execute', title: 'Inspect worksheet' }), 'Inspect worksheet');
+});
+
+test('step durations round compactly and never show invalid timestamps or 60 seconds', () => {
+  const { formatStepDuration } = rules().AsHubConversationPresentation;
+  for (const [ms, text] of [[0, '<1ms'], [1, '1ms'], [49, '49ms'], [50, '50ms'], [400, '400ms'], [999, '999ms'],
+    [1000, '1s'], [1234, '1.2s'], [8000, '8s'], [12424, '12.4s'],
+    [59900, '59.9s'], [59999, '1m 0s'], [60000, '1m 0s'], [64000, '1m 4s'], [119900, '2m 0s']]) {
+    assert.equal(formatStepDuration(ms), text);
+  }
+  for (const ms of [-1, NaN, Infinity, null, undefined, '400']) assert.equal(formatStepDuration(ms), '');
+});
+
+test('settled summaries order successful calls and reserve file updates for distinct diff paths', () => {
+  const { summarizeActivityHeader: summary } = rules().AsHubConversationPresentation;
+  const stats = Object.freeze({ exec: 2, edit: 3, files: 2, read: 2, total: 7, returned: 7, finished: 'done' });
+  assert.equal(summary(stats, 'zh'), '已查阅 2 份文件、更新 2 份文件、运行 2 条命令');
+  assert.equal(summary(stats, 'en'), 'Read 2 files, updated 2 files, and ran 2 commands');
+  assert.equal(summary({ read: 1, files: 1, exec: 1, total: 3 }, 'en'), 'Read 1 file, updated 1 file, and ran 1 command');
+  assert.equal(summary({ edit: 2, files: 0, total: 2 }, 'zh'), '已调用编辑工具 2 次');
+  assert.equal(summary({ edit: 1, total: 1 }, 'en'), 'Made 1 editing tool call');
+  assert.equal(summary({ search: 2, read: 1, total: 3 }, 'zh'), '已查阅 3 份资料');
+  assert.equal(summary({ search: 1, total: 1 }, 'en'), 'Searched 1 source');
+  assert.equal(summary({ browser: 2, mcp: 1, total: 3 }, 'zh'), '已操作网页 2 次、调用工具 1 次');
+  assert.equal(summary({ desktop: 1, total: 1 }, 'zh'), '已操作本机应用');
+  const mixed = { desktop: 1, app: ' Clash Verge ', exec: 5, total: 7, returned: 7, failures: 1, duration: 98000 };
+  assert.equal(summary(mixed, 'zh'), '已操作 Clash Verge、运行 5 条命令');
+  assert.equal(summary(mixed, 'en'), 'Used Clash Verge and ran 5 commands');
+  const many = { ...mixed, collab: 1, read: 1, files: 4, edit: 1, total: 10, returned: 10 };
+  assert.equal(summary(many, 'zh'), '已操作 Clash Verge、协同 1 项任务等 10 步');
+  assert.equal(summary(many, 'en'), 'Used Clash Verge and coordinated 1 task (10 steps total)');
+});
+
+test('empty, failed-only and interrupted records do not invent successful work', () => {
+  const { summarizeActivityHeader: summary } = rules().AsHubConversationPresentation;
+  assert.equal(summary({}, 'zh'), '处理记录');
+  assert.equal(summary({ thinking: true }, 'zh'), '已思考');
+  assert.equal(summary({ thinking: true }, 'en'), 'Thought');
+  const failed = { thinking: true, total: 3, returned: 1, app: 'Safari', files: -2, read: NaN, exec: '3' };
+  assert.equal(summary(failed, 'zh'), '已返回 1 步');
+  assert.equal(summary(failed, 'en'), '1 step returned');
+  assert.equal(summary({ ...failed, finished: 'error' }, 'zh'), '回复中断 · 已完成 1 步');
+  assert.equal(summary({ ...failed, finished: 'stopped' }, 'zh'), '已停止 · 已完成 1 步');
+  assert.equal(summary({ ...failed, finished: 'stopped' }, 'en'), 'Stopped · 1 step completed');
+  assert.equal(summary({ finished: 'error', total: 1, returned: 0 }, 'en'), 'Reply interrupted · 0 steps completed');
+});
+
 test('thought previews remove formatting without corrupting Unicode or mutating source', () => {
   const {thinkingPreview}=rules().AsHubConversationPresentation;
   const source='**核对口径**\n\n## Next step\n[参考资料](https://example.test) `code`';
@@ -219,8 +321,11 @@ for (const client of ['desktop', 'remote']) test(`${client} activity times use o
   assert.equal(value.label,[date.getHours(),date.getMinutes(),date.getSeconds()].map(n=>String(n).padStart(2,'0')).join(':'));
   assert.equal(activityTimestamp({ts:date.toISOString()}).iso,value.iso);
   for (const meta of [null, {}, {ts:''}, {ts:'invalid'}, {ts:Infinity}, {ts:true}, {ts,id:'hub:abc:branch:12'}]) assert.equal(activityTimestamp(meta),null);
-  const node={}; renderActivityTime(node,value); assert.equal(node.hidden,false); assert.equal(node.dateTime,value.iso); assert(node.title.includes('2026-10-30'));
+  const day = [date.getFullYear(),date.getMonth()+1,date.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
+  const node={}; renderActivityTime(node,value); assert.equal(node.hidden,false); assert.equal(node.dateTime,value.iso);
+  assert.equal(node.title,`${day} ${value.label}`);
   renderActivityTime(node,null); assert.equal(node.hidden,true); assert.equal(node.textContent,'');
+  assert.equal(node.dateTime,''); assert.equal(node.title,'');
 });
 
 for (const client of ['desktop', 'remote']) test(`${client} common event semantics preserve terminal outcomes and child lifetimes`, clientOptions(client), () => {

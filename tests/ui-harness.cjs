@@ -42,7 +42,7 @@ function ui() {
   './state.js':{agentInfo,currentSessionId:()=>active.peek()?.id,state:sv.state,queryHistory:{push(){},_index:-1,reset(){}}},
   './utils.js':{escape:s=>String(s),toBlobUrl:()=> 'blob:fake'},
   './stream/tool-group.js':{appendAfterPending(){}},
-  './actions.js':{createUserBox:(q,images)=>{boxes.push({q,images});return new El()}},
+  './actions.js':{createUserBox:(q,images)=>{const box=new El();boxes.push({q,images,box});return box}},
   './autocomplete.js':{attachAutocomplete:ac},'./at-mention.js':{attachAtMentionAutocomplete:ac},
   './panel-manager.js':{closeOtherPanels(){},registerPanel(){}},
   './session-manager.js':{activeSession:active},'./toast.js':{toast:(...a)=>toasts.push(a)},'./i18n.js':{t:s=>s,scanI18n(){}},
@@ -50,7 +50,7 @@ function ui() {
  };
  const e=env({modules,globals:{AsHubComposerMedia:{mount:()=>({refresh:async()=>{},cancel(){},dispose(){}})},...featureState,agentInfo,_renderedProvider:'',document:doc,window:win,requestAnimationFrame:f=>f(),Event:class{constructor(type){this.type=type;}},fetch:async(url,opts)=>{calls.push({url,opts});return {ok:true,json:async()=>({id:'image-id'})}},location:{pathname:'/',origin:'http://localhost'},localStorage:{getItem:()=>null},sessionStorage:{getItem:()=>null},customElements:{whenDefined:()=>new Promise(()=>{})},history:{pushState(){},replaceState(){}},queueMicrotask:queueMicrotask}});
  e.load('web/js/conversation-presentation.js');
- const composer=()=>e.load('web/js/composer.js','export const audit={doSubmit,updateSendBtn,setImages:v=>{attachedImages=v;imageDrafts.set(currentSessionId(),v)},getImages:()=>attachedImages};').audit;
+ const composer=()=>e.load('web/js/composer.js','export const audit={doSubmit,updateSendBtn,recoverEdit,setImages:v=>{attachedImages=v;imageDrafts.set(currentSessionId(),v)},getImages:()=>attachedImages};').audit;
  return {e,doc,ids,active,calls,toasts,boxes,modules,composer,setFeatureEnabled};
 }
 module.exports={ui,El,signal};

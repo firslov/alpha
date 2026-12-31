@@ -1,182 +1,98 @@
-/* ────────────────────────────────────────────────────────────────────
-   composer.css — input area & status strip beautification layer
-   (loaded after live.css; same-specificity overrides win by order)
-
-   Scope: .live-input shell + #query + .send-btn + .vision-indicator,
-   .image-previews, .thinking-chip, .usage-strip (+ chips, cache ring,
-   toggle), .model-dropdown, .autocomplete, .scroll-pill.
-
-   Follows panels.css discipline: hairline borders at rest (no shadows),
-   single accent, mono fs-xs for data,
-   transform/opacity-only motion with --dur-* + --ease-out-expo.
-
-   data-ui-* switches preserved (see prefs.js):
-   - .live-input[data-ui-input-gradient]      → gradient vs hairline top border
-   - #query[data-ui-input-focus-ring]         → accent ring on the textarea
-   - .chat-wrap[data-ui-usage-align]      → strip alignment (live.css)
-   - .chat-wrap[data-ui-usage-*-show]     → chip visibility (live.css/JS)
-   ──────────────────────────────────────────────────────────────────── */
-
-/* ══ Input shell ═══════════════════════════════════════════════════ */
-
+/* A single shared composer. Keep its anchor in normal flow; the floating
+   scroll control consumes no height even when the transcript is long. */
+.live-wrap { --composer-gutter: 20px; }
+.composer-stage {
+  position: relative; flex: none; width: calc(100% - 2 * var(--composer-gutter, 20px));
+  max-width: 52rem; margin: 0 auto max(16px, env(safe-area-inset-bottom));
+  container: composer / inline-size;
+}
+.composer-stage::before {
+  content: ''; position: absolute; bottom:100%; left:0; right:0; height:14px;
+  background: linear-gradient(transparent, var(--bg)); pointer-events:none;
+}
+.scroll-actions { position:relative; height:0; flex:none; z-index:2; display:flex; justify-content:flex-end; padding-inline:var(--composer-gutter); pointer-events:none; }
+.scroll-actions .scroll-pill { pointer-events:auto; position:relative; align-self:flex-end; bottom:10px; box-shadow:var(--shadow-control); }
 .live-input {
-  gap: var(--space-2);
-  padding: var(--ui-input-padding-y, 0.9rem) var(--space-4);
-  border-top: 1px solid var(--border-light);
-  border-image: none;
-  background: var(--bg2);
-  transition: background var(--dur-normal) var(--ease-out-expo),
-              border-color var(--dur-normal) var(--ease-out-expo),
-              box-shadow var(--dur-normal) var(--ease-out-expo);
+  position:relative; box-sizing:border-box; display:flex; flex-direction:column; align-items:stretch;
+  gap:8px; width:100%; margin:0; padding:clamp(8px,var(--ui-input-padding-y,13px),13px) 16px 10px;
+  border:1px solid var(--composer-border, var(--border-mid)); border-radius:18px; background:var(--bg-elevated);
+  box-shadow:var(--composer-shadow-idle, inset 0 1px 0 var(--edge-highlight), 0 3px 14px rgb(0 0 0 / 4%));
+  transition:background-color .18s cubic-bezier(.16,1,.3,1), border-color .18s cubic-bezier(.16,1,.3,1), box-shadow .18s cubic-bezier(.16,1,.3,1);
 }
-
-/* Gradient variant (input.gradient = true): a single accent hairline that
-   brightens on focus. Both states stay 1px — only the source changes. */
-.live-input[data-ui-input-gradient="true"] {
-  border-image: linear-gradient(90deg,
-      transparent 4%, var(--accent-border) 30%,
-      var(--accent-light) 50%, var(--accent-border) 70%,
-      transparent 96%) 1;
+.live-input:hover { border-color:var(--border-mid); }
+.live-input:has(#query:focus) {
+  background:var(--composer-focus-bg, var(--bg-elevated));
+  border-color:var(--composer-focus-border, var(--accent-border));
+  box-shadow:var(--composer-shadow-focus, inset 0 1px 0 var(--edge-highlight), 0 8px 24px -8px rgb(0 0 0 / 10%));
 }
-.live-input[data-ui-input-gradient="true"]:focus-within {
-  border-image-source: linear-gradient(90deg,
-      transparent 4%, var(--accent) 30%,
-      var(--accent-light) 50%, var(--accent) 70%,
-      transparent 96%);
+.live-input:has(#query[data-ui-input-focus-ring=true]:focus) {
+  border-color:var(--accent);
+  box-shadow:var(--composer-shadow-focus, inset 0 1px 0 var(--edge-highlight)), 0 0 0 2px rgba(var(--accent-rgb), .16);
 }
-
-.live-input:focus-within {
-  background: var(--bg-elevated);
-  border-top-color: var(--accent-border);
-  /* Lift: a soft accent halo above the strip, no inset darkening. */
-  box-shadow: 0 -6px 20px var(--accent-glow);
-}
-
-/* Prompt arrow — quiet at rest, a nudge forward on focus instead of the
-   old scale+rotate+glow flourish. */
-.live-input .c-arrow {
-  color: var(--accent);
-  font-size: var(--fs-xl);
-  font-weight: 500;
-  text-shadow: none;
-  height: auto;
-  transition: color var(--dur-fast) var(--ease-out-expo),
-              transform var(--dur-quick) var(--ease-out-expo);
-}
-.live-input:focus-within .c-arrow {
-  color: var(--accent);
-  transform: translateX(1px);
-  text-shadow: none;
-}
-
-/* ══ Textarea ══════════════════════════════════════════════════════ */
-
+.live-input [hidden] { display:none !important; }
 .live-input textarea {
-  font-size: var(--fs-md);
-  font-weight: 400;
-  letter-spacing: 0;
-  line-height: 1.55;
-  caret-color: var(--accent);
-  border-radius: var(--radius-xs);
+  display:block; width:100%; box-sizing:border-box; min-width:0; min-height:1lh; max-height:min(8lh,32vh);
+  margin:0; padding:0 2px; border:0; border-radius:0; outline:none; box-shadow:none; background:transparent; color:var(--text);
+  font:400 14px/1.6 var(--font-sans); caret-color:var(--accent); resize:none; overflow-y:auto; field-sizing:content;
 }
-
-.live-input textarea::placeholder {
-  color: var(--text-faint);
-  font-weight: 400;
-  transition: opacity var(--dur-fast) var(--ease-out-expo);
+.live-input textarea:focus,
+.live-input textarea:focus-visible { outline:none; box-shadow:none; border-radius:0; }
+.live-input textarea:disabled { opacity:.55; }
+.live-input textarea::placeholder { color:var(--text-faint); transition:opacity .16s ease; }
+.live-input textarea:focus::placeholder { opacity:.72; }
+.composer-help { display:flex; flex-wrap:wrap; gap:4px 12px; padding:5px 12px; margin:-8px -12px 0; font:400 var(--fs-xs)/1.5 var(--font-sans); color:var(--text-mid); background:var(--bg3); border-radius:14px 14px 5px 5px; overflow-wrap:anywhere; }
+.composer-rail,.composer-rail-left,.composer-rail-right { display:flex; gap:5px; align-items:center; min-width:0; }
+.composer-rail { min-height:32px; }
+.composer-rail-right { margin-left:auto; flex:none; }
+.composer-rail .model-picker { min-width:0; }
+.composer-rail .model-picker:has([hidden].composer-model-btn), .composer-media-slot:not(:has(.composer-media:not([hidden]))) { display:none; }
+.composer-rail-sep { display:none; height:12px; width:1px; flex:none; background:var(--border-mid); }
+.composer-rail-left:has(.composer-model-btn:not([hidden])):has(:is(.vision-indicator,.composer-media):not([hidden])) .composer-rail-sep { display:block; }
+.composer-rail button:not(.composer-media button) {
+  display:inline-flex; justify-content:center; align-items:center; gap:5px; height:28px; min-width:28px;
+  margin:0; padding:0 5px; border:none; background:transparent; border-radius:8px; color:var(--text-mid);
+  font:500 var(--fs-xs)/1.3 var(--font-sans); cursor:pointer; white-space:nowrap;
 }
-.live-input:focus-within textarea::placeholder { opacity: 0.55; }
-
-/* Optional accent focus ring (input.focus-ring = true). Default ("false")
-   keeps the textarea bare — the shell's border + halo carry the focus. */
-#query[data-ui-input-focus-ring="true"]:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 3px;
+.composer-rail button:not(:disabled):is(:hover,[aria-expanded=true]) { background:var(--bg3); color:var(--text); }
+.composer-rail button:disabled { cursor:default; }
+.composer-rail button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; box-shadow:none; }
+.composer-rail .composer-model-btn:not(:disabled), .composer-rail button.composer-model-btn:disabled { min-width:0; color:var(--text); font-size:13px; font-weight:550; }
+.cm-name { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.cm-effort,.cm-fast,.cm-chev { flex:none; color:var(--accent); font-size:11px; }
+.cm-fast:not([hidden]) { display:inline-flex; align-items:center; }
+.cm-effort::before { content:'·'; margin-right:5px; color:var(--text-muted); }
+.cm-chev { color:var(--text-muted); }
+[aria-expanded=true] .cm-chev { transform:rotate(180deg); }
+.composer-rail-right .delivery-mode:not([hidden]) { color:var(--accent); background:var(--accent-soft); padding-inline:8px; }
+.composer-rail-right .composer-telemetry-btn:not([hidden]) { font:500 11px var(--font-mono); }
+.telemetry-ring { transform:rotate(-90deg); stroke-width:1.8; stroke-linecap:round; }
+.t-track { stroke:var(--border-mid); }
+.t-fill { stroke:var(--accent); }
+.telemetry-pct:empty { display:none; }
+.composer-rail .composer-telemetry-btn[data-level=warn]:not([hidden]) { color:var(--warning); }
+.composer-rail .composer-telemetry-btn[data-level=hot]:not([hidden]) { color:var(--red); }
+:is([data-level=hot],[data-level=warn]) .telemetry-ring circle { stroke:currentColor; }
+:is([data-level=hot],[data-level=warn]) .telemetry-ring .t-track { opacity:.42; }
+.composer-rail-right button:is(.send-btn,.composer-stop-btn):not([hidden]) { width:29px; height:29px; border-radius:50%; background:var(--accent); color:var(--on-accent); box-shadow:inset 0 1px 0 #ffffff30, var(--shadow-control); }
+.composer-rail-right button.send-btn:disabled:not([hidden]) { background:var(--bg3); color:var(--text-faint); box-shadow:none; }
+.composer-rail-right button:is(.send-btn.busy,.composer-stop-btn):not([hidden]) { background:var(--error-bg); color:var(--red); box-shadow:none; }
+.composer-rail-right :is(.send-btn,.composer-stop-btn):enabled:hover { filter:brightness(1.1); }
+.composer-rail-right :is(.send-btn,.composer-stop-btn):enabled:active { transform:scale(.94); }
+.send-btn:not(.busy) .send-stop, .send-btn.busy .send-arrow { display:none; }
+@media(max-width:700px) { .live-wrap { --composer-gutter:10px; } .composer-stage { margin-bottom:max(10px,env(safe-area-inset-bottom)); } }
+@media(pointer:coarse) { .composer-rail button:not([hidden]) { min-width:40px; min-height:40px; } .live-input textarea { font-size:16px; } }
+@container composer (max-width:470px) {
+  .composer-rail,.composer-rail-left,.composer-rail-right { gap:2px; }
+  .composer-rail .composer-rail-left .composer-rail-sep { display:none; }
+  .composer-rail:has(.delivery-mode:not([hidden])) .cm-effort,.composer-rail:has(.composer-stop-btn:not([hidden])) .telemetry-pct { display:none; }
+  .composer-rail:has(.composer-media:not([hidden],[data-state=idle])) { flex-wrap:wrap; }
 }
-#query[data-ui-input-focus-ring="false"]:focus-visible {
-  outline: none;
-  box-shadow: none;
+@container composer (max-width:360px) {
+  .composer-rail:has(:is(.delivery-mode,.composer-stop-btn):not([hidden])) { flex-wrap:wrap; }
+  .composer-rail-left { max-width:100%; }
+  .cm-effort,.telemetry-pct { display:none; }
 }
-
-/* ══ Send / cancel button ══════════════════════════════════════════ */
-/* One circular ghost button: accent arrow when sendable, red stop square
-   while a turn runs. Rest state is border-only; fills appear on hover. */
-
-.live-input .send-btn {
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  background: transparent;
-  border: 1px solid var(--border-mid);
-  border-radius: var(--radius-pill);
-  color: var(--accent);
-  font-size: var(--fs-lg);
-  line-height: 1;
-  cursor: pointer;
-  opacity: 0.35;
-  transition: color var(--dur-fast) var(--ease-out-expo),
-              background var(--dur-fast) var(--ease-out-expo),
-              border-color var(--dur-fast) var(--ease-out-expo),
-              opacity var(--dur-fast) var(--ease-out-expo),
-              transform var(--dur-fast) var(--ease-out-expo);
-}
-.live-input .send-btn:not(:disabled) { opacity: 1; }
-.live-input .send-btn:not(:disabled):hover {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-.live-input .send-btn:not(:disabled):active { transform: scale(0.94); }
-.live-input .send-btn:disabled { cursor: default; }
-.live-input .send-btn:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 1px;
-}
-
-/* Busy = cancel. Red is semantic here; keep it border-led, fill on hover. */
-.live-input .send-btn.busy {
-  opacity: 1;
-  color: var(--red);
-  border-color: rgba(var(--red-rgb), 0.4);
-  background: transparent;
-}
-.live-input .send-btn.busy:hover {
-  background: var(--error-bg);
-  border-color: rgba(var(--red-rgb), 0.55);
-}
-.live-input .send-btn.busy .send-arrow { display: none; }
-.live-input .send-btn.busy .send-stop { display: block; }
-.live-input .send-btn.flash { color: var(--red); transform: scale(1.18); }
-
-/* ══ Vision indicator (image attach) ═══════════════════════════════ */
-
-.vision-indicator {
-  flex-shrink: 0;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-mid);
-  cursor: pointer;
-  line-height: 1;
-  transition: background var(--dur-fast) var(--ease-out-expo),
-              color var(--dur-fast) var(--ease-out-expo);
-}
-.vision-indicator:hover { background: var(--bg3); color: var(--accent); }
-.vision-indicator:active { background: var(--bg4); }
-.vision-indicator:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 1px;
-}
-.vision-indicator[hidden] { display: none; }
+@media(prefers-reduced-motion:reduce) { .live-input, .live-input textarea::placeholder {transition:none} }
 
 /* ══ Image previews ════════════════════════════════════════════════ */
 
@@ -191,8 +107,8 @@
 
 .image-preview-item {
   position: relative;
-  width: 56px;
-  height: 56px;
+  width: 50px;
+  height: 50px;
   border-radius: var(--radius-sm);
   overflow: hidden;
   border: 1px solid var(--border);
@@ -291,130 +207,6 @@
   pointer-events: none;
   opacity: 0;
   z-index: 5;
-}
-
-/* ══ Usage strip ═══════════════════════════════════════════════════ */
-
-.usage-strip {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  min-width: 0;
-  padding: 0.35rem var(--space-4);
-  background: transparent;
-  border-top: 1px solid var(--border-light);
-  flex-shrink: 0;
-}
-.usage-strip[hidden] { display: none; }
-.usage-strip.collapsed { display: none !important; }
-
-/* All chips: one data style — mono fs-xs, pill, hairline border. */
-.usage-strip .usage-chip {
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--text-dim);
-  gap: 0.3rem;
-  padding: 0.14rem 0.6rem;
-  background: var(--bg3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  transition: background var(--dur-fast) var(--ease-out-expo),
-              border-color var(--dur-fast) var(--ease-out-expo),
-              color var(--dur-fast) var(--ease-out-expo);
-}
-
-.usage-strip .chat-usage {
-  margin-left: 0;
-  gap: var(--space-2);
-  font-size: var(--fs-xs);
-  letter-spacing: 0.02em;
-}
-
-/* Model chip is a button (opens .model-dropdown) — live.css targeted the
-   unused `.usage-model`; the real hook is `.usage-model-balance`. */
-.usage-strip .usage-model-balance { cursor: pointer; }
-.usage-strip .usage-model-balance:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-dim);
-}
-.usage-strip .usage-model-balance:disabled {
-  cursor: default;
-  pointer-events: none;
-}
-
-/* Balance / location chips: quiet hover only. */
-.usage-strip .usage-balance:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-mid);
-}
-
-/* Context pressure states (classes toggled on .chat-usage). */
-.usage-strip .chat-usage.warm .usage-ctx {
-  color: var(--warning);
-  border-color: var(--warning-border);
-}
-.usage-strip .chat-usage.hot .usage-ctx {
-  color: var(--red);
-  border-color: rgba(var(--red-rgb), 0.35);
-}
-
-/* Cache ring inside its chip — sized to the fs-xs line. */
-.usage-strip .usage-cache .cache-ring {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-}
-.usage-strip .usage-cache .cache-pct { font-size: var(--fs-xs); }
-
-/* Mini context bar inside the ctx chip. */
-.usage-strip .usage-bar {
-  width: 30px;
-  height: 3px;
-  background: var(--bg4);
-  border-radius: 2px;
-}
-
-/* ── Strip toggle (input row, right edge) ────────────────────────── */
-.usage-strip-toggle {
-  flex-shrink: 0;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  margin-left: 2px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 1px solid var(--border-light);
-  border-radius: 50%;
-  color: var(--text-faint);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out-expo),
-              border-color var(--dur-fast) var(--ease-out-expo),
-              color var(--dur-fast) var(--ease-out-expo);
-}
-.usage-strip-toggle:hover {
-  background: var(--bg3);
-  border-color: var(--border-mid);
-  color: var(--text-mid);
-}
-.usage-strip-toggle:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 1px;
-}
-.usage-strip-toggle svg {
-  transition: transform var(--dur-normal) var(--ease-out-expo);
-}
-.usage-strip-toggle.collapsed svg { transform: rotate(180deg); }
-
-/* Narrow windows: keep the typing row clear (mirrors live.css). */
-@media (max-width: 700px) {
-  .usage-strip-toggle { display: none; }
 }
 
 /* ══ Model dropdown ════════════════════════════════════════════════ */
@@ -599,8 +391,8 @@
 
 .autocomplete {
   position: absolute;
-  left: var(--space-3);
-  right: var(--space-3);
+  left: -1px;
+  right: -1px;
   bottom: calc(100% + 6px);
   margin: 0;
   padding: var(--space-1);
@@ -651,15 +443,6 @@
 
 /* ══ Jump to latest ═══════════════════════════════════════════════ */
 
-/* A stable slot keeps the control off the transcript and avoids resizing
-   the scroll viewport when the control crosses its visibility threshold. */
-.scroll-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex: 0 0 38px;
-  padding-inline: var(--composer-gutter, 20px);
-}
 .scroll-pill {
   display: inline-flex;
   align-items: center;
@@ -683,61 +466,6 @@
   outline-offset: 2px;
 }
 
-/* Shared width keeps model/context metadata aligned with the composer. */
-.live-wrap { --composer-gutter: 20px; --composer-max-width: 52rem; }
-.live-input, .live-wrap .usage-strip {
-  width: calc(100% - 2 * var(--composer-gutter));
-  max-width: var(--composer-max-width);
-  margin-left: auto;
-  margin-right: auto;
-}
-
-/* The composer is a stable two-level card: message first, actions underneath. */
-.live-input {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 32px 36px;
-  gap: 10px 8px;
-  margin: 0 auto 20px;
-  padding: var(--ui-input-padding-y, 0.85rem) 14px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-mid);
-  border-radius: 16px;
-  box-shadow: 0 3px 16px rgb(0 0 0 / 3%);
-}
-.live-input:focus-within {
-  background: var(--bg-elevated);
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 3px var(--accent-glow);
-}
-.live-input textarea { grid-column: 1 / -1; grid-row: 2; width: 100%; min-width: 0; min-height: 28px; padding: 2px 2px 6px; font-size: var(--fs-lg); line-height: 1.65; background: transparent; }
-.live-input:focus-within textarea::placeholder { opacity: 1; }
-.live-input .image-previews { grid-column: 1 / -1; grid-row: 1; }
-.live-input .vision-indicator { grid-column: 1; grid-row: 3; width: 32px; height: 32px; }
-.live-input .usage-strip-toggle { grid-column: 3; grid-row: 3; width: 32px; height: 32px; }
-.live-input .send-btn { grid-column: 4; grid-row: 3; width: 36px; height: 36px; border-radius: 10px; background: var(--accent); color: var(--on-accent); border: 0; opacity: 1; }
-.live-input .send-btn:disabled { background: var(--bg3); color: var(--text-faint); opacity: 0.7; }
-.live-input .send-btn:not(:disabled):hover { background: var(--accent-hover); color: var(--on-accent); }
-.live-input .send-btn.busy, .live-input .send-btn.busy:hover { background: var(--error-bg); color: var(--red); border: 1px solid var(--red); }
-.live-input:focus-within .send-btn { transform: none; }
-.live-input .composer-help { grid-column: 2; grid-row: 3; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 16px; min-width: 0; color: var(--text-faint); font-size: var(--fs-xs); line-height: 1.5; }
-.live-wrap .usage-strip { background: transparent; border: 0; box-shadow: none; padding: 7px 10px; gap: 4px 6px; }
-.live-wrap .usage-strip .usage-chip { background: transparent; border-color: transparent; padding: 0.12rem 0.35rem; }
-.live-wrap .usage-strip .model-picker { min-width: 0; max-width: min(100%, 30rem); }
-.live-wrap .usage-strip .usage-model-balance { min-width: 0; max-width: 100%; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.live-wrap .usage-strip .usage-model-balance:not([hidden]) { display: block; }
-.live-wrap .usage-strip .usage-location { max-width: min(100%, 12rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.live-wrap .usage-strip .usage-location:not([hidden]) { display: block; }
-.live-wrap .usage-strip .chat-usage { gap: 4px; min-width: 0; max-width: 100%; flex-wrap: wrap; overflow: visible; }
-
-@media (max-width: 700px) {
-  .live-wrap { --composer-gutter: 12px; }
-  .live-input { margin-bottom: max(12px, env(safe-area-inset-bottom)); padding-left: 10px; padding-right: 10px; border-radius: 13px; }
-  .live-input textarea { font-size: 16px; }
-  .composer-keyboard { display: none; }
-  .live-wrap .usage-strip { padding: 6px; }
-}
-
-
 /* Model and thinking share one quiet surface. Only the model list scrolls. */
 .model-dropdown { min-width:0; max-width:calc(100vw - 24px); box-sizing:border-box; }
 .model-dropdown-search { flex-shrink:0; }
@@ -748,11 +476,40 @@
 .model-thinking { flex-shrink:0; padding:12px 20px 16px; border-top:1px solid var(--border-light); font-family:var(--font-sans); }
 .model-thinking-head { display:flex; align-items:center; justify-content:space-between; gap:12px; color:var(--text-dim); font-size:var(--fs-xs); }
 .model-thinking-value { color:var(--text-faint); }
+.model-fast {
+  display:flex; align-items:center; gap:8px; margin-top:10px; min-height:28px;
+  color:var(--text-mid); font-size:var(--fs-xs); line-height:1.4; cursor:pointer;
+}
+.model-fast strong { color:var(--text); font-weight:550; }
+.model-fast input {
+  appearance:none; flex:none; width:32px; height:18px; margin:0 0 0 auto; padding:2px;
+  box-sizing:border-box; border:0; border-radius:var(--radius-pill); cursor:inherit;
+  background:color-mix(in srgb, var(--text) 18%, transparent);
+}
+.model-fast input::after {
+  content:''; display:block; width:14px; height:14px; border-radius:50%;
+  background:#fff; box-shadow:0 1px 2px rgb(0 0 0 / 18%);
+}
+.model-fast input:checked { background:var(--accent); }
+.model-fast input:checked::after { transform:translateX(14px); }
+.model-fast input:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.model-fast:has(:disabled) { opacity:.6; cursor:wait; }
+@media (prefers-reduced-motion:no-preference) {
+  .model-fast input::after { transition:transform var(--dur-fast) var(--ease-out-expo); }
+}
+@media (pointer:coarse) { .model-fast { min-height:44px; } }
+@media (forced-colors:active) {
+  .model-fast input { appearance:auto; }
+  .model-fast input::after { content:none; }
+}
 .model-dropdown .model-thinking-options {
   display: grid;
   grid-auto-columns: minmax(0, 1fr);
   grid-auto-flow: column;
-  gap: 4px;
+  gap: 2px;
+  padding: 3px;
+  background:var(--bg3);
+  border-radius:10px;
   margin-top: 9px;
 }
 /* Five or six levels read as two compact rows, without a lone last item. */
@@ -763,19 +520,13 @@
 .model-dropdown .model-thinking-option { min-width: 0; padding-inline: 5px; overflow-wrap: anywhere; }
 .model-thinking-option, .model-thinking-retry { border:0; border-radius:var(--radius-sm); background:transparent; color:var(--text-dim); font:inherit; font-size:var(--fs-xs); padding:7px 10px; min-height:32px; cursor:pointer; }
 .model-thinking-option:hover, .model-thinking-retry:hover { background:var(--bg3); color:var(--text); }
-.model-thinking-option[aria-pressed="true"] { background:var(--accent-soft); color:var(--accent-dim); }
+.model-thinking-option[aria-pressed="true"] { background:var(--bg-elevated); color:var(--text); box-shadow:var(--shadow-control); }
+.model-group-usage { margin-left:auto; color:var(--text-mid); font:500 11px var(--font-mono); letter-spacing:normal; text-transform:none; }
+.model-group-head:has(.model-group-usage) .model-group-badge { margin-left:4px; }
 .model-thinking-option:disabled { opacity:.5; cursor:wait; }
 .model-thinking-note { margin:9px 0 0; color:var(--text-faint); font-size:var(--fs-xs); line-height:1.6; }
 .model-thinking-retry { padding-left:0; margin-top:6px; }
 
-.queue-edit { display:block; margin-top:10px; padding:3px 0; border:0; background:none; color:var(--text-faint); font:inherit; font-size:var(--fs-xs); cursor:pointer; }
-.queue-edit:hover { color:var(--accent-dim); }
-.queue-edit:disabled { opacity:.5; cursor:wait; }
-
-/* Follow-up intent stays quiet and only appears during active work. */
-.composer-help .delivery-mode{border:0;background:transparent;color:var(--text-muted);font:inherit;font-size:var(--fs-xs);padding:0;cursor:pointer;white-space:nowrap}
-.composer-help .delivery-mode:hover{color:var(--accent)}
-.composer-help .delivery-mode:focus-visible{outline:1px solid var(--accent);outline-offset:3px;border-radius:3px}
 .queue-status{display:block;margin-top:8px;color:var(--text-muted);font-size:var(--fs-xs)}
 
 /* One quiet queue surface. Keep identity-bearing bubbles as direct stream
@@ -803,6 +554,7 @@
 .queue-action:hover:not(:disabled) { background:color-mix(in srgb, var(--text) 7%, transparent); color:var(--text); }
 .queue-action:focus-visible, .queue-editor button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .queue-action:disabled { opacity:.32; cursor:default; }
+.queue-recover-edit { align-self:flex-start; border:0; color:var(--accent); background:transparent; cursor:pointer; font-size:var(--fs-sm); padding:4px 0; }
 .queue-editor, .queue-error { grid-column:1 / -1; }
 .queue-editor { margin:6px 0 0; }
 .queue-editing .q-text { display:none !important; }

@@ -147,6 +147,24 @@ test('project root persists independently of membership and validates folder edi
  store.update({action:'edit',id:p.id,name:'Rooted',cwd:other},()=>true);
  assert.equal(store.list()[0].cwd,other);assert.deepEqual([...store.list()[0].sessionIds],['new']);
 });
+test('directory edits preserve the latest project name and history unless explicitly renamed', t => {
+ const {e,store,ProjectStore}=fixture(t),cwd=path.join(e.dir,'new');fs.mkdirSync(cwd);
+ const other=new ProjectStore(path.join(e.dir,'projects.json'));
+ e.clock(1000);
+ const [{id}]=store.update({action:'create',name:'Existing',cwd:e.dir,add:['old']},()=>true);
+ e.clock(2000);other.update({action:'rename',id,name:'Renamed elsewhere'},()=>true);
+ const before=other.nameHistory();
+ e.clock(3000);
+ for(const name of ['', ' ', 'x'.repeat(81), null, 8]) {
+  assert.throws(()=>store.update({action:'edit',id,cwd,name},()=>true),/Project name/);
+ }
+ assert.throws(()=>store.update({action:'edit',id},()=>true),/Project name/);
+ assert.equal(store.list()[0].cwd,e.dir);
+ store.update({action:'edit',id,cwd,add:['new'],remove:['old']},()=>true);
+ const [saved]=other.list();
+ assert.equal(saved.name,'Renamed elsewhere');assert.equal(saved.cwd,cwd);assert.deepEqual([...saved.sessionIds],['new']);
+ assert.deepEqual(other.nameHistory(),before);
+});
 test('legacy groups remain readable and allow explicitly setting a root without changing membership', t => {
  const {e,store}=fixture(t);const legacy={id:'legacy',name:'Existing',sessionIds:['a','archived']};
  fs.writeFileSync(path.join(e.dir,'projects.json'),JSON.stringify([legacy]));
@@ -271,6 +289,32 @@ test('loss of an initialized coverage file cannot reattribute old evidence',t=>{
   assert.deepEqual(JSON.parse(JSON.stringify(new ProjectStore(file).nameHistory().gaps)),[{from:0,to:1500}]);
 });
 
+for(const prior of [false,true]) test(`a failed coverage checkpoint still protects history after removing the last project (prior=${prior})`,t=>{
+  const {e,store,ProjectStore}=fixture(t), file=path.join(e.dir,'projects.json');
+  if(prior){
+    e.clock(100);
+    const [first]=store.update({action:'create',cwd:e.dir,name:'最早'},()=>true);
+    e.clock(200);
+    store.update({action:'delete',id:first.id},()=>true);
+    assert.equal(JSON.parse(fs.readFileSync(file+'.name-coverage','utf8')).observations.length,0);
+  }
+  const rename=fs.renameSync;
+  const fault=t.mock.method(fs,'renameSync',(from,to)=>{
+    if(to===file+'.name-coverage') throw Object.assign(Error('coverage unavailable'),{code:'EPERM'});
+    return rename(from,to);
+  });
+  e.clock(1000);
+  const [old]=store.update({action:'create',cwd:e.dir,name:'旧项目'},()=>true);
+  e.clock(1500);
+  assert.equal(store.update({action:'delete',id:old.id},()=>true).length,0);
+  fault.mock.restore();
+  e.clock(2000);
+  const restarted=new ProjectStore(file);
+  assert(restarted.nameHistory().gaps.some(g=>g.from<=1000&&g.to>=1500));
+  restarted.update({action:'create',cwd:e.dir,name:'新项目'},()=>true);
+  assert(new ProjectStore(file).nameHistory().gaps.some(g=>g.from<=1000&&g.to>=1500));
+});
+
 test('a same-millisecond rename leaves its boundary ambiguous',t=>{
   const {e,store}=fixture(t);
   e.clock(1000);
@@ -338,6 +382,7 @@ test('folded project skips 99 member updates but renders the latest data on expa
   const {Node}=require('./stream-dom.cjs');
   class Element extends Node {
     get firstChild(){return this.children[0]??null;}
+    get lastChild(){return this.children.at(-1)??null;}
     getAttribute(key){return this.attrs[key]??null;}
     insertBefore(node,before){return before?super.insertBefore(node,before):this.appendChild(node);}
     focus(){document.activeElement=this;}
@@ -351,7 +396,7 @@ test('folded project skips 99 member updates but renders the latest data on expa
   const e=env({globals:{document,window:new Element()},modules:{
     './store.js':{allSessions},'./session-manager.js':{activeSessionId},
     './network-settings.js':{networkPolicy:{value:null}},'./i18n.js':{t:key=>key},
-    './extensions/feature-state.js':{features:{subscribe(){}}},
+    './extensions/feature-state.js':{features:{subscribe(){}}},'../i18n.js':{t:key=>key},
     '../vendor/signals-core.js':{signal:value=>({value,peek:()=>value}),effect(){}},
   }});
   const mod=e.load('web/js/projects.js',`export function show(p){groups=[p];visible=loaded=true;defaultOpen=p.id;render();}`);

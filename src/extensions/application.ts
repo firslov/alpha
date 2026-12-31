@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readBodyWithSignal } from '../transport/body-reader.js';
 import { updateSettingsFile } from '../settings-store.js';
-import { readPluginSettings, pluginCatalog, BUNDLED_ENABLED, bundledPluginId, includedPackageIds, PLUGIN_DISABLED, setPluginEnabled as persistPluginEnabled } from '../plugins.js';
+import { readPluginSettings, pluginCatalog, setPluginEnabled as persistPluginEnabled } from '../plugins.js';
 
 export const FEATURES_DISABLED = 'ashub.features.disabled';
 export type ApplicationExtensionState = 'inactive' | 'starting' | 'active' | 'stopping' | 'error';
@@ -25,6 +25,8 @@ export interface ApplicationExtensionDefinition {
   pluginId?: string;
   configNamespaces?: string[];
   initiallyEnabled?: boolean;
+  /** Built-in panels are independent of old plugin-manager switches. */
+  appManaged?: boolean;
   /** A stable fingerprint used when rediscovering installed packages. */
   revision?: string;
   compatibilityError?: string;
@@ -53,6 +55,8 @@ interface RecordEntry {
 }
 const failure = (message: string, status = 409) => Object.assign(new Error(message), { status });
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+// A rejection can carry no reason; it must still block a second instance.
+const cleanupFailure = (reason: unknown) => reason || new Error('Late extension cleanup failed', {cause: reason});
 
 /** One registry is owned by one Hub. Factories receive injected services through closures;
  * this is a lifecycle boundary for trusted Node code, not an OS security sandbox. */
@@ -101,7 +105,7 @@ export class ApplicationExtensionRegistry {
   }
   private add(definition: ApplicationExtensionDefinition, disabled: Set<string>) {
     if (!/^[a-z][a-z0-9-]{0,79}$/.test(definition.id) || !definition.name || this.entries.has(definition.id)) throw new Error(`Invalid or duplicate extension: ${definition.id}`);
-    this.entries.set(definition.id, { definition, enabled: definition.initiallyEnabled !== false && !disabled.has(definition.id), state: 'inactive', inFlight: new Set(), admissionBlocked: false });
+    this.entries.set(definition.id, { definition, enabled: definition.initiallyEnabled !== false && (definition.appManaged || !disabled.has(definition.id)), state: 'inactive', inFlight: new Set(), admissionBlocked: false });
   }
   private queue<T>(run: () => Promise<T>): Promise<T> {
     const task = this.tail.then(run);
@@ -174,6 +178,7 @@ export class ApplicationExtensionRegistry {
       await this.reconcile();
       const plugin = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities }).find(item => item.id === pluginId);
       if (!plugin) throw failure('Installed plugin not found', 404);
+      if (plugin.appManaged) throw failure('Built into alpha; cannot uninstall');
       const dependents = [...this.affectedPluginIds(pluginId)].filter(id => id !== pluginId);
       if (dependents.length) {
         const names = pluginCatalog(this.options.settingsFile, { capabilities: this.options.capabilities }).filter(item => dependents.includes(item.id)).map(item => item.name);
@@ -208,27 +213,26 @@ export class ApplicationExtensionRegistry {
       const affected = this.affectedPluginIds(pluginId);
       const entries = [...this.entries.values()].filter(entry => !!entry.definition.pluginId && affected.has(entry.definition.pluginId));
       if (entries.some(entry => this.busy(entry))) throw failure('Installed extension or its dependent is busy');
-      const previous = readPluginSettings(this.options.settingsFile);
       for (const entry of entries) entry.admissionBlocked = true;
-      let persisted = false;
+      let persisted: ReturnType<typeof persistPluginEnabled> | undefined;
+      let replacing = false;
       try {
-        persistPluginEnabled(this.options.settingsFile, pluginId, enabled, { capabilities: this.options.capabilities });
-        persisted = true;
-        await this.reconcile();
+        persisted = persistPluginEnabled(this.options.settingsFile, pluginId, enabled, { capabilities: this.options.capabilities });
+        await this.reconcile(() => { replacing = true; });
         return this.snapshot();
       } catch (error) {
-        // Reconcile's busy rejection occurs before any teardown. If an external
-        // change races the first check, restore only this package's flags while
-        // preserving unrelated settings written by other callers.
-        if (persisted && (error as {status?: number}).status === 409) {
+        // Discovery and preflight can fail before any live instance changes.
+        // Once replacement starts, rollback could re-enable a partially stopped package.
+        if (persisted?.size && !replacing) {
+          const changes = persisted;
           try {
             updateSettingsFile(this.options.settingsFile, data => {
-              for (const [key, ids] of [[PLUGIN_DISABLED, [pluginId]], [BUNDLED_ENABLED, includedPackageIds(plugin).map(bundledPluginId)], ['disabledExtensions', plugin.directoryNames]] as const) {
-                const current = data[key] ?? [], before = previous[key] ?? [];
-                if (!Array.isArray(current) || !Array.isArray(before)) throw new Error(`Invalid ${key}`);
-                const values = new Set<string>(current);
-                for (const id of ids) { if (before.includes(id)) values.add(id); else values.delete(id); }
-                if (!Object.hasOwn(previous, key) && values.size === 0) delete data[key]; else data[key] = [...values];
+              for (const [key, { before, affected }] of changes) {
+                const current = data[key] ?? [];
+                if (!Array.isArray(current)) throw new Error(`Invalid ${key}`);
+                const values = current.filter((id: string) => !affected.has(id));
+                before?.forEach((id, index) => { if (affected.has(id)) values.splice(index, 0, id); });
+                if (!before && values.length === 0) delete data[key]; else data[key] = values;
               }
               return data;
             });
@@ -258,9 +262,10 @@ export class ApplicationExtensionRegistry {
     activation.controller.abort();
     activation.release = (async () => {
       const errors: unknown[] = [];
-      if (activation.instance?.stop) {
-        try { await this.bounded(Promise.resolve(activation.instance.stop()), 'Extension stop'); } catch (error) { errors.push(error); }
-      }
+      try {
+        const stop = activation.instance?.stop;
+        if (stop) await this.bounded(Promise.resolve(stop.call(activation.instance)), 'Extension stop');
+      } catch (error) { errors.push(error); }
       for (const cleanup of activation.cleanups.splice(0).reverse()) {
         try { await this.bounded(Promise.resolve().then(cleanup), 'Extension cleanup'); } catch (error) { errors.push(error); }
       }
@@ -296,7 +301,10 @@ export class ApplicationExtensionRegistry {
           // Late activations cannot leak resources merely by registering after timeout/exit.
           const pending = Promise.resolve().then(cleanup);
           activation.lateCleanups.add(pending);
-          void pending.then(() => activation.lateCleanups.delete(pending), error => { activation.lateCleanups.delete(pending); activation.releaseError = error; });
+          void pending.then(() => activation.lateCleanups.delete(pending), error => {
+            activation.lateCleanups.delete(pending);
+            activation.releaseError = cleanupFailure(error);
+          });
           throw new Error('Extension activation has ended');
         }
         activation.cleanups.push(cleanup);
@@ -307,10 +315,10 @@ export class ApplicationExtensionRegistry {
       return d.create?.(context);
     }).then(async instance => {
       if (activation.released) {
-        if (instance?.stop) {
-          try { await this.bounded(Promise.resolve(instance.stop()), 'Late extension stop'); }
-          catch (error) { activation.releaseError = error; throw error; }
-        }
+        try {
+          const stop = instance?.stop;
+          if (stop) await this.bounded(Promise.resolve(stop.call(instance)), 'Late extension stop');
+        } catch (error) { activation.releaseError = cleanupFailure(error); throw activation.releaseError; }
         throw new Error('Extension activation has ended');
       }
       activation.instance = instance || undefined;
@@ -333,9 +341,17 @@ export class ApplicationExtensionRegistry {
     this.activationOrder = this.activationOrder.filter(id => id !== entry.definition.id);
     try {
       const activation = entry.activation;
-      await this.release(activation); entry.state = 'inactive'; entry.error = undefined;
-      // Retain a tombstone until timed-out code and late resource cleanup finish.
-      if (!activation.workPending && !activation.lateCleanups.size) entry.activation = undefined;
+      await this.release(activation);
+      // stop() may itself register a late disposer. Do not retire its owner
+      // while that cleanup is running, or drop a failure recorded during stop.
+      if (activation.lateCleanups.size) {
+        await this.bounded(Promise.allSettled([...activation.lateCleanups]), 'Late extension cleanup');
+      }
+      if (activation.releaseError) throw activation.releaseError;
+      if (activation.lateCleanups.size) throw failure('Extension cleanup is still running');
+      entry.state = 'inactive'; entry.error = undefined;
+      // Retain a tombstone until timed-out activation code finishes.
+      if (!activation.workPending) entry.activation = undefined;
     }
     catch (error) { entry.state = 'error'; entry.error = message(error); throw error; }
   }
@@ -355,7 +371,7 @@ export class ApplicationExtensionRegistry {
       } finally { this.booting = false; }
     });
   }
-  private async reconcile(): Promise<void> {
+  private async reconcile(onReplace?: () => void): Promise<void> {
     if (!this.options.discover || this.closed) return;
     const discovered = this.options.discover();
     const ids = new Set<string>();
@@ -368,7 +384,8 @@ export class ApplicationExtensionRegistry {
     for (const [id, old] of this.entries) {
       if (!old.definition.pluginId) continue;
       const definition = discovered.find(d => d.id === id);
-      if (!definition || definition.revision !== old.definition.revision || definition.initiallyEnabled !== old.definition.initiallyEnabled) changed.add(id);
+      // Failed cleanup retains the original definition even after settings change.
+      if (old.reconcileError || !definition || definition.revision !== old.definition.revision || definition.initiallyEnabled !== old.definition.initiallyEnabled) changed.add(id);
     }
     // A dependency replacement also invalidates the instances holding its old services.
     let expanded = true;
@@ -404,8 +421,15 @@ export class ApplicationExtensionRegistry {
     for (const id of changed) {
       if (blocked.has(id)) continue;
       const old = this.entry(id);
-      if (old.inFlight.size || old.activation?.workPending || old.activation?.lateCleanups.size || old.activation?.instance?.canStop?.() === false) throw failure('Installed extension is busy');
+      if (old.inFlight.size || old.activation?.workPending || old.activation?.lateCleanups.size) throw failure('Installed extension is busy');
+      // A failed stop probe must reject the toggle before teardown, just like
+      // a busy result, so the caller restores the flags it already persisted.
+      let canStop;
+      try { canStop = old.activation?.instance?.canStop?.(); }
+      catch (error) { throw failure(`Stop preflight failed: ${error instanceof Error ? error.message : String(error)}`); }
+      if (canStop === false) throw failure('Installed extension is busy');
     }
+    onReplace?.();
     // Hold admission across every await in replacement, just as explicit
     // package toggles do. Preflight alone cannot prevent newly admitted work
     // while a dependent is stopping. Preserve any enclosing toggle's guard.
@@ -430,7 +454,7 @@ export class ApplicationExtensionRegistry {
         const entry = this.entries.get(id);
         if (!entry) continue;
         const definition = discovered.find(d => d.id === id);
-        entry.enabled = !!definition && definition.initiallyEnabled !== false && !disabled.has(id);
+        entry.enabled = !!definition && definition.initiallyEnabled !== false && (definition.appManaged || !disabled.has(id));
         entry.reconcileError ??= reason;
         entry.state = 'error'; entry.error = entry.reconcileError;
       }
@@ -463,6 +487,7 @@ export class ApplicationExtensionRegistry {
       if (typeof enabled !== 'boolean') throw failure('enabled must be a boolean', 400);
       this.requireStartupPolicy();
       const entry = this.entry(id);
+      if (entry.definition.appManaged && !enabled) throw failure('Built into alpha; cannot disable this panel');
       if (enabled) {
         if (entry.definition.initiallyEnabled === false) throw failure('Enable this installed plugin in the plugin manager first');
         if (entry.enabled && entry.state === 'active') return this.snapshot();
@@ -478,7 +503,9 @@ export class ApplicationExtensionRegistry {
         }
       } else {
         if (!entry.enabled && entry.state === 'inactive') return this.snapshot();
-        if ([...this.entries.values()].some(e => e.enabled && e.definition.dependencies?.includes(id))) throw failure('An enabled extension depends on this feature');
+        // A disabled dependent may still hold its dependencies after a failed or late cleanup.
+        if ([...this.entries.values()].some(e => e.definition.dependencies?.includes(id) && (e.enabled || this.busy(e))))
+          throw failure('An enabled or busy extension depends on this feature');
         if (entry.inFlight.size || entry.activation?.instance?.canStop?.() === false) throw failure('Extension has operations in progress; try again after they finish');
         // Persist before teardown so a crash or failed cleanup cannot reactivate it next launch.
         this.persist(id, false);
@@ -491,17 +518,20 @@ export class ApplicationExtensionRegistry {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
-    this.httpController.abort();
-    for (const entry of this.entries.values()) entry.activation?.controller.abort();
     this.closing = this.queue(async () => {
       const errors: unknown[] = [];
       const ordered = [...this.activationOrder].reverse().map(id => this.entry(id));
       for (const entry of [...ordered, ...[...this.entries.values()].filter(e => !ordered.includes(e)).reverse()]) {
-        try { await this.deactivate(entry); } catch (error) { errors.push(error); }
+        // Signals are already aborted. Give admitted handlers time to unwind while
+        // their instance is still alive, but release it even after a drain timeout.
         try { await this.bounded(Promise.allSettled([...entry.inFlight]), `Extension ${entry.definition.id} drain`); } catch (error) { errors.push(error); }
+        try { await this.deactivate(entry); } catch (error) { errors.push(error); }
       }
       if (errors.length) throw new AggregateError(errors, errors.map(message).join('; '));
     });
+    // Abort synchronously, but only after reentrant callers can join this shutdown.
+    this.httpController.abort();
+    for (const entry of this.entries.values()) entry.activation?.controller.abort();
     return this.closing;
   }
   /** Must be called only after the Hub's existing Host/Origin/authentication gate. */
