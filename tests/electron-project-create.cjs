@@ -609,6 +609,12 @@ app.whenReady().then(async () => {
   await js(`document.querySelector('${quick}').close()`); await wait(`!document.querySelector('dialog')`);
   large.activities[0].state='paused'; large.activities[0].progress.running=0;
   await reload();
+  assert(await js(`${flow}.matches('.paused:not([hidden])')`), 'pause must be visible on refresh');
+  // Under reduced motion even inherited colors can transition for 0.01ms
+  // on successive frames. Only let these tiny transitions settle.
+  if (await js(`matchMedia('(prefers-reduced-motion: reduce)').matches`)) {
+    await wait(`!${flow}.getAnimations({subtree:true}).some(a => a instanceof CSSTransition && a.effect.getTiming().duration <= 0.01)`);
+  }
   assert(await js(`${flow}.matches('.paused:not([hidden])') && !${flow}.getAnimations({subtree:true}).length`));
   large.activities=[{id:'a'.repeat(64),sessionId:coordinator,state:'error',label:'BZ-P16-20 · 接续异常，已暂停'},
     {id:'build',sessionId:coordinator,state:'running',label:'正在构建'}]; await reload();
