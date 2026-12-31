@@ -315,8 +315,10 @@ app.whenReady().then(async () => {
     assert.equal(await js(`document.querySelector('${option}').id === document.querySelector('${searchInput}').getAttribute('aria-activedescendant')`),true);
     console.log('PASS second Electron window project edit reconciles an open search over real host SSE without losing its query, selection, or focus');
 
-    // Keep the real chrome and tab renderer; use synthetic local metadata to
-    // force overflow without creating extra backend sessions.
+    // Start a fresh document: the preceding sidebar polls /sessions and can
+    // replace the synthetic tab metadata between animation frames.
+    await win.loadURL(`http://127.0.0.1:${proxy.address().port}`);
+    await js(`document.getElementById('page-loader')?.remove()`);
     win.setContentSize(390, 850);
     await wait('innerWidth===390');
     const tabLayout = await js(`(async()=>{
