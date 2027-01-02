@@ -136,6 +136,8 @@ test('official Codex moves only the translated preamble, once even on an auth re
  const local=globalThis.fetch,seen=[];t.after(async()=>{globalThis.fetch=local;await proxy.close()});
  globalThis.fetch=async(url,init)=>{
   assert.equal(url,upstreamURL);seen.push(JSON.parse(init.body));
+  assert.equal(init.signal[Symbol.for('alpha.codexCacheModel')],undefined);
+  assert.equal(seen.at(-1).prompt_cache_key,new Headers(init.headers).get('session_id') ?? undefined);
   if (seen.length===1) return new Response(null,{status:401});
   return new Response('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
  };
@@ -172,4 +174,12 @@ for(const patch of ['codex-summary-boundaries','codex-reference','codex-cache-pr
  }
  assert.equal(apply(dir,spec,'summary boundaries'),2);assert.equal(apply(dir,spec,'summary boundaries'),0);
  for(const [file,source]of expected)assert.equal(fs.readFileSync(path.join(dir,file),'utf8'),source);
+ if(patch==='codex-cache-prefix') {
+  for(const {path:file,hunks:[h]} of spec.files) {
+   assert.match(h.previous,/alpha\.codexCacheModel/);
+   fs.writeFileSync(path.join(dir,file),expected.get(file).replace(h.after,h.previous));
+  }
+  assert.equal(apply(dir,spec,patch),2);assert.equal(apply(dir,spec,patch),0);
+  for(const [file,source]of expected)assert.equal(fs.readFileSync(path.join(dir,file),'utf8'),source);
+ }
 });

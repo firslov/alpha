@@ -22,6 +22,7 @@ import { generateSummary, type SummaryClient, type SummaryUsage } from "../histo
  */
 import { unicodeSlice, guardLlmUnicode } from "../unicode.js";
 import { guardImageContext, imageProjector } from "../image-context.js";
+import { toolArgumentGuard } from './tool-arguments.js';
 import { ChildTiming, ModelTiming, RequestMonitor } from "../request-diagnostics.js";
 import { SessionThinking, reasoningProfile, nativeReasoningParams, type ReasoningModel, type ThinkingState } from "../providers/reasoning.js";
 import { configureDeepSeek } from "../providers/deepseek.js";
@@ -52,7 +53,7 @@ import { ReadProgress } from '../read-progress.js';
 import { ToolReceipts } from '../tool-receipts.js';
 import { excerpt, readFiles } from '../read-files.js';
 import { locateRead, locateKey } from '../locate-read.js';
-import { checkedRun } from '../checked-run.js';
+import { CheckScope, checkedRun } from '../checked-run.js';
 import { editBatch, editPath, EditReads } from '../edit-batch.js';
 import { ToolCatalog, LOAD_CAPABILITIES } from './tool-catalog.js';
 import path from "node:path";
@@ -626,6 +627,8 @@ export class AshBridge extends EventEmitter implements Bridge {
     };
     let reads: ReadProgress | undefined;
     let receipts: ToolReceipts | undefined;
+    const checkScope = new CheckScope();
+    let hostCheck: ToolDefinition | undefined;
     if ((!this.opts.kind || this.opts.kind === 'agent')) {
       const writer = debugBuiltins.get('write_file');
       if (shell && writer?.modifiesFiles && !parentAgent.getTools().some(t => t.name === 'checked_run')) {
@@ -633,7 +636,7 @@ export class AshBridge extends EventEmitter implements Bridge {
         // may intercept a command as exit 0 without ever running it: never chain that.
         const workingDirectory = () => this.liveCwd;
         const visible = (write:boolean, extra:ToolDefinition[]=[]):boolean => {
-          if (this.closed || childToolCapability.getStore() || workflowStage.getStore()) return false;
+          if (this.closed || this.steering.size || childToolCapability.getStore() || workflowStage.getStore()) return false;
           const tools = core.bus.emitPipe('agent:tools:visible', {tools:parentAgent.getTools()}).tools;
           return [plan, shell, ...extra, ...(write ? [writer] : [])].every(t => tools.some(v =>
             v.name === t.name && v.execute === t.execute && v.modifiesFiles));
@@ -641,7 +644,8 @@ export class AshBridge extends EventEmitter implements Bridge {
         // AgentLoop.wire() advertises the guard only when the backend activates, after registration.
         const guardedEdits = () => !!debugBuiltins.get('edit_file')?.modifiesFiles && !!core.handlers.hasBase?.('agent:checked-batch');
         const plan = checkedRun(workingDirectory, visible, (args, signal) =>
-          core.handlers.call('tool:execute', {name:'bash', tool:shell, id:randomUUID(), signal, telemetry:false, args}), guardedEdits);
+          core.handlers.call('tool:execute', {name:'bash', tool:shell, id:randomUUID(), signal, telemetry:false, args}), guardedEdits, checkScope);
+        hostCheck = plan;
         parentAgent.registerTool(plan);
         const editor=debugBuiltins.get('edit_file');
         if (editor?.modifiesFiles && !parentAgent.getTools().some(t=>t.name==='edit_batch')) {
@@ -784,11 +788,15 @@ export class AshBridge extends EventEmitter implements Bridge {
       this.catalog?.prepare(tools);
       recoverable = hasModelHistory(tools);
       const scoped = recoverable && bound && assignment ? projectAssignments(messages, assignment) : messages;
-      const projected = recoverable ? previewToolResults(scoped) : scoped;
+      const preview = recoverable ? previewToolResults(scoped) : scoped;
+      const codex = this.codexHost?.lastRegisteredProviderId;
+      const stable = codex && (core.handlers.call('agent:get-model') as {provider?: string} | undefined)?.provider === codex;
+      const projected = stable && reads ? reads.projectDatasetAdvice(scoped, preview) : preview;
       const last = projected.at(-1);
       if (last?.role !== 'user' && last?.role !== 'tool') return projected;
-      // Only change the trailing wire copy. Direct queries have no routing turn.
+      // All other notices are transient and must stay on the trailing wire copy.
       let hint = last.role === 'tool' ? reads?.hint : reads?.opening;
+      if (hint === ReadProgress.datasetHint && last !== preview.at(-1)) hint = undefined;
       if (turn) {
         const visible = new Set(tools.map(tool => tool.name));
         const route = selectTaskRoute(turn.intent, visible, turn.requiresReviewLedger);
@@ -843,6 +851,7 @@ export class AshBridge extends EventEmitter implements Bridge {
     const guardClient = (client: LlmClient, child?: { id: string; source: LlmClient; provider?: string; usage: SubagentUsage; priorityModel?: string;
       admit?: (options: {signal?: AbortSignal; [key:string]: unknown}, retry: boolean) => Promise<void>;
       signal: AbortSignal; validate: () => void; beforeRequest?: () => void; onBudgetStop: (error: SubagentBudgetError) => void }): void => {
+      Object.defineProperty(client, Symbol.for('alpha.toolArgumentGuard'), { value: toolArgumentGuard });
       guardLlmUnicode(client);
       guardImageContext(client, path.join(CONFIG_DIR, "hub-sessions", "uploads"), sessionId);
       guardStepThesisTaskSchema(client, stepThesisTaskSchemas);
@@ -1617,7 +1626,8 @@ export class AshBridge extends EventEmitter implements Bridge {
         const tools = (req?.tools ?? getSubagentTools()).filter(t =>
           !(localWorker && t.name.startsWith('conversation_')) &&
           (!role?.tools || role.tools.includes(t.name)) && (!spec.tools || spec.tools.includes(t.name)) &&
-          !stopTools.has(t.name) && !t.name.startsWith('desktop_'));
+          !stopTools.has(t.name) && !t.name.startsWith('desktop_') &&
+          t.name !== 'browser_screenshot' && t.name !== 'browser_pointer' && t.name !== 'browser_save_screenshot');
         spec.model = model;
         if (req?.maxIterations !== undefined) spec.maxSteps = req.maxIterations;
         if (req?.systemPrompt) spec.system = req.systemPrompt;
@@ -2472,6 +2482,10 @@ export class AshBridge extends EventEmitter implements Bridge {
         return result;
       }
       if (!tool?.modifiesFiles || this.plugins?.ownsDesktopTool(tool)) return next(ctx);
+      const check = name === 'checked_run' && hostCheck && tool.execute === hostCheck.execute
+        ? checkScope.prepare(args,this.liveCwd) : undefined;
+      if (check?.isError) return check;
+      const dispatch = () => check ? check.run(() => next(ctx)) : next(ctx);
       // Approval metadata is built before tool-level validation. Never coerce
       // model-supplied objects into titles or path grants for edit/check calls.
       if ((name === 'checked_run' || name === 'edit_file' || name === 'edit_batch') &&
@@ -2482,10 +2496,10 @@ export class AshBridge extends EventEmitter implements Bridge {
       if (capability?.customWrite) {
         if (capability.name === name && capability.customWrite(args)) {
           capability.usedWriteGrant = true;
-          return next(ctx);
+          return dispatch();
         }
         // Custom roles must not silently expand a file grant via session-wide approval.
-      } else if (this.autoApprove) return next(ctx);
+      } else if (this.autoApprove) return dispatch();
 
       const approvedCwd = this.liveCwd;
       const metaPath = (args.path || args.command || "") as string;
@@ -2499,7 +2513,7 @@ export class AshBridge extends EventEmitter implements Bridge {
         return { content: `Permission denied: ${decision?.reason || "denied by user"}`, exitCode: 1, isError: true };
       }
       if (name === 'checked_run' && this.liveCwd !== approvedCwd) return unavailableChildTool();
-      return next(ctx);
+      return dispatch();
     });
     // A registered tool or a continuation's scope can change while write
     // approval is pending. Check the capability again at actual dispatch.
@@ -2597,7 +2611,8 @@ export class AshBridge extends EventEmitter implements Bridge {
           (p) => p.type !== "image_url"
         );
         if (parts.length !== c.length) {
-          msgs[i] = { ...msgs[i], content: parts };
+          // Image-only turns must still have nonempty content after a model switch.
+          msgs[i] = { ...msgs[i], content: parts.length ? parts : '[Image omitted: this model does not support image input.]' };
         }
       }
       return next(messages);

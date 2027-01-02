@@ -740,8 +740,9 @@
 .brand-wordmark { display: block; width: 78px; height: 39px; flex-shrink: 0; overflow: visible; }
 .win-title-bar-drag .brand-wordmark { width: 64px; height: 32px; }
 .os-win32 .title-brand { display: none; }
-/* The native traffic lights end at ~72px; leave a quiet 32px gap. */
-[data-native-titlebar="mac"] .title-bar { padding-left: 104px; }
+/* Keep the 900 DIP window compact when zoomed in, but never place the
+   wordmark inside the native control area when zoomed out. */
+[data-native-titlebar="mac"] .title-bar { padding-left: max(env(titlebar-area-x, 0px), min(104px, 12vw)); }
 @media (max-width: 700px) {
   .title-brand { margin-right: 0; }
   .title-brand .brand-wordmark { width: 64px; height: 32px; }
@@ -769,8 +770,14 @@
 }
 
 @media (max-width: 480px) {
-  /* Keep the active conversation identifiable when both recovery controls
-     need room. The wordmark remains on the welcome screen and at rest. */
+  .title-bar:has(.session-tab.active) { gap: 4px; }
+  /* Keep the pulsing status dot and live announcement beside a narrow tab. */
+  .title-bar:has(.session-tab.active) .live-dot.reconnecting + .live-status {
+    position: absolute; clip-path: inset(50%); width: max-content;
+  }
+  /* The native Mac inset or paired recovery actions leave little room for
+     the active conversation. Keep the wordmark on the welcome screen. */
+  [data-native-titlebar="mac"] .title-bar:has(#session-tabs .session-tab.active),
   .title-bar:has(#session-tabs .session-tab.active):has(#connection-retry:not([hidden])):has(#version-update:not([hidden])) {
     & .title-brand { display: none; }
     & .session-tabs { margin-inline: 2px; }

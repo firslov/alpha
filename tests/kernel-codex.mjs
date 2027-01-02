@@ -114,6 +114,12 @@ try {
       {type:'image_url',image_url:{url:'data:image/png;base64,fixture'}}]}];
     const textOnly=b.core.handlers.call('conversation:prepare',messages());
     assert.equal(textOnly[0].content.length,1,'text-only provider strips unsupported images');
+    const photo = {role:'user',content:messages()[0].content.slice(1)};
+    const [omitted] = b.core.handlers.call('conversation:prepare',[photo]);
+    assert.equal(typeof omitted.content,'string');
+    assert.match(omitted.content,/image omitted/i);
+    assert(!omitted.content.includes('base64'));
+    assert.equal(photo.content[0].type,'image_url','only the wire copy changes');
     await b.execCommand('/model','audit-codex-model@codex');
     const multimodal=b.core.handlers.call('conversation:prepare',messages());
     assert.equal(multimodal[0].content.length,2,'Codex retains images despite a matching API model ID');
@@ -450,6 +456,20 @@ try {
 
   // The synthetic official URL is intercepted above and sent only to our loopback SSE server.
   phase='cache prefix fixture';
+  // Even with a leftover experimental setting, assignments and keys stay session-local.
+  updateSettings({'codex-provider':{upstreamURL:official,models:['audit-codex-model'],cacheInstructions:true,projectCache:true}});
+  for(const [sessionId,task,other] of [['route-one','first-task','second-task'],['route-two','second-task','first-task']]) {
+    const bridge=new AshBridge({cwd:dir,sessionId,provider:'codex',model:'audit-codex-model',
+      conversationAccess:{assignmentContext:()=>({id:task,corrected:true,previous:()=>undefined})}});
+    bridges.push(bridge);await bridge.ready();
+    try {
+      await bridge.submit(`private input ${sessionId}`);
+      const body=upstreamBodies.at(-1);
+      assert.equal(upstreamSessions.at(-1),sessionId);assert.equal(body.prompt_cache_key,sessionId);assert.equal(body.store,false);
+      assert(body.input[0].content[0].text.includes(`Active assignment: ${task}`));
+      assert(JSON.stringify(body.input).includes(`Correction to ${task}`));assert(!JSON.stringify(body).includes(other));
+    } finally {bridge.close();}
+  }
   const request=async (upstreamURL,cacheInstructions)=>{
     updateSettings({'codex-provider':{upstreamURL,models:['audit-codex-model'],cacheInstructions}});
     const bridge=new AshBridge({cwd:dir,sessionId:'same-prefix',provider:'codex',model:'audit-codex-model',instructions:'fixture:scope'});
@@ -513,7 +533,10 @@ async function testCatalog(updateSettings) {
         assignmentReceipt:unexpected,dispatchReceipt:unexpected,deliver:unexpected,waitTasks:unexpected,confirmedDelivery:()=>undefined},
       hostAccess:{catalog:unexpected,execute:unexpected},customSubagents:()=>({projectId:'test',profiles:[]}),saveGeneratedSubagent:unexpected,
       invokePluginResource:unexpected, bindBrowserPages:()=>({available:()=>true,close(){},run:req=>{
-        touched.push(req);return {url:req.url,items:[{name:'Fixture page'}],truncated:false};}})});
+        touched.push(req);
+        if (req.op === 'screenshot') return {meta:{snapshot:'verified-vision-frame',width:1,height:1},
+          png:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='};
+        return {url:req.url,items:[{name:'Fixture page'}],truncated:false};}})});
     bridges.push(bridge);await bridge.ready();
     bridge.onEvent(e=>{if(e.name==='permission:request'){denied++;queueMicrotask(()=>bridge.decidePermission(e.payload.requestId,'denied'));}});
     return bridge;
@@ -551,6 +574,12 @@ async function testCatalog(updateSettings) {
   assert.deepEqual(tool(base,'locate_read'),tool(full,'locate_read'));
   assert.equal(tool(base,'locate_read').parameters.properties.limit.maximum,120);
   assert.match(tool(base,'checked_run').description,/edit_file.*same reply/);
+  const check=tool(base,'checked_run');
+  assert.match(check.description,/single command.*bash/i);
+  assert.match(check.description,/command.*exactly one of onSuccess or path/);
+  assert.equal(check.parameters.minProperties,2);assert.equal(check.parameters.maxProperties,2);
+  assert.deepEqual(check.parameters.required,['command']);
+  assert.match(base.input[1].content[0].text,/单条.*bash/);
   assert.match(base.input[1].content[0].text,/优先.*edit_batch.*command/);
   assert.deepEqual(tool(base,'edit_batch'),tool(full,'edit_batch'));
   assert.equal(tool(base,'edit_batch').parameters.properties.edits.minItems,2);
@@ -582,6 +611,23 @@ async function testCatalog(updateSettings) {
     const messages=(await lazy.snapshot()).messages;
     for(const id of ['revoked','stale'])assert.match(messages.find(m=>m.tool_call_id===id).content,/Not executed/);
   } finally {holdResponse=undefined;lazy.core.bus.offPipe('agent:tools:visible',restrict);}
+  const visualTools=['browser_screenshot','browser_pointer','browser_save_screenshot'];
+  assert(visualTools.every(name=>!tool(base,name) && tool(web,name)));
+  const [,withPixels,,comparison] = await script(lazy, '查看图表', ...[1,2,3].map(n=>[['screen-'+n,'browser_screenshot',{}]]));
+  const output = id=>comparison.input.find(entry=>entry.type==='function_call_output' && entry.call_id===id).output;
+  assert.match(JSON.stringify(output('screen-1')),/conversation_history/);
+  assert(!JSON.stringify(output('screen-1')).includes('iVBOR'));
+  for(const n of [2,3]) assert(output('screen-'+n).some(part=>part.type==='input_image'));
+  assert.equal((await lazy.snapshot()).messages.filter(m=>m.tool_call_id?.startsWith('screen-') &&
+    m.content.some(p=>p.type==='image_url')).length,3,'model projection never mutates stored screenshots');
+  const pic = withPixels.input.find(entry => entry.type === 'function_call_output' && entry.call_id === 'screen-1');
+  assert.equal(touched.at(-1)?.op, 'screenshot');
+  assert(Array.isArray(pic?.output), JSON.stringify(pic));
+  assert.match(pic.output.find(p=>p.type==='input_image').image_url, /^data:image\/png;base64,iVBOR/);
+  assert(pic.output.some(p=>p.type==='input_text' && p.text.includes('verified-vision-frame')));
+  assert(!pic.output.some(p=>p.type==='input_text' && p.text.includes('iVBOR')));
+  assert.equal(denied,1,'screenshots do not trigger an additional permission prompt');
+  console.log('PASS browser pixels and matching frame label arrive as Responses input_image + input_text');
   lazy.core.bus.emit('agent:reset-session',{});
   const [reset]=await script(lazy,scope);assert.deepEqual(reset.tools,base.tools);assert.equal(rules(reset),rules(base));lazy.close();
   const restored=await make({...state,toolGroups:['web','made-up']});const [same]=await script(restored,'continue');
@@ -603,7 +649,7 @@ async function testCatalog(updateSettings) {
   // Even with an explicitly requested parent-only tool, a child receives only
   // its original subset; the foreground catalog and cache route stay separate.
   const start=upstreamBodies.length;
-  scriptedCalls.push([['fork','spawn_agent',{task:'Read fixture only',tools:[loader,'read_file']}]]);
+  scriptedCalls.push([['fork','spawn_agent',{task:'Read fixture only',tools:[loader,'read_file',...visualTools]}]]);
   await routed.submit('请用子代理读取本地文件。');
   const [before,child,afterChild]=upstreamBodies.slice(start);
   assert.equal(upstreamBodies.length-start,3);assert.match(child.prompt_cache_key,/^catalog-test:subagent:/);

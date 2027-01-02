@@ -11,7 +11,7 @@ const KEY = 'ashub.network';
 export interface NetworkPolicy { proxyEnabled: boolean; sessions: Record<string, boolean> }
 const context = new AsyncLocalStorage<string>();
 // Process-wide direct pool shared by per-session opt-outs and local transports.
-export const direct = new Agent();
+export const direct = new Agent({ allowH2: false });
 const policyFile = () => path.join(process.env.AGENT_SH_HOME ? path.resolve(process.env.AGENT_SH_HOME) : path.join(os.homedir(), '.alpha'), 'settings.json');
 const sessionId = /^[0-9a-f]{4,32}$/;
 function normalizePolicy(data: Partial<NetworkPolicy> | undefined): NetworkPolicy {
@@ -49,20 +49,25 @@ export function withNetworkSession<T>(id: string | undefined, run: () => T): T {
 
 // Codex's local HTTP conversion server has a separate async context. Match its
 // upstream URL AND session header, never apply a different conversation's mode.
-const endpoints = new Map<string, Map<string, number>>();
+type Endpoint = { users: number; lifetime: AbortController };
+const endpoints = new Map<string, Map<string, Endpoint>>();
 export function registerNetworkEndpoint(url: string, id: string): () => void {
   url = new URL(url).href;
-  const sessions = endpoints.get(url) ?? new Map<string, number>();
-  endpoints.set(url, sessions); sessions.set(id, (sessions.get(id) ?? 0) + 1);
+  const sessions = endpoints.get(url) ?? new Map<string, Endpoint>();
+  const endpoint = sessions.get(id) ?? { users: 0, lifetime: new AbortController() };
+  endpoint.users++;
+  endpoints.set(url, sessions); sessions.set(id, endpoint);
   let active = true;
   return () => {
     if (!active) return; active = false;
-    const count = (sessions.get(id) ?? 0) - 1;
-    if (count > 0) sessions.set(id, count); else sessions.delete(id);
+    if (--endpoint.users) return;
+    sessions.delete(id);
     if (!sessions.size) endpoints.delete(url);
+    endpoint.lifetime.abort();
   };
 }
-export function createPolicyFetch(proxied: typeof fetch, nodeFetch: typeof fetch, read = readNetworkPolicy): typeof fetch {
+export function createPolicyFetch(proxied: typeof fetch, nodeFetch: typeof fetch, read = readNetworkPolicy,
+  codex?: import('./providers/codex-transport.js').CodexTransport): typeof fetch {
   // Match fetch: invalid input (including malformed headers) rejects the promise.
   return async (input, init) => {
     let url = input instanceof Request ? input.url : String(input);
@@ -73,12 +78,22 @@ export function createPolicyFetch(proxied: typeof fetch, nodeFetch: typeof fetch
     if (supplied !== undefined) init = { ...init, headers };
     const headerId = headers?.get('session_id');
     const ownerId = headerId?.replace(/:(?:background|compact|subagent:(?:sa?\d+|sync-\d+))$/, '');
-    const id = ownerId && endpoints.get(url)?.has(ownerId) ? ownerId : context.getStore();
+    const endpoint = ownerId && endpoints.get(url)?.get(ownerId);
+    const id = endpoint ? ownerId : context.getStore();
     const policy = read();
     const enabled = (id ? policy.sessions[id] : undefined) ?? policy.proxyEnabled;
     // Explicit dispatcher bypasses the environment proxy without mutating global
     // state. In-flight requests keep their transport; later requests use the new mode.
     if (selectedPolicy.hasSubscribers) selectedPolicy.publish(enabled ? 'default' : 'direct');
-    return enabled ? proxied(input, init) : nodeFetch(input, { ...init, dispatcher: direct } as RequestInit);
+    const original = (signal?: AbortSignal) => {
+      const options = signal ? { ...init, signal } : init;
+      return enabled ? proxied(input, options) : nodeFetch(input, { ...options, dispatcher: direct } as RequestInit);
+    };
+    if (codex && endpoint && headerId && headers && typeof input === 'string' && init?.method === 'POST'
+        && typeof init.body === 'string' && init.signal && !('dispatcher' in init)) {
+      return codex.send(input, { headers, session: headerId, body: init.body, signal: init.signal,
+        lifetime: endpoint.lifetime.signal, enabled, original });
+    }
+    return original();
   };
 }

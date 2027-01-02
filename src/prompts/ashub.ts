@@ -34,7 +34,7 @@ export function frontendLayers(tools?: ReadonlySet<string>, checkedBatch = true)
     has('locate_read') && '单目录找读首选 locate_read',
     has('grep') && '内容 grep output_mode:"content"',
     has('read_file') && '已知路径 read_file 直读' + (has('glob') ? '，独立的规范查找与首读同轮' : ''),
-    has('read_files') && '已定位独立2–5段 read_files 合读（如说明与源码），不猜路径',
+    has('read_files') && '已定位独立2–5段 read_files（如说明与源码），不猜路径',
   ].filter(Boolean);
   if (locate.length) sections.push(`${locate.join('；')}。证足即停，截断补缺。`);
   if (has('read_file','edit_file','write_file','bash','workflow_debug')) {
@@ -43,13 +43,13 @@ export function frontendLayers(tools?: ReadonlySet<string>, checkedBatch = true)
   }
   if (has('edit_file')) {
     const plan = checkedBatch && has('edit_batch') && has('checked_run');
-    sections.push('已读且互不依赖的不同文件' + (plan ? '优先单发 edit_batch：command补测，onSuccess接已知终检，需判断则分轮；否则' : '同发') +
-      '多个 edit_file' + (checkedBatch && has('checked_run') ? '，验证已知默认同轮末尾接 checked_run，失败即停；依赖结果分轮' : '') + '。失败不重放成功项。');
+    sections.push('已读且互不依赖的不同文件' + (plan ? '优先单发 edit_batch：command补测，onSuccess终检，需判断分轮；否则' : '同发') +
+      '多个 edit_file' + (checkedBatch && has('checked_run') ? '，两步验证已知默认同轮末尾接 checked_run，失败即停；依赖结果分轮' : '') + '。失败不重放成功项。');
   }
-  if (has('checked_run')) sections.push('补测与已知终检用 checked_run 成功串行；日志聚合与校验同程序接 onSuccess；新建 JSON 用 path。');
+  if (has('checked_run')) sections.push((has('bash') ? '单条 bash；' : '') + '补测与已知终检用 checked_run 成功串行。日志聚合与校验同程序→onSuccess独立回读；或纯输出新建 JSON:path。');
   if (has('workflow_python','workflow_debug','project_work_plan','spawn_agent','subagent_custom')) {
     policy.push('明确要求多轮或连续达标时优先用正式项目迭代。遵守分工、停止条件和上限，禁聊天循环绕过或擅自保存、创建、扩权。');
-    sections.push('小修独做，程序复算汇总，子代理隔离判断，成员交接，工作流管重复或分支。');
+    sections.push('小修独做，程序复算，子代理隔离判断，成员交接。');
   }
   if (has('spawn_agent')) {
     policy.push('按能力派发范围、规则、最小回执和停止条件。集中验收，缺项、冲突或校验失败则停止交付。');

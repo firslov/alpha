@@ -339,6 +339,41 @@ test('batch truncation identifies the first missing line and preserves Unicode',
   assert.match(b.text,/truncated within a line/); assert.doesNotMatch(b.text,/[\uD800-\uDFFF]/u);
 });
 
+test('format sampling is explicit, never an implicit cap on CSV/JSONL evidence or source', async () => {
+  const { readFiles } = load('src/read-files.ts');
+  const tool=readFiles(async ({limit})=>({content:String(limit)}));
+  assert.doesNotMatch(tool.description,/limit:6\b/);
+  const r=await tool.execute({files:[{path:'a.csv',limit:6},{path:'b.jsonl'},{path:'c.csv',limit:120},{path:'code.ts'}]},undefined,{signal:new AbortController().signal});
+  assert.deepEqual(JSON.parse(r.content).map(x=>x.text),['6','60','120','60']);
+});
+
+test('dataset discovery advises a format probe, never substitutes it for evidence', () => {
+  const { ReadProgress } = load('src/read-progress.ts');
+  const p = new ReadProgress();
+  const list = (text, error=false) => p.record('glob',{pattern:'*'},text,error);
+  for (const text of ['one.csv\nnotes.md','a.csv.bak\nx.ts','source.ts\nhelper.js']) {
+    list(text); assert.equal(p.hint,''); p.sent();
+  }
+  list('a.csv\nb.csv',true); assert.equal(p.hint,'');
+  for (const ext of ['CSV','tsv','jsonl','ndjson','log']) {
+    list(`rules.md\na.${ext}\nb.${ext}`);
+    p.record('read_file',{path:'rules.md'},'1\tTerms',false);
+    assert.match(p.hint,/limit=2.*全量.*证据/);
+    assert.match(p.hint,/可直接解析.*不另.*格式不明.*limit=2/);
+    assert.match(p.hint,/授权.*全量.*独立.*核验.*异常.*证据/);
+    assert.equal(p.finish,false); p.sent(); assert.equal(p.hint,'');
+    p.record('bash',{},'ok',false);
+  }
+  for (const sep of ['\r','\u2028','\u2029']) {
+    list(`one.csv${sep}still-one.csv`); assert.equal(p.hint,''); p.sent();
+  }
+  p.record('bash',{},'ok',false);
+  for(let i=0;i<11;i++){list(`item-${i}.md`); p.sent();}
+  list('one.csv\r\ntwo.csv'); assert.match(p.hint,/progress update/); p.sent();
+  list('private.csv\nb.csv'); assert.doesNotMatch(p.hint,/private/);
+  p.record('read_file',{path:'rules.md'},'denied',true); assert.equal(p.hint,'');
+});
+
 test('batch reads validate before dispatch, preserve order, cap excerpts and propagate cancellation', async () => {
   const { readFiles } = load('src/read-files.ts');
   const control = new AbortController();

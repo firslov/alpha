@@ -6,7 +6,19 @@ export interface RequestDiagnostic {
   requestId: string;
   phase: RequestPhase;
   elapsedMs: number;
-  transport?: 'chromium' | 'undici';
+  transport?: 'chromium' | 'undici' | 'websocket';
+  /** JSON bytes handed to the selected transport, excluding framing and compression. */
+  wireBytes?: number;
+  incremental?: boolean;
+  wsReused?: boolean;
+  wsReconnect?: boolean;
+  upgradeStatus?: number;
+  connectMs?: number;
+  headerQueueMs?: number;
+  headerLimit?: number;
+  /** Other admitted uploads for this account/policy, excluding the queue. */
+  activeHeaders?: number;
+  fallback?: 'handshake' | 'cooldown' | 'upgrade' | 'busy' | 'size' | 'policy' | 'previous' | 'legacy';
   /** Handoff to the transport, not a socket write or connection duration. */
   dispatchMs?: number;
   /** Other observed Codex fetches awaiting headers at start, not socket count. */
@@ -68,14 +80,28 @@ export function requestFailure(error: unknown, signal?: AbortSignal | null): { p
   return signal?.aborted ? { phase: "cancelled" } : { phase: "error", code: requestErrorCode(error) };
 }
 
+// Child and foreground diagnostics must enforce the same strict allowlist.
+function routeFields(event: RequestDiagnostic) {
+  const row: Record<string, string | number | boolean> = {};
+  if (event.transport === 'chromium' || event.transport === 'undici' || event.transport === 'websocket') row.transport = event.transport;
+  if (event.fallback && ['handshake','cooldown','upgrade','busy','size','policy','previous','legacy'].includes(event.fallback)) row.fallback = event.fallback;
+  for (const field of ['incremental','wsReused','wsReconnect'] as const) {
+    if (typeof event[field] === 'boolean') row[field] = event[field];
+  }
+  for (const field of ['wireBytes','upgradeStatus','connectMs','headerQueueMs','headerLimit','activeHeaders'] as const) {
+    const n = event[field];
+    if (typeof n === 'number' && Number.isFinite(n) && n >= 0) row[field] = Math.round(n);
+  }
+  if (event.networkPolicy === 'default' || event.networkPolicy === 'direct') row.networkPolicy = event.networkPolicy;
+  if (event.alpn === 'h2' || event.alpn === 'http/1.1') row.alpn = event.alpn;
+  return row;
+}
+
 /** A small rotating log with a strict schema. No URL, prompt, model output,
  * headers, file paths or arbitrary error messages may enter this file. */
 export function logRequest(directory: string, sessionId: string, attempt: number, event: RequestDiagnostic): void {
   if (!/^[\w-]{1,80}$/.test(sessionId) || !/^[\w-]{1,80}$/.test(event.requestId) || !phases.has(event.phase)) return;
-  const row: Record<string, unknown> = { ts: new Date().toISOString(), sessionId, requestId: event.requestId, phase: event.phase };
-  if (event.transport === 'chromium' || event.transport === 'undici') row.transport = event.transport;
-  if (event.networkPolicy === 'default' || event.networkPolicy === 'direct') row.networkPolicy = event.networkPolicy;
-  if (event.alpn === 'h2' || event.alpn === 'http/1.1') row.alpn = event.alpn;
+  const row: Record<string, unknown> = { ts: new Date().toISOString(), sessionId, requestId: event.requestId, phase: event.phase, ...routeFields(event) };
   const pending = event.pendingHeaders;
   if (pending !== undefined && Number.isSafeInteger(pending) && pending >= 0) row.pendingHeaders = pending;
   for (const [key, value] of Object.entries({ attempt, elapsedMs: event.elapsedMs, dispatchMs: event.dispatchMs,
@@ -109,7 +135,7 @@ function appendDiagnostic(directory: string, name: 'requests.jsonl' | 'model-tim
   } catch { /* Diagnostics must never interrupt a model request. */ }
 }
 
-type ChildAttempt = { queued: number; started?: number; ended?: number; firstChunkMs?: number;
+type ChildAttempt = { queued: number; started?: number; ended?: number; firstChunkMs?: number; route?: ReturnType<typeof routeFields>;
   firstByteMs?: number; code?: string; status?: number; retry?: string; outcome?: string };
 
 // One serial stream per child. Keep only the current attempt, not a transcript.
@@ -151,6 +177,12 @@ export class ChildTiming {
     if (!row) return;
     return (event: RequestDiagnostic) => {
       if (this.active !== row || row.ended !== undefined) return;
+      if (event.phase === 'request') {
+        // A 401 refresh starts a second upstream request in the same client attempt.
+        row.route = undefined;
+        row.status = undefined;
+        row.code = undefined;
+      } else if (event.transport || event.headerLimit !== undefined) row.route = routeFields(event);
       if (event.phase === 'streaming') row.firstByteMs ??= event.elapsedMs;
       if (event.phase === 'error' && event.code && codes.has(event.code)) row.code = event.code;
       if (event.status !== undefined && Number.isInteger(event.status)) row.status = event.status;
@@ -197,7 +229,7 @@ export class ChildTiming {
     if (firstChunkMs !== undefined) { this.totals.firstChunkMs += firstChunkMs; this.totals.chunksSeen++; }
     if ([this.sessionId,this.subagentId].every(id => /^[\w-]{1,80}$/.test(id)))
       appendDiagnostic(this.directory, 'child-timing.jsonl', {
-        ts: new Date().toISOString(), sessionId: this.sessionId, subagentId: this.subagentId,
+        ts: new Date().toISOString(), sessionId: this.sessionId, subagentId: this.subagentId, ...row.route,
         attempt: started === undefined ? undefined : this.attempts, outcome: row.outcome ?? (started === undefined ? 'not_sent' : 'interrupted'),
         queueMs: Math.round(queueMs), firstByteMs, firstChunkMs: firstChunkMs === undefined ? undefined : Math.round(firstChunkMs),
         streamMs: started === undefined ? undefined : Math.round((ended ?? now) - started), status, code, retry, retryMs: Math.round(retryMs),

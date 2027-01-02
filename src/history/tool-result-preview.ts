@@ -2,6 +2,26 @@ import { createHash } from 'node:crypto';
 import type { AgentMessage } from './session-store.js';
 import { clipHeadTail } from '../unicode.js';
 import { ImageReference } from '../image-context.js';
+import { isDatasetListing } from '../read-files.js';
+
+// Factor only an exact, caller-specified directory on a flat data listing.
+// No path normalization, sorting, omission or change to the stored tool receipt.
+function datasetPaths(text: string, raw: string): string | undefined {
+  if (!isDatasetListing(text) || raw.length > 8192) return;
+  let path: unknown;
+  try { path = JSON.parse(raw)?.path; } catch { return; }
+  if (typeof path !== 'string' || !path || /[\x00-\x09\x0b-\x1f\x7f]/.test(text)) return;
+  const directoryPrefix = /[\\/]$/.test(path) ? path : text.slice(0, path.length + 1);
+  if (!directoryPrefix.startsWith(path) || !/[\\/]$/.test(directoryPrefix)) return;
+  const filenames = [];
+  for (const line of text.split('\n')) {
+    const name = line.slice(directoryPrefix.length);
+    if (!line.startsWith(directoryPrefix) || !name || name === '.' || name === '..' || /[\\/]/.test(name)) return;
+    filenames.push(name);
+  }
+  const compact = JSON.stringify({ directoryPrefix, filenames });
+  return compact.length < text.length * 0.8 ? compact : undefined;
+}
 
 // Structured receipts, edits, permissions, images and provider-specific
 // tool protocols keep their own semantics. Only bound large plaintext logs.
@@ -58,6 +78,10 @@ export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
   // Scope to a single assembled turn. Never deduplicate by filename, remote
   // URL or against images that have left the retained tail.
   const images = new Map<string, number>();
+  // A chart may compress to a few KB but still cost a full image per frame.
+  // Keep a comparison pair plus all unseen results. Only this recoverable
+  // model view changes; explicit history reads and stored originals stay intact.
+  const frames: number[] = [];
   // The image budget is applied after previews. A repeated fresh read must
   // survive even if the earlier copy is about to become a file reference.
   let lastAssistant = messages.length - 1;
@@ -79,6 +103,21 @@ export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
     }
     if (message.role !== 'tool' || !message.tool_call_id) continue;
     const name = names.get(message.tool_call_id), raw = args.get(message.tool_call_id);
+    if (name === 'browser_screenshot' && Array.isArray(message.content) &&
+        message.content.some(p => p?.type === 'image_url')) {
+      frames.push(i);
+      if (frames.length > 2) {
+        const index = frames.shift()!;
+        const old = messages[index]!;
+        if (index < lastAssistant && Array.isArray(old.content)) {
+          result ??= messages.slice();
+          result[index] = { ...old, content:old.content.map(part => part?.type === 'image_url'
+            ? new ImageReference('[Earlier browser frame. Use conversation_history with its entry id and imageIndex to inspect again.]', part)
+            : part) };
+        }
+      }
+      continue;
+    }
     if (name && repeatableReads.has(name) && raw && typeof message.content === 'string' &&
         message.content.length >= 1024 && message.content.length <= threshold && !message.meta?.isError &&
         !(message.meta?.tool as {isError?: boolean} | undefined)?.isError && !/^\s*(?:Error:|\[cancelled\])/i.test(message.content) &&
@@ -91,6 +130,13 @@ export function previewToolResults(messages: AgentMessage[]): AgentMessage[] {
         continue;
       }
       reads.set(key, i);
+      if (name === 'glob') {
+        const compact = datasetPaths(message.content, raw);
+        if (compact) {
+          result ??= messages.slice();
+          result[i] = { ...message, content: compact };
+        }
+      }
     }
     if (!isTextLogTool(name)) continue;
     if (names.get(message.tool_call_id) === 'read_file' && Array.isArray(message.content)) {

@@ -756,6 +756,19 @@ test('failed tasks retain explicit delivery without claiming success; legacy rec
  assert.equal((await restored.waitMany(legacy.cursors,0)).reason,'settled');
 });
 
+test('solo completion rejects failed or ambiguous receipts and stale compact submissions',async t=>{
+ const f=await setup(t),{conversationTools,deliveryAnswer}=f.e.load('src/conversation-tools.ts');
+ const args={...delivery(),id:'one',finish:true}, access={...f.access,confirmedDelivery:()=>args,deliver:t.mock.fn()};
+ const tool=conversationTools(access).find(t=>t.name==='conversation_deliver');
+ const receipt=fields=>({toolName:tool.name,content:JSON.stringify({id:args.id,submitted:true,...fields})});
+ assert.equal(deliveryAnswer(access,receipt({}),args),args.summary);
+ for(const fields of [{receiptPersisted:false},{error:'failed'},{artifactDir:'legacy'}])
+   assert.equal(deliveryAnswer(access,receipt(fields),args),undefined);
+ const stale={...args,artifactDir:'legacy'};
+ assert.equal(deliveryAnswer(access,receipt({}),stale),undefined);
+ assert((await tool.execute(stale)).isError);assert.equal(access.deliver.mock.callCount(),0);
+});
+
 test('new generic tools forward cancellation, use concise wait by default, and expose delivery as a mutation',async t=>{
  const f=await setup(t),{conversationTools}=f.e.load('src/conversation-tools.ts'),calls=[];
  const tools=conversationTools({...f.access,waitTasks:async(...args)=>{calls.push(args);return {results:[]};},deliver:async(...args)=>{calls.push(args);return {submitted:true};}});
@@ -787,6 +800,23 @@ test('new generic tools forward cancellation, use concise wait by default, and e
  const count=calls.length;
  for(const waitMs of [-1,1200001,150000.5,'150000'])assert((await bounded.execute({targets:cursors,waitMs})).isError);
  assert.equal(calls.length,count);
+});
+
+test('attention on the final slice inspection retains the remaining wait budget and partial delivery',async t=>{
+ const f=await setup(t), {conversationTools}=f.e.load('src/conversation-tools.ts');
+ const wait=conversationTools(f.access,()=>120000).find(tool=>tool.name==='conversation_wait');
+ const first=f.tasks.create(f.a.id,f.b.id,'first','first'),tail=f.tasks.create(f.a.id,f.b.id,'tail','tail');
+ f.tasks.start(first.id);f.tasks.deliver(first.id,f.b.id,delivery());f.tasks.finish(first.id,'completed');
+ f.tasks.start(tail.id);
+ const pending=wait.execute({targets:[{id:first.id},{id:tail.id}],until:'all',waitMs:600000});
+ // A notice is durable when waitMany rechecks membership and status after the timer fires.
+ [...f.e.timers.values()].find(timer=>timer.ms===120000).fn();
+ f.tasks.prepareSignal(tail.id,{requestKey:'slice-notice',message:'issue',text:'issue',queueId:'notice',mode:'steer',state:'pending',createdAt:1000});
+ f.tasks.wakeSignalWaiters();
+ const r=JSON.parse((await pending).content);
+ assert.equal(r.reason,'attention');assert.equal(r.attention[0].taskId,tail.id);
+ assert.deepEqual(r.results.map(item=>item.id),[first.id]);assert.deepEqual(r.cursors.map(c=>c.afterState),['completed','running']);
+ assert(!('deadlineReached' in r));assert.equal(r.waitSlice.remainingMs,480000);assert.equal(r.waitSlice.until,'all');
 });
 
 test('large simultaneous deliveries stay below the kernel limit and cursors never skip deferred results',async t=>{

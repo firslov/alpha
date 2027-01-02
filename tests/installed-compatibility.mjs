@@ -39,7 +39,10 @@ test('old browser shortcuts and consent cannot override the native browser or un
   assert.deepEqual(restorableApps(settings),[]);
   assert(!canAutoApprovePlugin(settings,id,host));
   assert.throws(()=>setPluginAutoApproval(settings,id,true));
-  const definitions = installedApplicationDefinitions(settings, { enableBrowserPages: (id, signal) => calls.push({ id, signal }) });
+  const definitions = installedApplicationDefinitions(settings, { enableBrowserPages: (id, signal, vision) => {
+    assert.equal(vision, true, 'the built-in browser receives capture capability automatically');
+    calls.push({ id, signal });
+  } });
   const definition = definitions.find(entry => entry.pluginId===id);
   assert(definition.appManaged && definition.initiallyEnabled && !definition.compatibilityError);
   assert.equal(definition.ui, undefined);

@@ -115,6 +115,35 @@ test('compaction retains a report at the cut and a current steer quoting a past 
   }
 });
 
+test('dataset glob projects only a shared directory; every filename and position round trips', () => {
+  const pair=(prefix,ext='csv')=>[
+    {role:'assistant',tool_calls:[{id:'g',function:{name:'glob',arguments:JSON.stringify({path:prefix.slice(0,-1),pattern:'*'})}}]},
+    {role:'tool',tool_call_id:'g',content:Array.from({length:40},(_,i)=>prefix+(i===0?'规则.md':`file ${i}.${ext}`)).join('\n')}];
+  for(const prefix of ['/workspace/报告 2026/quarter 1/', 'C:\\project\\data files\\table\\']) {
+    const messages=pair(prefix), copy=structuredClone(messages);
+    const view=previewToolResults(messages), text=view[1].content;
+    assert(text.length<messages[1].content.length*.65);
+    const {directoryPrefix,filenames}=JSON.parse(text);
+    assert.equal(directoryPrefix,prefix);
+    assert.equal(filenames.map(n=>directoryPrefix+n).join('\n'),messages[1].content);
+    assert.deepEqual(messages,copy); assert.equal(previewToolResults(view),view);
+    assert.deepEqual(previewToolResults([...messages,{role:'assistant',content:'next'}])[1],view[1]);
+  }
+  const base='/long/path/to/an/authorized/table/';
+  for(const change of [m=>m[1].meta={isError:true},m=>m[1].meta={tool:{isError:true}},
+    m=>m[1].content+='\n[Results capped at 200 files, 1 more matched]',m=>m[1].content+='\n/outside/d.csv',
+    m=>m[1].content+='\n'+base+'../other.csv',m=>m[0].tool_calls[0].function.arguments='bad',
+    m=>m[0].tool_calls.push(m[0].tool_calls[0]),m=>m[0].tool_calls[0].function.name='grep']) {
+    const m=pair(base);change(m);assert.equal(previewToolResults(m),m);
+  }
+  const source=pair(base,'ts');assert.equal(previewToolResults(source),source);
+  const nested=pair(base);nested[1].content+='\n'+base+'sub/in.csv';assert.equal(previewToolResults(nested),nested);
+  const small=pair(base);small[1].content=small[1].content.split('\n').slice(0,4).join('\n');assert.equal(previewToolResults(small),small);
+  const two=[...pair(base),...pair(base)];const view=previewToolResults(two);
+  assert.equal(JSON.parse(view[1].content).filenames.length,40);
+  assert.match(view[3].content,/identical glob/);assert.deepEqual(previewToolResults(two.slice(2))[1],view[1]);
+});
+
 test('only identical successful reads fold while their first result remains visible', t => {
   const value='1\t'+'v'.repeat(4200);
   const pair=(id,path='a',content=value,name='read_file')=>[
@@ -141,6 +170,25 @@ test('only identical successful reads fold while their first result remains visi
   }
   const same=Array.from({length:12},(_,i)=>pair('r'+i)).flat();
   t.diagnostic(`12 identical results, wire tokens: ${estimateContextTokens(same)} -> ${estimateContextTokens(previewToolResults(same))}`);
+});
+
+test('100 chart observations keep a comparison pair on the wire, without losing history or fresh images', () => {
+  const pair = (i,name='browser_screenshot') => [
+    {role:'assistant',tool_calls:[{id:String(i),function:{name}}]},
+    {role:'tool',tool_call_id:String(i),content:[{type:'text',text:'frame '+i},{type:'image_url',image_url:{url:`data:image/png;base64,${Buffer.from([i]).toString('base64')}`}}]},
+  ];
+  const series=Array.from({length:100},(_,i)=>pair(i)).flat();
+  const count=rows=>rows.filter(m=>Array.isArray(m.content) && m.content.some(p=>p.type==='image_url')).length;
+  const view=previewToolResults(series);
+  assert.equal(count(view),2);assert.equal(count(series),100);
+  assert.deepEqual(view.slice(-4),series.slice(-4));
+  assert.match(view[1].content[1].text,/conversation_history/);
+  assert.equal(view[1].content[0].text,'frame 0');
+  assert.equal(count(previewToolResults([...series,...pair(100,'conversation_history'),...pair(101,'read_file')])),4);
+  const fresh=pair(100);fresh[0].tool_calls.push(...pair(101)[0].tool_calls,...pair(102)[0].tool_calls);
+  fresh.push(pair(101)[1],pair(102)[1]);
+  assert.deepEqual(previewToolResults([...series,...fresh]).slice(-4),fresh);
+  assert.equal(count(previewToolResults(series.slice(0,8))),2);
 });
 
 test('duplicate read images are wire-only and return after a cut or explicit recall', () => {
@@ -222,6 +270,23 @@ test('repeated workflow cuts retain new visual evidence instead of pinning stale
     prior=withReceipts(fallbackMemory([e],prior),[],prior);
   }
   assert.deepEqual(prior.history.flatMap(x=>x.sourceIds),['00000015','00000016']);
+});
+
+test('dataset advice survives a rebuilt retry tail, but not changed evidence or a later reused call ID', () => {
+  const reads = new ReadProgress();
+  const row = {role:'tool',tool_call_id:'same',content:'a.csv\nb.csv'};
+  const project = rows => reads.projectDatasetAdvice(rows,rows);
+  reads.record('glob',{pattern:'*'},row.content,false);
+  const first = project([row])[0];
+  reads.sent();
+  const rebuilt = structuredClone(row);
+  assert.deepEqual(project([rebuilt])[0], first);
+  assert.match(first.content,/全量.*独立/);
+  assert.equal(project([{...row,content:'different'}])[0].content,'different');
+  reads.record('read_file',{path:'a.csv'},'next',false);
+  const later = project([rebuilt,structuredClone(row)]);
+  assert.deepEqual(later,[first,row]);
+  assert.equal(row.content,'a.csv\nb.csv');
 });
 
 test('new evidence clears a pending repeat warning and sparse repeats do not accumulate', () => {
@@ -511,6 +576,34 @@ test('complete workflow receipts compact locally, remain unverified and restore 
   assert.match(createHistoryReader(()=>f.store)({id:notes[0].sourceIds[0]}).text,/conversation_deliver/);
   assert.deepEqual(new SessionStore(f.file).buildMessages(),f.bridge.messages);
 });
+test('compact delivery history only expands a confirmed matching artifact directory',()=>{
+  const pair=deliveryPair(2),call=pair[0].tool_calls[0].function;
+  call.arguments=JSON.stringify({...JSON.parse(call.arguments),artifactDir:'results/review'});
+  const entries=pair.map((message,i)=>({id:`1111111${i}`,message}));
+  assert.equal(indexReceipts(entries)(entries).notes.length,0);
+  pair[1].content=JSON.stringify({id:'task-2',submitted:true,artifactDir:'results/review'});
+  const folded=indexReceipts(entries)(entries);
+  assert.equal(folded.notes.length,1);assert.match(folded.notes[0].text,/results\/review\/artifact-2\.md/);
+  const artifactDir='x'.repeat(150),artifacts=Array.from({length:8},(_,i)=>({label:'file',path:i+'.txt'}));
+  pair[1].content=JSON.stringify({id:'task-2',submitted:true,artifactDir});
+  call.arguments=JSON.stringify({id:'task-2',summary:'complete',artifactDir,artifacts:JSON.stringify(artifacts.map(a=>({...a,verified:true}))),unresolved:'[]'});
+  const note=indexReceipts(entries)(entries).notes[0];
+  assert(note);assert(note.text.includes(artifactDir));assert(note.text.includes(JSON.stringify(artifacts)));
+  assert(!note.text.includes('"verified"'));
+  const valid = JSON.parse(call.arguments);
+  for (const bad of [{artifacts:[{path:'a.txt'}]}, {unresolved:[{}]}, {artifacts:[{label:'test',path:'../outside'}]}]) {
+    call.arguments=JSON.stringify({...valid,...bad});
+    assert.deepEqual(indexReceipts(entries)(entries).residual,entries);
+  }
+  call.arguments=JSON.stringify({...valid,artifacts:'not JSON'});
+  assert.equal(indexReceipts(entries)(entries).notes.length,0);
+  const status={id:'task-2',state:'completed',revision:3};
+  call.name='conversation_wait';call.arguments=JSON.stringify({targets:[{id:status.id}]});
+  pair[1].content=JSON.stringify({reason:'changed',statuses:[status],results:[{...status,delivery:{summary:'complete',
+    unresolved:[],artifacts:artifacts.map(a=>({...a,path:artifactDir+'/'+a.path}))}}]});
+  const received=indexReceipts(entries)(entries).notes[0];
+  assert(received);assert(received.text.includes(artifactDir));assert(received.text.includes(JSON.stringify(artifacts)));
+});
 test('a confirmed delivery and exact final echo fold once; edits and structured evidence survive',()=>{
   const pair = deliveryPair(0);
   const call = pair[0].tool_calls[0].function, args = JSON.parse(call.arguments);
@@ -571,7 +664,16 @@ test('receipt compaction preserves unresolved work across cuts and excludes part
   assert.equal(restoreEvidence(full,later),undefined,'a full semantic result cannot silently discard the withheld receipts');
   assert.match(JSON.stringify(restoreEvidence(emptyMemory(),later)),/EARLY-BLOCKER/);
   fn.arguments=JSON.stringify({...JSON.parse(fn.arguments),unresolved:['a'.repeat(290),'b'.repeat(290),'c'.repeat(290)]});
-  assert.equal(indexReceipts(rows)(rows).residual.length,2,'do not truncate a long blocker list into a workflow fact');
+  const oversized=indexReceipts(rows)(rows);
+  assert.equal(oversized.residual.length,2,'do not truncate a long blocker list into a workflow fact');
+  const fallback=withReceipts(fallbackMemory(oversized.residual),oversized.notes);
+  for(const issue of JSON.parse(fn.arguments).unresolved) {
+    const note=fallback.history.find(n=>n.text.includes(issue));
+    assert(note,'oversized deliveries must not silently lose unresolved items on fallback');
+    assert.deepEqual(note.sourceIds,rows.slice(0,2).map(e=>e.id));
+    assert(note.text.includes('task-0') && note.text.length<=900);
+  }
+  assert.equal(indexReceipts(rows)(rows.slice(1)).notes.length,3,'never project an orphan tool result');
   const t={id:'T',revision:1,state:'completed'},d={summary:'ready',artifacts:[],unresolved:[]};
   const wait = (targets,extra={})=>{
     const pair=[{id:'a',message:{role:'assistant',tool_calls:[{id:'q',function:{name:'conversation_wait',arguments:JSON.stringify({targets})}}]}},
@@ -579,6 +681,14 @@ test('receipt compaction preserves unresolved work across cuts and excludes part
     return indexReceipts(pair)(pair).residual.length;
   };
   assert.equal(wait([t]),0);assert.equal(wait([t,{id:'other'}]),2);assert.equal(wait([t],{attention:[{id:'urgent'}]}),2);
+  const issues=Array.from({length:8},(_,i)=>i+'🟠'.repeat(299));
+  const pair=[{id:'11111110',message:{role:'assistant',tool_calls:[{id:'q',function:{name:'conversation_wait',arguments:JSON.stringify({targets:[t]})}}]}},
+    {id:'11111111',message:{role:'tool',tool_call_id:'q',content:JSON.stringify({reason:'changed',results:[{...t,delivery:{...d,unresolved:issues}}],statuses:[t]})}}];
+  const received=indexReceipts(pair)(pair);
+  assert.deepEqual(received.residual,pair);
+  const recovery=withReceipts(fallbackMemory(received.residual),received.notes);
+  for(const issue of issues) assert(recovery.history.some(n=>n.text.includes(issue) && n.text.length<=900));
+  assert.equal(indexReceipts(pair)(pair.slice(0,1)).notes.length,0);
 });
 test('a full receipt history cannot displace open work on a correction',()=>{
   let prior=emptyMemory();

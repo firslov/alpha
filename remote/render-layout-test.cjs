@@ -24,7 +24,16 @@ app.whenReady().then(async () => {
     webPreferences: { nodeIntegration: false, contextIsolation: true, backgroundThrottling: false } });
   await win.loadFile(path.join(__dirname, 'public/index.html'));
   const run = code => win.webContents.executeJavaScript(code);
-  const writeShot = async name => fs.promises.writeFile(path.join(os.tmpdir(), name), (await win.webContents.capturePage()).toPNG());
+  const writeShot = async name => {
+    // Layout reads do not guarantee capturePage sees the new theme or the closed drawer.
+    await run(`(async () => {
+      await document.fonts.ready;
+      const transitions = document.getAnimations().filter(a => a instanceof CSSTransition);
+      await Promise.allSettled(transitions.map(a => a.finished));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    })()`);
+    await fs.promises.writeFile(path.join(os.tmpdir(), name), (await win.webContents.capturePage()).toPNG());
+  };
   const position = () => run(`(() => {
     const m = $('messages');
     return { top: m.scrollTop, gap: m.scrollHeight - m.scrollTop - m.clientHeight,
@@ -203,6 +212,11 @@ app.whenReady().then(async () => {
     assert.equal(collapsed.groups, 1); assert.equal(collapsed.members, 3);
     assert.equal(collapsed.label, '处理记录'); assert(collapsed.height >= 44); assert(!collapsed.overflow);
     await writeShot('ashub-remote-records-' + theme + '.png');
+    assert(await run(`(() => {
+      const summary = document.querySelector('.record-group > summary'), r = summary.getBoundingClientRect();
+      return $('sidebar').getBoundingClientRect().right <= 1 &&
+        summary.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    })()`), `${theme}: the drawer must not cover the record summary`);
     await run(`document.querySelector('.record-group > summary').click()`); await wait(80);
     await run(`document.querySelectorAll('.thinking-step').forEach(n=>{n.open=true;n.ontoggle()})`);
     const expanded = await run(`(() => {

@@ -333,13 +333,13 @@ class Turn {
     this.changes.push(event);
     this.wake?.();
   }
-  fail = (error: Error) => {
+  fail = (error: Error, signal = this.request.signal) => {
     if (this.done || this.closed) return;
     this.error = error;
     this.close();
-    // A revoked transport cannot finish an outstanding tool. Never turn a
-    // user abort into an upstream failure, or replay an uncertain action.
-    if (this.pending.length && !this.request.signal.aborted) {
+    // Only an upstream loss interrupts outstanding tools. A continuation has
+    // its own signal: the kernel can reject its offer before any tool started.
+    if (this.pending.length && !signal.aborted) {
       const waiting = this.pending.every(call => call.name === 'conversation_wait');
       this.request.interruptTools?.(waiting ? 'wait' : /disconnected/.test(error.message) ? 'disconnect' : 'tool');
     }
@@ -526,7 +526,7 @@ class Turn {
     this.receiving = true;
     let paused = false, commit = false, answer = '';
     // A tool continuation can have its own lifetime in addition to the run signal.
-    const cancelStream = () => this.fail(request.signal.reason ?? Error('Antigravity cancelled'));
+    const cancelStream = () => this.fail(request.signal.reason ?? Error('Antigravity cancelled'), request.signal);
     try {
       if (this.error) throw this.error;
       request.signal.throwIfAborted();

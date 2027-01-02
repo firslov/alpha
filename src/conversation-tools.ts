@@ -109,7 +109,8 @@ export function deliveryAnswer(access: ConversationAccess, result: { toolName: s
     const args = raw as import('./collaboration.js').TaskDelivery & { id: string; finish?: boolean };
     if (args?.finish !== true || typeof args.id !== 'string') return;
     const receipt = JSON.parse(result.content);
-    if (receipt?.submitted !== true || receipt.id !== args.id) return;
+    if (receipt?.submitted !== true || receipt.id !== args.id || receipt.error || receipt.receiptPersisted === false ||
+        'artifactDir' in args || 'artifactDir' in receipt) return;
     const saved = access.confirmedDelivery?.(args.id);
     if (!saved || saved.summary !== args.summary || JSON.stringify(saved.unresolved) !== JSON.stringify(args.unresolved) ||
         saved.artifacts.length !== args.artifacts.length || saved.artifacts.some((a,i) => a.path !== args.artifacts[i].path || a.label !== args.artifacts[i].label)) return;
@@ -189,10 +190,10 @@ export function conversationTools(access: ConversationAccess, waitLimit?: () => 
           throw Error(`waitMs must be 0–${MAX_TASK_WAIT_MS}`);
         const ms = Math.min(requested, waitLimit?.() ?? requested);
         const result = await access.waitTasks(a.targets, ms, ctx?.signal, undefined, a.until);
-        // A transport slice is not the caller's deadline. Keep partial deliveries
-        // and the original cursors (including deferred pages) exactly as received.
+        // Attention or input may win the final inspection even when the timer fired.
+        // Only the transport slice expired. Keep the reason, partial deliveries and cursors.
         if (ms < requested && result && typeof result === 'object' && 'reason' in result &&
-            (result.reason === 'timeout' || (result.reason === 'changed' && 'deadlineReached' in result && result.deadlineReached))) {
+            (result.reason === 'timeout' || ('deadlineReached' in result && result.deadlineReached))) {
           return { content: JSON.stringify({ ...result, deadlineReached: undefined, waitSlice: {
             remainingMs: requested - ms, until: a.until ?? 'any',
             next: 'Wait slice only. Check results; drain hasMore first. If still waiting, use all cursors as targets with remainingMs as waitMs and the same until. Never redispatch.'
@@ -216,6 +217,8 @@ export function conversationTools(access: ConversationAccess, waitLimit?: () => 
     async execute(args, _onChunk, ctx) {
       try {
         ctx?.signal?.throwIfAborted();
+        // A stale compact call must not silently submit bare filenames.
+        if ('artifactDir' in args) throw Error('Use full artifact paths instead of artifactDir.');
         const a = args as unknown as import("./collaboration.js").TaskDelivery & { id: string };
         return { content: JSON.stringify(await access.deliver(a.id, { summary: a.summary, artifacts: a.artifacts, unresolved: a.unresolved }, ctx?.signal)), exitCode: 0, isError: false };
       } catch (e) { return { content: String(e), exitCode: 1, isError: true }; }

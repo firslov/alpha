@@ -1,10 +1,23 @@
 import type { MessageEntry } from './session-store.js';
 import { isEarlierUnresolved, SUMMARY_LIMITS, type MemoryItem, type WorkingMemory } from './context-memory.js';
 import { clipHeadTail } from '../unicode.js';
+import { parseDelivery, type TaskDelivery } from '../collaboration.js';
 
 const marker = 'Workflow history (recheck; not authorization): ';
 const names = new Set(['project_work_review', 'project_work_dispatch', 'project_work_status', 'conversation_deliver', 'conversation_wait']);
 const id = (s: unknown) => typeof s === 'string' && /^[\w-]{1,160}$/.test(s);
+
+// History only. Factor repeated directory names without resolving references.
+const component = (s: string) => typeof s === 'string' && !!s.trim() && !['.', '..'].includes(s.trim()) && !/[\\/:\x00-\x1f]/.test(s);
+function artifactRefs(artifacts: TaskDelivery['artifacts']) {
+  const first = artifacts[0]?.path ?? '', i = first.lastIndexOf('/');
+  if (artifacts.length < 2 || i <= 0) return {artifacts};
+  const artifactDir = first.slice(0, i);
+  if (!artifactDir.split('/').every(component) ||
+      !artifacts.every(a => a.path.startsWith(artifactDir + '/') && component(a.path.slice(i + 1)))) return {artifacts};
+  const compact = {artifactDir, artifacts: artifacts.map(a => ({label:a.label, path:a.path.slice(i + 1)}))};
+  return JSON.stringify(compact).length < JSON.stringify({artifacts}).length ? compact : {artifacts};
+}
 
 // Only use paired, successful receipts. A requested decision, a submitted
 // delivery and a completed task are deliberately different events.
@@ -14,9 +27,23 @@ function receipt(name: string, args: string, result: string) {
     const a = JSON.parse(args), r = JSON.parse(result);
     if (!a || !r || r.error || r.receiptPersisted === false) return;
     if (name === 'conversation_deliver') {
-      if (!id(a.id) || r.id !== a.id || r.submitted !== true || typeof a.summary !== 'string' ||
-          !Array.isArray(a.artifacts) || !Array.isArray(a.unresolved)) return;
-      return { submitted: a.id, unresolved: a.unresolved, artifacts: a.artifacts, report: a.summary };
+      if (!id(a.id) || r.id !== a.id || r.submitted !== true || typeof a.summary !== 'string' || r.artifactDir !== a.artifactDir) return;
+      // History predates kernel argument normalization. Decode array fields once.
+      for (const key of ['artifacts','unresolved']) {
+        if (typeof a[key] === 'string') a[key] = JSON.parse(a[key]);
+        if (!Array.isArray(a[key])) return;
+      }
+      const delivery = parseDelivery(a);
+      // Older clients sent filenames with a directory echoed by the receipt.
+      if (a.artifactDir !== undefined) {
+        const dir = a.artifactDir;
+        if (typeof dir !== 'string' || dir.length > 1996 || !dir.split('/').every(component) || !delivery.artifacts.length) return;
+        for (const item of delivery.artifacts) {
+          if (!component(item.path) || [...`${dir}/${item.path}`].length > 1000) return;
+          item.path = `${dir}/${item.path}`;
+        }
+      }
+      return { submitted: a.id, unresolved: delivery.unresolved, ...artifactRefs(delivery.artifacts), report: delivery.summary };
     }
     if (name === 'conversation_wait') {
       if (r.hasMore || r.deadlineReached || r.attention?.length || r.reason !== 'changed' ||
@@ -26,7 +53,8 @@ function receipt(name: string, args: string, result: string) {
           s?.id !== t.id || s.state !== t.state || s.revision !== t.revision || s.receiptPersisted === false ||
           r.statuses.length !== 1 || a.targets[0].id !== t.id || typeof t.delivery.summary !== 'string' ||
           !Array.isArray(t.delivery.unresolved) || !Array.isArray(t.delivery.artifacts)) return;
-      return { completed: t.id, revision: t.revision, unresolved: t.delivery.unresolved, artifacts: t.delivery.artifacts, report: t.delivery.summary };
+      const delivery = parseDelivery(t.delivery);
+      return { completed: t.id, revision: t.revision, unresolved: delivery.unresolved, ...artifactRefs(delivery.artifacts), report: delivery.summary };
     }
     if (!id(a.work)) return;
     if (name === 'project_work_status' && r.work === a.work && Array.isArray(r.evidence) && Array.isArray(r.ready)) {
@@ -51,6 +79,7 @@ function receipt(name: string, args: string, result: string) {
  * range. Retain user text separately and leave mixed reasoning to the model. */
 export function indexReceipts(entries: MessageEntry[]) {
   const pairs = new Map<MessageEntry, { note: MemoryItem; pending?: string; echo?: MessageEntry }>();
+  const oversized = new Map<MessageEntry, MemoryItem[]>();
   for (let i=0; i<entries.length; i++) {
     const e = entries[i]!, m = e.message, next = entries[i+1];
     const call = m.role === 'assistant' && m.tool_calls?.length === 1 ? m.tool_calls[0] : undefined;
@@ -67,7 +96,18 @@ export function indexReceipts(entries: MessageEntry[]) {
         const structured = typeof data.report === 'string' && /^\s*[\[{]/.test(data.report);
         if (typeof data.report === 'string' && !structured) data.report = clipHeadTail(data.report, 300, 100);
         const text = marker + JSON.stringify(data);
-        if (text.length > SUMMARY_LIMITS.maxItemText) continue;
+        if (text.length > SUMMARY_LIMITS.maxItemText) {
+          // Keep the whole pair for semantic summarization. Fallback otherwise
+          // sees only the tool name and can miss every unresolved item.
+          if ((fn.name === 'conversation_deliver' || fn.name === 'conversation_wait') && data.unresolved.length) {
+            const task = data.submitted ?? data.completed;
+            oversized.set(e, data.unresolved.map((issue: string, index: number) => ({
+              text: `Recheck earlier receipt: ${task} unresolved ${index + 1}/${data.unresolved.length}: ${issue}`,
+              sourceIds: [e.id, next.id],
+            })));
+          }
+          continue;
+        }
         const pending = structured || data.decision === 'blocked' || data.decision === 'revise' || data.evidence?.length
           ? text : data.unresolved?.length ? JSON.stringify(data.unresolved) : undefined;
         pairs.set(e, { note: {text,sourceIds:[e.id,next.id]}, pending, echo });
@@ -79,7 +119,7 @@ export function indexReceipts(entries: MessageEntry[]) {
   return (delta: MessageEntry[]) => {
     const notes: MemoryItem[] = [];
     let omitted = 0;
-    if (!pairs.size) return { residual: delta, notes, omitted };
+    if (!pairs.size && !oversized.size) return { residual: delta, notes, omitted };
     const residual: MessageEntry[] = [];
     // Keep the latest three full receipts. Earlier unresolved issues get
     // their own source-backed entries, coalescing repeated identical text.
@@ -90,7 +130,12 @@ export function indexReceipts(entries: MessageEntry[]) {
       // Assignment projection drops claims containing any archived source.
       // Never join identical issues across a possible ownership boundary.
       if (e.message.role !== 'assistant' && e.message.role !== 'tool') groupStart = issues.length;
-      if (!pair || pair.note.sourceIds[1] !== e.id) { residual.push(e); continue; }
+      if (!pair || pair.note.sourceIds[1] !== e.id) {
+        const extra = call && oversized.get(call);
+        if (extra?.[0]?.sourceIds[1] === e.id) issues.push(...extra.slice(0, 8 - issues.length).reverse());
+        residual.push(e);
+        continue;
+      }
       // A host final is an exact echo of the saved delivery. Fold it only if
       // it is also inside this cut; never swallow a correction or another call.
       const echo = pair.echo && pair.echo === residual.at(-1) ? pair.echo : undefined;

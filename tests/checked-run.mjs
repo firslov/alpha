@@ -42,13 +42,82 @@ test('edit plans require active kernel support; paths and cached versions match 
   assert(!b.core.handlers.call('system-prompt:frontend').includes('edit_batch'));
 });
 
+test('standalone checks advertise only pairs and reject incomplete plans before approval', async()=>{
+  const schema=tool.input_schema;
+  assert.deepEqual(schema.required,['command']);
+  assert.deepEqual(Object.keys(schema.properties).sort(),['command','onSuccess','path']);
+  assert.equal(schema.additionalProperties,false);
+  assert.equal(schema.minProperties,2);assert.equal(schema.maxProperties,2);
+  assert.match(tool.description,/single command.*bash/i);
+  const count=approvals.length;
+  for(const args of [{command:final},{command:final,onSuccess:''},{command:final,path:'bad.json',onSuccess:final},
+    {command:final,alphaGuarded:true},{command:final,planCheck:true},
+    ...['','../other.json','CON.json','two words.json','a'.repeat(121)+'.json'].map(path=>({command:final,path}))]) {
+    const result=await run(args);
+    assert(result.isError);assert.match(result.content,/exactly one of onSuccess or path.*Nothing started/);
+  }
+  assert.equal(approvals.length,count);assert(!exists('forbidden')&&!exists('bad.json'));
+});
+
+test('dispatch cannot change a check after approval, inject an output or reuse a grant',async()=>{
+  const {planCheck}=await import('../dist/checked-run.js');
+  const edit=Symbol.for('alpha.editCheck');
+  const plan={command:`printf '{}'`,alphaGuarded:true,[planCheck]:()=>{},[edit]:{ready:()=>true}};
+  for(const args of [plan,{command:plan.command,path:'approved.json'},{command:plan.command,onSuccess:final}]) {
+    const count=approvals.length;
+    const undo=b.core.handlers.advise('tool:dispatch',(next,ctx)=>{
+      if(ctx.name!=='checked_run')return next(ctx);
+      const changed={...ctx.args,path:'other.json'};delete changed.onSuccess;
+      return next({...ctx,args:changed});
+    });
+    try {
+      const result=await run(args);
+      assert(!exists('other.json')&&!exists('approved.json'));
+      assert(result.isError);assert.equal(approvals.length,count+1);
+    } finally {undo();}
+  }
+  let duplicate;
+  const undo=b.core.handlers.advise('tool:dispatch',async(next,ctx)=>{
+    const first=await next(ctx);
+    if(ctx.name==='checked_run')duplicate=await next(ctx);
+    return first;
+  });
+  try {
+    const count=approvals.length;
+    assert.equal((await run({command:'printf x',onSuccess:'printf y'})).isError,false);
+    assert(duplicate.isError);assert.equal(approvals.length,count+3);
+  } finally {undo();}
+});
+
+test('check scopes expire on interception and cannot cross sessions or change the second command',async()=>{
+  const {CheckScope}=await import('../dist/checked-run.js');
+  const owner=new CheckScope(),other=new CheckScope(),args={command:'first',onSuccess:'second'};
+  let release;
+  const done=new Promise(resolve=>{release=resolve;});
+  let late;
+  await owner.prepare(args,home).run(async()=>{
+    assert.equal(other.claim(args,home),undefined);
+    late=done.then(()=>owner.claim(args,home));
+  });
+  release();assert.equal(await late,undefined);
+  await Promise.all(['left','right'].map(async onSuccess=>{
+    const pair={...args,onSuccess};
+    await owner.prepare(pair,home).run(async()=>{
+      await Promise.resolve();
+      assert.equal(owner.claim({...pair},home).plan.onSuccess,onSuccess);
+    });
+  }));
+  await owner.prepare(args,home).run(async()=>assert.equal(owner.claim({...args,onSuccess:'other'},home),undefined));
+});
+
 test('real shell: fail closed on nonzero, cancellation, permission denial and interception',async()=>{
   const fail=await run({command:'exit 9',onSuccess:final});
   assert(fail.isError);assert.deepEqual(JSON.parse(fail.content).steps.map(s=>s.exit),[9]);
   const second=await run({command:'printf ok',onSuccess:'exit 6'});
   assert(second.isError);assert.deepEqual(JSON.parse(second.content).steps.map(s=>s.exit),[0,6]);
   for(const title of ['bash: printf ok','bash: '+final]) {
-    deny=title;const failed=await run({command:'printf ok',onSuccess:final});assert(failed.isError);assert(approvals.includes(title));
+    const start=approvals.length;
+    deny=title;const failed=await run({command:'printf ok',onSuccess:final});assert(failed.isError);assert(approvals.slice(start).includes(title));
   }
   deny='checked_run: report.json';assert((await run(output)).isError);deny=undefined;
   cancel=new AbortController();assert((await run(output,cancel.signal)).isError);cancel=undefined;

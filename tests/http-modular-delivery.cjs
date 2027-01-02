@@ -24,8 +24,13 @@ const { once } = require('node:events');
     assert.equal(features.version, 1);
     assert(!features.features.some(f=>f.id==='mobile-access'));
     assert.equal(features.features.find(f=>f.capabilities?.includes('shared-conversations'))?.enabled,false,'device interconnect is optional on fresh install');
-    for (const id of ids) assert.equal(features.features.find(f => f.id === id)?.enabled, false, id);
-    for (const route of ['/api/balance?provider=deepseek', '/api/skills', '/api/skills/installed']) {
+    const checkBuiltins = async catalog => {
+      for (const id of ids) assert.equal(catalog.features.find(f => f.id === id)?.enabled, id === 'provider-balance', id);
+      assert.equal(catalog.features.find(f => f.id === 'provider-balance').state, 'active');
+      assert.equal((await request('/api/balance?provider=fixture')).status, 200, 'legacy disabled list cannot hide built-in balance');
+    };
+    await checkBuiltins(features);
+    for (const route of ['/api/skills', '/api/skills/installed']) {
       assert.equal((await request(route)).status, 409, route);
     }
     const source = await api('/sessions', { cwd: e.dir });
@@ -53,7 +58,7 @@ const { once } = require('node:events');
     assert.equal((await api('/sessions')).length, 1);
     await hub.shutdown(); base = await boot();
     const restored = await api('/api/extensions');
-    for (const id of ids) assert.equal(restored.features.find(f => f.id === id)?.enabled, false, id);
+    await checkBuiltins(restored);
     assert.equal((await api('/sessions'))[0].title, 'Core work without optional plugins');
     assert.equal((await api('/api/projects'))[0].name, 'Core project');
     console.log('PASS optional features disabled: core conversations/projects/history, auth, settings preservation and restart');

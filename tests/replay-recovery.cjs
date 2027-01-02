@@ -289,6 +289,55 @@ test('mismatched checkpoint preserves evidence and rebuilds the active branch',a
 test('legacy leaf-only checkpoints continue to restore',async t=>{
   const f=await restore(t,{legacy:true});assert(f.s.replay.join('').includes('saved answer'));
 });
+test('incremental reconnect keeps numbered messages on both sides of an unnumbered legacy frame',async t=>{
+  const {req,Res}=require('./harness.cjs');
+  const tail=frame(13,'agent:usage',{}).replace(/^id: 13\n/,'')+frame(18,'agent:usage',{})+frame(15,'agent:usage',{});
+  const {h,s}=await restore(t,{legacy:true,tail});
+  const since=async cursor=>{
+    const res=new Res();
+    await h.openSseMulti(req(),res,new Map([[s.id,s]]),`${s.id}:0:${cursor}`,'');
+    res.emit('close');
+    return res.body.split('\n\n').filter(f=>f.includes('data: ') && !f.includes('agent:request-status')).map(f=>f.split('\n')[0]);
+  };
+  assert.deepEqual(await since(10),['id: 11','id: 12','id: 18','id: 15']);
+  assert.deepEqual(await since(15),['id: 18']);
+  assert.equal(s.lastFrameSeq,18);
+});
+test('a legacy ID without safe successors cannot poison full or incremental replay',async t=>{
+  const {req,Res}=require('./harness.cjs');
+  const tail=frame(Number.MAX_SAFE_INTEGER,'agent:usage',{marker:'legacy'})+frame(15,'agent:usage',{})
+    +frame(20.5,'agent:usage',{marker:'fraction'})+frame(1e21,'agent:usage',{marker:'exponent'});
+  const {h,s}=await restore(t,{legacy:true,tail});
+  assert.equal(s.lastFrameSeq,15,'only complete decimal integer IDs advance the counter');
+  const ids=[];
+  for(const marker of ['first','second']) {
+    h.routeEvent(s,{name:'agent:tool-completed',payload:{toolCallId:marker,marker,success:true}});
+    ids.push(s.lastFrameSeq);
+  }
+  assert(ids[0]>15 && ids[1]>ids[0] && ids.every(Number.isSafeInteger),`new IDs ${ids}`);
+  for(const sub of ['all','0:15']) {
+    const res=new Res();await h.openSseMulti(req(),res,new Map([[s.id,s]]),`${s.id}:${sub}`,'');res.emit('close');
+    assert(!res.body.includes(`id: ${Number.MAX_SAFE_INTEGER}\n`));
+    assert.equal(res.body.includes('"marker":"legacy"'),sub==='all');
+    assert.doesNotMatch(res.body,/^id: (?:20\.5|1e\+21)$/m);
+    for(const marker of ['fraction','exponent'])assert.equal(res.body.includes(`"marker":"${marker}"`),sub==='all');
+    for(const id of ids)assert.equal(res.body.split(`id: ${id}\n`).length,2);
+  }
+});
+
+test('invalid global and per-session counters cannot eclipse a valid saved high-water mark',async t=>{
+  const e=env(),sessions=new Map(),dir=path.join(e.dir,'hub-sessions');
+  const h=e.load('src/hub.ts','export const audit={restoreSessions,shutdownHub,nextFrameId};').audit;
+  t.after(()=>h.shutdownHub(undefined,sessions));fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'.frame-seq'),String(Number.MAX_SAFE_INTEGER));
+  for(const [id,lastFrameSeq] of [['cafe01',75],['cafe02',Number.MAX_SAFE_INTEGER-1],['cafe03','9007199254740992']])
+    fs.writeFileSync(path.join(dir,id+'.meta.json'),JSON.stringify({id,title:id,cwd:e.dir,kind:'agent',startedAt:1,lastFrameSeq}));
+  await h.restoreSessions(sessions,{makeBridge:o=>new Bridge(o)});
+  assert.equal(sessions.size,3);
+  const first=h.nextFrameId();assert(first>75 && first<100,`restored next ID ${first}`);
+  for(const s of sessions.values())assert(Number.isSafeInteger(s.lastFrameSeq) && s.lastFrameSeq<first);
+});
+
 test('a truncated legacy error cannot suppress the recovery of a dangling reply',async t=>{
   const tail=frame(13,'agent:processing-start',{})+frame(14,'agent:error',{}).slice(0,-3);
   const {s}=await restore(t,{legacy:true,tail});

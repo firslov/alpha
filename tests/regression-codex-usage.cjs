@@ -7,6 +7,21 @@ function fixture(fetch=async()=>new Response('unchanged')) {
  return {e,mod:e.load('src/providers/codex-usage.ts')};
 }
 const frame=usage=>'data: '+JSON.stringify({type:'response.completed',response:{usage}})+'\r\n\r\n';
+test('request durations and stream milestones ignore wall clock jumps',async()=>{
+ const events=[],url='https://codex.test/responses';let tick=100;
+ const {e,mod}=fixture(async()=>{
+  tick+=12;e.clock(99793);
+  return new Response('data: {"type":"response.output_text.delta","delta":"hi"}\n\n'+frame({input_tokens:1}));
+ });
+ e.context.performance={now:()=>tick};
+ const off=mod.observeCodexUsage(url,'a',()=>{},ev=>events.push(ev));
+ try {
+  const res=await e.context.fetch(url,{headers:{session_id:'a'}});
+  e.clock(120000);tick+=5;await res.text();
+  const end=events.at(-1);assert.equal(end.phase,'complete');
+  assert.deepEqual([end.headersMs,end.firstEventMs,end.firstTextMs,end.elapsedMs],[12,17,17,17]);
+ }finally{off()}
+});
 test('first SSE milestones ignore keepalives and empty deltas without retaining content',async()=>{
  const events=[],wire=': ping\n\ndata: bad\n\n'+['','private','later'].map(delta=>'data: '+JSON.stringify({type:'response.function_call_arguments.delta',delta})+'\n\n').join('')+frame({input_tokens:1});
  const {e,mod}=fixture(async()=>new Response(wire));
@@ -121,8 +136,11 @@ test('duplicate terminal events without usage do not overwrite counters; oversiz
  consume(new TextEncoder().encode(frame(usage)+'data: {"type":"response.done","response":{}}\n\n'
    +'data: {"type":"response.done","response":{"usage":{}}}\n\n'));consume();
  assert.equal(JSON.stringify(seen),JSON.stringify([usage]));
- const large=mod.usageObserver(()=>assert.fail('oversized event should not be retained'));
+ // Observer exceptions are isolated by the parser, so assert outside the callback.
+ const limits=[];
+ const large=mod.usageObserver(u=>seen.push(u),undefined,terminal=>limits.push(terminal));
  large(new Uint8Array(4*1024*1024+1));large();
+ assert.deepEqual(limits,[true]);assert.equal(seen.length,1,'oversized event should not be retained');
 });
 
 test('large batches and oversized individual events do not hide later completion or usage',async()=>{
@@ -329,8 +347,12 @@ test('diagnostic callback failures cannot affect usage, stream output or other s
  const seen=[],wire=frame({input_tokens:5});
  const {e,mod}=fixture(async()=>new Response(wire,{headers:{'content-type':'text/event-stream'}}));
  const a=mod.observeCodexUsage('https://codex.test/responses','a',()=>{throw Error('observer');},()=>{throw Error('observer');});
- const b=mod.observeCodexUsage('https://codex.test/responses','b',u=>seen.push(u),()=>assert.fail('wrong session'));
- try {assert.equal(await(await e.context.fetch('https://codex.test/responses',{headers:{session_id:'a'}})).text(),wire);assert.equal(seen.length,0);}
+ const diagnostics=[];
+ const b=mod.observeCodexUsage('https://codex.test/responses','b',u=>seen.push(u),event=>diagnostics.push(event.phase));
+ try {
+  assert.equal(await(await e.context.fetch('https://codex.test/responses',{headers:{session_id:'a'}})).text(),wire);
+  assert.equal(seen.length,0);assert.deepEqual(diagnostics,[],'wrong session');
+ }
  finally{a();b();}
 });
 

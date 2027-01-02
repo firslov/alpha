@@ -200,9 +200,12 @@ test('edit plans install on clean and guarded kernels, atomically and idempotent
   }
 });
 
-test('locate hooks install together on both source and runtime, roll back, then reinstall cleanly', t => {
-  const root=fixture(t), installed=require('../scripts/patches/locate-read.cjs');
-  const spec={files:installed.files.map((f,i)=>({...f,path:`lookup-${i}/${path.basename(f.path)}`}))};
+for (const [subject,installed] of [
+  ['locate hooks',require('../scripts/patches/locate-read.cjs')],
+  ['tool argument hooks',require('../scripts/patches/tool-arguments.cjs')],
+]) test(`${subject} install together on both source and runtime, roll back, then reinstall cleanly`, t => {
+  const root=fixture(t);
+  const spec={files:installed.files.map((f,i)=>({...f,path:`hook-${i}/${path.basename(f.path)}`}))};
   const originals=installed.files.map(({path:relative,hunks},i)=>{
     const file=path.join(root,spec.files[i].path);
     let source=fs.readFileSync(path.join(__dirname,'../node_modules/agent-sh',relative),'utf8');
@@ -210,7 +213,7 @@ test('locate hooks install together on both source and runtime, roll back, then 
     fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,source);
     return {file,source};
   });
-  assertPublicationRollback(originals,()=>applyHunks(root,spec,'location hooks'));
+  assertPublicationRollback(originals,()=>applyHunks(root,spec,subject));
 });
 
 test('shell patch rolls back the source when publishing the runtime fails', t => {

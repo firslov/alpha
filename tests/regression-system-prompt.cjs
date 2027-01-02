@@ -33,6 +33,9 @@ test('alpha prompt describes the unified conversation surface without shared mut
   assert.match(chat, /已读且互不依赖的不同文件.*多个 edit_file.*失败不重放成功项/);
   assert.doesNotMatch(limited, /edit_file|checked_run/);
   assert.match(chat,/补测与已知终检用 checked_run 成功串行.*新建 JSON/);
+  assert.match(chat,/单条.*bash/);
+  assert.match(chat,/两步验证已知.*checked_run/);
+  assert.doesNotMatch(buildAshubFrontendPrompt(new Set(['checked_run'])),/\bbash\b/);
   assert.match(chat,/edit_file.*同轮末尾.*checked_run.*失败即停/);
   assert.match(chat,/验证已知.*默认同轮末尾.*checked_run.*依赖结果.*分轮/);
   assert.match(chat,/read_files.*说明与源码.*不猜路径/);

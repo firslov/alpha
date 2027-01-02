@@ -3,14 +3,14 @@ import type { HubOpts } from './hub.js';
 
 // This module must stay safe to import before settings, providers and plugins.
 // Desktop and standalone Node share the order, not the system transport.
-export async function loadHostRuntime(transport?: (nodeFetch: typeof fetch) => typeof fetch) {
+export async function loadHostRuntime(transport?: (nodeFetch: typeof fetch) => typeof fetch,
+  resolveProxy?: (url: string) => Promise<string> | undefined) {
   await import('./alpha-home.js');
   await import('./windows-bootstrap.js');
   await import('./network-bootstrap.js');
   if (transport) {
-    const { createPolicyFetch } = await import('./network-policy.js');
-    const { nodeFetch } = await import('./network.js');
-    globalThis.fetch = createPolicyFetch(transport(nodeFetch), nodeFetch);
+    const { createHostFetch } = await import('./network.js');
+    globalThis.fetch = createHostFetch(transport, resolveProxy);
   }
   const { startHub } = await import('./hub.js');
   const { AshBridge } = await import('./bridges/ash.js');
@@ -33,7 +33,7 @@ export interface DesktopServices extends Pick<HubOpts, 'remoteSecretStore' | 'pl
 // The shell owns native handles. Only the capabilities it explicitly supplies
 // are available to this local Hub; never serialize them into the Web API.
 export async function prepareDesktopHub({ webRoot, port, confirmReplayRetry, selfDebug }: Pick<HubOpts, 'webRoot' | 'port' | 'confirmReplayRetry' | 'selfDebug'>, services: DesktopServices) {
-  const { startHub, AshBridge } = await loadHostRuntime(services.transport);
+  const { startHub, AshBridge } = await loadHostRuntime(services.transport, services.resolveProxy);
   const { createDesktopIntegrations } = await import('./integrations.js');
   const desktopIntegrations = await createDesktopIntegrations(services.resolveProxy ?? (() => undefined));
   const { browser, remoteSecretStore, pluginSecretStore, openBackendWorkspace, revealPluginResource, beforeTypeScript } = services;

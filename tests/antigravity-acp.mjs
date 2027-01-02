@@ -184,6 +184,10 @@ async function fixtureCli() {
         const pair = await Promise.all(replies);
         assert.deepEqual(pair,['first:ok','second:ok']);
         emit('pair returned');
+      } else if (task.includes('ARGUMENT_PROBE')) {
+        assert.match(await call('read_file',{path:'example.txt'}),/sample-value/);
+        await call('read_file',{path:'guard-loop/'.repeat(600)});
+        assert.fail('runaway MCP call reached the executor');
       } else if (task.includes('PREVIEW_PROBE')) {
         for (let i=0;i<4;i++) {
           const result=await call('read_file',{path:'large.txt',offset:1+i*100,limit:100});
@@ -588,6 +592,16 @@ test('Antigravity ordinary model uses the kernel for MCP tools, permissions, wor
   const loop = (await loopBridge.snapshot({skipTokens:true})).messages;
   assert.equal(loop.at(-1).content,'bounded report');
   assert.equal(loop.flatMap(m=>m.tool_calls??[]).filter(c=>c.function.name==='read_file').length,12);
+  const guarded = new AshBridge({cwd,provider,model});
+  try {
+    await guarded.ready();
+    await assert.rejects(guarded.submit('ARGUMENT_PROBE'), /tool argument repetition/i);
+    const saved = (await guarded.snapshot({skipTokens:true})).messages;
+    assert.equal(saved.filter(m=>m.role==='tool' && m.content.includes('sample-value')).length,1);
+    assert.doesNotMatch(JSON.stringify(saved),/guard-loop/);
+    await guarded.submit('MODEL_PROBE');
+    assert.match((await guarded.snapshot({skipTokens:true})).messages.at(-1).content,/:1$/);
+  } finally { guarded.close(); }
   events.length = 0;
   assert.equal((await api(`/${instanceId}/thinking`,{provider,model,level:'low'})).status,200);
   await active.submit(JSON.stringify({query:'PROVIDER_MAIN',images:[{data:'AA==',mimeType:'image/png'}]}));

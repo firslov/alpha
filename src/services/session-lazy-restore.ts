@@ -1,6 +1,6 @@
 import { BackendUnavailable } from '../integrations.js';
 import { committedReplayBytes, replayFrames } from '../history/replay-writer.js';
-import { recoverSubagentReplay } from '../history/replay-frame.js';
+import { isRestorableFrameId, recoverSubagentReplay } from '../history/replay-frame.js';
 import { createHistoryReader } from "../history/history-reader.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -164,19 +164,28 @@ export function installLazySessionRestore(
           }
           if (replayBytes) {
             const frames: string[] = [];
+            let high = 0, ordered = true;
             for (const frame of replayFrames(replayBytes)) {
-              if (!isDroppedRestoreFrame(frame)) frames.push(frame);
+              if (isDroppedRestoreFrame(frame)) continue;
+              const seq = replayFrameId(frame);
+              if (!isRestorableFrameId(seq)) {
+                // Keep the event in full history without advancing the client's cursor.
+                ordered = false;
+                frames.push(frame.replace(/^id:[^\n]*\n/, ''));
+                continue;
+              }
+              if (seq <= high) ordered = false;
+              else high = seq;
+              frames.push(frame);
             }
             if (frames.some(f => !['session:title', 'agent:info'].includes(parseFrameName(f) ?? ''))) {
               session.replay = frames;
+              session._replayUnordered = !ordered;
               loadedReplay = true;
-              // Metadata can trail committed SSE ids after a restart. Never
-              // advance past an uncommitted tail or an unsafe integer.
-              const lastId = replayFrameId(frames[frames.length - 1]!);
-              if (lastId !== null && Number.isSafeInteger(lastId)) {
-                advanceFrameSequence(lastId, true);
-                if (lastId > session.lastFrameSeq) session.lastFrameSeq = lastId;
-              }
+              // A legacy tail may be unnumbered or out of order. Only committed,
+              // safe IDs count toward the next live frame's high-water mark.
+              advanceFrameSequence(high, true);
+              if (high > session.lastFrameSeq) session.lastFrameSeq = high;
             }
           }
           if (session.store && !loadedReplay && treeReplay) {

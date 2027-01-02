@@ -159,6 +159,32 @@ app.whenReady().then(async () => {
       assert.deepEqual(await (await fetch(aborted, { signal: null })).json(), { body: '' });
       assert.equal(calls, 14, 'only an explicit signal override can detach from the aborted Request');
     } finally { setGlobalDispatcher(previous); await localOnly.destroy(); }
+    // Exercise the production desktop resolver through a local denying proxy.
+    // No external TLS connection, real profile or upstream request is needed.
+    const { createHostFetch } = await import('../dist/network.js');
+    const { registerNetworkEndpoint } = await import('../dist/network-policy.js');
+    process.env.AGENT_SH_HOME = dir;
+    process.env.ALPHA_CODEX_TRANSPORT = 'auto';
+    const endpoint = 'https://chatgpt.com/backend-api/codex/responses';
+    const route = await isolated.resolveProxy(endpoint);
+    assert.equal(route.split(';')[0], `PROXY 127.0.0.1:${proxyPort}`);
+    let resolutions = 0, legacy = 0;
+    const managed = createHostFetch(() => async () => { legacy++; return new Response('original'); }, async url => {
+      assert.equal(url, endpoint); resolutions++; return route;
+    });
+    const off = registerNetworkEndpoint(endpoint, 'aaaa');
+    try {
+      const send = () => managed(endpoint, { method: 'POST', signal: AbortSignal.timeout(5000),
+        headers: { session_id: 'aaaa', authorization: 'Bearer fixture', 'chatgpt-account-id': 'fixture',
+          'openai-beta': 'responses=experimental', accept: 'text/event-stream' },
+        body: JSON.stringify({ model: 'fixture', stream: true, store: false, prompt_cache_key: 'aaaa', input: [] }) });
+      await assert.rejects(send(), /fetch failed/);
+      assert.equal(legacy, 0, 'no inline re-upload');
+      assert.deepEqual(tunnels.slice(2), ['chatgpt.com:443', 'chatgpt.com:443']);
+      assert.equal(await (await send()).text(), 'original');
+      assert.equal(resolutions, 2); assert.equal(legacy, 1); assert.equal(tunnels.length, 4);
+    } finally { off(); }
+    console.log('PASS managed Codex WS and HTTP/1.1 both respect the Chromium proxy; previous route only on next attempt');
     console.log('PASS per-conversation proxy isolation with real Chromium and Node transports');
     console.log('PASS Chromium proxy routing, POST/auth, cookie isolation, streaming, cancellation and local bypass');
     if (process.env.ASHUB_NETWORK_PROBE === '1') {

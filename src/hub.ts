@@ -4,7 +4,7 @@ import { ComposerInputs } from './extensions/composer-inputs.js';
 import { BackendConnections, type PluginSecretStore } from './extensions/backends.js';
 import { ConversationEntries } from './extensions/conversation-entries.js';
 import { PluginBackground } from './extensions/background.js';
-import { interruptedRepliesBefore, replayEventName, subagentReplayState, type InterruptedReply } from './history/replay-frame.js';
+import { interruptedRepliesBefore, isRestorableFrameId, replayEventName, subagentReplayState, type InterruptedReply } from './history/replay-frame.js';
 import { committedReplayBytes, replayFrames, ReplayWriter } from './history/replay-writer.js';
 import { getSseWriter } from './transport/sse-writer.js';
 import { PluginActivities } from './services/plugin-activities.js';
@@ -91,7 +91,7 @@ import { invalidateGlobalSkillsCache } from "agent-sh/skills";
 export interface HubOpts {
   selfDebug?: DebugHost;
   prepareTypeScript?: () => Promise<void>;
-  enableBrowserPages?: (plugin: string, signal: AbortSignal) => void;
+  enableBrowserPages?: (plugin: string, signal: AbortSignal, vision: boolean) => void;
   onConversationTurnSettled?: (id: string) => void;
   confirmReplayRetry?: () => Promise<boolean>;
   conversationAccess?: (id: string) => ConversationAccess;
@@ -127,7 +127,8 @@ const retiredSettings = ['subagentModels', 'subagentBudgets', 'disabledBuiltins'
 const independentlySavedSettings = [AUTO_APPROVE_KEY, AUTO_APPROVE_SCOPE, "ashub.network", BUNDLED_REMOVED, BUNDLED_ENABLED, PLUGIN_DISABLED, ...managedIdentityKeys, PLUGIN_AUTO_APPROVE, ...retiredSettings, "ashub.features.disabled"];
 
 let frameSeq = 0;
-const frameIdRe = /^id: (\d+)/;
+// Match the entire SSE field: a fractional or exponent suffix changes the client cursor.
+const frameIdRe = /^id: ?(\d+)\r?\n/;
 
 function replayFrameId(frame: string): number | null {
   const m = frameIdRe.exec(frame);
@@ -258,7 +259,7 @@ async function loadFrameSeq(): Promise<void> {
   try {
     const raw = await fs.promises.readFile(FRAME_SEQ_FILE, "utf-8");
     const n = Number(raw.trim());
-    if (n > frameSeq) frameSeq = n;
+    if (isRestorableFrameId(n) && n > frameSeq) frameSeq = n;
   } catch {}
 }
 
@@ -849,7 +850,7 @@ async function loadPersistedSessions(): Promise<PersistedSession[]> {
           firstTurnDone: meta.firstTurnDone === true ? true : undefined,
           userTitle: meta.userTitle,
           lastModified: meta.lastModified,
-          lastFrameSeq: meta.lastFrameSeq as number | undefined,
+          lastFrameSeq: isRestorableFrameId(meta.lastFrameSeq) ? meta.lastFrameSeq : undefined,
           backendState: meta.backendState as Record<string, unknown> | undefined,
           backendId: typeof meta.backendId === "string" ? meta.backendId : undefined,
           backendLabel: typeof meta.backendLabel === 'string' ? meta.backendLabel : undefined,
@@ -1497,7 +1498,7 @@ export function startHub(opts: HubOpts): {
     { id: 'quick-prompts', name: '快捷提示词', scope: 'frontend', ui: { panel: 'prompt-manager' } },
     { id: 'skills-marketplace', name: '技能市场', capabilities: ['skills.search', 'skills.install'], ui: { panel: 'skills-panel' },
       create: () => ({ canStop: () => featureServices.skills.pendingCount === 0 }) },
-    { id: 'provider-balance', name: '余额查询', capabilities: ['provider.balance'],
+    { id: 'provider-balance', name: '余额查询', appManaged: true, capabilities: ['provider.balance'],
       create: () => ({ canStop: () => featureServices.balance.pendingCount === 0 }) },
   ] });
   knownExtensions = JSON.stringify(extensions.snapshot());
@@ -3973,8 +3974,23 @@ function recentConversationFrames(session: Session, frames: string[], view: Hist
     if (!payload?.entryId) {
       // Keep the original query identity, including its upload refs when
       // they fit, even if earlier durable messages contain identical text.
-      out.push(Buffer.byteLength(activeQuery) <= 48 * 1024 ? activeQuery
-        : `id: ${replayFrameId(activeQuery)}\ndata: ${JSON.stringify({meta:queryMeta, payload:{query: String(payload?.query ?? '').slice(0,2048).replace(/[\uD800-\uDBFF]$/, ''), queryId: payload?.queryId, submittedAt: payload?.submittedAt, previewOnly: true}})}\n\n`);
+      if (Buffer.byteLength(activeQuery) <= 48 * 1024) out.push(activeQuery);
+      else {
+        const preview = {
+          query: String(payload?.query ?? '').slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ''),
+          queryId: payload?.queryId, submittedAt: payload?.submittedAt, previewOnly: true,
+        };
+        const encode = (images?: unknown[]) => `id: ${replayFrameId(activeQuery)}\ndata: ${JSON.stringify({meta: queryMeta, payload: {...preview, images}})}\n\n`;
+        // Never copy inline image bytes or another session's references into a preview.
+        const refs: Array<{id: string; mimeType: string}> = [];
+        if (Array.isArray(payload?.images)) for (const img of payload.images) {
+          if (typeof img?.id === 'string' && img.id.startsWith(`${session.id}_img_`) && typeof img.mimeType === 'string') {
+            refs.push({ id: img.id, mimeType: img.mimeType });
+          }
+        }
+        const frame = encode(refs.length ? refs : undefined);
+        out.push(Buffer.byteLength(frame) <= 48 * 1024 ? frame : encode());
+      }
     }
   }
   out.push(...recent.frames.filter(f => !['hub:branch-switched', 'agent:queued', 'agent:queue-updated'].includes(parseFrameName(f))));
@@ -4151,28 +4167,22 @@ async function openSseMulti(
       try { writer.write(sseFrame(doneMeta, { activity: session.isProcessing })); } catch { return; }
     } else if (since > 0) {
       const replay = session.replay;
-      // Frame ids within a session's replay are strictly increasing (every
-      // frame id comes from the single monotonic global frameSeq counter —
-      // live pushes, disk-restored files, and synthesizeBranchFrames rebuilds
-      // alike), so binary-search the first frame newer than `since` instead
-      // of regex-matching all N frames.  A boundary monotonicity check guards
-      // the assumption; if it fails, fall back to the old full scan.
+      // Live and rebuilt frames have monotonic IDs. Restore checks the entire
+      // sequence once: ordered endpoints alone cannot rule out a legacy gap.
       let start: number | null = null;
-      if (replay.length > 0) {
-        const firstId = replayFrameId(replay[0]!);
-        const lastId = replayFrameId(replay[replay.length - 1]!);
-        if (firstId !== null && lastId !== null && (replay.length === 1 || lastId > firstId)) {
-          let lo = 0, hi = replay.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            const id = replayFrameId(replay[mid]!);
-            if (id !== null && id > since) hi = mid; else lo = mid + 1;
-          }
-          start = lo;
+      if (!session._replayUnordered) {
+        let lo = 0, hi = replay.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const id = replayFrameId(replay[mid]!);
+          if (id === null) break;
+          if (id > since) hi = mid; else lo = mid + 1;
         }
+        if (lo === hi) start = lo;
       }
       const missed = start !== null ? replay.slice(start) : replay.filter(line => {
-        const m = line.match(frameIdRe); return !!m && Number(m[1]) > since;
+        const id = replayFrameId(line);
+        return id !== null && Number.isSafeInteger(id) && id > since;
       });
       if (missed.length) replayed = writer.replay(missed);
       try { writer.write(sseFrame({ source: id, ts: Date.now(), name: "agent:request-status" }, session.lastRequestStatus ?? { phase: "clear" })); } catch { return; }
@@ -5222,6 +5232,7 @@ async function rebuildReplay(
   latestDesktopQueries.delete(session);
   responseTimelines.delete(session);
   session.replay = frames;
+  session._replayUnordered = false;
   session.segmentText = "";
   session.segmentStartedAt = undefined;
   session.segmentSeq = 0;

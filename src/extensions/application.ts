@@ -89,7 +89,7 @@ export class ApplicationExtensionRegistry {
     } catch {
       // Do not discover or activate extensions with unknown saved permissions.
       // Keep the failure latched until a fresh Hub loads the repaired policy.
-      disabled = new Set(options.definitions.map(definition => definition.id));
+      disabled = new Set();
       this.startupPolicyUnavailable = true;
       console.warn('[extensions] Could not read extension preferences from settings.json; repair the file and restart alpha to load extensions.');
     }
@@ -105,7 +105,9 @@ export class ApplicationExtensionRegistry {
   }
   private add(definition: ApplicationExtensionDefinition, disabled: Set<string>) {
     if (!/^[a-z][a-z0-9-]{0,79}$/.test(definition.id) || !definition.name || this.entries.has(definition.id)) throw new Error(`Invalid or duplicate extension: ${definition.id}`);
-    this.entries.set(definition.id, { definition, enabled: definition.initiallyEnabled !== false && (definition.appManaged || !disabled.has(definition.id)), state: 'inactive', inFlight: new Set(), admissionBlocked: false });
+    const enabled = !this.startupPolicyUnavailable && definition.initiallyEnabled !== false &&
+      (definition.appManaged || !disabled.has(definition.id));
+    this.entries.set(definition.id, { definition, enabled, state: 'inactive', inFlight: new Set(), admissionBlocked: false });
   }
   private queue<T>(run: () => Promise<T>): Promise<T> {
     const task = this.tail.then(run);

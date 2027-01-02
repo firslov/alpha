@@ -1027,6 +1027,30 @@ test('Codex quota follows the active session and suppresses late replies', async
   assert.equal(r.$('codex-quota').textContent,'7d 0%');
   r.run('clearQuota()');
 });
+test('quota read failures offer a refresh, not a plugin toggle or a login diagnosis', async () => {
+  const r = thinkingFixture();
+  r.context.setTimeout = (fn,ms)=>({fn,ms});
+  r.run('capabilities.codexQuota=true');
+  r.action(async()=>{throw Error('offline');});
+  r.send('agent:info',{model:'gpt-5',provider:'codex'});
+  await new Promise(resolve=>setImmediate(resolve));
+  r.$('codex-quota').onclick();
+  const panel = r.run('quotaView.panel');
+  assert.doesNotMatch(panel.textContent,/插件|余额查询|登录|offline/);
+  assert.match(panel.textContent,/暂时无法获取.*额度/);
+  assert.equal(r.run('quotaView.timer.ms'),60000);
+  r.action(async()=>({is_available:false}));
+  await r.run('quotaView.timer.fn()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.calls.length,2);
+  assert.doesNotMatch(panel.textContent,/插件|余额查询|登录/);
+  r.action(async()=>({is_available:true,windows:[{seconds:3600,remaining:72}]}));
+  await panel.children.at(-1).children.at(-1).onclick();
+  assert.equal(r.calls.at(-1).args.refresh,true);
+  assert.equal(r.$('codex-quota').textContent,'1h 72%');
+  assert.match(panel.textContent,/72%/);
+  r.run('clearQuota()');
+});
 test('quota expires before the mobile retry floor and rejects late or replayed snapshots', async () => {
   const r = thinkingFixture(), host = 1700000000000;
   let now = host+3600000;
@@ -3586,6 +3610,26 @@ test('a full subscription quota pauses automatic reconnect until explicit resync
   assert.equal(r.run('streamReady'),true);
   assert.equal(r.$('query').value,'保留草稿');
   assert.equal(r.run("storage.get(key('pending'))"),'pending-send');
+});
+for (const change of ['background','pagehide','offline']) test(`subscription limit survives ${change} until explicit resync`, async () => {
+  const r = syncFixture();
+  r.emit('hub:stream-limit');
+  freshDeviceResponse(r, true);
+  if (change === 'background') {
+    r.context.document.hidden = true; r.listeners.get('visibilitychange').fn();
+    r.context.document.hidden = false; r.listeners.get('visibilitychange').fn();
+  } else if (change === 'pagehide') {
+    r.listeners.get('window:pagehide').fn(); r.listeners.get('window:pageshow').fn({persisted:true});
+  } else {
+    freshDeviceResponse(r, false); await r.run('refreshDevices()');
+    freshDeviceResponse(r, true);
+  }
+  await r.run('refreshDevices()');
+  assert.equal(r.streams.length, 1);
+  assert.match(r.$('connection').textContent, /远控对话过多/);
+  assert.equal(r.$('sync-retry').hidden, false);
+  r.$('sync-retry').onclick();
+  assert.equal(r.streams.length, 2);
 });
 for(const change of ['session','device','signout','offline','background','pagehide'])test(`${change} invalidates retry timers, old stream callbacks and scheduled reconnect`,async()=>{
   const r=syncFixture();r.$('query').value='preserved';r.run("images=[{name:'draft.png',data:'AAAA',mimeType:'image/png'}]");

@@ -7,11 +7,11 @@
   <img src="web/assets/brand/ivory.jpg" alt="alpha 工作台：项目成员、会话与协作进度">
 </picture>
 
-[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.3.0 源码](https://github.com/firslov/alpha/tree/v0.3.0)
+[下载 macOS、Windows 或 Linux 版](https://alpha.aihao.world/#download) · [打开远控端](https://alpha.aihao.world/mobile/) · [v0.3.1 源码](https://github.com/firslov/alpha/tree/v0.3.1)
 
-**0.3.0 更新**：同一段工作中，能相互核对的历史步骤和实时记录合并显示。展开即可查看工具的原始参数和结果。长对话按需加载更早的消息，也可以在手机上跟进工作流。[更新日志](CHANGELOG.md)
+**0.3.1 更新**：在桌面端，可以请视觉模型阅读内置浏览器里的 Canvas 和 WebGL 图表。新版还改进了 Codex 流式传输和重连后的图片恢复，并在执行前拦截参数异常膨胀的整批工具调用。[更新日志](CHANGELOG.md)
 
-**额度查询**：在桌面端启用「余额查询」后，点击模型旁的 Codex 或 Google Antigravity 余量，查看剩余比例和重置时间。Codex 还会显示账号提供的 Credits。
+**额度查询**：余额查询已内置，无需开启。点击模型旁的 Codex 或 Google Antigravity 余量，查看剩余比例和重置时间。Codex 还会显示账号提供的 Credits。
 
 **外观**：桌面端可切换象牙白、石墨灰和靛蓝。远控端自动跟随系统的浅色或深色模式。
 
@@ -54,13 +54,21 @@ npm start
 
 扩展可提供定时任务、语音输入、浏览器自动化和个人记忆等功能。实际可用性取决于安装情况、配置与系统权限。启用第三方代码前请阅读[插件安装指南](docs/plugin-installation.md)。
 
+### 让模型读网页图表
+
+在桌面端选用支持图片输入的模型，打开已授权的网页。试着问：「只放大光变曲线，描述亮度下降的规律，不要点击。」网页截图默认开启，会发送给模型并保存在对话历史中。可用网页面板的眼睛按钮关闭。自动遮挡不能识别所有敏感内容，请只截取必要区域，按需另加遮挡。保存 PNG 和操作 Canvas 都需要手动确认。[使用说明](examples/extensions/browser-automation/README.md)
+
+### Codex 流式传输
+
+内置 ChatGPT Codex 端点默认优先使用 WebSocket，升级不可用时回退到 HTTP/1.1 SSE。只有上次响应、历史前缀和请求设置一致时，复用连接才会只发送新增内容。启动前可设置 `ALPHA_CODEX_TRANSPORT=http1` 关闭 WebSocket，或用 `legacy` 对比原传输路径。两者均遵循对话的网络设置，不影响自定义端点及客户端本地 SSE。
+
 ### Antigravity
 
 安装 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)，在终端用 `agy acp --login` 登录 Google 账号。在对话的模型菜单中选择 **Google Antigravity** 下可用的模型和思考强度。新对话默认选择 CLI 当前模型，旧对话仍兼容 `antigravity-auto`。项目成员可单独选择模型。额度来自 CLI 登录账号，无需 Gemini API Key。Google 独立会话与项目协作分开，旧版专用评审对话仅供查看历史。
 
 alpha 会将本轮所需的对话历史、图片和工具结果交给 CLI，并通过临时 MCP 服务提供当前智能体可用的工具。这些调用仍由 alpha 执行和审批。CLI 在临时目录中以沙盒模式启动，但不能保证其自带工具全部停用，请只使用可信的 CLI。若 CLI 未连接会话的 MCP 服务，alpha 会报错，不会自动改用其他提供商。
 
-支持旧版 MCP 和新版按需加载。开启提供商余额功能后，桌面和配套远控端可查看 `agy usage --json` 提供的剩余比例和重置时间（CLI 1.5.22 起），不会发起模型对话。切换 Google 账号后请手动刷新。协作用量中缓存读取已计入输入，思考已计入输出；未报告的历史明细不按零处理。
+支持旧版 MCP 和新版按需加载。桌面和配套远控端可直接查看 `agy usage --json` 提供的剩余比例和重置时间（CLI 1.5.22 起），不会发起模型对话。切换 Google 账号后请手动刷新。协作用量中缓存读取已计入输入，思考已计入输出；未报告的历史明细不按零处理。
 
 ### 手机远控
 

@@ -7,11 +7,11 @@ Run AI agents on your computer. Follow tasks, review permission requests and sha
   <img src="web/assets/brand/ivory.jpg" alt="alpha workspace with project members, conversations and team progress">
 </picture>
 
-[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.3.0 source](https://github.com/firslov/alpha/tree/v0.3.0)
+[Download for macOS, Windows or Linux](https://alpha.aihao.world/#download) · [Mobile workspace](https://alpha.aihao.world/mobile/) · [v0.3.1 source](https://github.com/firslov/alpha/tree/v0.3.1)
 
-**New in 0.3.0:** Follow a long task from one expandable work log. When saved steps and live events match, alpha groups them without losing the original tool details. Reopen a conversation to load earlier messages on demand, or check the workflow on your phone. [Release notes](CHANGELOG.md)
+**New in 0.3.1:** Ask a vision model to read a chart in the built-in desktop browser, even when it uses Canvas or WebGL. This release also improves Codex streaming, restores images after reconnecting and stops runaway tool arguments before the batch runs. [Release notes](CHANGELOG.md)
 
-**Usage limits:** Enable Provider balance on the desktop, then click the Codex or Google Antigravity quota beside the model to see the percentage remaining and reset time. Codex also shows credits when available.
+**Usage limits:** Balance checks are built in. Click the Codex or Google Antigravity quota beside the model to see the percentage remaining and reset time. Codex also shows credits when available.
 
 **Appearance:** Choose Ivory, Graphite or Atlas Blue on desktop. The mobile workspace follows your device’s light or dark mode automatically.
 
@@ -62,13 +62,25 @@ Use `/background [toolCallId]` to move running tools to the background. Jobs do 
 
 Extensions can add scheduled tasks, voice input, browser automation and personal memory. Availability depends on installation, configuration and platform permissions. Review the [installation guide](docs/plugin-installation.md) before enabling third-party code.
 
+### Reading charts in the desktop browser
+
+Open an approved page with a vision-capable model and ask, for example, “Zoom in on the light curve. Describe the dips without clicking anything.” Screenshots are on by default, go to the model and remain in the conversation history. Use the eye button in the web pane to turn vision off. Crop to the chart and mask sensitive text; automatic masking cannot catch everything. Saving a PNG or sending a Canvas gesture requires manual confirmation. [Browser controls](examples/extensions/browser-automation/README.md)
+
+### Codex streaming
+
+For the built-in ChatGPT Codex endpoint, `ALPHA_CODEX_TRANSPORT=auto` (default) tries WebSocket first and falls back to HTTP/1.1 SSE if the upgrade is unavailable. A reused connection sends only new items when the prior response, full history prefix and request settings match. Other providers, custom endpoints and the UI's local SSE connection are unchanged.
+
+To compare routes, set `ALPHA_CODEX_TRANSPORT=http1` (no WebSocket) or `ALPHA_CODEX_TRANSPORT=legacy` (previous network path, no adaptive header queue) **before starting the host**. Both follow conversation network settings. An unsupported or unresolved desktop proxy route stays on the system transport, not an implicit direct connection. After a failed model upload the transport does not independently resend it; the existing retry budget and partial-output protection still apply.
+
+Inspect `logs/requests.jsonl` and `logs/child-timing.jsonl` under the alpha data directory. Compare terminal outcomes by `transport`, `fallback`, `activeHeaders` and `headerQueueMs`. `wireBytes` measures submitted JSON, not TCP traffic or token charges. `wsReused` and `incremental` are separate: a reused socket may carry the full request.
+
 ### Antigravity
 
 Install [Antigravity CLI](https://antigravity.google/docs/cli/acp/) and sign in with `agy acp --login`. Choose an available model and thinking level under **Google Antigravity** in the conversation’s model picker. New Antigravity chats default to the CLI’s current model. If discovery fails, check sign-in and retry. Existing `antigravity-auto` chats remain supported. Ordinary project members can have their own selections. Usage counts against the signed-in CLI account; no Gemini API key is needed. Choose a listed provider model for project collaboration. Standalone Google chat is separate. Former text-only project reviews remain available as read-only history.
 
 alpha sends the current conversation, including relevant history, images and tool results, to the CLI. It exposes the tools available to this agent via a per-turn MCP server. Calls through that server use alpha's normal permissions and workflow limits. The CLI starts in a temporary directory with its sandbox enabled, but it is still an external agent: its native tools are not guaranteed to be disabled. Use only with a trusted CLI. If your CLI cannot connect to session MCP servers, alpha reports the error instead of silently switching providers.
 
-Both eager and lazy MCP tools are supported. Enable Provider balance to see the remaining quota and reset time on desktop and compatible mobile clients via `agy usage --json` (CLI 1.5.22+). This makes no model request. Refresh after switching Google accounts. Collaboration usage includes cache reads in input and reasoning in output; missing historical details are not treated as zero.
+Both eager and lazy MCP tools are supported. Desktop and compatible mobile clients show the remaining quota and reset time via `agy usage --json` (CLI 1.5.22+). This makes no model request. Refresh after switching Google accounts. Collaboration usage includes cache reads in input and reasoning in output; missing historical details are not treated as zero.
 
 ### Mobile access
 

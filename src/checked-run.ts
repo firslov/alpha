@@ -1,5 +1,6 @@
 import type { ToolDefinition } from 'agent-sh';
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { finished } from 'node:stream/promises';
@@ -12,36 +13,82 @@ export const planCheck = Symbol('confirmed edit plan checks');
 export const commandOK = (x: unknown): x is string => typeof x === 'string' && !!x.trim() && x.length <= 32768 && !x.includes('\0');
 
 // No caller-chosen ancestors, path expansion, implicit mkdir or overwrites.
+const basename = /^[\w-][\w.-]{0,119}\.json$/;
+const validName = (name:string) => basename.test(name) && !/^(con|prn|aux|nul|com\d|lpt\d)\./i.test(name);
 function destination(root: string, name: string) {
-  if (!/^[\w-][\w.-]{0,119}\.json$/.test(name) || /^(con|prn|aux|nul|com\d|lpt\d)\./i.test(name)) throw Error();
+  if (!validName(name)) throw Error();
   const file = path.join(root, name);
   if (fs.lstatSync(file, {throwIfNoEntry:false})) throw Error();
   return file;
 }
 
+// Reject malformed plans before prompting, then recheck at dispatch after any advice.
+// Only edit_batch has the private receipt needed to run its optional check alone.
+const editGuard = Symbol.for('alpha.editCheck');
+function checkedPlan(args: Record<string, unknown>) {
+  if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args,'command')) return;
+  const {command, onSuccess, path:output} = args;
+  if (!commandOK(command)) return;
+  const guard = Reflect.get(args,editGuard), confirm = Reflect.get(args,planCheck);
+  // The kernel also marks edit_file + checked_run batches. Only edit_batch sets planCheck.
+  const marked = args.alphaGuarded === true, internal = confirm !== undefined;
+  if (marked && typeof guard?.ready !== 'function') return;
+  if (internal && (!marked || typeof confirm !== 'function')) return;
+  const size = Object.keys(args).length - Number(marked);
+  if (size === 1 && internal && onSuccess === undefined && output === undefined) return {command,confirm,guard};
+  if (size !== 2) return;
+  if (Object.hasOwn(args,'onSuccess') && commandOK(onSuccess) && output === undefined) return {command,onSuccess,confirm,guard};
+  if (!internal && Object.hasOwn(args,'path') && typeof output === 'string' && validName(output) && onSuccess === undefined)
+    return {command,output,guard};
+}
+
+// One async slot across sessions; bind each plan to its own bridge, never to wire arguments.
+// Clear it even if advice short-circuits or defers dispatch beyond the call's lifetime.
+type Grant = {owner:CheckScope; plan:NonNullable<ReturnType<typeof checkedPlan>>; source:Record<string,unknown>; cwd:string};
+const pending = new AsyncLocalStorage<{grant?:Grant}>();
+export class CheckScope {
+  prepare(source:Record<string,unknown>, cwd:string) {
+    const plan = checkedPlan(source);
+    if (!plan) return {isError:true as const,exitCode:1,content:'Check not run: expected command and exactly one of onSuccess or path (valid .json basename). Nothing started by checked_run. Inspect prior receipts; do not replay edits.'};
+    const slot:{grant?:Grant} = {grant:{owner:this,plan,source,cwd}};
+    return {run:async (next:()=>Promise<unknown>) => {
+      try { return await pending.run(slot,next); }
+      finally { slot.grant = undefined; }
+    }};
+  }
+  claim(args:Record<string,unknown>, cwd:string) {
+    const slot = pending.getStore();
+    if (slot?.grant?.owner !== this) return;
+    const state = slot.grant;
+    slot.grant = undefined;
+    const plan = checkedPlan(args), expected = state.plan;
+    if (!plan || state.cwd !== cwd || plan.command !== expected.command || plan.output !== expected.output ||
+        plan.onSuccess !== expected.onSuccess || plan.confirm !== expected.confirm || plan.guard !== expected.guard) return;
+    return {plan,source:state.source};
+  }
+}
+
 /** Explicit two-step plans only. No generated shell, implicit retries or background jobs. */
-export function checkedRun(cwd: () => string, available: (write: boolean) => boolean, run: Run, guardedEdits: () => boolean): ToolDefinition {
+export function checkedRun(cwd: () => string, available: (write: boolean) => boolean, run: Run, guardedEdits: () => boolean, scope: CheckScope): ToolDefinition {
   return {
     name:'checked_run', modifiesFiles:true, showOutput:false,
     get description() {
-      const batch = guardedEdits() ? 'For known checks, end an edit_file-only batch with one checked_run in the same reply. Runs only after all edits succeed. ' : '';
-      return batch + 'Foreground bash (60s each). Choose one: onSuccess = final check only after exit 0; path = create NEW cwd .json from validated JSON-only stdout (object/array ≤16 KiB; ASCII basename). For authorized logs stream, aggregate, cross-check and exclusively write requested output in one command, then onSuccess. Separate approvals; no extra authority, ordinary reads, background or retries.';
+      const batch = guardedEdits() ? ' Alone or last after only edit_file calls in the same reply; all edits must succeed.' : '';
+      return 'Single command: use bash. Requires command + exactly one of onSuccess or path. '
+        + 'onSuccess: independent check after exit 0. For authorized logs stream, aggregate, cross-check and exclusively write in command, then verify. '
+        + 'OR path: print JSON only (object/array ≤16 KiB, no stderr); tool creates NEW cwd .json, verify separately. '
+        + 'Foreground 60s each; separate approvals. No extra authority, ordinary reads, background or retries.' + batch;
     },
-    input_schema:{type:'object',additionalProperties:false,required:['command'],properties:{
-      command:{type:'string',minLength:1,maxLength:32768},onSuccess:{type:'string',minLength:1,maxLength:32768},path:{type:'string',maxLength:512},
+    // Required command + exactly two known fields expresses XOR without a root union (step-5).
+    input_schema:{type:'object',additionalProperties:false,required:['command'],minProperties:2,maxProperties:2,properties:{
+      command:{type:'string',minLength:1,maxLength:32768},onSuccess:{type:'string',minLength:1,maxLength:32768},path:{type:'string',pattern:basename.source,maxLength:125},
     }},
     async execute(args, _, ctx) {
       const signal = ctx?.signal;
-      const {command, onSuccess, path: output} = args ?? {};
+      const grant = scope.claim(args,cwd());
+      if (!signal || !grant) return {content:'Check not run: missing or changed plan. Inspect prior receipts; do not replay.',isError:true,exitCode:1};
+      const {command, onSuccess, output, confirm, guard} = grant.plan;
       const write = typeof output === 'string';
-      const fail = (content:string) => ({content,isError:true,exitCode:1});
-      const confirm = args && Reflect.get(args,planCheck);
-      const single = !!confirm && onSuccess===undefined && output===undefined;
-      const marked = args?.alphaGuarded === true;
-      if (!signal || !commandOK(command) || (marked && !Reflect.get(args,Symbol.for('alpha.editCheck'))) ||
-        Object.keys(args).length !== (single?1:2) + Number(marked) ||
-        !(single || (write ? Object.hasOwn(args,'path') : Object.hasOwn(args,'onSuccess') && commandOK(onSuccess))))
-        return fail('Expected command and exactly one of onSuccess or path. Nothing started.');
       const steps: {exit:number|null; ok:boolean; text?:string}[] = [];
       const receipt = (ok:boolean, status:string, details = {}) => ({content:JSON.stringify({steps,status,...details}),isError:!ok,exitCode:ok?0:1});
       let phase = 'preflight';
@@ -49,8 +96,9 @@ export function checkedRun(cwd: () => string, available: (write: boolean) => boo
         const root = fs.realpathSync.native(cwd());
         const check = () => {
           signal.throwIfAborted();
-          const batch = Reflect.get(args, Symbol.for('alpha.editCheck'));
-          if ((batch && !batch.ready(args)) || !available(write) || root !== fs.realpathSync.native(cwd())) throw Error();
+          // Detach may install a stop guard on the original object after a shallow copy.
+          if (Reflect.get(grant.source,editGuard) !== guard || Reflect.get(args,editGuard) !== guard ||
+              (guard && !guard.ready(args)) || !available(write) || root !== fs.realpathSync.native(cwd())) throw Error();
         };
         check();
         if (write) destination(root,output);
@@ -101,7 +149,7 @@ export function checkedRun(cwd: () => string, available: (write: boolean) => boo
         const text = await step(command);
         if (text === undefined) return receipt(false,'first failed; next not run');
         if (!write) {
-          const ok = single || await step(onSuccess as string) !== undefined;
+          const ok = onSuccess === undefined || await step(onSuccess) !== undefined;
           if (ok) confirm?.();
           return receipt(ok,ok?'checks finished':'second failed');
         }

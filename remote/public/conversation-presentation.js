@@ -272,16 +272,18 @@
     renderer.html = ({ text }) => escape(restore(text));
     const tags = ['p','strong','em','del','code','pre','ul','ol','li','blockquote','br','hr','table','thead','tbody','tr','th','td'];
     const attrs = ['start', 'align']; // Preserve Markdown table alignment on replay.
+    const snapshots = []; // Keep private schemes out of sanitized HTML; pass only an index.
     if (history) {
-      // Only the owning client can bind a workspace file. No href or src is
-      // present while parsing; reopening a transcript never fetches an image.
+      // Only published snapshots get a placeholder for the owning client.
+      // Workspace files and external URLs never get an implicit image request.
       const ref = (label, href, title) => `<span data-history-file="${escape(restore(href))}"${title ? ` title="${escape(restore(title))}"` : ''}>${label}</span>`;
       renderer.link = function ({ tokens, href, title }) { return ref(this.parser.parseInline(tokens) || escape(restore(title || href)), href, title); };
       renderer.image = function ({ tokens, href, title }) {
         const label = this.parser.parseInline(tokens) || escape(restore(title) || (document.documentElement.lang.startsWith('zh') ? '图片' : 'Image'));
+        if (globalThis.AsHubImageResources?.parse(href)) return `<span data-image-ref="${snapshots.push(href) - 1}">${label}</span>`;
         return ref(label, href, title);
       };
-      tags.push('span','h1','h2','h3','h4','h5','h6'); attrs.push('data-history-file','title');
+      tags.push('span','h1','h2','h3','h4','h5','h6'); attrs.push('data-history-file','data-image-ref','title');
     } else {
       // Diagnostics intentionally expose their reference addresses as inert text.
       renderer.link = function ({ tokens, href, title }) {
@@ -293,10 +295,16 @@
     }
     try {
       target.innerHTML = purifier.sanitize(parser.parse(formulas?.source ?? raw, { renderer }), { ALLOWED_TAGS: tags, ALLOWED_ATTR: attrs, ALLOW_DATA_ATTR: false });
-      if (history) for (const node of target.querySelectorAll('[data-history-file]')) {
+      if (history) for (const node of target.querySelectorAll('[data-history-file],[data-image-ref]')) {
+        if (node.dataset.imageRef) {
+          node.className = 'image-resource';
+          node.dataset.imageRef = snapshots[Number(node.dataset.imageRef)];
+          node.dataset.imageCaption = restore(node.textContent);
+          continue;
+        }
         const a = document.createElement('a');
-        // A linked image has one activation target, not two nested links.
-        try { if (!node.closest('a')) history.bindFile?.(a, node.dataset.historyFile); } catch { /* Malformed references stay plain labels. */ }
+        // A linked image has one activation target, not two nested controls.
+        try { if (!node.closest('a') && !node.querySelector('[data-image-ref]')) history.bindFile?.(a, node.dataset.historyFile); } catch { /* Malformed references stay plain labels. */ }
         if (a.hasAttribute('href')) {
           if (node.title) a.title = node.title;
           a.append(...node.childNodes); node.replaceWith(a);

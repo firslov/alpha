@@ -135,6 +135,9 @@ test('child environments add standard executable locations after explicit PATH w
   const merged = new RuntimeEnvironment({env:duplicate,platform:'win32',standardDirectories:[standard]}).commandEnvironment();
   assert.equal(merged.PATH,[duplicate.PATH,standard].join(path.delimiter));
   assert.equal(merged.Path,undefined);assert.equal(duplicate.Path,custom);
+  const spelled = custom + path.sep;
+  const native = new RuntimeEnvironment({env:{PATH:spelled},standardDirectories:[custom,standard,standard+path.sep]});
+  assert.equal(native.commandEnvironment().PATH,[spelled,standard].join(path.delimiter));
 });
 
 test('a script with an env shebang can find its interpreter on the child PATH', { skip: process.platform === 'win32' }, t => {

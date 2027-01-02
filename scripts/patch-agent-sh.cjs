@@ -151,12 +151,55 @@ function applyAll(project = path.resolve(__dirname, '..'), kernel = path.join(pr
     }]}]}, 'host-confirmed delivery event type');
     hunks.apply(kernel, require('./patches/checked-batch.cjs'), 'verified edit and check batch');
     hunks.apply(kernel, require('./patches/shell-exit-cleanup.json'), 'Shell exit cleanup');
+    // Seed the executor's existing cache with the host's verified Unicode path.
+    // Other shells and installations without Git keep the kernel's own probe.
+    hunks.apply(kernel, { files: [
+      ['src/utils/executor.ts', 'let cachedBashPath: string | null | undefined;',
+        'export function setWindowsBashPath(file: string) { if (process.platform === "win32") cachedBashPath = file; }'],
+      ['dist/utils/executor.js', 'let cachedBashPath;',
+        'export function setWindowsBashPath(file) { if (process.platform === "win32") cachedBashPath = file; }'],
+      ['dist/utils/executor.d.ts', 'export declare function findBash(): string | null;',
+        'export declare function setWindowsBashPath(file: string): void;'],
+    ].map(([path, before, setter]) => ({ path, hunks: [{ before, after: before + '\n' + setter }] })) }, 'Unicode Windows Git Bash');
     // A hub can have hundreds of live bridges. Share one exit hook between
     // active job tables; idle conversations must not retain process listeners.
     hunks.apply(kernel, require('./patches/background-job-lifetime.json'), 'background job lifetime');
     hunks.apply(kernel, require('./patches/background-job-cancellation.json'), 'background job cancellation');
     hunks.apply(kernel, require('./patches/tool-call-codec.json'), 'provider tool-call codec');
+    hunks.apply(kernel, require('./patches/tool-arguments.cjs'), 'per-response tool argument guard');
     hunks.apply(kernel, require('./patches/file-tool-guidance.json'), 'file tool guidance');
+    // Each offset starts a new rg process. Sort files (not individual lines) so
+    // matches and context stay together, including across the default page cut.
+    hunks.apply(kernel, { files: ['src/agent/tools/grep.ts','dist/agent/tools/grep.js'].map(path => {
+      const indent = path.endsWith('.ts') ? '  ' : '    ';
+      const pad = indent.repeat(3);
+      return { path, hunks: [
+        { before: 'import { executeArgv }', after: 'import { finished } from "node:stream/promises";\nimport { executeArgv }' },
+        { before: '["--color=never"]', after: '["--color=never", "--sort=path"]' },
+        { before: [
+          '// If neither -A nor -B specified, use --max-count to limit per-file',
+          'if (contextBefore == null && contextAfter == null) {',
+          indent + 'rgArgs.push("--max-count=50");',
+          '}',
+        ].join('\n' + indent.repeat(4)), after: '// A per-file cutoff silently drops matches before global pagination.' },
+        // The executor resolves on exit, before pipes necessarily drain. Its
+        // capped output is a suffix, never a valid origin for an offset.
+        { before: 'await done;', after: [
+          'const child = session.process;',
+          'await done;',
+          'if (!session.spawnFailed && (session.exitCode ?? -1) < 2) {',
+          '  const incomplete = { content: "Incomplete grep output (limit or interruption). Narrow the search; offsets are unavailable.", exitCode: 1, isError: true };',
+          '  if (child?.stdout && child.stderr && (!child.stdout.readableEnded || !child.stderr.readableEnded)) {',
+          '    const signal = AbortSignal.timeout(1000);',
+          '    try { await Promise.all([child.stdout, child.stderr].map(pipe => finished(pipe, { signal, cleanup: true }))); }',
+          '    catch { child.stdout.destroy(); child.stderr.destroy(); return incomplete; }',
+          '  }',
+          '  if (session.truncated || session.exitCode == null || session.exitCode < 0) return incomplete;',
+          '}',
+        ].join('\n'+pad) },
+        { before: 'const lines = output.split("\\n");', after: 'const lines = output.split("\\n");\n'+pad+'if (lines.at(-1) === "") lines.pop();' },
+      ] };
+    }) }, 'stable grep pagination');
     hunks.apply(kernel, require('./patches/locate-read.cjs'), 'bounded directory and text discovery');
     return count;
   });

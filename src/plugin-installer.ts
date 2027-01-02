@@ -130,7 +130,7 @@ export async function runPluginSetup(script: string, args: string[], cwd: string
   // npm 12 rejects inherited CLI script policies for project installs, even
   // with --ignore-scripts. This invocation deliberately runs no lifecycle
   // scripts; retain registry/proxy settings and leave the parent env untouched.
-  if (path.basename(script) === 'npm-cli.js' && args[0] === 'ci' && args.includes('--ignore-scripts')) {
+  if (path.basename(script).toLowerCase() === 'npm-cli.js' && args[0] === 'ci' && args.includes('--ignore-scripts')) {
     for (const key of Object.keys(childEnv)) if (key.toLowerCase() === 'npm_config_allow_scripts') delete childEnv[key];
   }
   await new Promise<void>((resolve, reject) => {

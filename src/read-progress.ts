@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isDatasetListing } from './read-files.js';
+import type { AgentMessage } from './history/session-store.js';
 
 // Per consumed query, independent of model sessions and checkpoint boundaries.
 // Compare actual receipts, never suppress a read on the basis of its path.
@@ -72,6 +74,35 @@ export class ReadProgress {
   private knownLines = new Map<string, string>();
   private overlap = false;
   private pathsOnly = false;
+  private dataset = false;
+  static readonly datasetHint = '可直接解析时不另取样或展开中间表；仅格式不明时按需看代表文件 limit=2。汇总须在授权范围内本地全量计算，不按样本推断。可合并计算与所需新文件生成，交付前独立回读核验，保留计数、异常与证据位置。';
+  private advised?: WeakSet<AgentMessage>;
+  private retryTail?: string;
+
+  // Only this static advice can stay on a past receipt for the current query.
+  // Key the original, not a regenerated preview or a reusable provider call ID.
+  projectDatasetAdvice(original: AgentMessage[], view: AgentMessage[]) {
+    const last = original.at(-1);
+    if ((this.dataset || this.retryTail) && last?.role === 'tool' && typeof last.content === 'string'
+        && typeof view.at(-1)?.content === 'string') {
+      // Overflow may rebuild the same pending tail before any new tool runs.
+      const key = createHash('sha256').update(JSON.stringify([last.tool_call_id,last.content])).digest('hex');
+      if (this.hint === ReadProgress.datasetHint || key === this.retryTail) {
+        (this.advised ??= new WeakSet()).add(last);
+        this.retryTail = key;
+      }
+    }
+    if (!this.advised) return view;
+    let out: AgentMessage[] | undefined;
+    for (let i = 0; i < original.length; i++) {
+      if (!this.advised.has(original[i]!)) continue;
+      const row = view[i]!;
+      if (row.role !== 'tool' || typeof row.content !== 'string') continue;
+      out ??= view.slice();
+      out[i] = { ...row, content: `<dynamic_context>\n${ReadProgress.datasetHint}\n</dynamic_context>\n\n${row.content}` };
+    }
+    return out ?? view;
+  }
   // Separate advisory window: intervening planning or writes must still reset
   // the consecutive-read guard. Keep only digests, never file contents.
   private window = new Map<string, string>();
@@ -83,11 +114,13 @@ export class ReadProgress {
   private consecutive = 0;
   private stalled = 0;
   record(name: string, args: Record<string, unknown> | undefined, content: string, error: boolean) {
+    this.retryTail = undefined;
     // A recall or rejected delivery during finalization must not reopen the
     // entire tool catalog. A consumed steer creates a fresh ReadProgress.
     if (this.finish && (name === 'conversation_history' || name === 'conversation_deliver')) return;
     this.duplicate = this.overlap = this.pathsOnly = false;
     if (!reads.has(name) || !args || error || typeof content !== 'string') {
+      this.dataset = false;
       if (!reads.has(name)) this.focused = false;
       this.recent.clear();
       this.knownLines.clear();
@@ -127,6 +160,8 @@ export class ReadProgress {
       this.pendingRead = true;
     }
     this.consecutive++;
+    // Keep the discovery hint across parallel reads of the accompanying rules.
+    if (name === 'glob' && isDatasetListing(content)) this.dataset = true;
     const coverage = measureOverlap(this.knownLines, name, args, content);
     this.overlap = !!coverage && coverage.matched >= 8 && coverage.matched * 4 >= coverage.lines * 3;
     this.pathsOnly = name === 'grep' && (args.output_mode ?? 'files_with_matches') === 'files_with_matches' && content.trim().includes('\n');
@@ -156,11 +191,13 @@ export class ReadProgress {
     if (this.pendingRead && this.overlap) return 'Most returned lines match earlier reads. Reuse them if available; check only missing lines, changed code or required verification.';
     if (this.pendingRead && this.pathsOnly) return 'These are paths only. If you need matching lines, use grep with output_mode:"content" and a little context instead of scanning files.';
     if (this.consecutive >= 12) return 'Give a brief progress update. Reuse evidence; check only specific gaps and finish when sufficient.';
+    if (this.dataset) return ReadProgress.datasetHint;
     return '';
   }
   sent() {
     const notify = this.pendingRead && this.focused;
     this.pendingRead = false;
+    this.dataset = false;
     this.review = false;
     if (this.repeats >= 3) this.warned = true;
     if (this.consecutive >= 12) this.consecutive = 0;

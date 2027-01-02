@@ -54,6 +54,37 @@ test('Unicode Git paths survive quoted PATH entries without console decoding',()
  setup([root+'\\bin\\bash.exe',root+'\\cmd\\git.exe'],'����')(e,'win32');
  assert.equal(e.Path.split(';')[0],root+'\\bin');
 });
+test('Windows bootstrap passes the checked Git Bash path to the kernel without a console round trip',()=>{
+ const root='D:\\工具 目录\\Git', bash=root+'\\bin\\bash.exe';
+ const bytes=Buffer.concat([Buffer.from('D:\\'),Buffer.from('b9a4bedf20c4bfc2bc','hex'),Buffer.from('\\Git\\bin\\bash.exe\r\n')]);
+ assert.equal(new TextDecoder('gbk').decode(bytes).trim(),bash);
+ for(const installed of [true,false]) {
+   const files=installed?[bash,root+'\\cmd\\git.exe']:[];
+   let probes=0;
+   const modules={
+     'node:fs':{statSync:p=>({isFile:()=>files.includes(p)})},
+     'node:child_process':{spawnSync:(name,args,options)=>{
+       assert.equal(name,'where');assert.equal(args[0],'bash');probes++;
+       return {status:0,stdout:installed?bytes.toString(options.encoding):'C:\\Other\\bash.exe\r\n'};
+     }},
+   };
+   const e=env({globals:{process:{...process,platform:'win32',env:{Path:`"${root}\\cmd"`}}},modules});
+   const kernel=modules['agent-sh/executor']=e.load('node_modules/agent-sh/dist/utils/executor.js');
+   e.load('src/windows-bootstrap.ts');
+   assert.equal(kernel.findBash(),installed?bash:'C:\\Other\\bash.exe');
+   assert.equal(kernel.findBash(),installed?bash:'C:\\Other\\bash.exe');
+   assert.equal(probes,installed?0:1);
+ }
+});
+test('relative Windows install hints cannot insert a working-directory Git or hide an absolute installation',()=>{
+ const local=['apps\\Git\\bin\\bash.exe','apps\\Git\\cmd\\git.exe'];
+ const fallback={Path:'C:\\Windows',ProgramW6432:'apps',ProgramFiles:'C:\\Program Files'};
+ assert.equal(setup([...local,...git])(fallback,'win32'),git[0]);
+ assert.equal(fallback.Path,'C:\\Program Files\\Git\\bin;C:\\Windows;C:\\Program Files\\Git\\cmd');
+ const missing={Path:'C:\\Windows',LOCALAPPDATA:'apps'};
+ assert.equal(setup(local.map(p=>p.replace('apps','apps\\Programs')))(missing,'win32'),undefined);
+ assert.equal(missing.Path,'C:\\Windows');
+});
 test('per-user installation is discovered when Git is absent from PATH',()=>{
  const root='C:\\Users\\Test User\\AppData\\Local';
  const configure=setup([root+'\\Programs\\Git\\bin\\bash.exe',root+'\\Programs\\Git\\cmd\\git.exe'],'');
@@ -92,6 +123,35 @@ test('quoted PATH containing a semicolon stays one directory for Git and its chi
  files.push(root+'\\bin\\bash.exe',root+'\\cmd\\git.exe');
  configure(user,'win32');configure(user,'win32');
  assert.equal(user.Path,`"${root}\\bin";;C:\\Windows;;"${root}\\cmd"`);
+});
+test('Windows child PATH keeps the first spelling; npm also checks ProgramFiles(x86) last',async()=>{
+ const path=require('node:path').win32, x86='C:\\Program Files (x86)';
+ const cli=path.join(x86,'nodejs/node_modules/npm/bin/npm-cli.js');
+ const e=env({modules:{'node:path':path,'node:fs':{
+  realpathSync:p=>p,statSync:p=>({isFile:()=>p===cli}),readFileSync(){throw Error('no engine hint');}
+ }}});
+ const {RuntimeEnvironment}=e.load('src/services/runtime-environment.ts');
+ const Path='"D:\\工具;集";c:/program files/GIT/bin/;;';
+ const parent={Path,ProgramW6432:'C:\\Program Files',ProgramFiles:'c:\\PROGRAM FILES','ProgramFiles(x86)':x86};
+ let invoked;
+ const runtime=new RuntimeEnvironment({platform:'win32',env:parent,run:async(_,args)=>{
+  invoked=args[0];return {stdout:'10.9.4',stderr:''};
+ }});
+ const child=runtime.commandEnvironment(),npm=await runtime.probeNpm();
+ assert.equal(child.Path,[Path,'C:\\Program Files\\nodejs','C:\\Program Files\\Git\\cmd',
+  x86+'\\nodejs',x86+'\\Git\\cmd',x86+'\\Git\\bin'].join(';'));
+ assert.equal(parent.Path,Path);
+ assert(npm.ok,npm.detail);assert.equal(npm.path,cli);assert.equal(invoked,cli);
+ const searched=runtime.gitCandidates().searched.map(p=>p.toLowerCase());
+ assert.equal(new Set(searched).size,searched.length,'probe each case-insensitive directory once');
+});
+test('Windows standard install hints survive different casing in copied environments',()=>{
+ const e=env({modules:{'node:path':require('node:path').win32}});
+ const {RuntimeEnvironment}=e.load('src/services/runtime-environment.ts');
+ const parent={PROGRAMFILES:'D:\\Programs',LocalAppData:'C:\\User', 'PROGRAMFILES(X86)':'C:\\x86'};
+ const child=new RuntimeEnvironment({env:parent,platform:'win32'}).commandEnvironment();
+ assert.deepEqual(child.Path.split(';').filter(dir=>dir.endsWith('nodejs')),
+  ['D:\\Programs\\nodejs','C:\\User\\Programs\\nodejs','C:\\x86\\nodejs']);
 });
 test('missing Git Bash and non-Windows environments keep their PATH intact',()=>{
  const e={PATH:'/usr/bin'};setup(git)(e,'darwin');assert.equal(e.PATH,'/usr/bin');

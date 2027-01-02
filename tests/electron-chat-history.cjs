@@ -5,13 +5,13 @@ const e=env();process.env.AGENT_SH_HOME=e.dir;app.setPath('userData',path.join(e
 app.on('window-all-closed',()=>{});
 let win,hub;const timer=setTimeout(()=>{console.error('Transcript UI timeout');app.exit(1);},30000);
 app.whenReady().then(async()=>{try{
- const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame,routeEvent,flushSegment};').verify;
+ const h=e.load('src/hub.ts','export const verify={startHub,owners:_replayOwners,rebuildReplay,publishCompaction,sseFrame,routeEvent,flushSegment,imageResources};').verify;
  hub=h.startHub({host:'127.0.0.1',port:0,webRoot:path.join(root,'web'),makeBridge:o=>new Bridge(o)});
  if(!hub.server.listening)await once(hub.server,'listening');const base='http://127.0.0.1:'+hub.server.address().port;
  const {instanceId:id}=await (await fetch(base+'/sessions',{method:'POST',body:JSON.stringify({cwd:e.dir,kind:'agent'})})).json();
  const s=h.owners.get(id);
  const data=Array.from({length:52},(_,i)=>({role:i%2?'assistant':'user',content:`正文 ${i}\n\n`+'原文段落\n\n'.repeat(8)}));
- const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/hZkAAAAASUVORK5CYII=';
+ const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMoN+4AAAJXATMBqMqZAAAAAElFTkSuQmCC';
  data[48].content=[{type:'image_url',image_url:{url:'data:image/png;base64,'+png}}];
  data[44].content=data[46].content='这两条独立提问内容相同';
  const resultPath='实验报告/2022/净值.csv', encoded=encodeURI(resultPath);
@@ -587,7 +587,10 @@ app.whenReady().then(async()=>{try{
  for(let i=0;i<2;i++){
    const token=await js(`${legacyView}._replayInsertToken`);await reconnect();await snapshot(token,a2);
  }
- assert.deepEqual(await js(`[...document.querySelectorAll('session-view .history-assistant')].filter(n=>['${savedIds[1]}','${a2}'].includes(n.dataset.historyId)).map(n=>getComputedStyle(n.querySelector('.reply-actions')).display!=='none')`),[false,true]);
+ // Replay finishes before IntersectionObserver lazily mounts the action bars.
+ const bars=`[...${legacyView}.streamEl.querySelectorAll('.history-assistant')].filter(n=>['${savedIds[1]}','${a2}'].includes(n.dataset.historyId)).map(n=>n.querySelector('.reply-actions'))`;
+ await wait(`${bars}.filter(Boolean).length===2`);
+ assert.deepEqual(await js(`${bars}.map(n=>getComputedStyle(n).display!=='none')`),[false,true]);
  assert.deepEqual(snapshots,[expected,full,full],'legacy LF and 1000-tool replay: each message once, in order, including the unsaved tail');
  // A capture may have saved just the first 49 of 77 calls when the next
  // progress report arrives. Keep the live header, not two overlapping logs.
@@ -692,5 +695,27 @@ app.whenReady().then(async()=>{try{
  active.isProcessing=false;liveEvent('agent:error',{message:'preview interrupted'});
  await wait(`${stream}.streamEl.querySelector('.err-card')`);
  assert.deepEqual(await js(`[!!${previewBox}.querySelector('[data-action="rewind"]'),!!${stream}.state.retryQuery,${previewBox}.querySelector('.q-text').textContent.endsWith('…')]`),[false,false,true],'never rewind to or resend a truncated preview');
+ // The paged journal replaces live Markdown on a cold tab or reconnect.
+ const {instanceId:pictureId}=await post('/sessions',{cwd:e.dir,kind:'agent'});
+ require('node:fs').writeFileSync(path.join(e.dir,'plot.png'),Buffer.from(png,'base64'));
+ const snapshotImage=await h.imageResources.bind(pictureId,()=>e.dir).publish('plot.png');
+ const pictureText=`![已发布图表](${snapshotImage.ref})\n\n![无效](ashub-image:broken) [普通链接](${snapshotImage.ref})`;
+ const picture=h.owners.get(pictureId), pictureRows=[{role:'user',content:'图表'},{role:'assistant',content:pictureText}];
+ await h.rebuildReplay(picture,pictureRows,await picture.store.appendMessages(pictureRows));
+ const pictureView=`document.querySelector('session-view[session-id="${pictureId}"]:not([hidden])')`;
+ const savedImage=`${pictureView}.querySelector('.history-assistant .image-resource img')`;
+ const checkImage=async()=>{
+   await wait(`${pictureView}?._replayWireDone && !${pictureView}.state.replaying && !!${pictureView}.querySelector('.history-assistant')`);
+   assert.equal(await js(`${pictureView}.querySelectorAll('.history-assistant [data-image-ref]').length`),1,'only published Markdown images are restored');
+   await wait(`${savedImage}?.naturalWidth===${snapshotImage.width} && ${savedImage}.getBoundingClientRect().width>0`);
+   assert.equal(await js(`${savedImage}.alt`),'已发布图表');
+ };
+ await open(pictureId);await checkImage();
+ await open(legacyId);await open(pictureId);await checkImage();
+ await open(legacyId);await js(`import('/js/session-manager.js').then(m=>m.closeTab('${pictureId}'))`);
+ await open(pictureId);await checkImage();
+ const pictureToken=await js(`${pictureView}._replayInsertToken`);await reconnect();
+ await wait(`${pictureView}._replayInsertToken>${pictureToken}`);await checkImage();
+ console.log('PASS published image restored on open, cold tab return and reconnect');
  win.destroy();await hub.shutdown();clearTimeout(timer);app.exit(0);
 }catch(error){console.error(error);win?.destroy();try{await hub?.shutdown();}catch{}clearTimeout(timer);app.exit(1);}});

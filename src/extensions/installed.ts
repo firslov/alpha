@@ -20,7 +20,7 @@ export interface InstalledApplicationContext extends ApplicationExtensionContext
 /** Installed application/UI contributions use the same package catalog, disable flag and config
  * namespaces as session plugins. No executable module is imported during discovery. */
 export function installedApplicationDefinitions(settingsFile: string, options: {
-  enableBrowserPages?(id: string, signal: AbortSignal): void;
+  enableBrowserPages?(id: string, signal: AbortSignal, vision: boolean): void;
   prepareTypeScript?(): Promise<void>;
   services?: Partial<ApplicationExtensionServices>;
   bindServices?(pluginId: string, context: ApplicationExtensionContext, manifest: NormalizedPluginManifest, entry: import('../plugins.js').PluginEntry): Partial<ApplicationExtensionServices>;
@@ -49,7 +49,8 @@ export function installedApplicationDefinitions(settingsFile: string, options: {
       ...(ui ? { ui } : {}),
       ...(specifier || enableBrowser ? { create: async (context: ApplicationExtensionContext): Promise<ApplicationExtensionInstance | void> => {
         if (context.signal.aborted) throw new Error('Extension activation has ended');
-        enableBrowser?.(entry.id, context.signal);
+        // A third-party browser-pages grant is not a grant to capture pixels.
+        enableBrowser?.(entry.id, context.signal, !!entry.appManaged && !!entry.bundled && manifest.id === 'ashub-browser-automation');
         if (!specifier) return;
         if (/\.(ts|tsx|mts)$/.test(specifier)) {
           await (options.prepareTypeScript ?? ensureTsSupport)();

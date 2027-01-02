@@ -152,7 +152,7 @@ test('oversized new query replaces the previous failed turn in the active replay
   const {s,h,submit,bridge,connect,settle}=await nativeQueue(t);
   s.isProcessing=true;h.routeEvent(s,{name:'agent:query',payload:{query:'previous failed request'}});
   h.routeEvent(s,{name:'agent:error',payload:{message:'not captured'}});s.isProcessing=false;
-  const long='current '+'𠮷'.repeat(26000);await submit(long);
+  const long='current '+'𠮷'.repeat(26000);await submit(long,[{data:'aW1hZ2U=',mimeType:'image/png'}]);
   assert.equal(bridge.messages.at(-1).content,long);
   const events=await (await connect('recent'))(replayEnding);
   const queries=events.filter(e=>e.meta.name==='agent:query');assert.equal(queries.length,1);
@@ -160,6 +160,10 @@ test('oversized new query replaces the previous failed turn in the active replay
   assert(long.startsWith(queries[0].payload.query) && queries[0].payload.query.length<=2048);
   assert(!/[\uD800-\uDBFF]$/.test(queries[0].payload.query));
   assert.equal(queries[0].payload.previewOnly,true,'a truncated query is not a retry payload');
+  const full=await (await connect('all'))(replayEnding);
+  const original=full.find(e=>e.meta.name==='agent:query'&&e.payload.query===long).payload;
+  assert(original.images[0].id && !original.images[0].data);
+  assert.deepEqual(queries[0].payload.images,original.images,'truncating the text must not hide a small uploaded image reference');
   h.routeEvent(s,{name:'agent:response-chunk',payload:{blocks:[{type:'text',text:'uncommitted answer'}]}});
   await settle(Error('interrupted'));
   const interrupted=await (await connect('recent'))(replayEnding);

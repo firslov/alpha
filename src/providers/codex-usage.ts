@@ -178,7 +178,14 @@ type Observer = { url: string; sessionId: string; receive: (usage: CodexUsage) =
 // Undici may dispatch queued requests in another async context. Associate its
 // request object at creation; never match by URL or capture headers/addresses.
 // Missing signals (e.g. Chromium fetch) mean unknown, not a new connection.
-type SocketSample = Pick<RequestDiagnostic, 'transport' | 'dispatchMs' | 'networkPolicy' | 'socketSeen' | 'sendHeadersMs' | 'bodySentMs' | 'alpn'> & { start: number; ambiguous?: boolean };
+export type RouteMetrics = Pick<RequestDiagnostic, 'wireBytes' | 'incremental' | 'wsReused' | 'wsReconnect'
+  | 'upgradeStatus' | 'connectMs' | 'headerQueueMs' | 'headerLimit' | 'activeHeaders' | 'fallback' | 'transport'>;
+type SocketSample = Pick<RequestDiagnostic, 'transport' | 'dispatchMs' | 'networkPolicy' | 'socketSeen' | 'sendHeadersMs' | 'bodySentMs' | 'alpn'> & { start: number; ambiguous?: boolean; route?: RouteMetrics };
+// Capture once per *request*. A reused WebSocket's callbacks run in its original async context.
+export function trackCodexRoute(metrics: RouteMetrics) {
+  const sample = sampling.getStore();
+  if (sample) sample.route = metrics;
+}
 let awaitingHeaders = 0;
 const policy = channel('alpha:network:policy');
 function onPolicy(value: unknown) {
@@ -193,8 +200,10 @@ function onChromiumDispatch() {
   const sample = sampling.getStore();
   if (!sample || sample.transport) return;
   sample.transport = 'chromium';
-  sample.dispatchMs = Date.now() - sample.start;
+  sample.dispatchMs = tick() - sample.start;
 }
+// Keep durations on one monotonic clock even if the system date changes.
+const tick = () => Math.floor(globalThis.performance?.now() ?? Date.now());
 const pending = new WeakMap<object, SocketSample>();
 const seen = new WeakSet<object>();
 const created = channel('undici:request:create');
@@ -205,7 +214,7 @@ function onBodySent(data: unknown) {
   const sample = req && pending.get(req);
   if (!sample) return;
   if (sample.bodySentMs !== undefined) sample.ambiguous = true;
-  sample.bodySentMs = Date.now() - sample.start;
+  sample.bodySentMs = tick() - sample.start;
 }
 function onCreate(data: unknown) {
   const sample = sampling.getStore();
@@ -213,7 +222,7 @@ function onCreate(data: unknown) {
   if (!sample || req?.method !== 'POST' || sample.transport === 'chromium') return;
   if (sample.transport === 'undici') sample.ambiguous = true;
   sample.transport = 'undici';
-  sample.dispatchMs ??= Date.now() - sample.start;
+  sample.dispatchMs ??= tick() - sample.start;
   pending.set(req, sample);
 }
 function onSend(data: unknown) {
@@ -222,7 +231,7 @@ function onSend(data: unknown) {
   if (!sample || !socket || typeof socket !== 'object') return;
   // Multiple sends (redirect or internal retry) do not have a unique sample.
   if (sample.sendHeadersMs !== undefined) { sample.ambiguous = true; return; }
-  sample.sendHeadersMs = Date.now() - sample.start;
+  sample.sendHeadersMs = tick() - sample.start;
   try {
     const alpn = Reflect.get(socket, 'alpnProtocol');
     if (alpn === 'h2' || alpn === 'http/1.1') sample.alpn = alpn;
@@ -267,7 +276,7 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
           }
         }
       }
-      const requestId = randomUUID(), started = Date.now();
+      const requestId = randomUUID(), started = tick();
       const sample: SocketSample = {start: started};
       const milestones: Partial<RequestDiagnostic> = { pendingHeaders: awaitingHeaders };
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
@@ -281,7 +290,8 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       const notify = (phase: RequestDiagnostic["phase"], extra: Partial<RequestDiagnostic> = {}) => {
         for (const o of matches) {
           if (!o.request || !observers.has(o)) continue;
-          const event: RequestDiagnostic = { requestId, phase, requestBytes, responseBytes, elapsedMs: Date.now() - started, ...extra };
+          const event: RequestDiagnostic = { requestId, phase, requestBytes, responseBytes, elapsedMs: tick() - started, ...extra };
+          if (sample.route) Object.assign(event, sample.route);
           if (sample.transport) {
             event.transport = sample.transport;
             event.dispatchMs = sample.dispatchMs;
@@ -324,7 +334,7 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       } finally {
         awaitingHeaders--;
       }
-      milestones.headersMs = Date.now() - started;
+      milestones.headersMs = tick() - started;
       if (sample.networkPolicy) milestones.networkPolicy = sample.networkPolicy;
       // Redirects and multiple dispatches cannot be attributed to a single upload.
       if (!response.redirected && !sample.ambiguous && sample.transport === 'undici') {
@@ -354,7 +364,7 @@ export function observeCodexUsage(url: string, sessionId: string, receive: Obser
       }, failed => {
         if (!uncertainTerminal) finish(failed ? "error" : "complete", failed ? { code: "UPSTREAM_ERROR" } : counters);
       }, mayBeTerminal => { limited = true; uncertainTerminal ||= mayBeTerminal; }, key => {
-        if (!limited && !settled) milestones[key] = Date.now() - started;
+        if (!limited && !settled) milestones[key] = tick() - started;
       });
       const reader = response.body.getReader();
       let first = true, cancelled = false;

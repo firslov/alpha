@@ -129,7 +129,7 @@ app.whenReady().then(async () => {
     ipcMain.on('desktop:browser-control', (_e, id, action, pageId) => { if (!rejectHandoff) pages.control(id, action, pageId); });
     let updateChecks = 0;
     ipcMain.handle('get-update-mode', () => ({ manual: true }));
-    ipcMain.handle('check-for-update', () => { updateChecks++; return { available: false }; });
+    ipcMain.handle('check-for-update', () => ++updateChecks === 1 ? { available: false } : { error: 'offline' });
     ipcMain.handle('desktop:background:get', () => ({ enabled: false }));
     ipcMain.handle('desktop:background:set', () => ({ enabled: false }));
     ipcMain.handle('focus-window', () => {});
@@ -903,6 +903,13 @@ app.whenReady().then(async () => {
         await until(()=>js("document.querySelector('.browser-origin').clientWidth>=80"),'narrow site remains identifiable');
         assert(await js(`document.querySelector('.browser-close').getBoundingClientRect().right<=innerWidth &&
             document.querySelector('.browser-pane header').scrollWidth<=document.querySelector('.browser-pane header').clientWidth+1`),'narrow manual toolbar fits '+language);
+        const header = await js(`(()=>{
+          const rect = s => document.querySelector(s).getBoundingClientRect();
+          return {width: innerWidth, version: rect('#version-current').right, chip: rect('.connection-chip').right,
+            strip: rect('#session-tabs').width, cwd: rect('#session-cwd-meta').width};
+        })()`);
+        assert(header.version > 0 && header.version <= header.chip && header.chip <= header.width &&
+          header.strip >= 44 && header.cwd > 0, 'active tabs, version and long path fit '+language+' '+JSON.stringify(header));
         await capture('manual-390-'+language);
       }
       await js("document.querySelector('.browser-mode').click()");
@@ -1208,6 +1215,12 @@ app.whenReady().then(async () => {
       keyboard('Enter');
       await until(() => js(`document.querySelector('#connection-retry').hidden && document.activeElement.id==='sidebar-toggle'`), 'retry reconnects and leaves focus on a visible control');
       assert.equal(updateChecks, 1, 'retry must not check for updates');
+      await js("import('/js/i18n.js').then(m=>m.setLang('en'))");
+      await js(`document.querySelector('#version-update').click()`);
+      await until(() => js(`document.querySelector('#version-update').title.includes('network')`), 'failed update check gives a network hint');
+      assert.equal(updateChecks, 2);
+      assert(await js(`(()=>{const b=document.querySelector('#version-update');return b.offsetWidth>0 && b.scrollWidth<=b.clientWidth+1 && b.getBoundingClientRect().right<=innerWidth;})()`), 'failed update still fits the narrow header');
+      assert(await js(`!!document.querySelector('.toast[role="alert"] .toast-message')?.textContent.includes('network')`), 'the full failure hint stays visible');
     }
     if (!baseline) {
       await checkToolbar();

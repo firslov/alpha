@@ -45,10 +45,10 @@ const cleanError = (error: unknown) => {
   const e = error as { stderr?: string; message?: string };
   return String(e.stderr || e.message || error).trim().split(/\r?\n/).slice(-3).join(' | ').slice(-600);
 };
-function pathKey(env: NodeJS.ProcessEnv, platform: string) {
-  if (platform !== 'win32') return 'PATH';
-  // Follow Node's child-process precedence for duplicate Windows env keys.
-  return Object.keys(env).filter(key => key.toLowerCase() === 'path').sort()[0] ?? 'Path';
+function windowsKey(env: NodeJS.ProcessEnv, name: string) {
+  // Unlike process.env, copies are case-sensitive. Match Node's child-process precedence.
+  const lower = name.toLowerCase();
+  return Object.keys(env).filter(key => key.toLowerCase() === lower).sort()[0] ?? name;
 }
 function realFile(file: string) {
   try { const real = fs.realpathSync(file); return fs.statSync(real).isFile() ? real : undefined; } catch { return undefined; }
@@ -91,24 +91,45 @@ export class RuntimeEnvironment implements RuntimeProvider {
     this.run = options.run ?? run;
   }
   private pathEntries() {
-    const raw = this.env[pathKey(this.env, this.platform)] ?? '';
+    const key = this.platform === 'win32' ? windowsKey(this.env, 'Path') : 'PATH';
+    const raw = this.env[key] ?? '';
     const entries = path.delimiter === ';' ? splitWindowsPath(raw) : raw ? raw.split(path.delimiter) : [];
     const inherited = entries.map(dir => this.platform === 'win32' ? dir.trim().replace(/^"([^"\r\n]+)"$/, '$1') : dir)
       .filter(absolute).map(dir => path.normalize(dir));
-    return { entries, inherited };
+    return { key, entries, inherited };
+  }
+  private windowsRoots() {
+    const get = (name: string) => this.env[windowsKey(this.env, name)];
+    const local = get('LOCALAPPDATA');
+    const user = local && absolute(local) ? path.join(local, 'Programs') : undefined;
+    return { user, system: [get('ProgramW6432'), get('ProgramFiles')], x86: get('ProgramFiles(x86)') };
   }
   private standardPaths() {
     const home = this.home;
-    let standard: string[];
-    if (this.standardDirectories) standard = this.standardDirectories;
-    else if (this.platform === 'darwin') standard = ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local/bin'), path.join(home, '.pyenv/shims'), '/usr/bin', '/bin'];
-    else if (this.platform === 'win32') standard = [this.env.ProgramW6432, this.env.ProgramFiles, this.env.LOCALAPPDATA && path.join(this.env.LOCALAPPDATA, 'Programs')].filter(Boolean).flatMap(root => [path.join(root!, 'nodejs'), path.join(root!, 'Git/cmd'), path.join(root!, 'Git/bin')]);
-    else standard = ['/usr/local/bin', path.join(home, '.local/bin'), path.join(home, '.pyenv/shims'), '/usr/bin', '/bin'];
-    return unique(standard.filter(absolute).map(dir => path.normalize(dir)));
+    if (this.standardDirectories) return this.standardDirectories;
+    if (this.platform === 'win32') {
+      const { system, user, x86 } = this.windowsRoots();
+      return [...system, user, x86].flatMap(root => root && absolute(root)
+        ? [path.join(root, 'nodejs'), path.join(root, 'Git/cmd'), path.join(root, 'Git/bin')] : []);
+    }
+    const dirs = ['/usr/local/bin', path.join(home, '.local/bin'), path.join(home, '.pyenv/shims'), '/usr/bin', '/bin'];
+    if (this.platform === 'darwin') dirs.unshift('/opt/homebrew/bin');
+    return dirs;
+  }
+  // Deduplicate probes and PATH additions alike, never rewrite inherited entries.
+  private distinctDirectories(dirs: string[], inherited: string[] = []) {
+    const identity = (dir: string) => this.platform === 'win32' ? dir.replace(/\\$/, '').toLowerCase() : dir.replace(/\/$/, '');
+    const seen = new Set(inherited.map(identity));
+    return dirs.filter(absolute).map(dir => path.normalize(dir)).filter(dir => {
+      const id = identity(dir);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
   }
   private directories(extra: string[] = [], discovered: string[] = []) {
     const { inherited } = this.pathEntries();
-    return unique([...extra, ...inherited, ...discovered, ...this.standardPaths()].filter(absolute).map(dir => path.normalize(dir)));
+    return this.distinctDirectories([...extra, ...inherited, ...discovered, ...this.standardPaths()]);
   }
   private npmCandidates() {
     // A different package manager's entry (e.g. pnpm-cli.js) can share the suffix.
@@ -157,12 +178,11 @@ export class RuntimeEnvironment implements RuntimeProvider {
     return this.directories().flatMap(dir => names.map(name => path.join(dir, name)));
   }
   commandEnvironment(): NodeJS.ProcessEnv {
-    const key = pathKey(this.env, this.platform);
-    const { entries, inherited } = this.pathEntries();
-    const alreadyPresent = new Set(inherited);
-    const extra = this.standardPaths().filter(dir => !alreadyPresent.has(dir));
-    const additions = path.delimiter === ';' ? extra.map(windowsPathEntry) : extra;
-    const child = { ...this.env, [key]: [...entries, ...additions].join(path.delimiter) };
+    const { key, entries, inherited } = this.pathEntries();
+    for (const dir of this.distinctDirectories(this.standardPaths(), inherited)) {
+      entries.push(path.delimiter === ';' ? windowsPathEntry(dir) : dir);
+    }
+    const child = { ...this.env, [key]: entries.join(path.delimiter) };
     if (this.platform === 'win32') {
       for (const alias of Object.keys(child)) if (alias !== key && alias.toLowerCase() === 'path') delete child[alias];
     }
@@ -191,15 +211,17 @@ export class RuntimeEnvironment implements RuntimeProvider {
         } catch {}
       }
     } else if (this.platform === 'win32') {
-      const roots = [this.env.LOCALAPPDATA && path.join(this.env.LOCALAPPDATA, 'Programs/Python'),
-        ...unique([this.env.ProgramW6432, this.env.ProgramFiles, this.env['ProgramFiles(x86)']])
-          .flatMap(base => base && absolute(base) ? [base, path.join(base, 'Python')] : [])].filter(Boolean);
+      const { system, user, x86 } = this.windowsRoots();
+      const roots = this.distinctDirectories([
+        ...(user ? [path.join(user, 'Python')] : []),
+        ...[...system, x86].flatMap(base => base && absolute(base) ? [base, path.join(base, 'Python')] : []),
+      ]);
       for (const root of roots) {
         let versions = ['Python314', 'Python313', 'Python312'];
         try {
-          versions = [...new Set([...versions, ...fs.readdirSync(root!, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^Python\d{3}(?:-32|-arm64)?$/i.test(entry.name)).map(entry => entry.name)])].sort().reverse().slice(0, 12);
+          versions = [...new Set([...versions, ...fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^Python\d{3}(?:-32|-arm64)?$/i.test(entry.name)).map(entry => entry.name)])].sort().reverse().slice(0, 12);
         } catch {}
-        for (const version of versions) discovered.push(path.join(root!, version));
+        for (const version of versions) discovered.push(path.join(root, version));
       }
     }
     const venv = this.env.VIRTUAL_ENV;

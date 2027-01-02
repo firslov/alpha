@@ -51,12 +51,15 @@ test('real host snapshots/invalidations agree with legacy routes and optional fe
     const packet = new TextDecoder().decode((await eventReader.read()).value);
     assert.match(packet, /event: invalidation/);
     await eventReader.cancel(); eventReader = undefined;
-    for (const feature of ['quick-prompts', 'skills-marketplace', 'provider-balance']) {
+    for (const feature of ['quick-prompts', 'skills-marketplace']) {
       const response = await f.api('/api/extensions/' + feature + '/enabled', { enabled: false });
       assert.equal(response.status, 200, JSON.stringify(response.value));
     }
     assert.equal((await f.api('/api/skills/installed')).status, 409);
-    assert.equal((await f.api('/api/balance?provider=fixture')).status, 409);
+    assert.equal((await f.api('/api/extensions/provider-balance/enabled', { enabled: false })).status, 409);
+    assert.equal((await f.api('/api/balance?provider=fixture')).status, 200);
+    assert.equal((await f.api('/api/extensions/skills-marketplace/enabled', { enabled: true })).status, 200);
+    assert.equal((await f.api('/api/skills/installed')).status, 200, 'ordinary disable must not permanently close an optional service');
     const mobile = await f.api('/api/mobile');
     assert.equal(mobile.status, 200); assert.equal(mobile.value.enabled, false);
     assert.equal((await f.api('/api/mobile/enable', {})).status, 410);
@@ -67,7 +70,7 @@ test('real host snapshots/invalidations agree with legacy routes and optional fe
     assert.equal((await f.api('/' + id + '/export')).status, 404);
     const reenabled = await f.api('/api/extensions/provider-balance/enabled', { enabled: true });
     assert.equal(reenabled.status, 200);
-    assert.equal((await f.api('/api/balance?provider=fixture')).status, 200, 'ordinary disable must not permanently close the service');
+    assert.equal((await f.api('/api/balance?provider=fixture')).status, 200, 'enabling an already active built-in is idempotent');
     assert(fs.existsSync(path.join(f.e.dir, 'hub-sessions', id + '.meta.json')));
   } finally { await eventReader?.cancel(); await f.app.shutdown(); }
 });

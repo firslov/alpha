@@ -92,11 +92,24 @@ app.whenReady().then(async () => {
     fs.readFile(file,(e,data)=>{if(e){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'application/octet-stream');res.end(data);});
   });
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
-  win = new BrowserWindow({width:1440,height:960,show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+  const nativeBar = process.platform === 'darwin' ? {titleBarStyle:'hiddenInset',titleBarOverlay:true,trafficLightPosition:{x:14,y:19}} : {};
+  win = new BrowserWindow({...nativeBar,width:1440,height:960,show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
   const run = js => win.webContents.executeJavaScript(js);
   win.webContents.debugger.attach('1.3');
   await win.loadURL(`http://127.0.0.1:${server.address().port}/fixture`);
   await run(`(${seed})()`);
+  if (process.platform === 'darwin') {
+    win.webContents.setZoomFactor(.5);
+    const inset = await run(`(async()=>{
+      document.documentElement.dataset.nativeTitlebar = 'mac';
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+      return {left:document.querySelector('.title-brand').getBoundingClientRect().left,
+        safe:navigator.windowControlsOverlay.getTitlebarAreaRect().x};
+    })()`);
+    assert(inset.safe > 104 && inset.left >= inset.safe, 'zoomed wordmark must clear Mac controls: '+JSON.stringify(inset));
+    win.webContents.setZoomFactor(1);
+    await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+  }
   const typography = await run(`(async()=>{
     const faces=[];
     for (const sel of ['body','.agent-reply h2','.agent-reply pre code']) {

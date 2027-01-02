@@ -36,6 +36,7 @@ async function publicDNS(session, hostname) {
   return endpoints.length > 0 && endpoints.every((endpoint) => publicAddress(endpoint.address));
 }
 const { snapshot, resolveTarget } = require('./browser-dom.cjs');
+const { runVision, resetVision } = require('./browser-vision.cjs');
 
 function publicURL(raw) {
   if (typeof raw !== 'string' || raw.length > 2048) throw Error('Expected an HTTPS website address.');
@@ -78,7 +79,7 @@ function createBrowserPages({
   now = () => new Date(),
   resolvePublic = publicDNS,
 }) {
-  const activations = new Map();
+  const activations = new Map(), visualPlugins = new Set();
   const pages = new Map(),
     operations = new Map(),
     mounted = new Map(),
@@ -88,6 +89,9 @@ function createBrowserPages({
     const page = mounted.get(win);
     if (!page) return;
     mounted.delete(win);
+    page.viewportClear = null; // A pending clear belongs only to this mount.
+    // The compact pane temporarily detaches the same guest to show an approval.
+    // Do not cancel that approval; navigation, resize and manual takeover still invalidate it.
     if (!win.isDestroyed()) win.contentView.removeChildView(page.view);
     return page;
   }
@@ -109,6 +113,7 @@ function createBrowserPages({
     if (!p) return null;
     const history = p.contents.navigationHistory;
     return { pageId: p.contents.id, origin: p.origin, manual: p.manual, collapsed: p.collapsed, keepOpen: p.keepOpen,
+      ...(visualPlugins.has(p.owner.plugin) ? { vision: !!p.vision } : {}),
       back: history.canGoBack(), forward: history.canGoForward() };
   };
   function setCollapsed(p, collapsed) {
@@ -129,6 +134,7 @@ function createBrowserPages({
     p.download?.cancel();
     for (const upload of p.uploads) void upload.dispose().catch(() => {});
     pages.delete(p.id);
+    resetVision(p, false);
     p.revision++;
     p.refs.clear();
     p.daily.clear();
@@ -186,6 +192,7 @@ function createBrowserPages({
       daily: new Map(),
       command: async (method, args) => contents.debugger.sendCommand(method, args),
     };
+    resetVision(p, visualPlugins.has(owner.plugin) && !owner.visionOff);
     pages.set(id, p);
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     contents.on('will-prevent-unload', (event) => event.preventDefault());
@@ -198,11 +205,13 @@ function createBrowserPages({
     });
     contents.on('did-start-navigation', (event, _url, _inPlace, isMainFrame) => {
       if (event.isMainFrame ?? isMainFrame) {
+        resetVision(p);
         p.revision++;
         p.refs.clear();
       }
     });
     const navigated = () => {
+      resetVision(p);
       p.revision++;
       p.refs.clear();
       notify(id);
@@ -278,11 +287,22 @@ function createBrowserPages({
       win.contentView.addChildView(p.view);
       mounted.set(win, p);
     }
-    p.view.setBounds(box);
-    if (p.viewport === 'virtual') {
-      void p.command('Emulation.clearDeviceMetricsOverride').catch(() => {});
+    if (p.vision) {
+      const old = p.view.getBounds();
+      if (old.width !== box.width || old.height !== box.height) resetVision(p);
     }
-    p.viewport = 'native';
+    p.view.setBounds(box);
+    if (p.viewport === 'initial') p.viewport = 'native';
+    if (p.viewport === 'virtual' && !p.viewportClear) {
+      // Do not capture against the virtual layout. A later mount can recover a failed clear.
+      const clear = p.viewportClear = p.command('Emulation.clearDeviceMetricsOverride');
+      const finish = state => {
+        if (p.viewportClear !== clear) return;
+        p.viewportClear = null;
+        p.viewport = state;
+      };
+      void clear.then(() => finish('native'), () => finish('virtual'));
+    }
   }
   function control(id, action, pageId) {
     const p = pages.get(id);
@@ -302,6 +322,14 @@ function createBrowserPages({
       }
       return;
     }
+    if (action === 'vision-on' || action === 'vision-off') {
+      if (pageId !== p.contents.id || !visualPlugins.has(p.owner.plugin)) return;
+      if (action === 'vision-on' && (p.manual || p.collapsed)) return;
+      p.owner.visionOff = action === 'vision-off';
+      resetVision(p, !p.owner.visionOff);
+      notify(id);
+      return;
+    }
     if (p.collapsed) return;
     if (action === 'back' || action === 'forward') {
       const history = p.contents.navigationHistory;
@@ -313,6 +341,7 @@ function createBrowserPages({
     }
     if (action === 'manual' || action === 'resume') {
       p.manual = action === 'manual';
+      resetVision(p);
       p.revision++;
       p.refs.clear();
       p.owner.cancel();
@@ -321,14 +350,17 @@ function createBrowserPages({
     }
   }
 
-  function enable(plugin, signal) {
+  function enable(plugin, signal, vision = false) {
     if (signal.aborted) return;
+    if (vision === true) visualPlugins.add(plugin);
+    else visualPlugins.delete(plugin);
     activations.set(plugin, signal);
     signal.addEventListener(
       'abort',
       () => {
         if (activations.get(plugin) !== signal) return;
         activations.delete(plugin);
+        visualPlugins.delete(plugin);
         for (const p of pages.values()) if (p.owner.plugin === plugin) p.owner.close();
       },
       { once: true },
@@ -403,7 +435,10 @@ function createBrowserPages({
           if (p?.manual) throw Error('Manual control is active. Return control in the browser pane.');
           const url = req.op === 'open' ? publicURL(req.url) : null;
           if (!url && !p) throw Error('Open a browser page first.');
-          if (!url && !['observe', 'click', 'key', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
+          const visual = req.op === 'screenshot' || req.op === 'pointer' || req.op === 'saveScreenshot';
+          if (!url && !visual && !['observe', 'click', 'key', 'fill', 'write', 'upload', 'download'].includes(req.op)) throw Error('Unsupported browser operation.');
+          if (visual && (!visualPlugins.has(plugin) || !p.vision)) throw Error('Browser vision is off. Only the user can enable it with the eye button in this page’s toolbar.');
+          if (p?.vision?.last && !visual && req.op !== 'observe') p.vision.last.spent = true;
           operations.set(id, owner);
           used = true;
           if (p) setCollapsed(p, false);
@@ -418,7 +453,9 @@ function createBrowserPages({
                 ['URL', url.href],
                 [
                   '权限 / Access',
-                  '读取此站点的页面内容，按对话保留登录状态 · Read this site in this conversation',
+                  visualPlugins.has(plugin) && !owner.visionOff
+                    ? '读取本站内容，含网页截图（可在网页面板关闭）；按对话保留登录状态 · Read this site, including screenshots (optional in the web pane)'
+                    : '读取此站点的页面内容，按对话保留登录状态 · Read this site in this conversation',
                 ],
                 ...(p?.downloadNeedsReset ? [['恢复 / Recovery', '丢弃未保存页面状态并重建浏览器，保留持久化站点数据，不重放原操作 · Discard unsaved page state and rebuild; keep persistent site data without replaying the previous action.']] : []),
               ], { action: 'open', origin: url.origin }, 'site');
@@ -494,6 +531,17 @@ function createBrowserPages({
               throw Error('Page changed. Observe again.');
           };
           check();
+          if (visual) {
+            const signal = AbortSignal.any([active, p.vision.controller.signal]);
+            const ready = () => {
+              check();
+              signal.throwIfAborted();
+              if (!visualPlugins.has(plugin) || p.contents.isLoadingMainFrame() || p.viewport !== 'native')
+                throw Error('Show the current web pane and wait for loading to finish before using browser vision.');
+            };
+            return await runVision({ page: p, signal, check: ready, nativeImage: electron.nativeImage, cwd,
+              approve: (title, fields) => confirm(title, fields, undefined, 'once', true, signal) }, request);
+          }
           if (req.op === 'open' || req.op === 'observe') {
             const references = req.references !== false;
             try {

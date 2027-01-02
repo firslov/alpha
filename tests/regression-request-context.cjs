@@ -99,7 +99,10 @@ test('request logs are bounded, redact arbitrary fields and tolerate storage fai
   const row = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(row.attempt, 2); assert.equal(row.requestBytes, 5); assert(!JSON.stringify(row).includes('SECRET'));
   logRequest(dir,'a',1,{...event,phase:'complete',cachedTokens:0,inputTokens:12,commonInputItems:1,previousInputItems:2,
-    instructionsChanged:false,toolsChanged:true,routeChanged:'SECRET',hash:'SECRET',socketSeen:false,sendHeadersMs:3.1,socket:'SECRET'});
+    instructionsChanged:false,toolsChanged:true,routeChanged:'SECRET',hash:'SECRET',socketSeen:false,sendHeadersMs:3.1,socket:'SECRET',
+    projectCacheActive:true,peerRouteMatched:false,peerToolsMatched:'SECRET',peerDeveloperBytes:0,peerDeveloperItems:-2,peerAgeMs:1.5});
+  const peer=JSON.parse(fs.readFileSync(file,'utf8').trim().split('\n').at(-1));
+  assert(!Object.keys(peer).some(k=>k==='projectCacheActive'||k.startsWith('peer')));
   const line=fs.readFileSync(file,'utf8').trim().split('\n').at(-1);assert(!line.includes('SECRET'));
   const details=JSON.parse(line);assert.equal(details.cachedTokens,0);assert.equal(details.inputTokens,12);
   assert.equal(details.socketSeen,false);assert.equal(details.sendHeadersMs,3);
@@ -219,7 +222,8 @@ test('child timing separates queue, wire, SDK and actual retry wait; no stale sa
   let now=0;
   const phases=[], timing=new ChildTiming(e.dir,'fixture','s1',p=>phases.push(p),()=>now);
   timing.queue(); now=15;const attempt=timing.start(), wire=timing.observe();
-  wire({phase:'error',status:429,code:'HTTP_ERROR'});
+  wire({phase:'error',status:429,code:'HTTP_ERROR',transport:'websocket',upgradeStatus:429,headerLimit:4,
+    activeHeaders:1,connectMs:1.6,wireBytes:0,wsReconnect:false,wsReused:'secret',fallback:'secret',headers:'secret'});
   now=34;timing.end(attempt,'error');
   assert(!timing.retry('secret'));assert(timing.retry('(rate limited, retrying in 2s — attempt 2/5)'));
   now=1534;timing.queue();now=1540;const next=timing.start();
@@ -230,7 +234,12 @@ test('child timing separates queue, wire, SDK and actual retry wait; no stale sa
   assert.deepEqual({...timing.finish()},{queueMs:25,retries:1,retryMs:1500,lastRetry:'429',avgFirstByteMs:31,avgFirstChunkMs:38});
   assert.deepEqual(phases,['waiting','clear','retrying','waiting','thinking','streaming','clear']);
   const raw=fs.readFileSync(path.join(e.dir,'child-timing.jsonl'),'utf8');assert(!raw.includes('secret'));
-  assert.deepEqual(raw.trim().split('\n').map(line=>JSON.parse(line).outcome),['error','ended','not_sent']);
+  const attempts=raw.trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(attempts.map(row=>row.outcome),['error','ended','not_sent']);
+  const first=attempts[0];
+  assert.deepEqual([first.transport,first.upgradeStatus,first.headerLimit,first.activeHeaders,first.connectMs,first.wireBytes,first.wsReconnect],
+    ['websocket',429,4,1,2,0,false]);
+  assert.equal(attempts[1].transport,undefined);
   for (const [reason,code,expected] of [['503','NETWORK_ERROR','503'],['network','EAI_AGAIN','EAI_AGAIN']]) {
     const child=new ChildTiming(e.dir,'fixture','s2',()=>{},()=>now);
     child.queue(); const row=child.start(); child.observe()({phase:'error',code}); child.end(row,'error');

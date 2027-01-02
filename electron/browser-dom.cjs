@@ -5,7 +5,7 @@ const { editorOperation, createEditorBinding } = require('./browser-editor.cjs')
 function targetOperation(action, value, expected, dailyRequested) {
   const node = this;
   if (
-    !(node instanceof HTMLElement) ||
+    !(node instanceof HTMLElement || (action === 'bounds' && node instanceof SVGElement)) ||
     node.ownerDocument !== document ||
     window !== top ||
     !node.isConnected ||
@@ -28,6 +28,7 @@ function targetOperation(action, value, expected, dailyRequested) {
   const rect = node.getBoundingClientRect();
   if (!rect.width || !rect.height || getComputedStyle(node).visibility !== 'visible')
     return { blocked: 'Element is hidden.' };
+  if (action === 'bounds') return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
   const tag = node.localName;
   const field =
     tag === 'textarea' || (tag === 'input' && ['text', 'email', 'search', 'tel', 'url'].includes(node.type));
@@ -300,10 +301,11 @@ async function snapshot(page, check, signal, references = true, treeTimeoutMs) {
         .slice(0, 320);
     if (['Iframe', 'IframePresentational', 'InlineTextBox'].includes(role)) return;
     const edit = n.properties?.some((p) => p.name === 'editable' && p.value?.value);
+    const visual = !!page.vision && ['Canvas', 'image', 'img'].includes(role);
     if (
       !n.ignored &&
-      (interactive.has(role) || ['heading', 'StaticText', 'status', 'alert'].includes(role)) &&
-      (name || interactive.has(role))
+      (visual || interactive.has(role) || ['heading', 'StaticText', 'status', 'alert'].includes(role)) &&
+      (name || visual || interactive.has(role))
     ) {
       const item = { role, name, ...axState(n) };
       if (interactive.has(role) && n.properties?.some(p => p.name === 'focused' && p.value?.value === true))
@@ -312,7 +314,8 @@ async function snapshot(page, check, signal, references = true, treeTimeoutMs) {
       const checked = checkedState(n);
       if (checked !== undefined) item.checked = checked;
       if (n.properties?.some((p) => p.name === 'disabled' && p.value?.value)) item.disabled = true;
-      if (references && !item.disabled && interactive.has(role) && n.backendDOMNodeId) {
+      if (visual) item.screenshotOnly = true;
+      if (references && !item.disabled && (visual || interactive.has(role)) && n.backendDOMNodeId) {
         const node = n.backendDOMNodeId;
         const url = n.properties?.find(p => p.name === 'url')?.value?.value;
         const old = prior.get(node);
@@ -320,7 +323,7 @@ async function snapshot(page, check, signal, references = true, treeTimeoutMs) {
         const same = old && old.entry.context === context && old.entry.state === state && old.entry.role === role && old.entry.name === name &&
           old.entry.checked === checked && old.entry.url === url && name.length < 320;
         item.ref = same ? old.ref : prefix + '-' + (refs.size + 1);
-        refs.set(item.ref, { node, role, name, checked, url, state, context });
+        refs.set(item.ref, { node, role, name, checked, url, state, context, screenshotOnly: visual });
       }
       items.push(item);
     }
@@ -355,6 +358,7 @@ async function resolveTarget(page, ref, check, signal, dailyRequested) {
   });
   let editorObject, editorBinding;
   const call = async (action, value, expected, beforeDispatch) => {
+    if (action !== 'bounds' && !interactive.has(entry.role)) throw Error('This reference is for screenshots only.');
     const { nodes } = await readAX(page, signal, 'Accessibility.getPartialAXTree', {
       backendNodeId: entry.node,
       fetchRelatives: false,

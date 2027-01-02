@@ -52,11 +52,15 @@ const server = http.createServer(async (req, res) => {
       const {session:sid,history,paged} = Object.fromEntries(url.searchParams);
       const attempt = {sid,history,paged,res}; attempts.push(attempt); reset(attempt); return;
     }
+    if (route === 'api/devices/one/image-resource' && url.searchParams.get('session') === 'alpha' && url.searchParams.get('id') === 'a'.repeat(64)) {
+      res.writeHead(200,{'Content-Type':'image/png'});
+      return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMoN+4AAAJXATMBqMqZAAAAAElFTkSuQmCC','base64'));
+    }
     if (route === 'api/devices/one/rpc') {
       let body = ''; for await (const part of req) body += part;
       const {op,args} = JSON.parse(body);
       if (op === 'sessions') return json(res,[{instanceId:'cold',title:'冷启动会话'}, {instanceId:'alpha',title:'分页会话'}, {instanceId:'beta',title:'另一会话'}, {instanceId:'legacy',title:'旧设备会话'}]);
-      if (op === 'capabilities') return json(res,{artifacts:true});
+      if (op === 'capabilities') return json(res,{artifacts:true,imageResources:true});
       if (op === 'conversation-history') { pending.push({args,res}); return; }
       return json(res, {error:'fixture RPC not supported'}, 404);
     }
@@ -76,7 +80,12 @@ async function test(engine, base) {
     const page = await browser.newPage({viewport:{width:widths[engine],height:690},hasTouch:true,isMobile:true,serviceWorkers:'block'});
     page.setDefaultTimeout(6500);
     const errors=[]; page.on('pageerror', error => errors.push(error.message));
-    await page.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+    // WebKit routes local image Blob URLs via Playwright too. Keep all external requests blocked.
+    const imageBlob = `blob:${new URL(base).origin}/`;
+    await page.route('**/*', route => {
+      const request = route.request(), url = request.url();
+      return url.startsWith(base) || (request.resourceType() === 'image' && url.startsWith(imageBlob)) ? route.continue() : route.abort();
+    });
     const wait = async test => page.waitForFunction(test);
     const scroller = page.locator('#messages');
     const reachTop = () => scroller.evaluate(n => { n.dispatchEvent(new WheelEvent('wheel',{deltaY:-200})); n.scrollTop = 0; });
@@ -331,6 +340,23 @@ async function test(engine, base) {
     await detail.tap(); await untilRequest(14);assert.equal(pending[13].args.cursor,'detail-A');
     reply(13,{text:'\n\n**重新同步后的详情**',more:null});
     await root.getByText('重新同步后的详情',{exact:true}).waitFor();
+    const photo = `![历史图表](ashub-image:${'a'.repeat(64)}/1x1)`;
+    const savedPhoto = {boundary:'pictures',context:[{id:'photo',role:'assistant',text:photo,more:'slide-2'}]};
+    reset(a(),savedPhoto);
+    const image = root.locator('[data-history-id="photo"] img');
+    await root.locator('[data-history-id="photo"]').waitFor();
+    await wait(()=>document.querySelector('[data-history-id="photo"] img')?.naturalWidth===1);
+    assert.equal(await image.getAttribute('alt'),'历史图表');
+    await detail.tap(); await untilRequest(15);
+    reply(14,{text:'\n\n'+photo,more:null});
+    await wait(()=>[...document.querySelectorAll('[data-history-id="photo"] img')].filter(n=>n.naturalWidth===1).length===2);
+    await select('另一会话','beta');assert.equal(await image.count(),0);
+    await select('分页会话','alpha');reset(a(),{...savedPhoto,before:'photos-before'});
+    await wait(()=>document.querySelector('[data-history-id="photo"] img')?.naturalWidth===1);
+    await earlier.tap(); await untilRequest(16);
+    assert.equal(pending[15].args.cursor,'photos-before');
+    reply(15,{messages:[{id:'prior',role:'assistant',text:photo}],before:null});
+    await wait(()=>document.querySelector('[data-history-id="prior"] img')?.naturalWidth===1);
     assert.deepEqual(errors,[]);
     console.log(`PASS ${engine} ${widths[engine]}px: bounded SSE, original text, focus, in-flight reading anchor, deduplication, compaction and same-boundary replay, live output, detail, 404/409/503, stale conversation response, legacy fallback`);
   } finally { await browser.close(); }

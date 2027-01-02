@@ -56,7 +56,7 @@ Run `ALPHA_PROFILE_UI=1 node_modules/.bin/electron tests/electron-startup.cjs` f
 
 ## Optional built-in features
 
-`quick-prompts`, `skills-marketplace`, `provider-balance` and `mobile-access` are registered application/frontend features. Existing installations enable all four by default. Disable choices are persisted in `ashub.features.disabled`, separately from kernel plugin settings. Disabling a feature retains settings, prompts, history, projects and remote identity. Core conversation creation, sending, cancellation and history do not depend on these features.
+`quick-prompts` and `skills-marketplace` are optional registered features. `provider-balance` is managed by alpha and always enabled, even if an old installation lists it in `ashub.features.disabled`. This list still controls optional features independently of kernel plugin settings. Disabling a feature retains settings, prompts, history, projects and remote identity. Core conversation creation, sending, cancellation and history do not depend on these features.
 
 The skills marketplace and provider balance own their caches and in-flight work per Hub. Their HTTP routes use registry admission. A busy feature rejects ordinary disable with 409; it is not silently interrupted. Mobile access owns one injected connector and retains the existing root authorization, credential storage, request journal and generation checks. Disabling it closes remote admission; it is separate from unlinking an account or device.
 

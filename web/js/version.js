@@ -1,4 +1,5 @@
 import { t } from "./i18n.js";
+import { toast } from "./toast.js";
 
 const versionCurrent = document.getElementById("version-current");
 const versionUpdate = document.getElementById("version-update");
@@ -41,8 +42,8 @@ if (versionCurrent && versionUpdate && api?.onUpdateAvailable && api.checkForUpd
         versionCurrent.hidden = false;
       }
     } catch {
-      versionUpdate.textContent = t("update.failed.hint");
-      versionUpdate.title = versionUpdate.textContent;
+      versionUpdate.title = t("update.failed.hint");
+      toast(versionUpdate.title, { type: "error" });
     } finally {
       checking = false;
     }

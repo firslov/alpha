@@ -301,6 +301,11 @@ $('login-form').onsubmit = async e => {
     else { await start(result.username); if (result.recovery) recovery(result.recovery); }
   } catch (e) { $('auth-error').textContent = e.message; } finally { authSubmitting = false; for (const id of ['auth-submit', 'auth-mode', 'recover-mode']) $(id).disabled = false; }
 };
+// A quota rejection already closed the stream. A temporary suspension must
+// not turn it into a paused subscription eligible for automatic reconnect.
+function suspendSource() {
+  if (syncPhase !== 'limited') closeSource();
+}
 function closeSource({retainWait = false} = {}) {
   clearInterval(streamRenewal); streamRenewal = null;
   clearSyncTimers(); if (!retainWait) { syncWait = null; reconnectAttempt = 0; }
@@ -504,7 +509,7 @@ async function readDeviceCatalog(epoch, request) {
     // Only redraw a directory we actually loaded for this device. A new or
     // removed device has no shared rows to render, not an empty online catalog.
     if (device && sessionListDevice===device) renderSessions(); else syncProgressBinding();
-    closeSource(); controls(); clearWarning(); return true;
+    suspendSource(); controls(); clearWarning(); return true;
   }
   try { await refreshSessions(latest); } catch (e) { onFailure(e); return false; }
   if (!current()) return false;
@@ -1408,6 +1413,7 @@ function receiveConversationHistory(metadata) {
     const g = generation, did = device, sid = session, auth = authGeneration;
     conversationHistory = presentation.create(messages, metadata, {
       addReplyActions,
+      hydrateImages: (target, saved) => hydrateReplyImages(target, sid, did, saved),
       current: () => g === generation && did === device && sid === session && auth === authGeneration && !viewHidden(),
       read: (mode, cursor, signal) => rpc('conversation-history', { session: sid, cursor, mode }, did, signal),
       bindFile: (a, href) => {
@@ -1420,7 +1426,10 @@ function receiveConversationHistory(metadata) {
     });
   }
   awaitingHistory = false;
-  if (!conversationHistory.root.isConnected) messages.prepend(conversationHistory.root);
+  if (!conversationHistory.root.isConnected) {
+    messages.prepend(conversationHistory.root);
+    hydrateReplyImages(conversationHistory.root, session, device);
+  }
   // A saved row that survived reconnect is already on screen. Restore its
   // position now, not after the live backend has finished starting.
   if (historyReplayAnchor?.node && messages.contains(historyReplayAnchor.node)) {
@@ -1791,6 +1800,17 @@ function bindArtifactLink(a, file, did, current = () => device === did) {
     void showArtifactPreview(url, a.download, did);
   };
 }
+function hydrateReplyImages(target, owner, did, savedImages) {
+  const epoch = generation, viewer = session;
+  globalThis.AsHubImageResources?.hydrate(target, {
+    scope: `${epoch}:${did}:${owner}`, current: () => generation === epoch && device === did && session === viewer,
+    resolve: id => {
+      if (!capabilities.imageResources) throw Error('Update desktop');
+      const url = new URL(`api/devices/${did}/image-resource`,base); url.searchParams.set('session',owner); url.searchParams.set('id',id); return url.href;
+    },
+    open: (url,name,current) => globalThis.AsHubFilePreview?.open({url,name,current,lang:'zh',pdfBase:new URL('pdfjs/',base).href}),
+  }, savedImages);
+}
 const markdownTableState = new WeakMap();
 function renderMarkdown(target, text, owner = session, did = device) {
   const savedImages = globalThis.AsHubImageResources?.preserve(target);
@@ -1816,14 +1836,7 @@ function renderMarkdown(target, text, owner = session, did = device) {
     },
     open: (url,name,current) => globalThis.AsHubFilePreview?.open({url,name,current,lang:'zh',pdfBase:new URL('pdfjs/',base).href}),
   }, savedArtifacts);
-  globalThis.AsHubImageResources?.hydrate(target, {
-    scope: `${epoch}:${did}:${owner}`, current: () => generation === epoch && device === did && session === viewer,
-    resolve: id => {
-      if (!capabilities.imageResources) throw Error('Update desktop');
-      const url = new URL(`api/devices/${did}/image-resource`,base); url.searchParams.set('session',owner); url.searchParams.set('id',id); return url.href;
-    },
-    open: (url,name,current) => globalThis.AsHubFilePreview?.open({url,name,current,lang:'zh',pdfBase:new URL('pdfjs/',base).href}),
-  }, savedImages);
+  hydrateReplyImages(target, owner, did, savedImages);
   for (const a of target.querySelectorAll('a')) {
     const href = a.getAttribute('href'); let file;
     try { file = artifactTarget(href, owner); } catch { a.removeAttribute('href'); continue; }
@@ -2278,7 +2291,7 @@ function paintQuota(view) {
   const panel = view.panel;
   if (!panel?.isConnected) return;
   panel.replaceChildren();
-  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : `请在电脑上确认 ${view.label} 已登录，并在「插件」中开启「余额查询」，再点下方刷新。`,'picker-note'));
+  if (!data?.is_available) panel.append(el('p',view.busy ? '正在读取额度…' : `暂时无法获取 ${view.label} 额度，请检查网络或稍后刷新。`,'picker-note'));
   for (const w of rows) {
     const section = el('section'), line = el('div',quotaPeriod(w.seconds,false));
     line.append(el('strong',`${w.remaining}%`));
@@ -2321,7 +2334,7 @@ async function readQuota(view, refresh = false) {
   if (!current()) return;
   view.busy = false; paintQuota(view);
   const retry = () => { if (!document.hidden) void readQuota(view); };
-  const delay = view.data ? Math.max(0,view.expires-Date.now()) : 300000;
+  const delay = view.data ? Math.max(0,view.expires-Date.now()) : 60000;
   view.timer = setTimeout(()=>{
     if (!current()) return;
     view.data = null; paintQuota(view);
@@ -2486,7 +2499,7 @@ function frame(data) {
     if (anchorId) conversationHistory?.attachDiagnostics(anchorId, p.query ? replayTail : pendingDiagnostics);
     replayTail.length = 0;
     pendingDiagnostics.length = 0;
-  } else if (name === 'agent:query' || name === 'agent:response-chunk' || name === 'agent:response-segment' || lifecycle || name === 'hub:branch-switched') {
+  } else if (name === 'agent:query' || name === 'agent:response-chunk' || name === 'agent:response-segment' || lifecycle) {
     if (name === 'agent:query') replayTail.length = 0;
     pendingDiagnostics.length = 0;
   }
@@ -3182,8 +3195,8 @@ function resumeRemoteView() {
     const id = storage.get(key('pending')); if (id) return checkPending(id, generation, key('pending'));
   }).catch(e => { if (epoch === authGeneration && g === generation && !viewHidden()) notice(e.message); });
 }
-document.addEventListener('visibilitychange', () => { if (viewHidden()) { saveDraft(); closeSource(); } else resumeRemoteView(); });
-window.addEventListener('pagehide', () => { pageSuspended = true; archiveHistory?.close(); saveDraft(); closeSource(); });
+document.addEventListener('visibilitychange', () => { if (viewHidden()) { saveDraft(); suspendSource(); } else resumeRemoteView(); });
+window.addEventListener('pagehide', () => { pageSuspended = true; archiveHistory?.close(); saveDraft(); suspendSource(); });
 window.addEventListener('pageshow', e => { const resume = pageSuspended || e.persisted; pageSuspended = false; if (resume) resumeRemoteView(); });
 window.addEventListener('online', resumeRemoteView);
 void restoreLogin();

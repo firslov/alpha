@@ -3,7 +3,7 @@ import { t, lang } from './i18n.js';
 import { createUserBox } from './actions.js';
 import { extractMath, renderMathIn } from './math.js';
 import { artifactLink } from './links.js';
-import { addReplyCopyBtn, enableReplyExcerpt } from './stream/reply.js';
+import { addReplyCopyBtn, enableReplyExcerpt, hydrateImages } from './stream/reply.js';
 import { embedActivity, joinActivityTail, refreshActivity, toggleInspector } from './stream/activity.js';
 import { buildToolRow, renderToolIcon } from './stream/renderers.js';
 import { ensureStepInspector } from './stream/live-output.js';
@@ -439,7 +439,9 @@ export class ConversationHistory {
             if (typeof result.text !== 'string' || !result.text || next === more || (result.more !== null && !next)) throw new Error('Invalid history chunk');
             this.mutate(() => {
               text += result.text;
+              const saved = globalThis.AsHubImageResources?.preserve(content);
               render();
+              hydrateImages(this.view, saved, content);
               more = next;
               label = 'history.moreNext';
               if (!more) {
@@ -473,8 +475,11 @@ export class ConversationHistory {
         batch.append(plan);
       }
     }
+    // The first page is mounted by SessionView; later pages join a live root.
+    const added = target.isConnected ? Array.from(batch.children) : [];
     if (prepend) target.prepend(batch);
     else target.append(batch);
+    for (const row of added) hydrateImages(this.view, [], row);
     this.updateControls();
   }
 

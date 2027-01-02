@@ -315,6 +315,9 @@ test('npm dependency install ignores inherited script allowlists without changin
  assert.deepEqual(Array.from(invocations[0].args).slice(1),['ci','--ignore-scripts']);
  await runPluginSetup('/plugin/setup.mjs',[],e.dir,e.dir,e.dir,new AbortController().signal);
  assert.equal(invocations[1].options.env.npm_config_allow_scripts,'*','explicit setup retains its environment');
+ await runPluginSetup('/npm/bin/NPM-CLI.JS',['ci','--ignore-scripts'],e.dir,e.dir,e.dir,new AbortController().signal);
+ assert.equal(invocations[2].options.env.npm_config_allow_scripts,undefined,'match the same CLI spellings as probeNpm');
+ assert.equal(invocations[2].options.env.NPM_CONFIG_ALLOW_SCRIPTS,undefined);
 });
 
 test('runtime preview can be refreshed after installing the missing tool',async()=>{

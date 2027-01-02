@@ -51,6 +51,114 @@ function resultsFor(messages, ids) {
   return actual.map(m => m.content);
 }
 
+test('argument limits count split UTF-8 pairs and interleaved calls independently', async () => {
+  const {toolArgumentGuard} = await import('../dist/bridges/tool-arguments.js');
+  const first = toolArgumentGuard('api'), other = toolArgumentGuard('api');
+  const data = Array.from({length:1024},(_,i)=>String.fromCodePoint(0x20000+i)).join('');
+  for (let i=0; i<data.length; i++) {
+    first.push(0,'jobs',data[i]);
+    first.push(1,'jobs',data[i]);
+    if (i) other.push(0,'jobs',data[i-1]);
+  }
+  assert.throws(()=>first.push(0,'jobs','a'), /size limit/);
+  other.push(0,'jobs',data.at(-1));
+  assert.throws(()=>other.push(256,'jobs','{}'), /index limit/);
+  const editor = JSON.stringify({text:'\x01'.repeat(256*1024)});
+  const valid = toolArgumentGuard('api');
+  valid.push(0,'browser_write',editor);
+  const large = Array.from({length:4096},(_,i)=>`// 中文 ${i} 🙂\n`).join('').repeat(10);
+  assert(Buffer.byteLength(large)>512*1024);
+  for (let i=1; i<=7; i++) valid.push(i,'write_file',large);
+  assert.throws(()=>valid.push(8,'edit_file',large.repeat(3)),/size limit/);
+});
+
+test('guard tolerates equivalent wrapper key orders, fence splits and ordinary text', async () => {
+  const {toolArgumentGuard} = await import('../dist/bridges/tool-arguments.js');
+  const {InlineToolProtocol} = await import('../node_modules/agent-sh/dist/agent/tool-protocol.js');
+  const inline = (...parts) => {
+    const protocol = new InlineToolProtocol(), filter = protocol.createStreamFilter([]);
+    const g = toolArgumentGuard('inline');
+    const shown = parts.map(p => filter.feed(p,g.inline)).join('');
+    g.finish();
+    toolArgumentGuard('inline').extracted(protocol.extractToolCalls(parts.join(''),[]));
+    return shown + filter.flush();
+  };
+  const args = {ref:'fixture', text:'\n'.repeat(256*1024)};
+  for (const raw of [{args,name:'browser_write'}, {name:'browser_write',args}]) {
+    const json = JSON.stringify(raw);
+    toolArgumentGuard('deferred').push(0,'use_extension',json);
+    toolArgumentGuard('deferred').extracted([{name:'use_extension',argumentsJson:json}]);
+  }
+  assert.equal(inline('```','tool\n',JSON.stringify({...args,tool:'browser_write'}),'``','`'), '');
+  assert.throws(()=>inline('```tool\n'+JSON.stringify({offset:1,tool:'read_file',path:'x'.repeat(5000)})),/repetition/);
+  const loop = ('x'.repeat(511)+'/').repeat(16);
+  assert.throws(()=>toolArgumentGuard('api').push(0,'read_file',JSON.stringify({path:loop})), /repetition/);
+  const pad = ' '.repeat(256*1024), body = '\n{"tool":"jobs","action":"list"}\n```';
+  assert.equal(inline('```tool'+pad+body), '');
+  assert.equal(inline('```tool'+pad,body), '');
+  const over = pad.repeat(17);
+  assert.throws(()=>inline('```tool\n'+over+body), /size limit/);
+  assert.throws(()=>inline('```tool\n',over,body), /size limit/);
+  assert.equal(inline('正文\n```'), '正文\n');
+  assert.equal(inline('行内```'), '行内```');
+  assert.equal(inline(loop), loop);
+});
+
+test('real large Unicode write and interleaved calls survive validation unchanged', {timeout:8000}, async t => {
+  const target = path.join(dir,'guard-write.txt');
+  const text = '头部🙂\n' + 'x'.repeat(80000) + '\n尾部';
+  const args = JSON.stringify({path:target,content:text});
+  const split = args.indexOf('🙂') + 1;
+  const {bridge,seen} = await fixture(t, () => new Response(
+    sse({tool_calls:[{index:0,id:'large',type:'function',function:{name:'write_file',arguments:args.slice(0,split)}}]},null) +
+    sse({tool_calls:[call('sibling',1)]},null) +
+    sse({tool_calls:[{index:0,function:{arguments:args.slice(split)}}]},'tool_calls') + 'data: [DONE]\n\n',
+    {headers:{'content-type':'text/event-stream'}}));
+  let runs = 0;
+  tool(bridge, () => {runs++; return {content:'ok'};});
+  await bridge.submit('write Unicode data and run a sibling');
+  assert.equal(fs.readFileSync(target,'utf8'),text);
+  assert.equal(runs,1);
+  assert.equal(seen.length,2);
+  assert.deepEqual(resultsFor(seen[1].messages,['large','sibling']).slice(-1),['ok']);
+});
+
+for (const mode of ['inline', 'deferred']) test(`${mode} rejects runaway arguments before recording or dispatching a sibling`, {timeout:8000}, async t => {
+  const settings = await import('../node_modules/agent-sh/dist/core/settings.js');
+  settings.setSessionOverlay({toolMode: mode});
+  t.after(() => settings.clearSessionOverlay('toolMode'));
+  const {bridge,seen} = await fixture(t, () => {
+    const data = mode === 'inline'
+      ? ['正文\n```tool\n{"tool":"cancel_fixture","id":"other"}\n```\n', '```', 'tool\n{"tool":"read_file","path":"', 'x'.repeat(5000)]
+          .map(content => sse({content}, null)).join('') // no close, no finish
+      : sse({tool_calls:[call('other', 0), {index:1,id:'wrapped',type:'function',function:{name:'use_extension',
+          arguments:JSON.stringify({args:{extra:'x'.repeat(32768)},name:'cancel_fixture'})}}]}, 'tool_calls');
+    return new Response(data, {headers:{'content-type':'text/event-stream'}});
+  });
+  let starts = 0;
+  tool(bridge, () => { starts++; return {content:'must not start'}; });
+  assert.equal(bridge.core.handlers.call('agent:get-self').toolProtocol.mode, mode);
+  await assert.rejects(bridge.submit('reject the whole batch'), /tool argument repetition/i);
+  assert.equal(seen.length, 1);
+  assert.equal(starts, 0);
+  assert.doesNotMatch(JSON.stringify((await bridge.snapshot()).messages), /wrapped|x{100}|cancel_fixture/);
+});
+
+test('an unclosed inline call cannot be committed as text or release an earlier sibling on normal stop', async t => {
+  const settings = await import('../node_modules/agent-sh/dist/core/settings.js');
+  settings.setSessionOverlay({toolMode:'inline'});
+  t.after(()=>settings.clearSessionOverlay('toolMode'));
+  const content = '```tool\n{"tool":"cancel_fixture","id":"other"}\n```\n```tool\n' +
+    JSON.stringify({path:'late-key/'.repeat(700),tool:'read_file'});
+  const {bridge,seen} = await fixture(t,()=>new Response(sse({content},'stop'),{headers:{'content-type':'text/event-stream'}}));
+  let starts = 0;
+  tool(bridge, () => { starts++; return {content:'must not start'}; });
+  await assert.rejects(bridge.submit('do not commit a truncated tool fence'), /tool argument incomplete/i);
+  assert.equal(seen.length,1);
+  assert.equal(starts,0);
+  assert.doesNotMatch(JSON.stringify((await bridge.snapshot()).messages), /late-key|cancel_fixture/);
+});
+
 test('cancel preserves confirmed results, marks in-flight outcome unknown and pairs skipped calls', { timeout: 8000 }, async t => {
   const ids = ['fixture-done', 'fixture-active', 'fixture-skipped'];
   const { bridge, seen } = await fixture(t, ids.map((id, i) => call(id, i)));

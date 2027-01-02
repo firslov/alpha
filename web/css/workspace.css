@@ -299,10 +299,16 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
   transform: none;
 }
 
+/* Let metadata truncate before the active tab and the connection controls. */
+.title-bar .session-tabs:has(.session-tab.active) { min-width: 64px; }
+.title-bar .chat-title { max-width: 18vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 899px) {
+  .title-bar .bar-right { display: contents; }
+  .title-bar .bar-right > * { -webkit-app-region: no-drag; app-region: no-drag; }
+  .title-bar .connection-chip { flex: none; }
+}
 @media (max-width: 700px) {
-  .title-bar .bar-right { min-width: 0; flex-shrink: 1; gap: 6px; }
-  /* Prioritize recovery actions and the active tab over path metadata. */
-  .title-bar:has(:is(#connection-retry,#version-update):not([hidden])) .session-cwd-meta { display:none; }
+  .title-bar:has(:is(#connection-retry,#version-update,.browser-restore):not([hidden])) .session-cwd-meta { display:none; }
   .title-bar .live-status { min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.2; }
   .title-bar .version-label { flex-shrink: 0; }
 }
@@ -346,7 +352,7 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
   .browser-pane[data-layout="compact"][data-view="web"] .browser-close { grid-area:1 / 5; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-back { grid-area:2 / 1; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-forward { grid-area:2 / 2; }
-  .browser-pane[data-layout="compact"][data-view="web"] .browser-origin { grid-area:2 / 3; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-site { grid-area:2 / 3; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-keep { grid-area:2 / 4 / 3 / -1; justify-self:end; }
 }
 @container (max-width:300px) {
@@ -356,5 +362,5 @@ dialog.artifact-preview { font-family: var(--font-sans); box-shadow: var(--shado
   .browser-pane[data-layout="compact"][data-view="web"] .browser-keep { grid-area:2 / 4; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-back { grid-area:3 / 1; }
   .browser-pane[data-layout="compact"][data-view="web"] .browser-forward { grid-area:3 / 2; }
-  .browser-pane[data-layout="compact"][data-view="web"] .browser-origin { grid-area:3 / 3 / 4 / -1; }
+  .browser-pane[data-layout="compact"][data-view="web"] .browser-site { grid-area:3 / 3 / 4 / -1; }
 }

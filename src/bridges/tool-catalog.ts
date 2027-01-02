@@ -14,7 +14,7 @@ const groups = {
     'project_work_checkpoint', 'project_work_preflight', 'project_work_run_local', 'project_work_review'],
   agents: ['spawn_agent', 'subagent_custom'],
   workflow: ['workflow_python', 'workflow_debug'],
-  web: ['browser_open', 'browser_observe', 'browser_act', 'browser_write', 'browser_upload', 'browser_download'],
+  web: ['browser_open', 'browser_observe', 'browser_act', 'browser_write', 'browser_upload', 'browser_download', 'browser_screenshot', 'browser_pointer', 'browser_save_screenshot'],
   desktop: ['desktop_apps', 'desktop_windows', 'desktop_start', 'desktop_observe', 'desktop_act', 'desktop_screenshot', 'desktop_pointer', 'desktop_finish'],
   schedule: ['scheduled_task_list', 'scheduled_task_update', 'scheduled_task_delete', 'scheduled_task_create'],
 };

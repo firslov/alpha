@@ -18,6 +18,7 @@ const originalFetch = globalThis.fetch;
 let outputSent = false, mode = 'delayed', requests = 0, headersBeforeOutput = false, upstreamClosed, onHeaders, transientSent = false;
 let diagnosticFailureSent = false, largeToolRequests = 0;
 let policyRequests = 0;
+const afterGuard = [];
 globalThis.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   assert(['127.0.0.1', 'localhost'].includes(url.hostname), 'external requests disabled');
@@ -48,7 +49,9 @@ globalThis.fetch = async (input, init) => {
   return response;
 };
 const upstream = http.createServer(async (req, res) => {
-  for await (const _ of req) { /* consume */ }
+  let body = '';
+  for await (const chunk of req) if (mode === 'after-guard') body += chunk;
+  if (mode === 'after-guard') afterGuard.push(JSON.parse(body).input);
   requests++;
   if (mode === 'child-forbidden-retry') {
     res.writeHead(400, {'content-type': 'application/json'});
@@ -107,6 +110,24 @@ const upstream = http.createServer(async (req, res) => {
   }
   res.writeHead(200, {'content-type': 'text/event-stream'});
   res.write(`data: ${JSON.stringify({type: 'response.created', response: {id: 'fixture'}})}\n\n`);
+  if (mode === 'argument-loop') {
+    const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    const read = (output_index, id, args) => send({type:'response.output_item.added', output_index,
+      item:{type:'function_call', name:'read_file', id, call_id:id, arguments:args}});
+    if (++policyRequests === 1) {
+      read(0, 'prior-read', JSON.stringify({path:path.join(dir,'guard-fixture.txt')}));
+      res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+      return;
+    }
+    res.on('close', () => upstreamClosed?.());
+    read(0, 'pending-sibling', JSON.stringify({path:path.join(dir,'fixture.txt')}));
+    read(1, 'runaway', '{"path":"');
+    // Less than one path budget, no finish event. Only a streaming guard can
+    // stop this before the proxy's separate inactivity deadline.
+    for (let i = 0; i < 120; i++) send({type:'response.function_call_arguments.delta',
+      output_index:1, item_id:'runaway', delta:'never-record-this/'.repeat(3)});
+    return;
+  }
   if (mode === 'cancel') { res.on('close', () => upstreamClosed?.()); onHeaders?.(); return; }
   const timer = setTimeout(() => {
     outputSent = true;
@@ -278,6 +299,37 @@ try {
     assert.equal(policyRequests, 1);
   } finally { offChildSwitch(); }
   console.log('PASS changing the parent Codex model stops a stale child retry on the same proxy');
+
+  // The earlier retry test has already populated read_file's dedup cache.
+  await fs.writeFile(path.join(dir, 'guard-fixture.txt'), 'TOOL_ROUND_OK: prior receipt');
+  mode = 'argument-loop'; policyRequests = 0;
+  const guardClosed = new Promise(resolve => { upstreamClosed = resolve; });
+  const startedTools = [];
+  const offGuard = bridge.onEvent(({name,payload}) => {
+    if (name === 'agent:tool-started') startedTools.push(payload.toolCallId);
+  });
+  try {
+    await assert.rejects(bridge.submit('Keep the first receipt, then stop the runaway stream'), error => {
+      assert.doesNotMatch(error.message, /never-record-this/);
+      assert.match(error.message, /tool argument repetition/i);
+      return true;
+    });
+    await guardClosed;
+    assert.equal(policyRequests, 2, 'do not retry a rejected tool batch');
+    assert.deepEqual(startedTools, ['prior-read']);
+    const {messages} = await bridge.snapshot();
+    assert.equal(messages.filter(m => m.tool_call_id === 'prior-read' && m.content.includes('TOOL_ROUND_OK')).length, 1);
+    assert.doesNotMatch(JSON.stringify(messages), /pending-sibling|"runaway"|never-record-this/);
+    mode = 'after-guard';
+    await bridge.submit('Use the previous receipt');
+    assert.deepEqual(startedTools, ['prior-read']);
+    assert.equal(afterGuard.length, 1);
+    assert.equal(afterGuard[0].filter(item => item.type === 'function_call_output' && item.call_id === 'prior-read'
+      && JSON.stringify(item.output).includes('TOOL_ROUND_OK: prior receipt')).length, 1);
+    assert.doesNotMatch(JSON.stringify(afterGuard), /pending-sibling|"runaway"|never-record-this/);
+    assert.equal((await bridge.snapshot()).messages.at(-1).content, 'LIVENESS_OK');
+    console.log('PASS runaway arguments close the Codex stream, discard the pending batch and retain the prior receipt once');
+  } finally { offGuard(); }
 
   mode = 'cancel';
   const closed = new Promise(resolve => { upstreamClosed = resolve; });

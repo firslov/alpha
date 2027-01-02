@@ -11,7 +11,7 @@ if (api?.browserStatus) {
   pane.id = 'conversation-browser-pane';
   pane.hidden = true;
   pane.innerHTML =
-    '<div class="browser-divider" role="separator" aria-orientation="vertical" tabindex="0"></div><header><div class="browser-switch"><button type="button" class="browser-chat"></button><button type="button" class="browser-web"></button></div><button type="button" class="browser-back">‹</button><button type="button" class="browser-forward">›</button><span class="browser-origin" dir="ltr"></span><span class="browser-owner"><span class="browser-controller" hidden></span><button type="button" class="browser-mode"></button></span><button type="button" class="browser-keep" aria-pressed="false"></button><button type="button" class="browser-close">×</button></header><div class="browser-viewport"></div>';
+    '<div class="browser-divider" role="separator" aria-orientation="vertical" tabindex="0"></div><header><div class="browser-switch"><button type="button" class="browser-chat"></button><button type="button" class="browser-web"></button></div><button type="button" class="browser-back">‹</button><button type="button" class="browser-forward">›</button><span class="browser-site"><span class="browser-origin" dir="ltr"></span><button class="browser-vision" type="button" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="vision-off" d="M3 3L21 21"/></svg></button></span><span class="browser-owner"><span class="browser-controller" hidden></span><button type="button" class="browser-mode"></button></span><button type="button" class="browser-keep" aria-pressed="false"></button><button type="button" class="browser-close">×</button></header><div class="browser-viewport"></div>';
   main.after(pane);
   const restore = document.createElement('button');
   restore.type = 'button';
@@ -21,6 +21,10 @@ if (api?.browserStatus) {
   (document.querySelector('.title-bar .bar-right') ?? document.querySelector('.title-bar')).prepend(restore);
   const back = pane.querySelector('.browser-back'),
     forward = pane.querySelector('.browser-forward');
+  const vision = pane.querySelector('.browser-vision');
+  vision.onclick = () => {
+    if (state && typeof state.vision === 'boolean') api.browserControl(session, state.vision ? 'vision-off' : 'vision-on', state.pageId);
+  };
   const origin = pane.querySelector('.browser-origin'),
     mode = pane.querySelector('.browser-mode');
   const close = pane.querySelector('.browser-close'),
@@ -171,6 +175,13 @@ if (api?.browserStatus) {
       forward.title = forward.ariaLabel = zh ? '前进' : 'Forward';
       origin.textContent = state.origin;
       origin.title = state.origin;
+      vision.hidden = typeof state.vision !== 'boolean';
+      vision.disabled = state.manual;
+      vision.setAttribute('aria-pressed', String(!!state.vision && !state.manual));
+      vision.ariaLabel = zh ? '网页视觉' : 'Browser vision';
+      vision.title = state.manual ? (zh ? '手动接管期间暂停截图' : 'Paused during manual control')
+        : state.vision ? (zh ? '网页截图可发送给当前模型，点击关闭' : 'Page captures can be sent to the current model. Click to turn off.')
+        : (zh ? '网页视觉已关闭，点击开启' : 'Browser vision off. Click to enable.');
       const controller = pane.querySelector('.browser-controller');
       controller.hidden = !state.manual; controller.textContent = zh ? '你正在控制' : 'You’re in control';
       mode.textContent = state.manual ? (zh ? '交还给助手' : 'Return to assistant') : zh ? '手动接管' : 'Take control';

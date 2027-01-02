@@ -349,6 +349,33 @@ test('real bridge uses current provider, persists checkpoint, restores and cance
       await hidden.short.compact({kind:'two-tier-pin',target:10000});
       assert.equal(hidden.tree.getBranch().filter(e=>e.type==='compaction').length,0);
     });
+    for(const codex of [true,false]) await t.test(`dataset advice is wire-only and scoped to the active query (Codex: ${codex})`,async st=>{
+      const {short}=await openShort(st,32768,[],false,true);
+      if(codex) st.mock.getter(short.codexHost,'lastRegisteredProviderId',()=> 'fixture');
+      // No synthetic budget filler: exercise the actual dataset envelope in isolation.
+      short.core.handlers.advise('dynamic-context:build',()=>'');
+      for(const file of ['left.csv','right.csv']) await fs.writeFile(path.join(short.opts.cwd,file),'id,value\n1,2');
+      const at=requests.length;
+      handle=(_data,res)=>{
+        if(requests.length===at+1)return callTool(res,'listing','glob',{pattern:'*.csv',path:short.opts.cwd});
+        if(requests.length===at+2)return callTool(res,'sample','read_file',{path:'left.csv',limit:2});
+        return respond(res,'Done');
+      };
+      await short.submit('Check the local data format');
+      assert.equal(requests.length-at,3);
+      const listing=body=>body.messages.find(m=>m.tool_call_id==='listing').content;
+      const first=listing(requests[at+1]);
+      assert.match(first,/limit=2.*全量.*独立.*证据/);
+      assert.match(first,/left\.csv/);
+      if(codex){
+        assert.equal(listing(requests[at+2]),first);
+        assert.equal(JSON.stringify(requests[at+2].messages).split('可直接解析').length,2);
+      }else assert.doesNotMatch(listing(requests[at+2]),/可直接解析/);
+      const saved=listing(await short.snapshot({skipTokens:true}));
+      assert.doesNotMatch(saved,/可直接解析/);
+      await short.submit('New question');
+      assert.equal(listing(requests.at(-1)),saved);
+    });
     await t.test('a model can recall a large tool result before turn-end capture',async st=>{
       const {short,tree}=await openShort(st,32768,[],false,true);
       const fixture='fixture line with unique evidence\n'.repeat(800);

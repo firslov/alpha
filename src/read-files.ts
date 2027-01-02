@@ -1,6 +1,12 @@
 import type { ToolDefinition } from 'agent-sh';
 import { unicodeSlice } from './unicode.js';
 
+// A hint about file names only. Never infer a schema or a read limit from them.
+export function isDatasetListing(text: string): boolean {
+  const data = /\.(?:csv|tsv|jsonl|ndjson|log)(?=\r?\n|$)/gi;
+  return data.test(text) && data.test(text);
+}
+
 // Do not make the model guess which part of the requested range it received.
 // Retain complete numbered lines, except when the very first line is too long.
 export function excerpt(text: string): string {

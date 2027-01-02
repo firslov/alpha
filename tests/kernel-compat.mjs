@@ -44,7 +44,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     requests.push(data);
-    const delta = modelReply(data);
+    const {earlyUsage, ...delta} = modelReply(data);
     const base = { id: 'compat', object: 'chat.completion.chunk', created: 1, model: 'compat-model' };
     if (!data.stream) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -52,7 +52,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: null }] }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ ...base, usage:earlyUsage, choices: [{ index: 0, delta, finish_reason: null }] }) + '\n\n');
     const interruption = cutModelStream?.(data);
     if (interruption === 'eof') {
       res.end();
@@ -295,6 +295,8 @@ try {
         ['batch', [call('one',args),call('two',args,1)],2],
         ['advisor error', [call('advisor', args)],2],
         ['normalized', [call('normalized',{...args, artifacts:'[]',unresolved:'[]'})],1],
+        ['obsolete-directory', [call('obsolete-directory',{...args,artifactDir:'a/b',artifacts:[{label:'code',path:'c.ts'}]})],2],
+        ['full-reference', [call('full-reference',{...args,artifacts:[{label:'code',path:'a/b/c.ts'}]})],1],
         ['solo', [call('solo',args)],1],
       ]) {
         let rounds=0;
@@ -397,6 +399,21 @@ try {
       assert(requests.at(-1).tools.some(t=>t.function.name==='checked_run'));
     } finally { off(); modelReply=()=>({content:'KERNEL_REPLY_OK'}); }
   });
+  await check('pending steering stops a standalone check before its next command launches', async () => {
+    const next='printf unexpected > should-not-start.txt';
+    const off=bridge.onEvent(({name,payload})=>{
+      if(name!=='permission:request')return;
+      if(payload.title==='bash: '+next) assert(bridge.steer('Pause before proceeding','stop-next'));
+      queueMicrotask(()=>bridge.decidePermission(payload.requestId,'approved'));
+    });
+    let n=0;
+    modelReply=()=>n++?{content:'PAUSED'}:{tool_calls:[{index:0,id:'steer-pair',type:'function',function:{name:'checked_run',arguments:JSON.stringify({command:'printf first',onSuccess:next})}}]};
+    try {
+      await within(bridge.submit('Check standalone steering'));
+      assert.match(JSON.stringify(requests.at(-1).messages),/Pause before proceeding/);
+      await assert.rejects(fs.access(path.join(dir,'should-not-start.txt')),{code:'ENOENT'});
+    } finally {off(); modelReply=()=>({content:'KERNEL_REPLY_OK'});}
+  });
   await check('independent edits in one model reply retain separate decisions and receipts', async () => {
     const paths = ['left.txt','right.txt'].map(name => path.join(dir,name));
     for (const file of paths) await fs.writeFile(file,'before');
@@ -421,8 +438,8 @@ try {
     } finally { off(); modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
   });
   await check('one reply can edit then verify; failed or denied edits stop dependent calls', async () => {
-    for (const mode of ['split','success','miss','deny','check-fails','misordered','intercept','steer','detach','late-edit','split-detach','bad-check','bad-edit','bad-command']) {
-      const split=mode==='split'||mode==='split-detach', detach=mode==='detach'||mode==='split-detach';
+    for (const mode of ['split','success','miss','deny','check-fails','misordered','intercept','steer','detach','late-edit','split-detach','copy-detach','bad-check','bad-edit','bad-command','command-only']) {
+      const split=['split','split-detach','copy-detach'].includes(mode), detach=mode==='detach'||mode.endsWith('-detach');
       const files = ['a','b'].map(id=>path.join(dir,`batch-${mode}-${id}.txt`));
       for (const p of files) await fs.writeFile(p,'original');
       const approvals=[];
@@ -435,7 +452,7 @@ try {
         }
         return result;
       }) : detach ? bridge.core.handlers.advise('tool:dispatch',async (next,ctx)=>{
-        const result=next(ctx);
+        const result=next(mode==='copy-detach'&&ctx.name==='checked_run'?{...ctx,args:{...ctx.args}}:ctx);
         if (ctx.name==='bash' && ctx.args.command===testCommand)
           bridge.core.bus.emit('agent:tool-detach',{toolCallId:`combo_${mode}_3`});
         if (ctx.name==='checked_run') detached.resolve(result);
@@ -457,7 +474,7 @@ try {
         replies++;
         if (replies===1) return {tool_calls:[call('read_files',{files:files.map(path=>({path}))},0)]};
         const command=mode==='bad-command'?{toString:null}:testCommand;
-        const verify=call('checked_run',mode==='bad-check'?1:{command,onSuccess:final},3);
+        const verify=call('checked_run',mode==='bad-check'?1:mode==='command-only'?{command}:{command,onSuccess:final},3);
         if (split && replies===3) return {tool_calls:[{...verify,index:0}]};
         if (replies!==2) return {content:'BATCH_DONE'};
         const edits=files.map((path,i)=>call('edit_file',{path,old_text:mode==='miss'&&!i?'absent':'original',new_text:'changed'},i+1));
@@ -477,8 +494,9 @@ try {
           assert.equal(settled.isError,true,mode+': detached check must not begin another step');
         }
         const passed=mode==='success'||mode==='split', ran=passed||mode==='check-fails'||detach;
-        const edited=ran||mode==='bad-check'||mode==='bad-command';
-        if (mode==='bad-command') assert(!approvals.some(s=>s.startsWith('checked_run: ')));
+        const edited=ran||mode==='bad-check'||mode==='bad-command'||mode==='command-only';
+        if (mode==='bad-command'||mode==='command-only') assert(!approvals.some(s=>s.startsWith('checked_run: ')));
+        if (mode==='command-only') assert.match(receipts.find(m=>m.tool_call_id.endsWith('_3')).content,/Check not run.*do not replay edits/);
         if (edited) assert.deepEqual(approvals.filter(s=>s.startsWith('edit_file: ')),files.map(f=>'edit_file: '+f));
         if (mode==='bad-edit') assert.deepEqual(approvals,[]);
         assert.deepEqual(approvals.filter(s=>s.startsWith('bash: ')),ran?['bash: '+testCommand,...(passed?['bash: '+final]:[])]:[],mode);
@@ -518,7 +536,7 @@ try {
     }
   });
   await check('structured edit plan uses one call, native approval, confirmed writes and conditional checks', async () => {
-    for (const mode of ['both','one','edits','unread','alias','bad','miss','denied','steer','intercept','drift','check-error','detach','mixed','null','encoding','cached','cancel','denied-final','prior-drift','revoke','revoke-shell','located','withheld','copied','withheld-range','copy-check','json-check','json-bash']) {
+    for (const mode of ['both','one','edits','unread','alias','bad','miss','denied','steer','intercept','drift','check-error','detach','mixed','null','encoding','cached','cancel','denied-check','denied-final','prior-drift','revoke','revoke-shell','located','withheld','copied','withheld-range','copy-check','json-check','json-bash']) {
       const files = ['a','b'].map(x=>path.join(dir,`plan-${mode}-${x}`));
       for (const f of files) await fs.writeFile(f,'original');
       const binary=Buffer.concat([Buffer.from('original'),Buffer.from([0xff])]);
@@ -544,6 +562,7 @@ try {
         if(mode==='revoke-shell' && p.title==='bash: '+command) revoked='bash';
         if(cloneCheck && p.title==='bash: '+command) revoked='edit_file';
         if(second && mode==='cancel') return queueMicrotask(()=>bridge.cancel());
+        if(mode==='denied-check' && p.title==='checked_run: '+command) return queueMicrotask(()=>bridge.decidePermission(p.requestId,'denied'));
         if(mode==='denied-final' && p.title==='bash: '+onSuccess) return queueMicrotask(()=>bridge.decidePermission(p.requestId,'denied'));
         if(second && mode==='steer') bridge.steer('Stop this plan','stop-plan');
         if(second && mode==='copied')return void fs.writeFile(files[1],'external\noriginal').then(()=>bridge.decidePermission(p.requestId,'approved'));
@@ -588,6 +607,13 @@ try {
         else assert(receipt && requests.at(-1).messages.some(m=>m.tool_call_id===id && m.content.includes(receipt.content)),mode+': matching stored and projected receipts');
         if(mode==='cached')assert.equal(history.filter(m=>m.role==='tool' && m.tool_call_id.startsWith('cached') && m.content.includes('File unchanged')).length,2);
         if(mode==='null')assert.match(receipt.content,/Not run/);
+        if(mode==='denied-check') {
+          assert(approvals.includes('checked_run: '+command));
+          const plan=JSON.parse(receipt.content.slice(7));
+          assert.deepEqual(plan.edits,['written','written']);
+          assert.equal(plan.reason,'check permission denied');
+          assert.match(plan.status,/stopped/);
+        }
         if(mode==='denied-final')assert.deepEqual(JSON.parse(receipt.content.slice(7)).checks.steps.map(s=>s.ok),[true,false]);
         if(mode==='withheld-range') {
           const rows=JSON.parse(history.find(m=>m.tool_call_id===id+'_read').content.slice(7));
@@ -625,7 +651,7 @@ try {
           await assert.rejects(fs.stat(marker),{code:'ENOENT'},mode);
           assert.match(receipt.content,/^Error: /);assert.deepEqual(JSON.parse(receipt.content.slice(7)).edits,['written','written']);
         }
-        const written=success||checked||cloneCheck||mode==='revoke-shell'?2:['miss','denied','steer','drift','detach','cancel','revoke','copied'].includes(mode)?1:0;
+        const written=success||checked||cloneCheck||mode==='revoke-shell'||mode==='denied-check'?2:['miss','denied','steer','drift','detach','cancel','revoke','copied'].includes(mode)?1:0;
         assert.deepEqual(await Promise.all(files.map(f=>fs.readFile(f))),[mode==='encoding'?binary:Buffer.from(mode==='prior-drift'?'external':written?'changed':'original'),Buffer.from(mode==='copied'?'external\noriginal':mode==='drift'?'external':written===2?'changed':'original')],mode);
         if(success)assert.deepEqual(approvals.filter(x=>x.startsWith('edit_file:')),files.map(f=>'edit_file: '+f));
         assert.deepEqual(approvals.filter(x=>x.startsWith('bash:')),checked||mode==='revoke-shell'||mode==='copy-check'||mode==='json-bash'?['bash: '+command,...(['both','cached','denied-final','located'].includes(mode)?['bash: '+onSuccess]:[])]:[],mode);
@@ -735,6 +761,54 @@ try {
     },
   };
   bridge.extCtx.agent.registerTool(committedTool);
+  await check('one oversized tool packet rejects the entire response without retrying the parent or a forked child', async () => {
+    const target = path.join(dir, 'guard-should-not-run.txt');
+    const calls = [committedTool.name, 'jobs'].map((name, index) => ({index, id:'size-guard-'+index, type:'function',
+      function:{name, arguments:JSON.stringify(index ? {action:'list', extra:Array.from({length:3000}, (_,i)=>i)} : {path:target})}}));
+    let dispatched = 0;
+    const off = bridge.onEvent(e => {
+      if (e.name === 'agent:tool-started' || e.name === 'permission:request') dispatched++;
+      if (e.name === 'permission:request') queueMicrotask(() => bridge.decidePermission(e.payload.requestId, 'denied'));
+    });
+    try {
+      for (const child of [false,true]) {
+        let attempts = 0;
+        modelReply = () => ++attempts === 1 ? {tool_calls:calls} : {content:'UNEXPECTED_RETRY'};
+        const run = child ? bridge.core.handlers.call('subagent:run', {task:'Bound this child response', tools:[committedTool], maxIterations:2})
+          : bridge.submit('Reject this oversized tool response');
+        await assert.rejects(within(run), /tool argument size limit/i);
+        assert.equal(attempts, 1);
+        assert.equal(dispatched, 0);
+      }
+      await assert.rejects(fs.stat(target), {code:'ENOENT'});
+    } finally { off(); modelReply = () => ({content:'KERNEL_REPLY_OK'}); }
+  });
+  await check('child rejects a runaway follow-up without replaying the prior write or losing reported usage', async () => {
+    const target = path.join(dir, 'guard-prior.txt');
+    const task = 'Commit once then reject a looping parameter';
+    const write = {index:0, id:'guard-prior', type:'function', function:{name:committedTool.name, arguments:JSON.stringify({path:target})}};
+    let attempts = 0, approvals = 0, done;
+    const off = bridge.onEvent(({name,payload}) => {
+      if (name === 'permission:request') {
+        approvals++;
+        queueMicrotask(() => bridge.decidePermission(payload.requestId, approvals === 1 ? 'approved' : 'denied'));
+      }
+      if (name === 'subagent:done' && payload.task === task) done = payload;
+    });
+    try {
+      modelReply = () => ++attempts === 1 ? {tool_calls:[write]} : {
+        earlyUsage:{prompt_tokens:20,completion_tokens:11,total_tokens:31},
+        tool_calls:[{...write,id:'pending',function:{name:committedTool.name,arguments:'{"path":"'+'loop/'.repeat(6000)}}],
+      };
+      await assert.rejects(within(bridge.core.handlers.call('subagent:run',{task,tools:[committedTool],maxIterations:3})), /tool argument repetition/i);
+      assert.equal(attempts,2);
+      assert.equal(approvals,1);
+      assert.equal(await fs.readFile(target,'utf8'),'one write\n');
+      assert.equal(requests.at(-1).messages.filter(m=>m.tool_call_id==='guard-prior' && m.content==='COMMITTED_TOOL_RECEIPT').length,1);
+      assert.match(done.error,/tool argument repetition/i);
+      assert.equal(done.tokensUsed,14,'prior 3 plus the rejected stream’s reported 11');
+    } finally {off(); modelReply = () => ({content:'KERNEL_REPLY_OK'});}
+  });
   for (const mode of ['synchronous', 'background']) await check('subagent retries the interrupted request without repeating a completed tool (' + mode + ')', async () => {
     const task = 'Resume the ' + mode + ' fixture after a model stream interruption';
     const target = path.join(dir, 'subagent-retry-' + mode + '.txt');
@@ -1380,15 +1454,53 @@ try {
     assert.equal(await deepseek.complete([{ role: 'user', content: 'Title \ud83d 🟡' }]), 'KERNEL_REPLY_OK');
     assert.equal(requests.at(-1).messages[0].content, 'Title � 🟡');
   });
+  await check('native grep pages cover a fixed tree exactly once, without a phantom final entry', async () => {
+    const root = path.join(dir, 'grep-pages');
+    await fs.mkdir(root);
+    const files = Array.from({length:24}, (_, i) => path.join(root, `row-${String(i).padStart(2,'0')}.csv`));
+    for (const file of [...files].reverse()) await fs.writeFile(file, 'hit 1\nhit 2\nhit 3\n');
+    const grep = args => bridge.core.handlers.call('tool:grep', {pattern:'hit', path:root, ...args});
+    for (const output_mode of ['content','count','files_with_matches']) {
+      const expected = files.flatMap(file => output_mode === 'content' ? [1,2,3].map(n=>`${file}:${n}:hit ${n}`)
+        : [output_mode === 'count' ? `${file}:3` : file]);
+      const cut = output_mode === 'content' ? 59 : 16;
+      const first = await grep({output_mode, head_limit:cut});
+      const last = await grep({output_mode, offset:cut});
+      const whole = await grep({output_mode, head_limit:expected.length});
+      for (const page of [first,last,whole]) assert.equal(page.isError, false);
+      assert.ok(first.content.endsWith(`, ${expected.length-cut} more available]`));
+      assert.ok(last.content.includes(`[Showing ${expected.length-cut} results (offset=${cut},`));
+      const rows = page => page.content.split('\n\n[Showing ')[0].split('\n');
+      assert.deepEqual([...rows(first),...rows(last)], expected);
+      assert.deepEqual(whole.content.trimEnd().split('\n'), expected);
+    }
+    // A single file can span pages, even without context flags.
+    const dense = path.join(root, 'dense.csv');
+    const hits = Array.from({length:72}, (_, i) => `hit ${i+1}`);
+    await fs.writeFile(dense, hits.join('\n')+'\n');
+    const tail = await grep({include:'dense.csv', output_mode:'content', offset:50, head_limit:0});
+    assert.equal(tail.isError, false);
+    assert.deepEqual(tail.content.split('\n\n[Showing ')[0].split('\n'), hits.slice(50).map((hit,i)=>`${dense}:${i+51}:${hit}`));
+    // The executor only retains a suffix on overflow. It is not page one.
+    await fs.writeFile(path.join(root,'large.txt'), ('hit'+'x'.repeat(2000)+'\n').repeat(49));
+    const overflow = await grep({include:'*.txt',output_mode:'content',head_limit:3});
+    assert.equal(overflow.isError, true);
+    assert.match(overflow.content, /narrow/i);
+    assert.doesNotMatch(overflow.content, /\[Showing /);
+  });
   await check('native grep never persists a split emoji at the 500-unit limit', async () => {
     const file = path.join(dir, 'unicode-grep.txt');
-    // Scan adjacent positions because rg also prefixes file and line information.
-    await fs.writeFile(file, Array.from({ length: 160 }, (_, i) => 'x'.repeat(350 + i) + '🟡' + 'x'.repeat(160)).join('\n'));
-    const result = await bridge.core.handlers.call('tool:grep', { pattern: 'x', path: file, output_mode: 'content', head_limit: 0 });
-    assert.equal(result.isError, false);
-    assert(String(result.content).includes('[truncated]'));
-    assert(String(result.content).isWellFormed());
-    assert(!String(result.content).includes('�'));
+    // Exercise all 160 adjacent positions, keeping each batch under the raw
+    // executor budget. The 500-unit line cap is applied only after collection.
+    for (const start of [350, 430]) {
+      await fs.writeFile(file, Array.from({ length: 80 }, (_, i) => 'x'.repeat(start + i) + '🟡' + 'x'.repeat(160)).join('\n'));
+      const result = await bridge.core.handlers.call('tool:grep', { pattern: 'x', path: file, output_mode: 'content', head_limit: 0 });
+      assert.equal(result.isError, false);
+      assert.equal(result.content.trimEnd().split('\n').length, 80);
+      assert(String(result.content).includes('[truncated]'));
+      assert(String(result.content).isWellFormed());
+      assert(!String(result.content).includes('�'));
+    }
   });
   await check('new subagent transcript/stop hooks preserve tools and usage', async () => {
     const messages = [], usages = [], meta = {}; let toolRuns = 0, streams = 0;

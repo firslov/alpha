@@ -31,7 +31,10 @@ async function fixture(t, { slash = true } = {}) {
     const name = `legacy_chromium_${action}`;
     tools.set(name, { name, execute(args) { legacyCalls.push([name, args]); return { status: 'fixture-only' }; } });
   }
+  let vision = false;
   activate({ ...ctx,
+    call: (key, ...args) => key === 'agent:get-model' ? {provider:'selected',model:'same'} : key === 'agent:get-models' ?
+      [{id:'same',provider:'other',modalities:['image']},{id:'same',provider:'selected',modalities:vision?['image']:['text']}] : ctx.call(key, ...args),
     services: { browserPages: { available: () => available, run(request) {
       builtInCalls.push(request);
       return handlePage(request);
@@ -47,8 +50,29 @@ async function fixture(t, { slash = true } = {}) {
     command: (args) => ctx.bus.emit('command:execute', { name: '/browser-use', args }),
     setHandler: (handler) => { handlePage = handler; },
     setAvailable: (value) => { available = value; },
+    setVision: (value) => { vision = value; },
   };
 }
+
+test('only active image-capable models see vision, with no stale external-mode access', async t => {
+  const page = await fixture(t);
+  const capture = () => page.tools.get('browser_screenshot').execute({});
+  assert.match((await capture()).content,/image input/);
+  assert.equal(page.builtInCalls.length,0);
+  page.setVision(true);
+  for (const name of ['browser_screenshot','browser_pointer','browser_save_screenshot']) assert(page.visible().some(tool=>tool.name===name));
+  assert(page.tools.get('browser_screenshot').readOnly && !page.tools.get('browser_screenshot').modifiesFiles);
+  assert(page.tools.get('browser_save_screenshot').modifiesFiles);
+  assert((await page.tools.get('browser_save_screenshot').execute({snapshot:'unknown'})).isError);
+  page.setHandler(() => ({png:'iVBORw0KGgo=',meta:{snapshot:'one'}}));
+  assert.deepEqual((await capture()).content,[{type:'image',data:'iVBORw0KGgo=',mimeType:'image/png'}]);
+  page.command('external');
+  assert.equal(page.visible().filter(t=>t.name.startsWith('browser_')).length,0);
+  assert((await capture()).isError);
+  page.command('builtin');
+  assert((await capture()).isError);
+  assert.deepEqual(page.builtInCalls,[{op:'screenshot'}]);
+});
 
 test('expect cannot turn a skipped click or unsuccessful fill into success', async t => {
   const browser = await fixture(t);

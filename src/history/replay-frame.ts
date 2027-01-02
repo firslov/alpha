@@ -1,3 +1,9 @@
+// Leave half the safe integer range for live allocation. A corrupt persisted
+// counter at MAX_SAFE_INTEGER would make ++ repeat IDs for every session.
+export function isRestorableFrameId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value < 2 ** 52;
+}
+
 /** Read the small metadata envelope without parsing a potentially multi-megabyte
  * tool result/image. Noncanonical legacy frames retain the general JSON path. */
 export function replayEventName(frame: string): string {

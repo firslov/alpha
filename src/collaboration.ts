@@ -23,7 +23,7 @@ function deliveryText(value: unknown, max: number) {
   return typeof value === 'string' && value.length <= max * 2 && !!value.trim() &&
     (value.length <= max || [...value].length <= max);
 }
-function parseDelivery(value: unknown): TaskDelivery {
+export function parseDelivery(value: unknown): TaskDelivery {
   const v = value as TaskDelivery;
   if (!v || typeof v !== "object" || Array.isArray(v) || !deliveryText(v.summary, 2000) ||
       !Array.isArray(v.artifacts) || v.artifacts.length > 8 ||

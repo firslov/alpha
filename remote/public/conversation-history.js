@@ -21,7 +21,7 @@
     else scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight - anchor.distance;
   }
 
-  function create(scroller, metadata, { read, current, onRead, onPosition, resync, bindFile, addReplyActions }) {
+  function create(scroller, metadata, { read, current, onRead, onPosition, resync, bindFile, hydrateImages, addReplyActions }) {
     const root = element('section', 'conversation-history');
     root.setAttribute('aria-label', '对话历史'); root.tabIndex = -1;
     const rows = element('div', 'conversation-history-rows');
@@ -171,7 +171,9 @@
         const detail = control(user ? '展开此消息' : '展开此回复', () => {
           void run(detail, 'detail', more, result => {
             if (typeof result?.text !== 'string' || !result.text || token(result.more) === more) throw Error('Invalid history detail');
+            const saved = globalThis.AsHubImageResources?.preserve(body);
             text += result.text; more = token(result.more); render();
+            hydrateImages?.(body, saved);
             if (more) detail.go.textContent = '继续展开';
             else { hideAction(detail.go, article); detail.line.hidden = true; }
           });
@@ -217,7 +219,9 @@
         const plan = plans.get(item.id);
         if (plan) batch.append(plan);
       }
+      const added = rows.isConnected ? Array.from(batch.children) : [];
       if (prepend) rows.prepend(batch); else rows.append(batch);
+      for (const item of added) hydrateImages?.(item);
     }
     function stop() {
       paused = true;

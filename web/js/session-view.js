@@ -264,6 +264,8 @@ class SessionView extends HTMLElement {
     this._historyReplay = true;
     const root = this.conversationHistory.root;
     this.streamEl.insertBefore(root, this.loadingEl);
+    // A reconnect can remount a retained page after its Blob URLs were released.
+    hydrateImages(this, [], root);
   }
 
   restoreHistoryOnReveal() {

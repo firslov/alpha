@@ -42,7 +42,7 @@ export function editBatch(cwd:()=>string, reads:EditReads, editor:ToolDefinition
   const command = {type:'string',minLength:1,maxLength:32768};
   return {
     name:'edit_batch', modifiesFiles:true, showOutput:false,
-    description:'Preferred for 2–5 already-read distinct workspace files. Call alone. Exact unique replacements in order. Include known verification as command and optional onSuccess (60s each). Normal approvals per file/command. Stops on failure; no rollback or automatic replay.',
+    description:'Preferred for 2–5 distinct unchanged workspace files read this turn. Call alone. Exact unique replacements in order. Include known verification as command and optional onSuccess (60s each). Normal approvals per file/command. Stops on failure; no rollback or automatic replay.',
     input_schema:{type:'object',additionalProperties:false,required:['edits'],properties:{
       edits:{type:'array',minItems:2,maxItems:5,items:{type:'object',additionalProperties:false,required:['path','old_text','new_text'],properties:{
         path:{type:'string',minLength:1,maxLength:4096},old_text:{type:'string',minLength:1},new_text:{type:'string'},
@@ -99,12 +99,17 @@ export function editBatch(cwd:()=>string, reads:EditReads, editor:ToolDefinition
         }
         if (command!==undefined) {
           const input=Object.defineProperty({command,alphaGuarded:true,...(onSuccess===undefined?{}:{onSuccess})},guardKey,
-            {enumerable:true,value:{ready:(args:Record<string,unknown>)=>args.command===command && args.onSuccess===onSuccess && ready()}});
+            {enumerable:true,value:{ready:(args:Record<string,unknown>)=>args.command===command && args.onSuccess===onSuccess && !Object.hasOwn(args,'path') && ready()}});
           let confirmed=false;
           Object.defineProperty(input,planCheck,{enumerable:true,value:()=>{confirmed=true;}});
           checks='unconfirmed';
           const result=await run(checker,input,signal);
-          if (typeof result.content==='string') checks=JSON.parse(result.content);
+          // Approval and plan checks can stop dispatch before a JSON receipt exists.
+          if (typeof result.content==='string') {
+            if (result.isError && result.content.startsWith('Permission denied:')) return finish(false,'check permission denied');
+            if (result.isError && result.content.startsWith('Check not run:')) return finish(false,'check plan missing or changed');
+            checks=JSON.parse(result.content);
+          }
           if (!confirmed || result.exitCode!==0 || result.isError!==false || !ready()) return finish(false);
         }
         return finish(true);

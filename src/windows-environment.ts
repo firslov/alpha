@@ -28,7 +28,7 @@ export function splitWindowsPath(value: string): string[] {
 export const windowsPathEntry = (dir: string) => dir.includes(';') ? `"${dir}"` : dir;
 
 /** Git's default Windows installer exposes git.exe, but not bash.exe, on PATH. */
-export function configureWindowsEnvironment(env = process.env, platform = process.platform): void {
+export function configureWindowsEnvironment(env = process.env, platform = process.platform): string | undefined {
   if (platform !== "win32") return;
   const key = Object.keys(env).find(k => k.toLowerCase() === "path") || "Path";
   const original = env[key] || "";
@@ -43,10 +43,11 @@ export function configureWindowsEnvironment(env = process.env, platform = proces
     const dir = directory(entry);
     if (path.isAbsolute(dir) && /^(cmd|bin)$/i.test(path.basename(dir))) roots.push(path.dirname(dir));
   }
+  // A relative install hint would select files in the host's working directory.
   for (const base of [env.ProgramW6432, env.ProgramFiles, env["ProgramFiles(x86)"]]) {
-    if (base) roots.push(path.join(base, "Git"));
+    if (base && path.isAbsolute(base)) roots.push(path.join(base, "Git"));
   }
-  if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA, "Programs", "Git"));
+  if (env.LOCALAPPDATA && path.isAbsolute(env.LOCALAPPDATA)) roots.push(path.join(env.LOCALAPPDATA, "Programs", "Git"));
   for (const root of roots) {
     const bin = path.join(root, "bin"), cmd = path.join(root, "cmd");
     if (!isFile(path.join(bin, "bash.exe")) || !isFile(path.join(cmd, "git.exe"))) continue;
@@ -65,6 +66,6 @@ export function configureWindowsEnvironment(env = process.env, platform = proces
     } else if (!parts.some(p => directory(p).toLowerCase() === cmd.toLowerCase())) parts.push(windowsPathEntry(cmd));
     parts.splice(insert, 0, windowsPathEntry(bin));
     env[key] = parts.join(";");
-    return;
+    return path.join(bin, "bash.exe");
   }
 }

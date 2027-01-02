@@ -24,6 +24,8 @@ export interface Session {
   _ensureBridge?: () => Promise<void>;
   _cancelRestore?: () => void;
   replay: string[];
+  /** Restored frames without strictly increasing IDs require per-frame cursor filtering. */
+  _replayUnordered?: boolean;
   segmentText: string;
   segmentDelivery?: boolean;
   /** First visible response chunk, retained when streaming text is persisted. */

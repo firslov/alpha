@@ -278,6 +278,7 @@ app
       win = new BrowserWindow({
         width: 1440,
         height: 750,
+        useContentSize: true,
         show: false,
         webPreferences: {
           preload: path.join(root, 'electron/preload.cjs'),
@@ -290,10 +291,42 @@ app
       // The native guest intentionally stays detached when the shell is hidden
       // or showing Chat in compact mode. Establish the split-view test surface.
       win.show();
-      win.setContentSize(1440, 750);
-      await until(() => ui('!document.hidden && innerWidth === 1440'));
-      await until(() => win.contentView.children.length > 0);
+      await until(() => ui('!document.hidden && innerWidth === 1440 && innerHeight === 750'));
+      // Mounting starts the asynchronous switch from the virtual viewport to
+      // the native view. A screenshot spanning that resize must be rejected.
+      await until(async () => {
+        const view = win.contentView.children[0];
+        if (!view) return false;
+        const { width, height } = view.getBounds();
+        return view.webContents.executeJavaScript(`innerWidth === ${width} && innerHeight === ${height}`);
+      });
       assert(await ui("document.querySelector('.browser-origin').textContent==='https://portal.example'"));
+      const eye = "document.querySelector('.browser-vision')";
+      const prompts = events.length;
+      assert.equal(service.status('aaaaaa').vision,true);
+      await until(() => ui(`${eye}.getAttribute('aria-pressed')==='true' && !${eye}.hidden`));
+      // This isolated profile has no model accounts. Use a local image-capable model catalog on both bridges.
+      const modelFixture = [a,b].flatMap(bridge => [
+        bridge.core.handlers.advise('agent:get-model', () => ({model:'chart',provider:'fixture'})),
+        bridge.core.handlers.advise('agent:get-models', () => [{id:'chart',provider:'fixture',modalities:['text','image']}]),
+      ]);
+      try {
+        assert(visibleTools(a).includes('browser_screenshot'));
+        const shot = await call(a,'browser_screenshot',{});
+        assert(!shot.isError,shot.content);
+        assert.equal(shot.content[0].mimeType,'image/png');
+        assert.match((await call(b,'browser_screenshot',{})).content,/Open a browser page first/);
+        await ui(`${eye}.click()`);
+        await until(() => !service.status('aaaaaa').vision);
+        assert.match((await call(a,'browser_screenshot',{})).content,/vision is off/);
+        service.control('aaaaaa','vision-on',-1);
+        assert(!service.status('aaaaaa').vision);
+        await until(() => ui(`${eye}.getAttribute('aria-pressed')==='false'`));
+        await ui(`${eye}.click()`);
+        await until(() => service.status('aaaaaa').vision);
+        assert.equal(events.length,prompts, 'reading authorized pixels must not request additional consent');
+      } finally { for (const remove of modelFixture) remove(); }
+      console.log('PASS default-on browser vision, opt-out, stale toggle and advisory-free page capture');
       const shape = await ui(
         "(()=>{const a=document.querySelector('main').getBoundingClientRect(),b=document.querySelector('.browser-viewport').getBoundingClientRect();return [a.right,b.left,b.width]})()",
       );
@@ -352,7 +385,7 @@ app
       await until(() => ui("innerWidth===720 && document.querySelector('.browser-pane').getBoundingClientRect().width<300"));
       const crampedHeader = await ui(`(()=>{
         const header=document.querySelector('.browser-pane header'), edge=header.getBoundingClientRect();
-        return ['.browser-web','.browser-mode','.browser-keep','.browser-close'].every(selector=>{
+        return ['.browser-web','.browser-mode','.browser-vision','.browser-keep','.browser-close'].every(selector=>{
           const control=header.querySelector(selector), r=control.getBoundingClientRect();
           return r.width>0 && r.left>=edge.left && r.right<=edge.right && control.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
         });
