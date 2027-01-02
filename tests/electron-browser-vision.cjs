@@ -6,6 +6,11 @@ const os = require('node:os');
 const electron = require('electron');
 const { app, BrowserWindow, nativeImage } = electron;
 const { createBrowserPages } = require('../electron/browser-pages.cjs');
+// Hosted macOS runners can block hardware WebGL. Render this local fixture
+// with ANGLE's software backend there; keep testing the actual WebGL pixels.
+if (process.platform === 'darwin' && process.env.GITHUB_ACTIONS === 'true') {
+  app.commandLine.appendSwitch('use-angle', 'swiftshader');
+}
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'alpha-vision-test-'));
 app.setPath('userData', path.join(root,'profile'));
 function sampleFrame(name,shot) {
