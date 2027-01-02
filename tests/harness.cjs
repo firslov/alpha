@@ -11,6 +11,9 @@ process.on('exit', () => fs.rmSync(base, {recursive:true,force:true}));
 fs.mkdirSync(base, {recursive:true});
 let seq=0;
 const results=[];
+// Share only emitted text across fixtures. Each VM still runs the module with
+// its own exports and mocks; source includes the URL substitution and test tail.
+const transpiled=new Map();
 function env(extra={}) {
  const dir=fs.mkdtempSync(path.join(base,'case-')); seq++;
  const timers=new Map(); let tid=0, now=100000;
@@ -31,7 +34,10 @@ function env(extra={}) {
   const module={exports:{}};cache.set(file,module);
   let source=fs.readFileSync(file,'utf8').replaceAll('import.meta.url',JSON.stringify(pathToFileURL(file).href));
   source+='\n'+appended;
-  const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
+  const previous=transpiled.get(file);
+  const js=previous?.source===source ? previous.js
+   : ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
+  if(previous?.source!==source)transpiled.set(file,{source,js});
   const req=(id)=>{
    if(extra.modules && id in extra.modules)return extra.modules[id];
    if(id==='node:os')return fakeOS;
